@@ -1,0 +1,28 @@
+# Real-robot scenario — see configs/scenarios/explore_fresh.yaml for the file
+# format and real_map_fresh.yaml for the platform: real rules.
+name: real_fleet_demo
+
+title: Real robot — fleet link + task auction (with the gateway)
+description: >
+  The robot side of the one robot + gateway demo (docs/commsim.md, "Demo"):
+  camera mapping as in real_map_fresh, plus the fleet auction. Start the mesh
+  relay first (scripts/jetson.sh bridge start BUNDLE) and the gateway on the
+  laptop (scripts/gateway.sh start BUNDLE). The laptop's operator view then
+  shows this robot alive, and a task sent to "Any robot" is bid on and won
+  here. There is no base driver yet, so a won task is never driven: cancel it
+  on the board.
+
+platform: real
+status: ready
+
+run:
+  robot_id: robot_0
+  resume: false
+  localize: false
+  map: null
+  fleet_tasks: true
+
+overrides: [resume]
+
+capture:
+  bag: false

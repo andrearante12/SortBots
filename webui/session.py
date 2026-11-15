@@ -345,9 +345,13 @@ REAL_RUN_FLAGS = {
     # all = map on the Jetson; robot = map on the workstation from the robot's
     # keyframe stream (tasks/slam_offload.md@6501799). Real-only: sim has no Jetson.
     "slam_role": _choice("--slam-role", {"all", "robot"}),
+    # The fleet auction without task_manager (scripts/run_robot.sh
+    # --fleet-tasks): the robot bids and the gateway's board shows it win.
+    "fleet_tasks": _switch("--fleet-tasks", when=True),
 }
 
-REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {"slam_role": "all"}
+REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
+    "slam_role": "all", "fleet_tasks": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

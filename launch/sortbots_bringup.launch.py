@@ -346,6 +346,13 @@ def _make_per_robot_actions(
             condition=IfCondition(nav2),
         ))
 
+        # fleet_tasks:="" follows task_manager (the sim, unchanged). The real
+        # robot runs no task_manager until a base driver exists, which also kept
+        # it out of the auction: alive on the gateway's board, never bidding
+        # (2026-11-14, the 1 robot + gateway demo). run_robot.sh --fleet-tasks.
+        fleet_flag = context.launch_configurations.get("fleet_tasks", "")
+        fleet_cond = IfCondition(fleet_flag) if fleet_flag else IfCondition(task_manager)
+
         # Mesh status broadcaster (self-reported pose — peers must not TF-eavesdrop).
         actions.append(ExecuteProcess(
             cmd=[
@@ -378,7 +385,7 @@ def _make_per_robot_actions(
                 "--robot-id", rid, "--platform", platform,
             ],
             output="screen",
-            condition=IfCondition(task_manager),
+            condition=fleet_cond,
         ))
 
         # The other half of a PACKAGE task (task_manager.py): it publishes pick_request
@@ -611,6 +618,14 @@ def generate_launch_description():
                 "Start nodes/task_manager.py, the pickup->dropoff dispatch FSM, "
                 "and the fleet auction that feeds it (nodes/fleet_tasks.py: one "
                 "per robot plus the gateway)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "fleet_tasks",
+            default_value="",
+            description=(
+                "Start each robot's nodes/fleet_tasks.py (the auction) on its "
+                "own: true/false. Empty = follow task_manager."
             ),
         ),
         DeclareLaunchArgument(

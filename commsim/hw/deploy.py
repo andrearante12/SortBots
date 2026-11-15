@@ -1,7 +1,10 @@
 """Fleet list -> per-node bundles for REAL hardware: one OpenWrt router setup
 script per node, plus the host side (Jetson / operator laptop): static mesh
-address, zenohd + node env, UDP Status endpoint, chrony, and the
-zenoh-bridge-ros2dds config that puts the robots' /fleet/* topics on the mesh.
+address, zenohd + node env, chrony, and fleet_udp.json: the endpoint
+nodes/fleet_udp.py uses to put the robots' /fleet/* topics on the mesh. A
+zenoh-bridge-ros2dds config (bridge.json5) is written only for topics a
+config still sends over the bridge (hardware.ros_bridge.tasks_transport tcp,
+protocol.status_transport tcp).
 
     python3 -m commsim.hw.deploy commsim/configs/base.yaml commsim/configs/hw_lab.yaml \\
         --mesh-key-file ~/.config/sortbots/mesh.key --out commsim/results/hw
@@ -246,7 +249,8 @@ def fleet_env(node: F.Node, cfg: dict) -> str:
     domain = int(rb.get("domain", {}).get("gateway" if node.is_gateway else "robot", 0))
     role = "the gateway's fleet_tasks.py --gateway" if node.is_gateway else "the robot stack"
     return (f"# {node.name}: read by scripts/fleet_bridge.sh. ROS_DOMAIN_ID must match\n"
-            f"# {role}, which the bridge finds over localhost only.\n"
+            f"# {role}, which nodes/fleet_udp.py (and the bridge, if any) finds over\n"
+            f"# localhost only.\n"
             f"SORTBOTS_ROBOT_ID={sortbots_id(node)}\n"
             f"ROS_DOMAIN_ID={domain}\n")
 
@@ -308,7 +312,7 @@ def read_key(path: Path, new: bool) -> str:
 
 def deploy(cfg: dict, out: Path, key: str, sources: str,
            robot_iface: str | None = None, gateway_iface: str | None = None) -> list[F.Node]:
-    fleet = F.generate(cfg, out)  # zenohd.json5, status_udp.json, cyclonedds.xml, fleet.json
+    fleet = F.generate(cfg, out)  # zenohd.json5, fleet_udp.json, cyclonedds.xml, fleet.json
     check_addresses(fleet, cfg)
     hw = cfg["hardware"]
     os.chmod(out, 0o700)
@@ -327,9 +331,16 @@ def deploy(cfg: dict, out: Path, key: str, sources: str,
             "router.env": router_env,
             "node.env": node_env,
             "apply-host.sh": apply_script(node, iface),
-            "bridge.json5": json.dumps(F.ros_bridge_config(node, fleet, cfg), indent=2) + "\n",
             "fleet.env": fleet_env(node, cfg),
         }
+        bridge = F.ros_bridge_config(node, fleet, cfg)
+        if bridge is None:
+            # Every fleet topic is on nodes/fleet_udp.py. A bridge.json5 left
+            # from an older bundle would make fleet_bridge.sh start the bridge
+            # too and deliver everything twice.
+            (d / "bridge.json5").unlink(missing_ok=True)
+        else:
+            files["bridge.json5"] = json.dumps(bridge, indent=2) + "\n"
         for name, text in files.items():
             # LF even from Windows: a CRLF router-setup.sh feeds `sh` `set -e\r`
             # and every `uci set ...=value\r` (2026-11-09)

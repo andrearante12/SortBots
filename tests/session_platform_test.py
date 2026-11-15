@@ -89,3 +89,12 @@ def test_detect_platform_env_override(monkeypatch):
     monkeypatch.setenv("SORTBOTS_PLATFORM", "bogus")
     with pytest.raises(ValueError):
         sm.detect_platform()
+
+
+def test_real_fleet_tasks_starts_the_auction_without_task_manager(tmp_path):
+    """The real robot runs no task_manager, which also kept fleet_tasks off:
+    on the gateway's board but never bidding (2026-11-14)."""
+    on = _validate(tmp_path, {"name": "r", "platform": "real", "run": {"fleet_tasks": True}})
+    off = _validate(tmp_path, {"name": "r", "platform": "real", "run": {}})
+    assert "--fleet-tasks" in sm.build_argv(on["run"], "real")
+    assert "--fleet-tasks" not in sm.build_argv(off["run"], "real")

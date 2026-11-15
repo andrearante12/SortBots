@@ -27,7 +27,8 @@ else task_manager still holds is cancelled so the fleet re-auctions it.
 Bid cost is the path length on the fused /map when one has arrived
 (nodes/grid_dist.py), else the straight line.
 
-Every task-protocol message travels on ONE reliable topic, `/fleet/tasks`.
+Every task-protocol message travels on ONE reliable topic, `/fleet/tasks`
+(between hosts: nodes/fleet_udp.py, acked and in order per sender).
 Leases are renewed by LeaseBeacons on that same topic, not by
 fleet_radio's `/fleet/status`: a single publisher's messages arrive in
 order, so a peer can never see a Release and THEN an older status that
@@ -44,7 +45,10 @@ The protocol clock is the steady clock, never sim time: leases and the bid
 window bound how long a *message* may take, not how far a robot drives.
 
     python3 nodes/fleet_tasks.py --robot-id robot_0
-    python3 nodes/fleet_tasks.py --gateway
+    python3 nodes/fleet_tasks.py --gateway [--state-file PATH]
+
+The real gateway keeps its open and claimed tasks in --state-file across a
+restart (scripts/gateway.sh passes one); see `_snapshot`.
 
 Request a task:
 
@@ -75,9 +79,11 @@ until acknowledged on /fleet/alarm_ack {"id": <id>}, dropped once both.
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
 import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -88,7 +94,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from commsim.core.protocol import (  # noqa: E402
-    BIDDING, CLAIMED, COMMITTED_COST, OPEN, Allocator, Params, TaskView, deliver,
+    BIDDING, CANCELLED, CLAIMED, COMMITTED_COST, DONE, OPEN, Allocator, Params, TaskView,
+    deliver,
 )
 from grid_dist import GridDistance  # noqa: E402
 from waypoints import load_waypoints  # noqa: E402
@@ -147,8 +154,40 @@ def robot_name(num: int | None) -> str | None:
     return "gateway" if num == GATEWAY else f"robot_{num - 1}"
 
 
-def encode(sender: int, m: dict) -> str:
-    return json.dumps({**m, "from": sender})
+def encode(sender: int, m: dict, mid: int | None = None, boot: str | None = None) -> str:
+    """`mid` counts this sender's messages, `boot` is random per process start:
+    together with `from` they name one message, so a receiver can drop copies
+    of it (see RecentIds)."""
+    d = {**m, "from": sender}
+    if mid is not None:
+        d["mid"], d["boot"] = int(mid), str(boot)
+    return json.dumps(d)
+
+
+class RecentIds:
+    """The last few message ids seen per (sender, boot). zenoh-bridge-ros2dds
+    1.6+ leaks a route each time a remote subscriber comes back, and every
+    leaked route delivers another copy of every message (1x .. 7x measured on
+    the routers 2026-11-12, upstream #722). nodes/fleet_udp.py replaced the
+    bridge, but a restarted relay re-delivers what its peers still hold
+    unacked; this is the second line, so a duplicated Claim or TaskEvent is
+    never handled twice whatever carries it. `boot` changes on restart, so a sender
+    whose counter starts again at 0 is not mistaken for a repeat."""
+
+    def __init__(self, depth: int = 512):
+        self.depth = depth
+        self._seen: dict[tuple, tuple[collections.deque, set]] = {}
+
+    def seen(self, sender: int, boot: str, mid: int) -> bool:
+        """True if (sender, boot, mid) was already seen; records it if not."""
+        q, ids = self._seen.setdefault((sender, boot), (collections.deque(), set()))
+        if mid in ids:
+            return True
+        q.append(mid)
+        ids.add(mid)
+        if len(q) > self.depth:
+            ids.discard(q.popleft())
+        return False
 
 
 def decode(raw: str) -> tuple[int, dict] | None:
@@ -175,7 +214,7 @@ class FleetTasks:
 
     def __init__(self, robot_id: str | None, params: Params, waypoints, *,
                  gateway: bool = False, can_bid: bool = True, cfg: dict | None = None,
-                 now: float = 0.0):
+                 now: float = 0.0, state_file: Path | None = None):
         cfg = cfg or load_config()
         self.cfg = cfg
         self.gateway = gateway
@@ -210,6 +249,10 @@ class FleetTasks:
         self._next_heartbeat = now
         self._last_alloc: str | None = None
         self._actions: list[tuple] = []
+        self._boot = secrets.token_hex(4)
+        self._mid = 0
+        self._recent = RecentIds()
+        self.duplicates = 0  # copies dropped by _recent (a bridge regression shows up here)
         # Gateway only (the board): what each robot last told /fleet/status
         # beyond liveness, when each task was announced, and latched alarms.
         self.peer_info: dict[int, dict] = {}
@@ -219,6 +262,100 @@ class FleetTasks:
         bids = not gateway and can_bid
         self.alloc = Allocator(self.num, params, self._cost if bids else None,
                                is_gateway=gateway, battery_fn=lambda: self.battery_pct)
+        # Gateway only: the open and claimed tasks, on disk (see _restore).
+        self._announced_wall: dict[int, float] = {}
+        self.state_file = Path(state_file) if gateway and state_file else None
+        self._saved: str | None = None
+        if self.state_file is not None:
+            self._restore(now)
+
+    # ---- gateway state file -------------------------------------------------
+    #
+    # Only the gateway knows where a task goes: robots renew leases by task id
+    # alone. A restarted gateway used to learn its tasks back from those
+    # renewals with no pickup or dropoff, so once the owner let go (lease lost
+    # in an outage, a failed pick) nobody could re-announce them. The task sat
+    # on the board flipping open/bidding every second and no robot ever ran it
+    # again (live, one robot + gateway, 2026-11-13). The file is written on
+    # every change and read back on start.
+
+    def _snapshot(self) -> dict:
+        tasks = []
+        for tid, t in sorted(self.alloc.tasks.items()):
+            if t.state in (DONE, CANCELLED) or t.pickup is None or tid not in self.names:
+                continue
+            claimed = t.state == CLAIMED and t.owner is not None
+            tasks.append({"task_id": tid, "pickup": self.names[tid][0],
+                          "dropoff": self.names[tid][1],
+                          "xy": [list(t.pickup), list(t.dropoff or t.pickup)],
+                          "owner": t.owner if claimed else None,
+                          "owner_cost": t.owner_cost if claimed else None,
+                          "announced_wall": self._announced_wall.get(tid)})
+        return {"next_id": self._next_id, "tasks": tasks}
+
+    def _persist(self) -> None:
+        snap = json.dumps(self._snapshot(), sort_keys=True)
+        if snap == self._saved:
+            return
+        d = json.loads(snap)
+        d["saved_wall"] = time.time()
+        tmp = self.state_file.with_suffix(".tmp")
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(d))
+            os.replace(tmp, self.state_file)  # never a half-written file on a crash
+            self._saved = snap
+        except OSError as exc:
+            self._saved = snap  # one log per change, not one per tick
+            self._log(f"could not save {self.state_file}: {exc}")
+
+    def _restore(self, now: float) -> None:
+        """Load the tasks the previous run had. Not if the file is older than
+        finished_retention_s: robots forget a finished task after that, so a
+        task done while the gateway was down would look new to them and be
+        run twice. Within it, a robot that finished one answers the re-announce
+        with its Complete (protocol.py on_announce)."""
+        try:
+            d = json.loads(self.state_file.read_text())
+            age = time.time() - float(d["saved_wall"])
+            rows = list(d["tasks"])
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._log(f"ignored unreadable {self.state_file}: {exc}")
+            return
+        keep = self.alloc.p.finished_retention_s
+        if age > keep:
+            self._log(f"{self.state_file} is {age:.0f} s old (> {keep:.0f} s): "
+                      f"{len(rows)} task(s) NOT restored; re-request them")
+            return
+        self._next_id = max(self._next_id, int(d.get("next_id") or 0))
+        wall = time.time()
+        for r in rows:
+            try:
+                tid = int(r["task_id"])
+                (px, py), (dx, dy) = r["xy"]
+                t = TaskView(tid, (float(px), float(py)), (float(dx), float(dy)))
+                if r.get("owner") is not None:
+                    # A fresh lease from now: the owner's next beacon renews
+                    # it; if it never comes the lease expires and the task is
+                    # re-auctioned with its pickup known.
+                    t.state, t.owner = CLAIMED, int(r["owner"])
+                    t.owner_cost, t.last_renew = float(r["owner_cost"]), now
+                names = (str(r["pickup"]), str(r["dropoff"]))
+            except (KeyError, TypeError, ValueError) as exc:
+                self._log(f"skipped a bad row in {self.state_file}: {exc}")
+                continue
+            self.alloc.tasks[tid], self.names[tid] = t, names
+            aw = r.get("announced_wall")
+            if aw is not None:
+                self._announced_wall[tid] = float(aw)
+                self._announced[tid] = now - max(0.0, wall - float(aw))
+            else:
+                self._announced[tid] = now
+        self._log(f"restored {len(self.alloc.tasks)} task(s) from {self.state_file} "
+                  f"({age:.0f} s old)")
+        self._saved = json.dumps(self._snapshot(), sort_keys=True)
 
     def waypoints(self) -> dict:
         return self._waypoints() if callable(self._waypoints) else self._waypoints
@@ -261,6 +398,17 @@ class FleetTasks:
         sender, m = got
         if sender == self.num:
             return  # DDS delivers our own publications back to us
+        if "mid" in m:
+            try:
+                dup = self._recent.seen(sender, str(m.get("boot")), int(m["mid"]))
+            except (TypeError, ValueError):
+                dup = False
+            if dup:
+                self.duplicates += 1
+                if self.duplicates in (1, 10, 100) or self.duplicates % 1000 == 0:
+                    self._log(f"dropped {self.duplicates} duplicate message(s) on {TASKS_TOPIC} "
+                              "(a relay restart re-delivers; many more = a zenoh bridge route leak)")
+                return
         if m["type"] == "TaskAnnounce" and "pickup_station" in m:
             self.names[int(m["task_id"])] = (m["pickup_station"], m["dropoff_station"])
         try:
@@ -416,6 +564,7 @@ class FleetTasks:
         tid = self._next_id = max(self._next_id + 1, int(time.time() * 10))
         self.names[tid] = (pickup, dropoff)
         self._announced[tid] = now
+        self._announced_wall[tid] = time.time()
         self.alloc.announce(tid, self._xy(pickup, wps), self._xy(dropoff, wps), now)
         self._log(f"announced task {tid}: {pickup} -> {dropoff}")
         self._flush()
@@ -520,7 +669,8 @@ class FleetTasks:
             if now >= self._next_reannounce:
                 # The topic is volatile: a robot that starts after a task was
                 # announced never hears of it. Unowned tasks are repeated;
-                # robots that already know one ignore the repeat.
+                # a robot that knows one ignores the repeat unless it holds it
+                # open with no round pending (protocol.py on_announce).
                 self._next_reannounce = now + float(self.cfg["reannounce_s"])
                 for t in self.alloc.tasks.values():
                     if t.state in (OPEN, BIDDING) and t.pickup is not None:
@@ -538,6 +688,7 @@ class FleetTasks:
                     self._clear("owner_missing", task_id=tid)
             for tid in [tid for tid in self._announced if tid not in self.alloc.tasks]:
                 del self._announced[tid]
+                self._announced_wall.pop(tid, None)
                 self._clear("task_stalled", task_id=tid)
                 self._clear("owner_missing", task_id=tid)
         self._flush()
@@ -557,9 +708,12 @@ class FleetTasks:
             if m["type"] == "TaskAnnounce" and m["task_id"] in self.names:
                 pick, drop = self.names[m["task_id"]]
                 m = {**m, "pickup_station": pick, "dropoff_station": drop}
-            self._actions.append(("publish", encode(self.num, m)))
+            self._actions.append(("publish", encode(self.num, m, self._mid, self._boot)))
+            self._mid += 1
         for e in events:
             self._on_event(e)
+        if self.state_file is not None:
+            self._persist()
         if not self.gateway:
             state = {"owned": [[tid, c] for tid, c in self.alloc.owned()],
                      "battery_pct": self.battery_pct, "isolated": self.alloc.isolated}
@@ -624,6 +778,11 @@ def main(argv=None):
     parser.add_argument("--no-bid", action="store_true",
                         help="follow the protocol but never bid (robot cannot pick)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CFG)
+    # Off by default: the sim's bringup starts a fresh gateway every run, and
+    # restoring the last run's tasks into it would be wrong. The real gateway
+    # (scripts/fleet_bridge.sh) passes one.
+    parser.add_argument("--state-file", type=Path, default=None,
+                        help="gateway: keep open and claimed tasks here across restarts")
     parser.add_argument(
         "--platform", default=os.environ.get("SORTBOTS_PLATFORM", "sim"),
         help="which platform's waypoint set to read from data/nav_waypoints.json "
@@ -668,7 +827,8 @@ def main(argv=None):
             self.core = FleetTasks(None if args.gateway else rid, params,
                                    lambda: load_waypoints(args.platform),
                                    gateway=args.gateway, can_bid=not args.no_bid,
-                                   cfg=cfg, now=time.monotonic())
+                                   cfg=cfg, now=time.monotonic(),
+                                   state_file=args.state_file)
             self.sim_battery = (not args.gateway
                                 and cfg["battery"].get("sim_start_pct") is not None)
             if self.sim_battery:

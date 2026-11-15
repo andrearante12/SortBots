@@ -49,6 +49,7 @@ def run_point(spec: dict) -> dict:
               layout=spec["layout"], warmup_s=spec["warmup"], steady_s=spec["steady"],
               lease_beacon_hz=spec["lease_beacon_hz"],
               status_transport=spec.get("status_transport"),
+              tasks_transport=spec.get("tasks_transport"),
               transport_liveness=spec["transport_liveness"],
               single_connect=spec.get("single_connect"),
               overrides=spec.get("overrides"))
@@ -112,6 +113,9 @@ def main(argv=None) -> int:
     ap.add_argument("--lease-beacon-hz", type=float, default=None,
                     help="default: protocol.lease_beacon_hz from the config (1.0; 0 = spec)")
     ap.add_argument("--status-transport", choices=["tcp", "udp"], default=None)
+    ap.add_argument("--tasks-transport", choices=["tcp", "udp"], default=None,
+                    help="task protocol over zenoh (tcp) or nodes/fleet_udp.py streams (udp); "
+                         "default: hardware.ros_bridge.tasks_transport from the config")
     ap.add_argument("--no-transport-liveness", action="store_true")
     ap.add_argument("--single-connect", action="store_true",
                     help="one TCP session per pair (lower id dials) instead of both dialing")
@@ -133,7 +137,7 @@ def main(argv=None) -> int:
                 "warmup": a.warmup, "steady": a.steady, "lease_beacon_hz": a.lease_beacon_hz,
                 "transport_liveness": not a.no_transport_liveness,
                 "single_connect": True if a.single_connect else None,
-                "status_transport": a.status_transport,
+                "status_transport": a.status_transport, "tasks_transport": a.tasks_transport,
                 "label": (a.label or v) + a.suffix, "configs": [str(BASE)] + a.configs,
                 "overrides": overrides or None, "radio": radio or None, "git": sha}
 

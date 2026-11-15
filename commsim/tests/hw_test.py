@@ -138,17 +138,50 @@ def test_probe_summary_finds_the_outage(tmp_path):
     assert "delivered 0.6250" in s and "rtt p50 2.0 ms" in s and "longest outage 1.51 s" in s
 
 
+def bridged_cfg():
+    """tasks_transport tcp: the zenoh bridge still carries tasks and intent."""
+    c = lab_cfg()
+    c["hardware"]["ros_bridge"]["tasks_transport"] = "tcp"
+    return c
+
+
+def test_default_bundle_runs_no_bridge(tmp_path):
+    out = bundle(tmp_path, bridged_cfg())
+    assert (out / "robot_1" / "bridge.json5").exists()
+    D.deploy(lab_cfg(), out, KEY, "test")       # regenerated over the older bundle
+    for name in ("gateway", "robot_1", "robot_2"):
+        # a stale bridge.json5 would make fleet_bridge.sh start the bridge too
+        assert not (out / name / "bridge.json5").exists()
+        u = F.json.loads((out / name / "fleet_udp.json").read_text())
+        assert sorted(u["topics"]) == ["/fleet/intent", "/fleet/status", "/fleet/tasks"]
+    assert F.check_dir(out, "10.42.0.0/24") == []
+
+
+def test_topic_on_both_transports_is_a_violation(tmp_path):
+    out = bundle(tmp_path, bridged_cfg())
+    p = out / "robot_1" / "fleet_udp.json"
+    u = F.json.loads(p.read_text())
+    p.write_text(F.json.dumps(u | {"topics": u["topics"] + ["/fleet/tasks"]}))
+    assert any("both fleet_udp and the bridge" in v for v in F.check_dir(out, "10.42.0.0/24"))
+
+
 def test_bridge_carries_only_fleet_topics_over_the_measured_transport(tmp_path):
-    out = bundle(tmp_path)
+    out = bundle(tmp_path, bridged_cfg())
     for name in ("gateway", "robot_1", "robot_2"):
         conf = F.json.loads((out / name / "bridge.json5").read_text())
         router = F.json.loads((out / name / "zenohd.json5").read_text())
-        assert conf["connect"] == router["connect"] and conf["transport"] == router["transport"]
+        assert conf["connect"]["endpoints"] == router["connect"]["endpoints"]
+        assert conf["transport"] == router["transport"]
+        # a dropped session must be re-dialled, never given up on (2026-11-11)
+        if conf["connect"]["endpoints"]:
+            assert conf["connect"]["exit_on_failure"] is False
+            assert conf["connect"]["retry"]["period_max_ms"] >= conf["connect"]["retry"]["period_init_ms"]
         assert conf["listen"]["endpoints"] == [e for e in router["listen"]["endpoints"]
                                                if "127.0.0.1" not in e]
         ros = conf["plugins"]["ros2dds"]
-        assert ros["allow"]["publishers"] == ["^/fleet/status$", "^/fleet/intent$",
-                                              "^/fleet/tasks$"]
+        # base.yaml: status_transport udp, so Status goes over
+        # nodes/fleet_udp.py and never over the bridge as well
+        assert ros["allow"]["publishers"] == ["^/fleet/intent$", "^/fleet/tasks$"]
         assert ros["ros_automatic_discovery_range"] == "LOCALHOST"
     gw = F.json.loads((out / "gateway" / "bridge.json5").read_text())
     assert gw["plugins"]["ros2dds"]["domain"] == 42  # never the sim's domain 0
@@ -158,7 +191,7 @@ def test_bridge_carries_only_fleet_topics_over_the_measured_transport(tmp_path):
 
 
 def test_bridge_without_allow_list_is_a_violation(tmp_path):
-    out = bundle(tmp_path)
+    out = bundle(tmp_path, bridged_cfg())
     p = out / "robot_1" / "bridge.json5"
     conf = F.json.loads(p.read_text())
     del conf["plugins"]["ros2dds"]["allow"]
