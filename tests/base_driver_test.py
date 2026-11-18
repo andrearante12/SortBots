@@ -18,13 +18,22 @@ DT = 1.0 / bd.CONTROL_HZ
 
 
 class FakeBus:
+    """An ideal wheel: Present_Speed reads back the last Goal_Velocity. `read_fail` makes
+    reads time out (a servo that stopped answering) while writes still go out."""
+
     def __init__(self):
-        self.frames, self.closed, self.fail = [], False, False
+        self.frames, self.closed, self.fail, self.read_fail = [], False, False, False
 
     def sync_velocity(self, raw_by_id):
         if self.fail:
             raise OSError("device disconnected")
         self.frames.append(dict(raw_by_id))
+
+    def read(self, sid, reg, sign_bit=None, retries=2):
+        assert reg == feetech.PRESENT_SPEED and sign_bit == 15
+        if self.read_fail:
+            raise feetech.BusError(f"servo {sid}: no reply")
+        return self.frames[-1][sid] if self.frames else 0
 
     def close(self):
         self.closed = True
@@ -201,3 +210,52 @@ def test_teleop_lag_forgets_an_old_best_delay():
     lag = bd.TeleopLag()
     lag.stale(0.0, 1.0)                                   # an old, very short delay
     assert lag.stale(bd.TELEOP_BASE_S + 1.0, 1.3) == pytest.approx(0.0)   # long gone: new baseline
+
+
+def test_wheel_odometry_follows_the_wheels():
+    """Straight ahead at 0.1 m/s (L1, the ros cap's floor) for 2 s, then stop: the
+    odometry has the distance the RAMPED velocity covered, ahead and not sideways."""
+    cfg = dict(CFG, ros=dict(CFG["ros"], speed_level=0))
+    d, _ = make(cfg)
+    t = run(d, 0.0, 2.0, cmd=(0.1, 0.0, 0.0))
+    run(d, t, 1.0, cmd=(0.0, 0.0, 0.0))             # an explicit stop, not the deadman
+    ramp_loss = 0.1 ** 2 / (2 * cfg["accel_mps2"])   # the 0.05 s spent getting to speed
+    assert abs(d.odom.x - (0.2 - ramp_loss)) < 0.01
+    assert abs(d.odom.y) < 1e-3 and abs(d.odom.yaw) < 1e-3
+    assert d.odom.vel == (0.0, 0.0, 0.0) or max(map(abs, d.odom.vel)) < 1e-6
+
+
+def test_wheel_odometry_turns_and_arcs():
+    """A quarter turn in place, then forward: the second leg is along the new heading.
+    The turn ramps up and down (alpha_dps2), so it lands within a few degrees, not on 90."""
+    cfg = dict(CFG, ros=dict(CFG["ros"], speed_level=1))
+    d, _ = make(cfg)
+    w = math.radians(30)
+    t = run(d, 0.0, (math.pi / 2) / w, cmd=(0.0, 0.0, w))
+    t = run(d, t, 0.5, cmd=(0.0, 0.0, 0.0))         # stop (still holding the board)
+    yaw = d.odom.yaw
+    assert abs(yaw - math.pi / 2) < math.radians(3)
+    x0, y0 = d.odom.x, d.odom.y
+    run(d, t, 1.0, cmd=(0.1, 0.0, 0.0))
+    dx, dy = d.odom.x - x0, d.odom.y - y0
+    assert abs(math.atan2(dy, dx) - yaw) < math.radians(2) and math.hypot(dx, dy) > 0.08
+
+
+def test_wheel_odometry_holds_through_missed_reads_and_counts_them():
+    d, st = make()
+    t = run(d, 0.0, 0.5, cmd=(0.1, 0.0, 0.0))
+    v = d.measured
+    st["bus"].read_fail = True
+    t = run(d, t, 0.2, cmd=(0.1, 0.0, 0.0))
+    assert d.measured == v and d.read_errors == int(round(0.2 / DT))
+    assert d.state == "driving"                     # a read miss never stops the base
+
+
+def test_wheel_odometry_is_still_while_released():
+    d, st = make()
+    t = run(d, 0.0, 0.5, cmd=(0.1, 0.0, 0.0))
+    t = run(d, t, CFG["ros"]["idle_release_s"] + 1.0)
+    assert d.bus is None
+    x = d.odom.x
+    run(d, t, 1.0)
+    assert d.odom.x == x and d.odom.vel == (0.0, 0.0, 0.0)
