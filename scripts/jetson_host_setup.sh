@@ -32,6 +32,8 @@
 #     and forces a reboot (sysrq b; with the firmware lock held, the kernel resets through PSCI
 #     instead), logging each one to /var/lib/sortbots/efi-resets.log first. The reboot watchdog
 #     also drops to 60 s: a reboot stuck the same way waited out systemd's 10 min default.
+#     Don't reach for `efi=noruntime` instead: with it this board never got as far as the
+#     journal (2026-11-28); it took a firmware reflash and an initrd boot to undo.
 #  9. logind keeps the owner's shared memory. The robot stack runs as the owner, but in a
 #     system service, not a login: with logind's default RemoveIPC=yes, the moment the
 #     owner's last SSH session closed, logind deleted every /dev/shm file of theirs, Fast DDS's
@@ -177,7 +179,11 @@ cat > /usr/local/sbin/sortbots-efi-watchdog <<'WDOG'
 # /dev/kmsg itself, not `dmesg --follow | grep`: into a pipe dmesg block-buffers, the stall
 # line never reached grep, and a hung boot (2026-11-19 15:15) sat unreachable with this running.
 # A read can end with EPIPE when the ring buffer wraps; open it again (a match is this boot's).
-until grep -m1 -q "Workqueue: efi_rts_wq" < /dev/kmsg; do sleep 1; done
+# Through cat, not `grep < /dev/kmsg`: grep lseeks its stdin (SEEK_CUR), /dev/kmsg answers
+# EINVAL, and grep quit with "Invalid argument" every second, so this never caught a stall
+# (found 2026-11-28, after a week of hung boots). cat only reads, one record at a time, so
+# nothing sits in a buffer; the process substitution keeps bash from waiting on cat after a match.
+until grep -m1 -q "Workqueue: efi_rts_wq" < <(cat /dev/kmsg); do sleep 1; done
 # The reboot first, on a timer: anything below may block behind the same stuck firmware call.
 ( sleep 10; echo b > /proc/sysrq-trigger ) &
 echo "$(date -Is) uptime $(cut -d' ' -f1 /proc/uptime)s: efi_rts_wq stall, forced reboot" >> /var/lib/sortbots/efi-resets.log
@@ -218,7 +224,9 @@ systemctl reload NetworkManager
 systemctl enable docker tailscaled >/dev/null
 systemctl enable --now sortbots-net-watchdog.timer
 systemctl enable sortbots-console.service
-systemctl enable --now sortbots-efi-watchdog.service
+systemctl enable sortbots-efi-watchdog.service >/dev/null
+# restart, not --now: a rerun rewrites the script, and --now leaves the old copy running
+systemctl restart sortbots-efi-watchdog.service
 systemctl daemon-reexec   # picks up RebootWatchdogSec
 # Start it now too, unless a console is already up (jetson.sh console is a
 # no-op then, so this is safe either way).
