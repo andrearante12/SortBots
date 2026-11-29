@@ -97,6 +97,14 @@ ALIGN_MAX_BACK_M = 0.10     # the most a line-up move may back up (after its tur
 # A marker read on a face pointing more than this far from the camera is a misread normal (the
 # camera can't see a face turned away from it): look again rather than drive on it.
 FACE_VIEW_MAX_DEG = 80.0
+# Not handeye's: the head search. handeye swept every pan at the starting tilt before trying
+# another tilt, so a marker 15 deg low was found after ~10 empty looks (24.8 s twice, 2026-11-28).
+# Now: where the marker was last found first, then the grid nearest-first, measured in fields of
+# view (the D435's colour image is ~69 x 42 deg, so a 25 deg pan step still overlaps).
+FIND_PAN_STEPS = (0, 25, -25, 50, -50, 75, -75)
+FIND_TILT_STEPS = (0, -15, 15, -30)
+FIND_FOV_DEG = (69.0, 42.0)
+_LAST_SEEN_HEAD = {}   # marker id -> (pan, tilt) where it was last centred, for this process
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
@@ -1392,28 +1400,34 @@ class PickCore:
                         best = (e, float(pan), float(tilt))
         return best[1], best[2]
 
-    def find_marker(self):
-        """handeye cmd_pick.find_marker: look; if unseen, sweep the head; then centre the marker."""
+    def find_marker(self, search=True):
+        """handeye cmd_pick.find_marker: look; if unseen, sweep the head; then centre the marker.
+        search=False: no sweep (the head is already on where the package has to be), True with the
+        head left there so the lock's step-aside can look past the arm."""
         st, lim, hg = self.st, self.head_lim, self.head_goal
         p0, t0_ = hg["head_pan"], hg["head_tilt"]
         seen = self.entries(self.marker_id, n=3, timeout=1.5, give_up_s=1.0)
+        if not seen and not search:
+            st["flag"] = "HELD"
+            return True
         if not seen:
             st["flag"] = "SEARCHING"
             self.say(f"marker {self.marker_id} not in view: searching with the head", 1e9)
-            tried = set()
-            for dt in SEARCH_TILT_STEPS:
-                for dp in SEARCH_PAN_STEPS:
-                    pan = min(lim["head_pan"][1], max(lim["head_pan"][0], p0 + dp))
-                    tilt = min(lim["head_tilt"][1], max(lim["head_tilt"][0], t0_ + dt))
-                    key = (round(pan), round(tilt))
-                    if key in tried or (dp == 0 and dt == 0):
-                        continue
-                    tried.add(key)
-                    if not self.move_head(pan, tilt):
-                        return False
-                    seen = self.entries(self.marker_id, n=3, timeout=1.2, give_up_s=0.8)
-                    if seen:
-                        break
+            tried = {(round(p0), round(t0_))}
+            grid = sorted(((dp, dt) for dt in FIND_TILT_STEPS for dp in FIND_PAN_STEPS),
+                          key=lambda d: math.hypot(d[0] / FIND_FOV_DEG[0], d[1] / FIND_FOV_DEG[1]))
+            looks = ([_LAST_SEEN_HEAD[self.marker_id]] if self.marker_id in _LAST_SEEN_HEAD else []) + \
+                [(p0 + dp, t0_ + dt) for dp, dt in grid]
+            for pan, tilt in looks:
+                pan = min(lim["head_pan"][1], max(lim["head_pan"][0], pan))
+                tilt = min(lim["head_tilt"][1], max(lim["head_tilt"][0], tilt))
+                key = (round(pan), round(tilt))
+                if any(abs(key[0] - k[0]) < 5 and abs(key[1] - k[1]) < 5 for k in tried):
+                    continue
+                tried.add(key)
+                if not self.move_head(pan, tilt):
+                    return False
+                seen = self.entries(self.marker_id, n=3, timeout=1.2, give_up_s=0.8)
                 if seen:
                     break
             if not seen:
@@ -1431,6 +1445,7 @@ class PickCore:
             if not self.move_head(pan, tilt):
                 return False
         st["flag"] = "HELD"
+        _LAST_SEEN_HEAD[self.marker_id] = (hg["head_pan"], hg["head_tilt"])
         self.say(f"marker {self.marker_id} in view, head {hg['head_pan']:+.0f}/{hg['head_tilt']:+.0f}", 8.0)
         return True
 
@@ -1527,7 +1542,9 @@ class PickCore:
             st["flag"] = "SEARCHING"
             if not self.move_head(*self.aim_head_at(self.kin.tool_point(st["place_q"], self.hc.magnet_m))):
                 return "failed"
-        if not self.find_marker() or not self.lock_and_plan():
+        # Unload knows where the box is: unseen there, the arm is in the way, and a head sweep
+        # can't help (68 s of it before the step-aside, 2026-11-28): straight to the step-aside
+        if not self.find_marker(search=not unload) or not self.lock_and_plan():
             return "failed"
         # from rest the joint move starts above and behind: no raise first (handeye, 2026-11-15)
         if st["face"] == "top" and not from_rest and not self.raise_clear():

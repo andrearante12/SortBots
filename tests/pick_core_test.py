@@ -506,6 +506,23 @@ def test_unload_looks_into_the_body_and_places_on_the_table():
     assert core.unloading is False
 
 
+def test_unload_steps_the_arm_aside_instead_of_sweeping_the_head():
+    # 2026-11-28: the arm at rest hid the box in the body; the head swept for 68 s first
+    core, bus, mag, reports = make_core()
+    core.go_rest()
+    pan0 = bus.pos["shoulder_pan"]
+    target = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    core.entries = fake_entries(bus, target, visible=lambda: abs(bus.pos["shoulder_pan"] - pan0) > 20)
+    heads = []
+    move_head = core.move_head
+    core.move_head = lambda pan, tilt: heads.append((pan, tilt)) or move_head(pan, tilt)
+    core.unload(10)
+    assert not any("searching with the head" in note for _, note in reports)
+    assert any("stepping aside" in note for _, note in reports)
+    assert any("LOCKED" in note for _, note in reports)
+    assert len(heads) <= 2, heads     # aimed at the place pose (and centred), no sweep
+
+
 def test_unload_without_a_table_pose_holds_it_for_the_pad():
     core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
     core.st["table_q"] = None   # the repo's calibration has one taught (cd03b8f); this tests the untaught path
@@ -609,6 +626,30 @@ def test_refusals():
     core.entries = fake_entries(bus, TARGET, visible=lambda: False)
     assert core.auto_pick(10) == "failed" and not mag.coil
     assert any("not seen from rest or from either side" in note for _, note in reports)
+
+
+def test_the_head_search_looks_nearby_before_sweeping_wide():
+    # 2026-11-28: a marker 15 deg below the start was found after the whole level row (24.8 s)
+    pc._LAST_SEEN_HEAD.clear()
+    core, bus, mag, reports = make_core()
+    core.go_rest()
+    start = core.head_now()
+    looks = []
+    move_head = core.move_head
+    core.move_head = lambda pan, tilt: looks.append((pan, tilt)) or move_head(pan, tilt)
+    core.entries = fake_entries(bus, TARGET, visible=lambda: bus.pos["head_tilt"] < start["head_tilt"] - 10)
+    assert core.find_marker()
+    assert len(looks) <= 4, looks                          # one or two looks, then centring on it
+    saved = pc._LAST_SEEN_HEAD[10]
+    # found again from somewhere else: where it was found is tried first
+    core, bus, mag, reports = make_core(head=(start["head_pan"] + 60, start["head_tilt"]))
+    core.go_rest()
+    looks = []
+    move_head = core.move_head
+    core.move_head = lambda pan, tilt: looks.append((pan, tilt)) or move_head(pan, tilt)
+    core.entries = fake_entries(bus, TARGET, visible=lambda: abs(bus.pos["head_pan"] - saved[0]) < 3)
+    assert core.find_marker()
+    assert np.allclose(looks[0], saved, atol=0.5), (looks, saved)
 
 
 def test_without_a_place_pose_it_stops_holding():
