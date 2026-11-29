@@ -68,6 +68,7 @@ LIFT_PRE_M, LIFT_TILT_DEG = 0.015, 15.0
 PULL_IN_CM, PULL_IN_OFF_FLAT_DEG, PULL_MPS = 7.0, 12.0, 0.02
 SIDE_HIGH_M, SIDE_HOVER_M, SIDE_LIFT_M, SIDE_PRESS_MM = 0.06, 0.03, 0.08, 8.0
 SIDE_STAGE_CANDS_M = (0.20, 0.16, 0.12, 0.09, 0.06)   # not handeye's: side stand-offs, furthest first
+SIDE_HOLD_CHECK_M, SIDE_HOLD_CAME = 0.02, 0.5          # side_held: pull back this far; held if the box came half
 WRIST_COMPLY_TORQUE = 100
 PRESS_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex")
 GRIP_WAIT_S = 0.5
@@ -162,6 +163,7 @@ class PickConfig:
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
     place_hover: bool = False  # not handeye's: release at the hover above the place pose, no descent
+    side_hold_check: bool = False   # not handeye's: pull back and look before lifting a side face (side_held)
     place_spots_cm: tuple = ((0.0, 0.0),)   # place_hover's spots: (dx, dy) cm from the place pose, in order
     approach_any_marker: bool = False   # not handeye's: any ArUco marker, not a package's, is driven up to
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
@@ -1138,6 +1140,15 @@ class PickCore:
         planned = cfg.side_pitch_deg if st["face"] == "side" else (st["pitch_top"] or cfg.pitch_deg)
         log.info("seated (%s face): magnet pitch %+.1f deg in the model (planned %+.1f), reach %.1f cm, height "
                  "%.1f cm", st["face"], settled, planned, np.linalg.norm(p_seat[:2]) * 100, p_seat[2] * 100)
+        if st["face"] == "side" and cfg.side_hold_check and not self.unloading:
+            held = self.side_held(z_now, settled)
+            if held is False:
+                return
+            if held is None and st["flag"] == "ABORTED":
+                return
+            q_seat = self.arm_q()
+            p_seat = kin.tool_point(q_seat, mm)
+            z_now = float((p_seat - st["locked"]) @ st["axis"])
         pull = None
         # never while unloading: pulling toward the robot from the body drags the box into the mast
         if (st["face"] == "top" and cfg.pull_in_cm and not self.unloading and
@@ -1448,6 +1459,46 @@ class PickCore:
             return False
         st["flag"] = "HELD"
         return True
+
+    def side_held(self, z_now, pitch):
+        """Not handeye's (side_hold_check): look, pull SIDE_HOLD_CHECK_M straight back off the face,
+        look again. The box came too: True. It stayed put: False, after backing off to the
+        stand-off and switching the magnet off. Can't tell (marker hidden): None, and the pick
+        lifts as before. A standing box the magnet hadn't grabbed was lifted against and tipped
+        over (2026-11-28). Before and after, not against the lock: the press can push the box."""
+        st, kin, mm = self.st, self.kin, self.hc.magnet_m
+
+        def box_at():
+            ents = self.entries(self.marker_id, n=5, timeout=2.0, give_up_s=1.5)
+            if not ents:
+                return None
+            hp = self.head_now()
+            T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
+            return (T @ np.append(np.median([m["target_pt"] for m in ents], 0), 1.0))[:3]
+        p_before = box_at()
+        if p_before is None:
+            log.info("hold check: marker hidden, can't tell: lifting")
+            return None
+        back = self.straight(z_now, z_now + SIDE_HOLD_CHECK_M, 0.005, pitch=pitch)
+        if back is None or not self.move_path(back, "LIFTING", PRESS_MPS * 2):
+            log.info("hold check: couldn't pull back (%s)", "aborted" if st["flag"] == "ABORTED" else "no path")
+            return None
+        p_now = box_at()
+        if p_now is None:
+            log.info("hold check: marker hidden after the pull, can't tell: lifting")
+            return None
+        came = float((p_now - p_before) @ st["axis"])
+        log.info("hold check: pulled back %.1f cm, the box came %.1f cm", SIDE_HOLD_CHECK_M * 100, came * 100)
+        if came >= SIDE_HOLD_CAME * SIDE_HOLD_CHECK_M:
+            return True
+        out = self.straight(z_now + SIDE_HOLD_CHECK_M, max(st["high_m"], z_now + SIDE_HOLD_CHECK_M), 0.01, pitch=pitch)
+        if out:
+            self.move_path(out, "MOVING", DESCEND_MPS)
+        self.magnet_set(False)
+        st["state"], st["flag"] = "lock", "ABORTED"
+        self.say("the magnet didn't hold the box (it stayed put when the arm pulled back): backed off without "
+                 "lifting. Check the disc lines up with the magnet, then PICK again", 1e9)
+        return False
 
     def drive_base(self, dist_m):
         """handeye cmd_pick.drive_base: True if the base ran the whole way."""

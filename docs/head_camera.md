@@ -309,7 +309,10 @@ A side pick:
 2. Stops 3 cm from the face.
 3. Switches the magnet on 10 mm from the face.
 4. Presses `--side-press-mm` (default 8 mm) with the wrist soft.
-5. Lifts 8 cm straight up.
+5. With `side_hold_check` (on for the robot): pulls 2 cm straight back and looks. If the box
+   didn't come with it, the magnet didn't grab: it backs off, switches the magnet off and doesn't
+   lift (lifting against an ungrabbed standing box tipped it over, 2026-11-28).
+6. Lifts 8 cm straight up.
 
 The face has to be about 20-25 cm from the pan axis (closer at greater height).
 

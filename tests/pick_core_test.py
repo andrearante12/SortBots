@@ -878,6 +878,37 @@ def test_a_side_face_is_come_at_from_far_back_then_pushed_straight_out():
     assert max(off) < 0.006, max(off)
 
 
+def test_a_side_face_the_magnet_didnt_grab_is_backed_off_not_lifted():
+    # 2026-11-28: lifted against a standing box the magnet hadn't grabbed, it was dragged over
+    target = np.array([0.332, 0.050, 0.214])
+    n = _side_normal(target, 0.0)
+    for held in (True, False):
+        core, bus, mag, reports = make_core(side_pitch_deg=-18.0, side_hold_check=True)
+        core.go_rest()
+        at_on = {}
+        magnet_set = core.magnet_set
+
+        def magnet(on, magnet_set=magnet_set, at_on=at_on, bus=bus):
+            if on and "tool" not in at_on:
+                at_on["tool"] = KIN.tool_point(np.radians([bus.pos[j] for j in pc.ARM]), HC.magnet_m)
+            return magnet_set(on)
+        core.magnet_set = magnet
+
+        def entries(marker_id, n_=10, timeout=4.0, give_up_s=1.5, bus=bus, at_on=at_on, mag=mag, held=held, **kw):
+            p_ = target.copy()
+            if held and mag.coil and "tool" in at_on:   # the box goes where the magnet goes
+                p_ = p_ + KIN.tool_point(np.radians([bus.pos[j] for j in pc.ARM]), HC.magnet_m) - at_on["tool"]
+            return [marker_entry(bus, p_, n, k) for k in range(kw.get("n", n_))]
+        core.entries = lambda marker_id, n=10, timeout=4.0, give_up_s=1.5: entries(marker_id, n)
+        result = core.auto_pick(10)
+        lifted = any(phase == "HOLDING" for phase, _ in reports)
+        if held:
+            assert result == "placed" and lifted, reports[-3:]
+        else:
+            assert result == "failed" and not lifted and not mag.coil, reports[-3:]
+            assert any("didn't hold the box" in note for _, note in reports)
+
+
 def test_classify_face_says_which_way_to_turn_the_box():
     # turned counter-clockwise: turn it back clockwise, and the other way round
     for yaw, way in ((22.0, "clockwise"), (-22.0, "counter-clockwise")):

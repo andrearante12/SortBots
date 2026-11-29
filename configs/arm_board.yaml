@@ -86,8 +86,13 @@ pick:
   side_pitch_deg: -18.0
   # A side face's target this much deeper along its normal (radial_mm's twin). Turned to face a box
   # 31 cm out (2026-11-28) the arm pressed to 8 mm past where the camera put the face, by its
-  # encoders, and still came up a little short of the box: +10. Still short at +10: +20.
-  side_aim_mm: 20.0
+  # encoders, and still came up a little short of the box: +10. Still short at +10: +20. Back to 0
+  # (2026-11-28): with the stand-off line-up, +20 and the 8 mm press shoved the face 2.9 cm and
+  # pushed standing boxes over; the press alone goes 0.8 cm past it.
+  side_aim_mm: 0.0
+  # Before lifting a side face: pull 2 cm straight back and look. The box stayed put (the magnet
+  # didn't grab): back off, magnet off, no lift, which had dragged standing boxes over.
+  side_hold_check: true
   # ...and this much higher up the face. Flush on a side, the magnet tilts up and the wrist rides
   # ~4.5 cm below it (pick_trace, 2026-11-28: wrist 13.6-14.5 cm, magnet 18-19 cm in the arm's
   # frame), and the arm hit the table edge on the way in; the press also landed 1.2 cm under its
