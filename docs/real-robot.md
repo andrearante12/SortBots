@@ -146,6 +146,36 @@ ros2 topic pub --once /robot_0/cancel_task std_msgs/String '{data: all}'
 Speed is capped at 0.15 m/s (`configs/nav2_real.yaml`) under base_driver's own cap. The
 E-STOP latches in base_driver and stops Nav2's output from reaching the wheels.
 
+### Drop tasks: a package set down on a pinned table
+
+The map's **Drop** tool: click a table on the map, choose a surface class (`table`), confirm.
+Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"}}` →
+`nodes/task_manager.py`:
+
+1. **Where to park** (`nodes/drop_approach.py`, `configs/drop_approach.yaml`): on `/map` the
+   pin is inside an obstacle, the table. The edge of that obstacle nearest the pin is parked
+   beside, with that edge 14 cm out from the arm's pan axis to its right (`bearing_deg: -90`,
+   where the taught table pose is). The base's 24 cm radius must be on known-free cells, clear
+   of obstacles by 3 cm. If the near side is blocked, the next edge point round the table is
+   tried. Nav2 drives there.
+2. **The arm** (`nodes/arm_driver.py`): task_manager sends `{"cmd": "drop", ...}` on
+   `/robot_0/arm_task`. It is a separate topic from `pick_request`, so a task's cancel only ever
+   stops its own run. arm_driver looks up `map -> robot_0/camera_link` once, at the table,
+   turns the pin into the arm's frame, and runs Unload with that look point. The free spot
+   (`docs/head_camera.md`, "Setting it down on a table") is taken nearest the pin, on what the
+   segmenter calls `table`. The answer is `/robot_0/pick_result`
+   `{"task_id", "result", "note"}`.
+
+The segmenter is off on the robot unless asked for. For the table mask, start with
+`--dynamic-seg model` (scenario `real_map_dynseg`), and **re-export the detector once** with
+`scripts/dynamic_seg_models.sh export`, then rebuild the engines: `table` was appended to the
+vocabulary (`configs/dynamic_segment.yaml`). An engine exported before keeps masking movers on
+its first nine classes and finds no table, so the drop uses depth alone and says so.
+
+Not done yet: lining the base up at the table when the spot is still out of reach (the existing
+`align_move` limits would apply; new base motion waits for a robot test), and named surfaces
+saved with the map (`maps/<name>/surfaces.json`).
+
 ### Turning the head while mapping
 
 The camera sits on the pan/tilt head, so its pose relative to the body changes when the

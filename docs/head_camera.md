@@ -353,6 +353,48 @@ Side-face flat poses (`r` with the magnet held flat on a side) are stored with `
 samples are taken with the same LOOK/TOUCH buttons. They also let `solve` fit the magnet
 length, which magnet-down touches alone cannot separate from the camera height.
 
+### Setting it down on a table (Unload, Drop)
+
+There are no markers at a drop station. Unload (and a Drop task, below) looks at the table with
+the head camera first, with the arm at rest and the package still in the body, and chooses a
+free spot on it (`scripts/surface_spot.py`, numpy only):
+
+1. The depth frame (median of 3) goes into the arm's frame through the head model. Points more
+   than 60 cm from where it looked are dropped, as are the floor and the robot's own body.
+2. The height most points agree on, then a RANSAC plane through the points near it. A plane more
+   than 10 deg off level is refused.
+3. The largest connected patch of plane cells (2 cm) is the table. Cells with points more than
+   1.5 cm above the plane are taken.
+4. Free cells are at least `radius_m` + 2 cm from anything on the table, and `radius_m` + 3 cm
+   from the edge or from anything the camera didn't see as plane (the shadow behind a box).
+   `radius_m` (8 cm) is the held package's footprint round the magnet point.
+5. Of the free cells, those in the arm's flat-down band at that height are tried, nearest the
+   wanted point first (default: the middle of them). A spot counts only if the magnet reaches
+   straight down to the shortest package's height there.
+
+No box heights are known, so the touch-down is by contact. The magnet comes in over the
+tallest package (`place_max_pkg_m`, 12 cm, + 4 cm) and lowers at 2 cm/s with the press joints
+soft. It lets go when the arm lags its goal by 6 mm (the box sat down), the same test
+`place_hover` uses, or at the shortest package's height (`place_min_pkg_m`, 3 cm) above the
+plane. The STS3215 load and position-error readings were not measured for this: the lag test is
+the one already used live.
+
+It refuses, with the package left in the body, when the plane isn't level, nothing is free, or
+the free part is out of reach (too low, a chair seat, or too far). With no table seen at all,
+Unload falls back to the taught table pose; a Drop never does. `unload_target: table_q` brings
+back the old taught pose.
+
+`place_marker_up` (M2) turns the wrist roll at the place so the box's top marker ends up with
+its top edge `away` from the arm (it reads upright from the robot, or the aisle it stands in),
+`toward` it, or at a heading in degrees. The marker's direction is read at the lock and carried
+in the flange's frame. It is off on the robot until tried there.
+
+A Drop gives the survey a surface class (`table`): the segmenter's mask of it (below) picks the
+plane, but only the mask's points on the plane count, because the masks include the legs and
+bleed at the edges. With no mask (the segmenter off, or nothing detected), it uses the depth
+alone and says so. From depth alone, a table packed solid with boxes of one height reads as a
+table at the boxes' tops: the mask is the fix for that.
+
 ## Diagnostics
 
 | Command | Use |
