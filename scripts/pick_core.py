@@ -89,6 +89,11 @@ ALIGN_RADII_M = tuple(round(0.14 + 0.02 * k, 2) for k in range(11))   # 14..34 c
 ALIGN_OK_YAW_DEG = 5.0      # square enough to stop moving (SIDE_MAX_YAW_DEG is what it refuses)
 ALIGN_MAX_MOVES = 3
 ALIGN_MIN_STEP_M, ALIGN_MAX_STEP_M = 0.01, 0.30   # under: already there; over: drive it nearer by hand
+# Not handeye's: carrying a box held by a side face. The swing from the lifted pose straight to
+# rest (~90 deg of pan with the shoulder and elbow folding, at PICK_DPS, the box cantilevered off
+# the magnet's face) jerked the arm on the first side pick (2026-11-28). The box is pulled back
+# toward the robot at the lifted height first, then every joint move that carries it is slower.
+SIDE_RETRACT_M, SIDE_CARRY_DPS = 0.08, 15.0
 
 
 @dataclasses.dataclass
@@ -1167,7 +1172,16 @@ class PickCore:
             if not self.move_to(q_u, "MOVING", dps=20.0):
                 return False
             st["lift_tilt_rad"] = 0.0
-        if st["rest_q"] is not None and not self.move_to(st["rest_q"], "MOVING"):
+        carry_dps = PICK_DPS
+        if st["face"] == "side":
+            carry_dps = SIDE_CARRY_DPS
+            q_h = self.arm_q()
+            back = self.pull_in_path(kin.tool_point(q_h, mm), SIDE_RETRACT_M, self.model_pitch(q_h))
+            if back is None:
+                log.info("place: the side-held box can't come straight back here: slow swing to rest instead")
+            elif not self.move_path(back, "MOVING", LIFT_MPS / 2):
+                return False
+        if st["rest_q"] is not None and not self.move_to(st["rest_q"], "MOVING", dps=carry_dps):
             return False
         if not path:
             # the angle can't be kept: the highest pose straight above with it free, then a short
@@ -1189,8 +1203,8 @@ class PickCore:
             return False
         if path[0][0] < 0.04:
             log.info("place: only %.1f cm of room above the place pose (joint limits)", path[0][0] * 100)
-        if not self.move_to(path[0][1], "MOVING") or not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING",
-                                                                        DESCEND_MPS):
+        if not self.move_to(path[0][1], "MOVING", dps=carry_dps) or not self.move_path(path[1:] + [(0.0, q_pl)],
+                                                                                       "DESCENDING", DESCEND_MPS):
             return False
         if self.magnet_set(False) is not False:
             self.say("placed, but the magnet did not confirm OFF: check it", 1e9)

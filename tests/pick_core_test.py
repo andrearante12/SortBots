@@ -696,6 +696,26 @@ def test_align_base_squares_up_to_a_turned_side_face_and_picks():
     assert any("LINING UP" in note for _, note in reports)
 
 
+def test_a_side_held_box_comes_back_before_the_slow_swing_to_rest():
+    # 2026-11-28: the lifted pose straight to rest at PICK_DPS jerked the arm with the box
+    # hanging off the magnet's face. Now: straight back toward the robot first, then slower.
+    core, world, mag, reports = _aligning_core(BOX_P, 0.0, align_base=True, side_pitch_deg=-18.0)
+    swings = []
+    move_to = core.move_to
+    core.move_to = lambda q, label, dps=pc.PICK_DPS: swings.append((dps, core.st["state"])) or move_to(q, label, dps)
+    tips = []
+    move_path = core.move_path
+    core.move_path = lambda zq, label, mps: tips.append(
+        (core.st["state"], [KIN.tool_point(q, HC.magnet_m) for _, q in zq])) or move_path(zq, label, mps)
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    held = [d for d, state in swings if state == "holding"]
+    assert held and all(d == pc.SIDE_CARRY_DPS for d in held), swings
+    back = [pts for state, pts in tips if state == "holding" and len(pts) > 1 and abs(pts[-1][2] - pts[0][2]) < 0.01]
+    assert back, "no straight pull back at the lifted height"
+    r0, r1 = (np.linalg.norm(back[0][i][:2] - [head_cam.PAN_AXIS_X_M, 0.0]) for i in (0, -1))
+    assert r0 - r1 > 0.05, (r0, r1)   # toward the robot
+
+
 def test_without_align_base_a_turned_side_face_is_refused_in_place():
     core, world, mag, reports = _aligning_core(BOX_P, 22.0)
     assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil
