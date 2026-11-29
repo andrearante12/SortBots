@@ -75,6 +75,10 @@ pick:
   # onto a box on end on 2026-11-28: the tip read +15 deg up in arm_state, which is -18 here; the
   # default 0 is the model's level. Taught side flat poses (`r` in handeye) would replace this.
   side_pitch_deg: -18.0
+  # A side face's target this much deeper along its normal (radial_mm's twin). Turned to face a box
+  # 31 cm out (2026-11-28) the arm pressed to 8 mm past where the camera put the face, by its
+  # encoders, and still came up a little short of the box: +10.
+  side_aim_mm: 10.0
   # Aim correction along the line from the arm's base through the target, + = away from the
   # robot. handeye's +1 mm landed ~2 mm short on the first ROS picks (2026-11-16): +3. Still
   # ~1 mm short on the high-box picks (2026-11-20): +4, and a +4 pick still failed short: +7.

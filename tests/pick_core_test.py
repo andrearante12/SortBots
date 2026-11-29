@@ -755,6 +755,18 @@ def test_align_turn_refuses_a_turn_past_its_limit():
     assert core.auto_pick(10) == "failed" and world.turns == [] and world.moves == [] and not mag.coil
 
 
+def test_side_aim_moves_the_target_into_the_face():
+    n = _side_normal(BOX_P, 0.0)
+    locked = {}
+    for aim in (0.0, 10.0):
+        core, world, mag, reports = _aligning_core(BOX_P, 0.0, side_aim_mm=aim)
+        core.st["face"] = "side"
+        assert core.do_lock()
+        locked[aim] = core.st["locked"].copy()
+    d = locked[10.0] - locked[0.0]
+    assert abs(np.linalg.norm(d) - 0.010) < 1e-6 and d[:2] @ n[:2] < 0   # 10 mm, away from the arm
+
+
 def test_without_align_base_a_turned_side_face_is_refused_in_place():
     core, world, mag, reports = _aligning_core(BOX_P, 22.0)
     assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil

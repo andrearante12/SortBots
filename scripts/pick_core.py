@@ -122,6 +122,7 @@ class PickConfig:
     side_press_mm: float = SIDE_PRESS_MM
     radial_mm: float = 1.0
     head: tuple = PICK_HEAD
+    side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
     # unless asked, as base_back_cm), and the arm base's heading on the robot for that move
     # (the hand-eye head model at the nav pose puts it at -0.1 deg, 2026-11-28)
@@ -718,12 +719,14 @@ class PickCore:
             st["face"], st["axis"] = face
             top = st["face"] == "top"
             st["high_m"], st["hover_m"] = (HIGH_M, HOVER_M) if top else (SIDE_HIGH_M, SIDE_HOVER_M)
-            st["locked"] = aim_corrected(raw, cfg.radial_mm / 1000.0) if top else raw
+            st["locked"] = (aim_corrected(raw, cfg.radial_mm / 1000.0) if top
+                            else raw - st["axis"] * (cfg.side_aim_mm / 1000.0))
             st["state"], st["plan"] = "lock", None
             if st["flag"] in ("PLANNED", "ABORTED", "HOVERING", "LOOKING"):
                 st["flag"] = "HELD" if st["arm_held"] else "FREE"
             self.say(f"LOCKED {st['face']} face, target {np.round(st['locked'] * 100, 1)} cm ({len(good)}/{len(pts)} "
                      f"frames, spread {spread:.1f} mm" + (f"; aim {cfg.radial_mm:+.0f} mm radial" if top else "")
+                     + (f"; aim {cfg.side_aim_mm:+.0f} mm into the face" if not top and cfg.side_aim_mm else "")
                      + "). Plan next")
             return True
         log.info("lock refused: %d frames, median spread %.1f mm", len(pts), spread)
