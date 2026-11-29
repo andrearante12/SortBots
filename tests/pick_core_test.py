@@ -748,11 +748,12 @@ def test_align_turn_puts_the_face_in_front_of_the_arm():
     assert any("turning" in note and "right" in note for _, note in reports)
 
 
-def test_align_turn_refuses_a_turn_past_its_limit():
-    # the marked side faces away from the robot: facing it means turning right round
+def test_align_turn_turns_as_far_as_the_face_needs():
+    # no largest turn (asked for 2026-11-28): a side facing away from the robot is turned round to
     box = np.array([0.30, 0.0, 0.207])
     core, world, mag, reports = _aligning_core(box, 180.0, align_base=True, align_turn=True)
-    assert core.auto_pick(10) == "failed" and world.turns == [] and world.moves == [] and not mag.coil
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert abs(world.turns[0]) > 150.0
 
 
 def test_side_aim_moves_the_target_into_the_face():
@@ -767,6 +768,23 @@ def test_side_aim_moves_the_target_into_the_face():
     assert abs(np.linalg.norm(d) - 0.010) < 1e-6 and d[:2] @ n[:2] < 0   # 10 mm, away from the arm
 
 
+def test_place_hover_lets_go_above_the_place_pose():
+    tips = {}
+    for hover in (False, True):
+        core, bus, mag, reports = make_core(place_hover=hover)
+        core.go_rest()
+        at_off = []
+        magnet_set = core.magnet_set
+        core.magnet_set = lambda on: (at_off.append(KIN.tool_point(core.arm_q(), HC.magnet_m)) if not on else None,
+                                      magnet_set(on))[1]
+        assert core.auto_pick(10) == "placed" and not mag.coil
+        tips[hover] = at_off[-1]
+    place = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    assert np.linalg.norm(tips[False] - place) < 0.005           # descended onto it
+    assert tips[True][2] - place[2] >= 0.019                     # let go at the hover, 2-6 cm up
+    assert np.linalg.norm(tips[True][:2] - place[:2]) < 0.01
+
+
 def test_without_align_base_a_turned_side_face_is_refused_in_place():
     core, world, mag, reports = _aligning_core(BOX_P, 22.0)
     assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil
@@ -774,11 +792,12 @@ def test_without_align_base_a_turned_side_face_is_refused_in_place():
     assert not any("stepping aside" in note for _, note in reports)   # the arm can't fix a turned face
 
 
-def test_align_base_refuses_a_move_longer_than_its_limit():
-    far = np.array([0.40, -0.60, 0.196])     # ~70 cm out: a ~45 cm drive, past ALIGN_MAX_STEP_M
+def test_align_base_drives_as_far_as_the_face_needs():
+    # no longest move (asked for 2026-11-28, after 30 cm refused a 44 cm one)
+    far = np.array([0.40, -0.60, 0.196])     # ~70 cm out: a ~45 cm drive
     core, world, mag, reports = _aligning_core(far, 0.0, align_base=True)
-    assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil
-    assert any("drive the robot nearer" in note for _, note in reports)
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert np.linalg.norm(world.moves[0]) > 0.40
 
 
 # ---- the marker detector on a rendered image -------------------------------------------------

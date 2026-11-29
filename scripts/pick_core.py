@@ -88,14 +88,14 @@ MAX_RES = 4095          # scripts/head.py MAX_RES (STS3215 ticks per turn)
 ALIGN_RADII_M = tuple(round(0.14 + 0.02 * k, 2) for k in range(11))   # 14..34 cm from the pan axis
 ALIGN_OK_YAW_DEG = 5.0      # square enough to stop moving (SIDE_MAX_YAW_DEG is what it refuses)
 ALIGN_MAX_MOVES = 3
-ALIGN_MIN_STEP_M, ALIGN_MAX_STEP_M = 0.01, 0.30   # under: already there; over: drive it nearer by hand
+ALIGN_MIN_STEP_M = 0.01    # under: already there. No longest move: asked for none (2026-11-28)
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
 # about base_link's origin, which the arm's mount (arm_xy_m) is only roughly known from, so the
 # looks after each move absorb that too.
 ALIGN_OK_PAN_DEG = 15.0     # the face this close to align_face_pan_deg: no turn needed
-ALIGN_MIN_TURN_DEG, ALIGN_MAX_TURN_DEG = 3.0, 120.0
+ALIGN_MIN_TURN_DEG = 3.0   # no largest turn either: asked for none (2026-11-28)
 ALIGN_TURN_REACH = 0.75     # turned to face: this far up the reach band, to keep the base off the table
 BASE_TURN_DPS = 20.0        # scripts/base.py TURN_DPS
 # Not handeye's: carrying a box held by a side face. The swing from the lifted pose straight to
@@ -123,6 +123,7 @@ class PickConfig:
     radial_mm: float = 1.0
     head: tuple = PICK_HEAD
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
+    place_hover: bool = False  # not handeye's: release at the hover above the place pose, no descent
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
     # unless asked, as base_back_cm), and the arm base's heading on the robot for that move
     # (the hand-eye head model at the nav pose puts it at -0.1 deg, 2026-11-28)
@@ -1074,14 +1075,15 @@ class PickCore:
         b = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) - self.cfg.align_face_pan_deg
         return (b + 180.0) % 360.0 - 180.0
 
-    def side_reach(self, p, n, frac=0.5):
+    def side_reach(self, p, n, frac=0.5, toward=None):
         """The distance from the shoulder_pan axis to put a side face at (height p[2], normal n
         once squared up) for a flat pick: `frac` of the way up the longest run of ALIGN_RADII_M
         where the high, hover and contact poses all solve (the middle by default). None if none
-        does."""
+        does. The face is tried along its own normal from the pan axis (a strafe leaves it on
+        that line), or along `toward` (a unit bearing, arm frame) where a turn will put it."""
         st = self.st
         e = math.radians(face_elev(n))
-        nh = n[:2] / max(1e-6, np.linalg.norm(n[:2]))
+        nh = n[:2] / max(1e-6, np.linalg.norm(n[:2])) if toward is None else -np.asarray(toward, float)
         axis = np.array([nh[0] * math.cos(e), nh[1] * math.cos(e), math.sin(e)])
         roll = float(self.arm_q()[4])
         keep = {k: st[k] for k in ("face", "axis", "locked")}
@@ -1107,7 +1109,8 @@ class PickCore:
         the face's normal at side_reach, or None with the reason said (a move under
         ALIGN_MIN_STEP_M is None quietly: already there)."""
         cfg = self.cfg
-        r = self.side_reach(p, n, ALIGN_TURN_REACH if cfg.align_turn else 0.5)
+        u = np.array([math.cos(math.radians(cfg.align_face_pan_deg)), math.sin(math.radians(cfg.align_face_pan_deg))])
+        r = (self.side_reach(p, n, ALIGN_TURN_REACH, toward=u) if cfg.align_turn else self.side_reach(p, n))
         if r is None:
             self.say(f"the side face {p[2] * 100:.0f} cm up is out of the arm's flat reach from any distance: "
                      "raise or lower the box", 20.0)
@@ -1123,7 +1126,6 @@ class PickCore:
             # face r out at align_face_pan_deg, normal back at the pan axis: f = T + R(turn) f_new
             o = np.asarray(cfg.arm_xy_m, float)
             f = o + rot(yaw, p[:2])
-            u = np.array([math.cos(math.radians(cfg.align_face_pan_deg)), math.sin(math.radians(cfg.align_face_pan_deg))])
             f_new = o + rot(yaw, np.array([head_cam.PAN_AXIS_X_M, 0.0]) + r * u)
             turn = math.atan2(*rot(yaw, nh)[::-1]) - math.atan2(-u[1], -u[0])
             turn = (turn + math.pi) % (2 * math.pi) - math.pi
@@ -1139,15 +1141,7 @@ class PickCore:
                  np.linalg.norm(p[:2] - [head_cam.PAN_AXIS_X_M, 0.0]) * 100,
                  math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)), side_yaw(p, n), r * 100,
                  math.degrees(turn), mv[0] * 100, mv[1] * 100)
-        if abs(math.degrees(turn)) > ALIGN_MAX_TURN_DEG:
-            self.say(f"facing that side needs the base turned {math.degrees(turn):+.0f} deg (max "
-                     f"{ALIGN_MAX_TURN_DEG:.0f}): turn the robot toward it and PICK again", 20.0)
-            return None
         if turn == 0.0 and d < ALIGN_MIN_STEP_M:
-            return None
-        if d > ALIGN_MAX_STEP_M:
-            self.say(f"lining up to that side face needs the base moved {d * 100:.0f} cm (max "
-                     f"{ALIGN_MAX_STEP_M * 100:.0f}): drive the robot nearer, square to the face, and PICK again", 20.0)
             return None
         if getattr(self.base, "move_xy", None) is None or (turn and getattr(self.base, "turn", None) is None):
             self.say("no base to line up with: turn the box to face the arm's base", 20.0)
@@ -1256,8 +1250,13 @@ class PickCore:
             return False
         if path[0][0] < 0.04:
             log.info("place: only %.1f cm of room above the place pose (joint limits)", path[0][0] * 100)
-        if not self.move_to(path[0][1], "MOVING", dps=carry_dps) or not self.move_path(path[1:] + [(0.0, q_pl)],
-                                                                                       "DESCENDING", DESCEND_MPS):
+        if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+            return False
+        # place_hover: let go up there (the descent pressed the box onto the place spot, 2026-11-28);
+        # an unload still sets it down on the table
+        if cfg.place_hover and not self.unloading:
+            log.info("place: releasing %.0f cm above the place pose", path[0][0] * 100)
+        elif not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
             return False
         if self.magnet_set(False) is not False:
             self.say("placed, but the magnet did not confirm OFF: check it", 1e9)

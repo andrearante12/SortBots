@@ -291,7 +291,7 @@ pick works out where the shoulder_pan axis has to be: on the face's normal, at t
 the distances where the arm reaches that height flat (about 18-34 cm at 20 cm up). With the
 arm at rest, it strafes the base there (`LINING UP` on the page), then looks and locks again.
 The wheels have no feedback, so it repeats up to 3 times, until the face is within 5 deg of
-square and the plan solves. It refuses a move over 30 cm: drive nearer first. With
+square and the plan solves. There is no limit on how far it drives. With
 `align_base` off (and in `handeye pick`), a turned face is refused with the way to turn the box.
 
 With `align_turn` (on for the robot), the base first turns in place so the face ends up in front
