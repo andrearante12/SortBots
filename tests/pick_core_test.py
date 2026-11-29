@@ -826,6 +826,21 @@ def test_a_half_with_a_box_seen_in_it_is_tried_last():
     pc._FILLED_SPOTS.clear()
 
 
+def test_place_release_cm_lets_go_lower():
+    # asked for 2026-11-29: the 6 cm hover dropped boxes too far
+    pc._FILLED_SPOTS.clear()
+    place = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    core, bus, mag, reports = make_core(place_hover=True, place_release_cm=2.0)
+    core.go_rest()
+    released = []
+    magnet_set = core.magnet_set
+    core.magnet_set = lambda on: (released.append(KIN.tool_point(core.arm_q(), HC.magnet_m)) if not on else None,
+                                  magnet_set(on))[1]
+    assert core.auto_pick(10) == "placed"
+    assert abs(released[-1][2] - place[2] - 0.02) < 0.005, released[-1][2] - place[2]
+    pc._FILLED_SPOTS.clear()
+
+
 def test_one_box_seen_is_picked_alone():
     core, bus, mag, reports = make_core()
     core.go_rest()

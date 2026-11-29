@@ -174,6 +174,7 @@ class PickConfig:
     side_feel_mm: float = 0.0       # not handeye's: press a side face until it touches, up to this far past it
     place_spots_cm: tuple = ((0.0, 0.0),)   # place_hover's spots: (dx, dy) cm from the place pose, in order
     place_look: bool = False   # not handeye's: look in the basket before placing (look_in_basket)
+    place_release_cm: float | None = None   # place_hover lets go this high over the place pose (None: the hover)
     approach_any_marker: bool = False   # not handeye's: any ArUco marker, not a package's, is driven up to
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
     # unless asked, as base_back_cm), and the arm base's heading on the robot for that move
@@ -1630,6 +1631,8 @@ class PickCore:
         # down on the table
         if cfg.place_hover and not self.unloading:
             h_rel = path[0][0]
+            if cfg.place_release_cm is not None:   # lower than the hover: path solved all the way down
+                h_rel = min(h_rel, max(0.0, cfg.place_release_cm / 100.0))
             # Not handeye's: place_spots_cm, tried in order. Each is felt for from above; one where
             # the box sits on something above the floor is taken: up, and the next. The last one
             # is stacked on (left/right halves of the basket, 2026-11-28).

@@ -109,7 +109,11 @@ pick:
   # left): the right half, where the place pose is, then the left half, where box 4's disc sat
   # when laid out by hand (camera, 2026-11-28: +0.8, +15.5). A half the box lands on something in
   # is taken; with both taken it stacks on the left one.
-  place_spots_cm: [[0.0, 0.0], [0.8, 15.5]]
+  # Then each half 3 cm further out to its side (asked for 2026-11-29: both nearer the basket's ends).
+  place_spots_cm: [[0.0, -3.0], [0.8, 18.5]]
+  # Let go this high over the basket floor's place pose (cm): the hover's 6 cm dropped the boxes
+  # too far (asked for lower, 2026-11-29).
+  place_release_cm: 2.0
   # With the package lifted (the arm out over the pick, clear of the basket), look in the basket
   # first: a half with a marker in it is tried last. The touch still decides (a box lying
   # marker-down shows nothing).
