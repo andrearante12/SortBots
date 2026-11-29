@@ -1435,7 +1435,7 @@
         <button type="button" data-drive="rot-left" aria-label="Rotate left">&#8634;</button><button type="button" data-drive="back" aria-label="Back">&#9660;</button><button type="button" data-drive="rot-right" aria-label="Rotate right">&#8635;</button>
         <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s, 30 deg/s" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s, 60 deg/s" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s, 90 deg/s" hidden>L3</button>
       </div>
-      <div class="pickline" hidden><b></b><span></span></div>
+      <div class="pickline" hidden><b></b><span></span><div class="pboxes" hidden></div></div>
       <div class="armpad" role="group" aria-label="Move the arm" hidden>
         <div class="tp hand" title="Drag to move the hand: up = away, down = toward, left / right; let go and it stops. Keys: arrows"><i class="ax t">away</i><i class="ax b">toward</i><i class="ax l">left</i><i class="ax r">right</i><b class="knob"></b></div>
         <div class="tp z" title="Drag up / down to raise / lower the hand. Keys: Page Up / Page Down"><i class="ax t">up</i><i class="ax b">down</i><b class="knob"></b></div>
@@ -1848,7 +1848,19 @@
     c.pickLine.querySelector("b").textContent = p.phase;
     c.pickLine.querySelector("span").textContent = (p.note || "") + mapping;
     c.pickLine.dataset.tone = PICK_PHASE_TONE[p.phase] ?? (p.busy ? "busy" : "");
+    // The packages the pick has seen this run and what it's doing with each (pick_core.box):
+    // two boxes in view looked like one when only the note named the marker (2026-11-28).
+    const boxes = Array.isArray(p.boxes) ? p.boxes : [];
+    const row = c.pickLine.querySelector(".pboxes");
+    row.hidden = !boxes.length;
+    row.replaceChildren(...boxes.map((b) => {
+      const chip = document.createElement("em");
+      chip.dataset.st = b.state;
+      chip.textContent = `box ${b.id} · ${PICK_BOX_LABEL[b.state] || b.state}`;
+      return chip;
+    }));
   }
+  const PICK_BOX_LABEL = { seen: "seen", next: "next", picking: "picking", placed: "placed", picked: "holding", failed: "failed" };
 
   // Keys drive the robot in control (the open card clicked into last), from anywhere on
   // the page except a form field; losing focus mid-drive releases everything, since the

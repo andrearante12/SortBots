@@ -994,14 +994,18 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         abort = pick["abort"]
         base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort)
 
-        said = {"text": ""}
+        said = {"text": "", "boxes": None, "marker": None}
 
         def report(phase, text, **extra):
             if text:
                 said["text"] = text
                 log.info(f"pick {phase}: {text}")
             busy = phase in pick_core.PickCore.MOVING_FLAGS or phase in ("HELD", "LOCKED", "PLANNED", "HOVERING", "HOLDING")
-            pick_status(phase, text, busy=True if pick["thread"] else busy, **{k: v for k, v in extra.items() if k in ("state", "magnet")})
+            # the packages it has seen and their states, and which marker it is on: the page
+            # lists them (operator.js syncPickLine); kept for the final status after the run
+            said.update({k: extra[k] for k in ("boxes", "marker") if k in extra})
+            pick_status(phase, text, busy=True if pick["thread"] else busy,
+                        **{k: v for k, v in extra.items() if k in ("state", "magnet", "boxes", "marker")})
 
         # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only).
         fields = {f.name for f in dataclasses.fields(pick_core.PickConfig)}
@@ -1041,7 +1045,9 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                 log.error(f"pick crashed: {note}")
             # The pick's own last words say WHY ("magnet is ON: release before going to rest");
             # a bare "failed" in their place told the operator nothing (2026-11-16).
-            pick_status(result.upper(), note or said["text"] or result, busy=False, result=result)
+            pick_status(result.upper(), note or said["text"] or result, busy=False, result=result,
+                        **({"boxes": said["boxes"]} if said["boxes"] else {}),
+                        **({"marker": said["marker"]} if said["marker"] is not None else {}))
             pick["done"] = True
 
         pick["done"] = False

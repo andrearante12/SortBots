@@ -656,13 +656,13 @@ def test_the_head_search_looks_nearby_before_sweeping_wide():
 class TwoBoxes:
     """Top-face packages by marker id; one is gone from view once the magnet takes it."""
 
-    def __init__(self, bus, boxes):
-        self.bus, self.boxes, self.picked = bus, dict(boxes), set()
+    def __init__(self, bus, boxes, hidden=()):
+        self.bus, self.boxes, self.picked, self.hidden = bus, dict(boxes), set(), set(hidden)
 
     def entries(self, marker_id, n=10, timeout=4.0, give_up_s=1.5):
         ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
         return [marker_entry(self.bus, self.boxes[i], k=k, marker_id=i) for k in range(n) for i in ids
-                if i in self.boxes and i not in self.picked]
+                if i in self.boxes and i not in self.picked and i not in self.hidden]
 
 
 def _second_target():
@@ -705,6 +705,32 @@ def test_two_boxes_seen_are_picked_nearest_first_and_stacked():
     assert len(released) == 2
     assert released[1] > released[0] + 0.02 and abs(released[1] - top) < 0.02   # on top of box 4
     assert any("next: marker 10" in note for _, note in reports)
+
+
+def test_a_box_out_of_frame_at_the_start_is_looked_for_where_it_was_last_seen():
+    # 2026-11-28 on the robot: box 4 was out of frame when the pick found box 10, and was never
+    # looked for again
+    other = _second_target()
+    core, bus, mag, reports = make_core()
+    core.go_rest()
+    world = TwoBoxes(bus, {10: TARGET, 4: other}, hidden={4})
+    core.entries = world.entries
+    pc._LAST_SEEN_HEAD[4] = (core.head_now()["head_pan"] + 30.0, core.head_now()["head_tilt"])
+    order, statuses = [], []
+    magnet_set = core.magnet_set
+
+    def magnet(on):
+        if on:
+            world.picked.add(core.marker_id)
+            order.append(core.marker_id)
+            world.hidden.clear()          # box 4 was there all along, out of frame
+        return magnet_set(on)
+    core.magnet_set = magnet
+    core.report = lambda phase, note, **kw: statuses.append(kw.get("boxes"))
+    assert core.auto_pick() == "placed"
+    assert order == [10, 4]
+    assert [b for b in statuses if b][-1] == [{"id": 10, "state": "placed"}, {"id": 4, "state": "placed"}]
+    pc._LAST_SEEN_HEAD.clear()
 
 
 def test_one_box_seen_is_picked_alone():

@@ -111,6 +111,7 @@ _LAST_SEEN_HEAD = {}   # marker id -> (pan, tilt) where it was last centred, for
 # something) or at the hover height (nothing there). Two boxes in one run stack this way, with
 # no box heights known (asked for 2026-11-28).
 PLACE_ABOVE_CANDS_M = (0.16, 0.13, 0.10)
+FIND_SURVEY_FRAMES = 6
 PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
@@ -463,15 +464,27 @@ class PickCore:
         self.st = {"arm_held": False, "locked": None, "plan": None, "state": "lock", "flag": "FREE",
                    "face": "top", "axis": np.array([0.0, 0.0, 1.0]), "high_m": HIGH_M, "hover_m": HOVER_M,
                    "pitch_top": None, "pitch_app": None, "rest_q": poses.rest_q, "place_q": poses.place_q,
-                   "lift_tilt_rad": 0.0, "table_q": poses.table_q}
+                   "lift_tilt_rad": 0.0, "table_q": poses.table_q, "boxes": {}}
         self.head_goal = None
         self.unloading = False   # unload(): no pull-in, the table pose, no base move
         self._reported = None
         self._ik_memo = {}
 
     # ---- reporting (cmd_pick say / publish) -------------------------------------------------
+    def _boxes(self):
+        """The packages this run knows of, in order, for the page: [{"id", "state"}], state one of
+        seen / next / picking / placed / picked / failed."""
+        return [{"id": int(i), "state": s_} for i, s_ in self.st["boxes"].items()]
+
+    def box(self, marker_id, state):
+        """Set a package's state for the page, and report it now."""
+        self.st["boxes"][int(marker_id)] = state
+        self.report(self.st["flag"], "", state=self.st["state"], magnet=self._mag_str(), boxes=self._boxes(),
+                    marker=self.marker_id)
+
     def say(self, text, secs=8.0):
-        self.report(self.st["flag"], text, state=self.st["state"], secs=secs, magnet=self._mag_str())
+        self.report(self.st["flag"], text, state=self.st["state"], secs=secs, magnet=self._mag_str(),
+                    boxes=self._boxes(), marker=self.marker_id)
         self._reported = (self.st["flag"], self.st["state"])
 
     def publish(self):
@@ -479,7 +492,7 @@ class PickCore:
         key = (self.st["flag"], self.st["state"])
         if key != self._reported:
             self._reported = key
-            self.report(key[0], "", state=key[1], magnet=self._mag_str())
+            self.report(key[0], "", state=key[1], magnet=self._mag_str(), boxes=self._boxes(), marker=self.marker_id)
 
     def _mag_str(self):
         return None if not self.mag.magnet else ("ON" if self.mag.on else "OFF")
@@ -1509,6 +1522,9 @@ class PickCore:
         hp = self.head_now()
         T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
         if self.find_ids:
+            # a few more frames before deciding what's in view: a 2 cm marker 1.5 m off is ~11 px
+            # and three frames that all held the other box missed it (2026-11-28)
+            seen = seen + self.entries(self.find_ids, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
             seen = self.choose(seen, T)
         p_base = (T @ np.append(np.median([m["target_pt"] for m in seen], 0), 1.0))[:3]
         pan, tilt = self.aim_head_at(p_base)
@@ -1518,6 +1534,8 @@ class PickCore:
                 return False
         st["flag"] = "HELD"
         _LAST_SEEN_HEAD[self.marker_id] = (hg["head_pan"], hg["head_tilt"])
+        if not self.find_ids and st["boxes"].get(self.marker_id) != "picking":
+            self.box(self.marker_id, "picking")
         self.say(f"marker {self.marker_id} in view, head {hg['head_pan']:+.0f}/{hg['head_tilt']:+.0f}", 8.0)
         return True
 
@@ -1541,6 +1559,9 @@ class PickCore:
         for i, p in vis.items():   # where to look for the others later (the next pick of a sequence)
             if i != self.marker_id:
                 _LAST_SEEN_HEAD[i] = self.aim_head_at(p)
+                if self.st["boxes"].get(i) in (None, "seen"):
+                    self.st["boxes"][i] = "next" if not self.unloading else "seen"
+        self.box(self.marker_id, "picking")
         if len(vis) > 1:
             log.info("seen: %s; taking marker %d first", ", ".join(f"marker {i} at {np.round(p * 100, 1)} cm"
                                                                      for i, p in vis.items()), self.marker_id)
@@ -1590,23 +1611,49 @@ class PickCore:
         st["state"], st["plan"] = "lock", None
         # the head may have been moved by something else since the last pick: start from where it is
         self.head_goal = self.head_now()
-        st["visible"] = {}
+        st["visible"], st["boxes"] = {}, {}
         result = self._chain()
+        self.box(self.marker_id, result if result in ("placed", "picked") else "failed")
         # Not handeye's: every other package seen alongside the first goes the same way, one
         # after another, stacked at the place pose (place_hover lands each on the last). Only
-        # the ones not yet taken are looked for, so the box just put in the body isn't found again.
+        # the ones not yet taken are looked for, so the box just put in the body isn't found
+        # again; one not seen at the start is looked for where it was last seen, no sweep.
         done = [self.marker_id]
-        while (place and result == "placed" and self.find_ids and not self.abort.is_set()
-               and [i for i in st["visible"] if i not in done]):
-            left = tuple(i for i in st["visible"] if i not in done)
-            self.say(f"placed marker {done[-1]}; next: marker {', '.join(map(str, left))}", 8.0)
-            self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
+        while place and result == "placed" and len(ids) > 1 and not self.abort.is_set():
+            left = tuple(i for i in ids if i not in done)
+            queued = tuple(i for i in left if st["boxes"].get(i) == "next")
+            if not queued:
+                queued = self.quick_look(left)
+                if not queued:
+                    break
+            self.say(f"placed marker {done[-1]}; next: marker {', '.join(map(str, queued))}", 8.0)
+            self.find_ids, self.marker_id = (queued if len(queued) > 1 else None), queued[0]
             st["state"], st["plan"], st["visible"] = "lock", None, {}
             result = self._chain()
+            self.box(self.marker_id, result if result in ("placed", "picked") else "failed")
             done.append(self.marker_id)
         if self.abort.is_set():
             return "aborted"
         return result
+
+    def quick_look(self, ids):
+        """Packages in `ids` seen from here or from where each was last seen (no sweep): those
+        ids, nearest first, or ()."""
+        looks = [None] + [_LAST_SEEN_HEAD[i] for i in ids if i in _LAST_SEEN_HEAD]
+        for look in looks:
+            if look is not None and not self.move_head(*look):
+                return ()
+            seen = self.entries(tuple(ids), n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+            if seen:
+                hp = self.head_now()
+                T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
+                found = {int(e.get("id", ids[0])) for e in seen}
+                for i in found:
+                    self.st["boxes"][i] = "next"
+                return tuple(sorted(found, key=lambda i: float(np.hypot(*(
+                    (T @ np.append(np.median([m["target_pt"] for m in seen if m.get("id") == i], 0), 1.0))[:2]
+                    - [head_cam.PAN_AXIS_X_M, 0.0])))))
+        return ()
 
     def unload(self, marker_id=None):
         """The operator view's Unload: the package the place pose left in the body, out onto the
