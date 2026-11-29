@@ -523,8 +523,14 @@ async function main() {
     check(`${vp.label}: a parked test stays off the list`, !cards.includes('pick_orientations'), cards.join(','));
     const secOf = (name) => page.eval(`document.querySelector('#tp-list .tp-test[data-name="${name}"]').closest('.tp-sec').dataset.section`);
     check(`${vp.label}: tests sit under their sections`, (await secOf('pick_block')) === 'Pick and place' && (await secOf('crossing_yield')) === 'Obstacle avoidance', await secOf('pick_block'));
-    check(`${vp.label}: only obstacle avoidance and pick and place are listed`,
-      (await page.eval(`[...document.querySelectorAll('#tp-list .tp-sec')].map((x) => x.dataset.section).join()`)) === 'Obstacle avoidance,Pick and place');
+    // Every section that has an unparked test on disk, and no other: was a fixed pair until the
+    // Mapping tests landed (2026-11-20) and the hardcoded list went stale.
+    const sectionsOnDisk = [...new Set(fs.readdirSync(path.join(REPO_ROOT, 'configs', 'tests')).filter((f) => f.endsWith('.yaml'))
+      .map((f) => fs.readFileSync(path.join(REPO_ROOT, 'configs', 'tests', f), 'utf8'))
+      .filter((y) => !/^parked: true/m.test(y)).map((y) => (y.match(/^section:\s*(.+?)\s*$/m) || [])[1]).filter(Boolean))].sort();
+    const sectionsShown = (await page.eval(`[...document.querySelectorAll('#tp-list .tp-sec')].map((x) => x.dataset.section).join('|')`)).split('|');
+    check(`${vp.label}: each section with an unparked test is listed, and only those`,
+      JSON.stringify([...sectionsShown].sort()) === JSON.stringify(sectionsOnDisk), `${sectionsShown} vs ${sectionsOnDisk}`);
     check(`${vp.label}: no triangle glyphs in the list`, !/[▶▼]/.test(await $text('#tp-list')));
     check(`${vp.label}: a test is runnable here`,
       await page.eval(`(() => { const c = document.querySelector('#tp-list .tp-test[data-name="pick_block"] [data-run]'); return !!c && !c.disabled; })()`));
@@ -1114,7 +1120,9 @@ async function main() {
   await emit('/tf', tf('map', `${r0}/base_link`, -3, 2, 0.5));
   check('comms: the toggle survives a reload', (await page.eval(`document.getElementById('comms-toggle').getAttribute('aria-checked')`)) === 'true' && (await vz()).on);
   await click('#view [data-v="3d"]'); await sleep(200);
-  check('comms: the 3D view turns the overlay off', !(await vz()).on && !(await visible('#comms-toggle')));
+  // #comms-sec, not #comms-toggle: off the map the section is hidden, and visible() looks at the
+  // element alone, so the switch inside still counted as shown (since the move to the task bar).
+  check('comms: the 3D view turns the overlay off', !(await vz()).on && !(await visible('#comms-sec')));
   await click('#view [data-v="2d"]'); await sleep(200);
   check('comms: back to 2D brings it back', (await vz()).on);
   await click('#comms-toggle'); await sleep(300);
@@ -1165,7 +1173,7 @@ async function main() {
   await page.eval(`window.__published.length = 0`);
   await click('#view [data-v="sim"]'); await sleep(300);
   check('sim view: opening it shows the sim picture instead of the map',
-        (await visible('#simview')) && !(await visible('#map')) && !(await visible('#comms-toggle')) && !(await visible('#tools')));
+        (await visible('#simview')) && !(await visible('#map')) && !(await visible('#comms-sec')) && !(await visible('#tools')));
   check('sim view: opening it asks Isaac to render', JSON.stringify(await beats()) === '[true]', JSON.stringify(await beats()));
   check('sim view: says it is waiting for the first frame', /Starting the sim camera/.test(await $text('#simview .msg')), await $text('#simview .msg'));
   await sleep(2300);
@@ -1260,7 +1268,12 @@ async function main() {
   await page.eval(`window.__published.length = 0; window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown' }))`);
   await sleep(250);
   const armJogs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)))`));
-  check('arm keys: Up + Page Down jog the hand away and down, re-sent while held', armJogs.length >= 2 && armJogs.every((m) => m.jog && m.jog.out === 1 && m.jog.up === -1), JSON.stringify(armJogs.slice(0, 2)));
+  // The first jog goes out on the Up keydown itself, before Page Down lands: every message moves
+  // the hand away, and the held pair (away and down) is what gets re-sent.
+  const awayDown = armJogs.filter((m) => m.jog && m.jog.up === -1);
+  check('arm keys: Up + Page Down jog the hand away and down, re-sent while held',
+    armJogs.every((m) => m.jog && m.jog.out === 1) && awayDown.length >= 2 && awayDown.every((m) => m.jog.out === 1),
+    JSON.stringify(armJogs.slice(0, 3)));
   check('arm keys: and never drive the base', (await twists()).length === 0, JSON.stringify(await twists()));
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keyup', { key: 'PageDown' }))`); await sleep(150);
   const armLast = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)).at(-1) || null)`));
