@@ -64,6 +64,7 @@ from simtest import spec as simtest_spec
 from simtest import world as simtest_world
 from simtest_runner import SimtestRunner
 from drive_proxy import DriveProxy
+from snapshot_proxy import SnapshotProxy
 
 WEBUI_DIR = Path(__file__).resolve().parent
 DEMO_TASKS_CONFIG = WEBUI_DIR.parent / "configs" / "demo_tasks.yaml"
@@ -87,6 +88,10 @@ COMMSIM_OPS = {"move", "obstacle", "link", "node", "send", "range", "layout", "g
                "speed", "pause", "reset"}
 _HUB = None
 _HUB_LOCK = threading.Lock()
+
+# Camera tiles fetch through here, never from web_video_server directly: 3.1.0
+# deadlocks with ~4 /snapshot requests in flight (2026-11-28, webui/snapshot_proxy.py).
+SNAPSHOTS = SnapshotProxy(os.environ.get("SORTBOTS_VIDEO_URL", "http://127.0.0.1:8080"))
 
 
 def _git(*args: str) -> str:
@@ -282,6 +287,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_drive_state()
         elif route == "/api/drive/frame":
             self._with_drive(self._serve_drive_frame)
+        elif route == "/api/snapshot":
+            self._serve_snapshot()
         elif route == "/":
             # The operator view is the only GUI (the per-robot dashboard,
             # index.html + app.js, was removed 2026-10-23).
@@ -371,6 +378,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         jpeg = DRIVE.frame()
         if jpeg is None:
             self._serve_error(503, "no camera frame")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(jpeg)))
+        self.end_headers()
+        self.wfile.write(jpeg)
+
+    def _serve_snapshot(self):
+        topic = parse_qs(urlsplit(self.path).query).get("topic", [""])[0]
+        if not SNAPSHOTS.valid_topic(topic):
+            self._serve_error(400, "bad topic")
+            return
+        jpeg = SNAPSHOTS.get(topic)
+        if jpeg is None:
+            # The tile's onerror retries in 3 s; 502 says it's upstream, not us.
+            self._serve_error(502, "no frame from web_video_server")
             return
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
