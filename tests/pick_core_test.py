@@ -967,6 +967,42 @@ def test_any_marker_in_view_is_driven_up_to_when_asked():
     assert core.auto_pick() == "failed" and world.moves == [] and world.turns == []
 
 
+class FlickerWorld(StrafeWorld):
+    """One flat box whose top marker, beyond readable_m, is a few px and reads one frame in five."""
+
+    def __init__(self, bus, p, top_id, readable_m=0.45, **kw):
+        super().__init__(bus, p, (0.0, 0.0, 1.0), **kw)
+        self.top_id, self.readable_m, self.k = top_id, readable_m, 0
+
+    def entries(self, marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        if self.top_id not in ids and pc.ANY_MARKER not in ids:
+            return []
+        p = self.p
+        near = np.hypot(p[0] - head_cam.PAN_AXIS_X_M, p[1]) < self.readable_m
+        out = []
+        for _ in range(n):
+            self.k += 1
+            if near or self.k % 5 == 0:
+                out.append(dict(marker_entry(self.bus, p, self.n, self.k, marker_id=self.top_id),
+                                size_px=30.0 if near else 9.0))
+        return out
+
+
+def test_a_top_marker_too_small_to_lock_is_driven_up_to_first():
+    # 2026-11-28: box 4's top marker found at 8-11 px; the lock got 0-3 of 20 frames, then the arm
+    # stepped aside both ways and it gave up
+    box = np.array([0.71, -0.124, -0.066])
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, arm_xy_m=(0.005, -0.146),
+                                        align_top_pan_deg=-75.0)
+    core.go_rest()
+    world = FlickerWorld(bus, box, 4, arm_xy=(0.005, -0.146))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick(4) == "placed", reports[-4:]
+    assert any("too small to lock: driving up" in note for _, note in reports)
+    assert not any("stepping aside" in note for _, note in reports)
+
+
 def test_a_top_face_below_the_arms_reach_is_refused_without_moving():
     box = np.array([0.50, 0.0, -0.45])                       # near the floor: no distance reaches it
     core, bus, mag, reports = make_core(align_base=True, align_turn=True)

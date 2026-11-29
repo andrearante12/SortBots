@@ -93,7 +93,7 @@ ALIGN_MAX_MOVES = 3
 # neck into a table the camera can't see. Backing up is the blind direction, so it gets its own
 # small limit.
 ALIGN_MIN_STEP_M = 0.01     # under: already there
-ALIGN_MAX_BACK_M = 0.10     # the most a line-up move may back up (after its turn)
+ALIGN_MAX_BACK_M = 0.10     # PickConfig.align_max_back_m's default: the most a line-up may back up
 # A marker read on a face pointing more than this far from the camera is a misread normal (the
 # camera can't see a face turned away from it): look again rather than drive on it.
 FACE_VIEW_MAX_DEG = 80.0
@@ -118,6 +118,10 @@ FIND_SURVEY_FRAMES = 6
 # before saying the top marker won't read.
 LOCATOR_TOP_UP_M, LOCATOR_APPROACHES = 0.03, 2
 ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
+# A package's top marker found smaller than this (px across) is too far to lock: found in a few
+# frames, it gave the lock 0-3 of 20 a metre off (box 4, 8-11 px, 2026-11-28), and stepping the arm
+# aside can't help that. The base drives up to it first (approach), as for a front marker.
+FAR_MARKER_PX = 16.0
 PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
@@ -167,6 +171,7 @@ class PickConfig:
     align_top_pan_deg: float | None = None   # a top face's bearing instead (None: align_face_pan_deg)
     arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
     align_max_move_m: float = 0.60      # a longer line-up move is refused: drive nearer by hand
+    align_max_back_m: float = ALIGN_MAX_BACK_M   # the backward part of one, after its turn
 
 
 @dataclasses.dataclass
@@ -1310,8 +1315,8 @@ class PickCore:
                      f"{cfg.align_max_move_m * 100:.0f}): drive the robot nearer, square to the face, and PICK "
                      "again", 20.0)
             return None
-        if mv[0] < -ALIGN_MAX_BACK_M:
-            self.say(f"lining up would back the base up {-mv[0] * 100:.0f} cm (max {ALIGN_MAX_BACK_M * 100:.0f}), "
+        if mv[0] < -cfg.align_max_back_m:
+            self.say(f"lining up would back the base up {-mv[0] * 100:.0f} cm (max {cfg.align_max_back_m * 100:.0f}), "
                      "where the camera can't see: drive the robot back from the box by hand and PICK again", 20.0)
             return None
         if turn == 0.0 and d < ALIGN_MIN_STEP_M:
@@ -1695,6 +1700,12 @@ class PickCore:
         _LAST_SEEN_HEAD[self.marker_id] = (hg["head_pan"], hg["head_tilt"])
         if not self.find_ids and st["boxes"].get(self.marker_id) != "picking":
             self.box(self.marker_id, "picking")
+        size = float(np.median([m.get("size_px", 99.0) for m in seen]))
+        if size < FAR_MARKER_PX and self.cfg.align_base and not self.unloading:
+            st["approach"] = (self.marker_id, p_base)
+            self.say(f"marker {self.marker_id} is only {size:.0f} px from here, too small to lock: driving up to it",
+                     1e9)
+            return True
         self.say(f"marker {self.marker_id} in view, head {hg['head_pan']:+.0f}/{hg['head_tilt']:+.0f}", 8.0)
         return True
 

@@ -313,7 +313,8 @@ the distances where the arm reaches that height flat (about 18-34 cm at 20 cm up
 arm at rest, it strafes the base there (`LINING UP` on the page), then looks and locks again.
 The wheels have no feedback, so it repeats up to 3 times, until the face is within 5 deg of
 square and the plan solves. It refuses a move over 60 cm (`align_max_move_m`) and any move
-that backs the base up more than 10 cm, since the camera can't see behind it. With
+that backs the base up more than `align_max_back_m` (10 cm by default; 60 on the robot, until a
+rear ultrasonic sensor watches behind it). With
 `align_base` off (and in `handeye pick`), a turned face is refused with the way to turn the box.
 
 With `align_turn` (on for the robot), the base first turns in place so the face ends up in front
