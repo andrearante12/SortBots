@@ -93,11 +93,10 @@ pick:
   # Before lifting a side face: pull 2 cm straight back and look. The box stayed put (the magnet
   # didn't grab): back off, magnet off, no lift, which had dragged standing boxes over.
   side_hold_check: true
-  # ...and this much higher up the face. Flush on a side, the magnet tilts up and the wrist rides
-  # ~4.5 cm below it (pick_trace, 2026-11-28: wrist 13.6-14.5 cm, magnet 18-19 cm in the arm's
-  # frame), and the arm hit the table edge on the way in; the press also landed 1.2 cm under its
-  # target. +15 lifts the whole approach.
-  side_up_mm: 15.0
+  # ...and this much higher up the face. +15 made up for the head camera's fit putting side faces
+  # ~5 cm off (low-down top-face touches only, and the old magnet's 47.1 mm length). Refitted with
+  # side-face touches and the uxcell's 38.1 mm on 2026-11-28 (side samples 67 -> 13 mm median): 0.
+  side_up_mm: 0.0
   # Release at the hover above the place pose (the highest of 6/4/2 cm the arm reaches there)
   # instead of descending onto it: asked for 2026-11-28. Unload still sets the box on the table.
   place_hover: true

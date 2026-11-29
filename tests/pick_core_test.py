@@ -1148,8 +1148,11 @@ def test_a_top_marker_too_small_to_lock_is_driven_up_to_first():
 
 def test_a_blocked_base_stops_lining_up_and_picks_from_where_it_is():
     # 2026-11-28: three corrections into the chair beside the box moved it under a centimetre;
-    # it was pickable (steeper) all along, and the 15 mm press was all that didn't solve
-    box = np.array([0.177, -0.261, -0.060])
+    # it was pickable (steeper) all along, and the 15 mm press was all that didn't solve. 28 cm out
+    # beside the arm: past the flat band, pickable steeper (with the refitted 38.1 mm magnet the
+    # run's own spot is at the very edge of reach, where a 0.3 mm difference flipped it)
+    b = math.radians(-70.0)
+    box = np.array([head_cam.PAN_AXIS_X_M + 0.28 * math.cos(b), 0.28 * math.sin(b), -0.060])
     core, bus, mag, reports = make_core(align_base=True, align_turn=True, arm_xy_m=(0.005, -0.146),
                                         align_top_pan_deg=-75.0, radial_mm=7.0)
     core.go_rest()
