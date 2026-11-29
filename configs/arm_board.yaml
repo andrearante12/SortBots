@@ -128,3 +128,17 @@ pick:
   # robot. handeye's +1 mm landed ~2 mm short on the first ROS picks (2026-11-16): +3. Still
   # ~1 mm short on the high-box picks (2026-11-20): +4, and a +4 pick still failed short: +7.
   radial_mm: 7.0
+  # Unload sets the package down on a free spot of the table the head camera finds
+  # (scripts/surface_spot.py), no markers at the table; the taught table pose only if no table is
+  # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
+  # comes in over the tallest (place_max_pkg_m), lowers with the press joints soft and lets go on
+  # contact or at the shortest's height (place_min_pkg_m). table_q: the taught pose always.
+  unload_target: free_spot
+  place_max_pkg_m: 0.12
+  place_min_pkg_m: 0.03
+  # surface_spot.DEFAULTS overrides; radius_m is the held package's footprint round the magnet
+  # point (no box sizes known: the biggest box's half-diagonal, roughly)
+  surface: {radius_m: 0.08, clutter_m: 0.02, edge_m: 0.03, max_tilt_deg: 10.0}
+  # Which way the box's top marker ends up on the table: null keeps the pick's wrist roll, "away"
+  # its top edge away from the arm (reads upright from the robot / the aisle), "toward", or degrees.
+  place_marker_up: away
