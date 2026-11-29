@@ -643,15 +643,31 @@ def _side_normal(p, yaw_deg):
 
 
 class StrafeWorld:
-    """A box fixed in the room and a base that strafes under it: move_xy(dx, dy) shifts the box
-    by -(dx, dy) * slip in the arm's frame (arm_yaw 0), as wheels that come up short would."""
+    """A box fixed in the room and a base that strafes and turns under it, the arm mounted at
+    `arm_xy` on base_link (heading 0). move_xy(dx, dy) shifts the box by -(dx, dy) in base_link,
+    turn(deg) turns it by -deg about base_link's origin, both times `slip`, as wheels that come
+    up short would. p and n are where the arm sees the box."""
 
-    def __init__(self, bus, p, n, slip=0.85):
-        self.bus, self.p, self.n, self.slip, self.moves = bus, np.array(p, float), np.array(n, float), slip, []
+    def __init__(self, bus, p, n, slip=0.85, arm_xy=(0.0, 0.0)):
+        self.bus, self.slip, self.o = bus, slip, np.array(arm_xy, float)
+        self.f = np.array(p, float)
+        self.f[:2] += self.o
+        self.n, self.moves, self.turns = np.array(n, float), [], []
+
+    @property
+    def p(self):
+        return np.array([*(self.f[:2] - self.o), self.f[2]])
 
     def move_xy(self, dx, dy, speed):
         self.moves.append((dx, dy))
-        self.p[:2] -= np.array([dx, dy]) * self.slip
+        self.f[:2] -= np.array([dx, dy]) * self.slip
+        return True
+
+    def turn(self, deg, dps):
+        self.turns.append(deg)
+        a = -math.radians(deg) * self.slip
+        R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        self.f[:2], self.n[:2] = R @ self.f[:2], R @ self.n[:2]
         return True
 
     def move(self, dist_m, *a, **kw):
@@ -661,10 +677,10 @@ class StrafeWorld:
         return [marker_entry(self.bus, self.p, self.n, k) for k in range(n)]
 
 
-def _aligning_core(p, yaw_deg, **cfg):
+def _aligning_core(p, yaw_deg, arm_xy=(0.0, 0.0), **cfg):
     core, bus, mag, reports = make_core(**cfg)
     core.go_rest()
-    world = StrafeWorld(bus, p, _side_normal(p, yaw_deg))
+    world = StrafeWorld(bus, p, _side_normal(p, yaw_deg), arm_xy=arm_xy)
     core.base, core.entries = world, world.entries
     return core, world, mag, reports
 
@@ -714,6 +730,29 @@ def test_a_side_held_box_comes_back_before_the_slow_swing_to_rest():
     assert back, "no straight pull back at the lifted height"
     r0, r1 = (np.linalg.norm(back[0][i][:2] - [head_cam.PAN_AXIS_X_M, 0.0]) for i in (0, -1))
     assert r0 - r1 > 0.05, (r0, r1)   # toward the robot
+
+
+def test_align_turn_puts_the_face_in_front_of_the_arm():
+    # 2026-11-28 on the robot: the face square but ~90 deg of pan off to the side (strafing
+    # only), so the arm swung the whole way round holding it. Turned to face it, the place
+    # swing is short. The arm sits 14.6 cm right of base_link's origin, as the hand-eye model
+    # has it, and the config is told so; the wheels come up 15% short on both.
+    box = np.array([0.023, -0.268, 0.207])
+    core, world, mag, reports = _aligning_core(box, 0.0, arm_xy=(0.005, -0.146), align_base=True,
+                                               align_turn=True, arm_xy_m=(0.005, -0.146), side_pitch_deg=-18.0)
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert world.turns and world.turns[0] < -60.0      # box on the right: turn right, most of the way
+    assert len(world.turns) <= pc.ALIGN_MAX_MOVES
+    assert abs(core.face_bearing_off(world.p)) <= pc.ALIGN_OK_PAN_DEG
+    assert abs(pc.side_yaw(world.p, world.n)) <= pc.ALIGN_OK_YAW_DEG + 1.0
+    assert any("turning" in note and "right" in note for _, note in reports)
+
+
+def test_align_turn_refuses_a_turn_past_its_limit():
+    # the marked side faces away from the robot: facing it means turning right round
+    box = np.array([0.30, 0.0, 0.207])
+    core, world, mag, reports = _aligning_core(box, 180.0, align_base=True, align_turn=True)
+    assert core.auto_pick(10) == "failed" and world.turns == [] and world.moves == [] and not mag.coil
 
 
 def test_without_align_base_a_turned_side_face_is_refused_in_place():

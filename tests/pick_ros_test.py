@@ -1,6 +1,7 @@
 """nodes/pick_ros.py: the adapters that put scripts/pick_core.py on arm_driver's board, the ROS
 camera, the magnet and the base. Fakes only: no ROS, no hardware."""
 import sys
+import math
 import threading
 import types
 from pathlib import Path
@@ -46,9 +47,14 @@ class FakeClock:
         self.t += s
 
 
-def _sent():
+def _sent(turns=None):
     out = []
-    return out, lambda x, y=0.0: out.append((x, y))
+
+    def publish(x, y=0.0, w=0.0):
+        out.append((x, y))
+        if turns is not None:
+            turns.append(w)
+    return out, publish
 
 
 def test_base_moves_for_dist_over_speed_and_stops():
@@ -68,6 +74,16 @@ def test_base_strafes_in_one_straight_line():
     assert abs(clock.t - 1.0) < 0.1
     assert all(abs(x - 0.03) < 1e-9 and abs(y - 0.04) < 1e-9 for x, y in sent[:-3])
     assert sent[-3:] == [(0.0, 0.0)] * 3
+
+
+def test_base_turns_in_place():
+    clock, turns = FakeClock(), []
+    sent, publish = _sent(turns)
+    base = pr.CmdVelBase(publish, lambda: {"state": "driving"}, threading.Event(), clock=clock)
+    assert base.turn(-40.0, 20.0)                       # 40 deg clockwise at 20 deg/s: 2 s
+    assert abs(clock.t - 2.0) < 0.1
+    assert all(abs(w - math.radians(-20.0)) < 1e-9 for w in turns[:-3]) and turns[-3:] == [0.0] * 3
+    assert all(v == (0.0, 0.0) for v in sent)
 
 
 def test_base_gives_up_without_wheels():

@@ -144,9 +144,10 @@ class MagnetIO:
 
 
 class CmdVelBase:
-    """pick_core's Base: a straight move (or a strafe, move_xy) by publishing cmd_vel, the way
-    the drive pad does. publish(x, y) sends a Twist with linear.x = x, linear.y = y (m/s,
-    forward and left); base_state() is base_driver's last status."""
+    """pick_core's Base: a straight move (or a strafe, move_xy, or a turn in place) by publishing
+    cmd_vel, the way the drive pad does. publish(x, y, w) sends a Twist with linear.x = x,
+    linear.y = y (m/s, forward and left), angular.z = w (rad/s, counter-clockwise);
+    base_state() is base_driver's last status."""
 
     HZ = 20
     START_S = 0.8   # base_driver opens the board on the first command; this long to say "driving"
@@ -162,16 +163,25 @@ class CmdVelBase:
         speed, dist = abs(float(speed_mps)), math.hypot(dx_m, dy_m)
         if speed <= 0 or dist == 0:
             return True
-        vx, vy = dx_m / dist * speed, dy_m / dist * speed
+        return self._drive(dx_m / dist * speed, dy_m / dist * speed, 0.0, dist / speed)
+
+    def turn(self, deg, dps):
+        """Turn in place, deg counter-clockwise, at dps."""
+        rate = abs(float(dps))
+        if rate <= 0 or deg == 0:
+            return True
+        return self._drive(0.0, 0.0, math.radians(math.copysign(rate, deg)), abs(deg) / rate)
+
+    def _drive(self, vx, vy, wz, dur_s):
         t0 = self.clock.monotonic()
-        end = t0 + dist / speed
+        end = t0 + dur_s
         ok = True
         try:
             while self.clock.monotonic() < end:
                 if self.abort.is_set():
                     ok = False
                     break
-                self.publish(vx, vy)
+                self.publish(vx, vy, wz)
                 st = self.base_state() or {}
                 if self.clock.monotonic() - t0 > self.START_S and st.get("state") != "driving":
                     ok = False   # no wheels (board unplugged, busy, error): stop before the arm swings
@@ -179,5 +189,5 @@ class CmdVelBase:
                 self.clock.sleep(1.0 / self.HZ)
         finally:
             for _ in range(3):
-                self.publish(0.0, 0.0)
+                self.publish(0.0, 0.0, 0.0)
         return ok

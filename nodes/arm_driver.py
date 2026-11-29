@@ -958,9 +958,9 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
 
     pick_status("IDLE", "ready" if (arm and magnet) else "no arm or magnet configured")
 
-    def publish_vel(x, y=0.0):
+    def publish_vel(x, y=0.0, w=0.0):
         t = Twist()
-        t.linear.x, t.linear.y = float(x), float(y)
+        t.linear.x, t.linear.y, t.angular.z = float(x), float(y), float(w)
         vel_pub.publish(t)
 
     def start_pick(action="auto"):

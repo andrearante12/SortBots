@@ -89,6 +89,15 @@ ALIGN_RADII_M = tuple(round(0.14 + 0.02 * k, 2) for k in range(11))   # 14..34 c
 ALIGN_OK_YAW_DEG = 5.0      # square enough to stop moving (SIDE_MAX_YAW_DEG is what it refuses)
 ALIGN_MAX_MOVES = 3
 ALIGN_MIN_STEP_M, ALIGN_MAX_STEP_M = 0.01, 0.30   # under: already there; over: drive it nearer by hand
+# align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
+# rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
+# swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
+# about base_link's origin, which the arm's mount (arm_xy_m) is only roughly known from, so the
+# looks after each move absorb that too.
+ALIGN_OK_PAN_DEG = 15.0     # the face this close to align_face_pan_deg: no turn needed
+ALIGN_MIN_TURN_DEG, ALIGN_MAX_TURN_DEG = 3.0, 120.0
+ALIGN_TURN_REACH = 0.75     # turned to face: this far up the reach band, to keep the base off the table
+BASE_TURN_DPS = 20.0        # scripts/base.py TURN_DPS
 # Not handeye's: carrying a box held by a side face. The swing from the lifted pose straight to
 # rest (~90 deg of pan with the shoulder and elbow folding, at PICK_DPS, the box cantilevered off
 # the magnet's face) jerked the arm on the first side pick (2026-11-28). The box is pulled back
@@ -118,6 +127,9 @@ class PickConfig:
     # (the hand-eye head model at the nav pose puts it at -0.1 deg, 2026-11-28)
     align_base: bool = False
     arm_yaw_deg: float = 0.0
+    align_turn: bool = False            # turn the base too: the face in front of the arm
+    align_face_pan_deg: float = 0.0     # where "in front" is: the bearing from the pan axis
+    arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
 
 
 @dataclasses.dataclass
@@ -1039,7 +1051,8 @@ class PickCore:
             if (not cfg.align_base or p is None or self.abort.is_set()
                     or abs(face_elev(n)) > FACE_SIDE_DEG):
                 return planned
-            if planned and abs(side_yaw(p, n)) <= ALIGN_OK_YAW_DEG:
+            if planned and abs(side_yaw(p, n)) <= ALIGN_OK_YAW_DEG and (
+                    not cfg.align_turn or abs(self.face_bearing_off(p)) <= ALIGN_OK_PAN_DEG):
                 return True
             if moves == ALIGN_MAX_MOVES:
                 if not planned:
@@ -1053,10 +1066,16 @@ class PickCore:
                 return False
         return False
 
-    def side_reach(self, p, n):
+    def face_bearing_off(self, p):
+        """Degrees from align_face_pan_deg round to the face centre's bearing from the pan axis."""
+        b = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) - self.cfg.align_face_pan_deg
+        return (b + 180.0) % 360.0 - 180.0
+
+    def side_reach(self, p, n, frac=0.5):
         """The distance from the shoulder_pan axis to put a side face at (height p[2], normal n
-        once squared up) for a flat pick: the middle of the longest run of ALIGN_RADII_M where
-        the high, hover and contact poses all solve. None if none does."""
+        once squared up) for a flat pick: `frac` of the way up the longest run of ALIGN_RADII_M
+        where the high, hover and contact poses all solve (the middle by default). None if none
+        does."""
         st = self.st
         e = math.radians(face_elev(n))
         nh = n[:2] / max(1e-6, np.linalg.norm(n[:2]))
@@ -1078,39 +1097,63 @@ class PickCore:
             st.update(keep)
         runs.append(run)
         best = max(runs, key=len)
-        return best[(len(best) - 1) // 2] if best else None
+        return best[int(round((len(best) - 1) * frac))] if best else None
 
     def align_move(self, p, n):
         """The base move (forward, left, metres in base_link) that puts the shoulder_pan axis on
         the face's normal at side_reach, or None with the reason said (a move under
         ALIGN_MIN_STEP_M is None quietly: already there)."""
-        r = self.side_reach(p, n)
+        cfg = self.cfg
+        r = self.side_reach(p, n, ALIGN_TURN_REACH if cfg.align_turn else 0.5)
         if r is None:
             self.say(f"the side face {p[2] * 100:.0f} cm up is out of the arm's flat reach from any distance: "
                      "raise or lower the box", 20.0)
             return None
         nh = n[:2] / max(1e-6, np.linalg.norm(n[:2]))
-        t = p[:2] + nh * r - np.array([head_cam.PAN_AXIS_X_M, 0.0])
-        c, s = math.cos(math.radians(self.cfg.arm_yaw_deg)), math.sin(math.radians(self.cfg.arm_yaw_deg))
-        mv = np.array([c * t[0] - s * t[1], s * t[0] + c * t[1]])
+        yaw = math.radians(cfg.arm_yaw_deg)
+
+        def rot(a, v):
+            return np.array([math.cos(a) * v[0] - math.sin(a) * v[1], math.sin(a) * v[0] + math.cos(a) * v[1]])
+        turn = 0.0
+        if cfg.align_turn:
+            # base_link now: the face and its normal; then the base pose (T, turn) that puts the
+            # face r out at align_face_pan_deg, normal back at the pan axis: f = T + R(turn) f_new
+            o = np.asarray(cfg.arm_xy_m, float)
+            f = o + rot(yaw, p[:2])
+            u = np.array([math.cos(math.radians(cfg.align_face_pan_deg)), math.sin(math.radians(cfg.align_face_pan_deg))])
+            f_new = o + rot(yaw, np.array([head_cam.PAN_AXIS_X_M, 0.0]) + r * u)
+            turn = math.atan2(*rot(yaw, nh)[::-1]) - math.atan2(-u[1], -u[0])
+            turn = (turn + math.pi) % (2 * math.pi) - math.pi
+            if abs(math.degrees(turn)) < ALIGN_MIN_TURN_DEG:
+                turn = 0.0
+            # the turn comes first, about base_link's origin: the strafe after it is in the turned frame
+            mv = rot(-turn, f - rot(turn, f_new))
+        else:
+            mv = rot(yaw, p[:2] + nh * r - np.array([head_cam.PAN_AXIS_X_M, 0.0]))
         d = float(np.linalg.norm(mv))
-        log.info("align: face %.1f cm from the pan axis, %+.0f deg off square; wanted %.0f cm out: base %+.1f cm "
-                 "forward, %+.1f cm left", np.linalg.norm(p[:2] - [head_cam.PAN_AXIS_X_M, 0.0]) * 100,
-                 side_yaw(p, n), r * 100, mv[0] * 100, mv[1] * 100)
-        if d < ALIGN_MIN_STEP_M:
+        log.info("align: face %.1f cm from the pan axis at %+.0f deg of pan, %+.0f deg off square; wanted %.0f cm "
+                 "out: turn %+.0f deg, then base %+.1f cm forward, %+.1f cm left",
+                 np.linalg.norm(p[:2] - [head_cam.PAN_AXIS_X_M, 0.0]) * 100,
+                 math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)), side_yaw(p, n), r * 100,
+                 math.degrees(turn), mv[0] * 100, mv[1] * 100)
+        if abs(math.degrees(turn)) > ALIGN_MAX_TURN_DEG:
+            self.say(f"facing that side needs the base turned {math.degrees(turn):+.0f} deg (max "
+                     f"{ALIGN_MAX_TURN_DEG:.0f}): turn the robot toward it and PICK again", 20.0)
+            return None
+        if turn == 0.0 and d < ALIGN_MIN_STEP_M:
             return None
         if d > ALIGN_MAX_STEP_M:
             self.say(f"lining up to that side face needs the base moved {d * 100:.0f} cm (max "
                      f"{ALIGN_MAX_STEP_M * 100:.0f}): drive the robot nearer, square to the face, and PICK again", 20.0)
             return None
-        if getattr(self.base, "move_xy", None) is None:
+        if getattr(self.base, "move_xy", None) is None or (turn and getattr(self.base, "turn", None) is None):
             self.say("no base to line up with: turn the box to face the arm's base", 20.0)
             return None
-        return float(mv[0]), float(mv[1])
+        return float(mv[0]), float(mv[1]), math.degrees(turn)
 
-    def drive_xy(self, dx, dy):
-        """Strafe the base (dx forward, dy left, metres) with the arm at rest. True if it ran the
-        whole way."""
+    def drive_xy(self, dx, dy, turn_deg=0.0):
+        """Turn the base turn_deg (+ counter-clockwise) in place, then strafe it (dx forward, dy
+        left, metres), with the arm at rest. True if it ran the whole way."""
         st = self.st
         if st["rest_q"] is None or self.mag.on:
             self.say("lining up needs the arm at rest with the magnet off", 20.0)
@@ -1118,7 +1161,14 @@ class PickCore:
         if np.max(np.abs(self.arm_q() - st["rest_q"])) > math.radians(3) and not self.go_rest():
             return False
         st["flag"] = "MOVING"
-        self.say(f"LINING UP: base {dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left, then looking again", 1e9)
+        turned = (f"turning {abs(turn_deg):.0f} deg {'left' if turn_deg > 0 else 'right'}, then "
+                  if turn_deg else "")
+        self.say(f"LINING UP: {turned}base {dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left, then looking again",
+                 1e9)
+        if turn_deg and not self.base.turn(turn_deg, BASE_TURN_DPS):
+            st["flag"] = "ABORTED"
+            self.say("ABORTED: base stopped", 1e9)
+            return False
         if not self.base.move_xy(dx, dy, BASE_SPEED_MPS):
             st["flag"] = "ABORTED"
             self.say("ABORTED: base stopped", 1e9)

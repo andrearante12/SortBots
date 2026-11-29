@@ -294,6 +294,19 @@ The wheels have no feedback, so it repeats up to 3 times, until the face is with
 square and the plan solves. It refuses a move over 30 cm: drive nearer first. With
 `align_base` off (and in `handeye pick`), a turned face is refused with the way to turn the box.
 
+With `align_turn` (on for the robot), the base first turns in place so the face ends up in front
+of the arm (`align_face_pan_deg`, default straight ahead), then strafes to 3/4 of the way up the
+reach band, which keeps the base further off the table. It refuses a turn over 120 deg. The turn
+is about base_link's origin, and `arm_xy_m` is where the arm sits on the base (from the camera
+mount and the head model, not measured), so the first move can come up a few cm short. The next
+look corrects that. Without the turn, the box stayed beside the robot and the arm swung about 90
+deg round with it on the way to the place pose.
+
+A side pick is carried differently from a top one: after the 8 cm lift it pulls the box straight
+back toward the robot by 8 cm, then makes every joint move that carries it at half speed
+(`SIDE_RETRACT_M`, `SIDE_CARRY_DPS`). The side magnet pitch is `side_pitch_deg` in
+`configs/arm_board.yaml` (-18, jogged flush on 2026-11-28) until side flat poses are taught.
+
 Side-face flat poses (`r` with the magnet held flat on a side) are stored with `"face":
 "side"`. Their mean is the side pitch until `--side-pitch-deg` is given. Side-face touch
 samples are taken with the same LOOK/TOUCH buttons. They also let `solve` fit the magnet

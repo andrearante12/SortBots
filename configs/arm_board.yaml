@@ -62,6 +62,15 @@ pick:
   # strafe the base onto the face's normal at a reach the arm takes flat, look again, up to 3
   # moves of at most 30 cm (pick_core ALIGN_*). The wheels move only with the arm at rest.
   align_base: true
+  # ...and turn the base first, so the face ends up in front of the arm (align_face_pan_deg) and
+  # the carry to the place pose is short: strafing alone left the box beside the robot and the arm
+  # swung ~90 deg round with it (2026-11-28). The turn is about base_link's origin; arm_xy_m is
+  # where the arm's base sits on it, from the camera mount (configs/sensors/d435_real.yaml, whose
+  # x/y are taken as 0, not measured) and the hand-eye head model at the nav pose. Each move is
+  # followed by a fresh look, so a few cm off here only costs another move.
+  align_turn: true
+  align_face_pan_deg: 0.0
+  arm_xy_m: [0.005, -0.146]
   # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). Jogged flush
   # onto a box on end on 2026-11-28: the tip read +15 deg up in arm_state, which is -18 here; the
   # default 0 is the model's level. Taught side flat poses (`r` in handeye) would replace this.
