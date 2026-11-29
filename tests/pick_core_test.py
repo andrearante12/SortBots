@@ -766,6 +766,11 @@ def test_side_aim_moves_the_target_into_the_face():
         locked[aim] = core.st["locked"].copy()
     d = locked[10.0] - locked[0.0]
     assert abs(np.linalg.norm(d) - 0.010) < 1e-6 and d[:2] @ n[:2] < 0   # 10 mm, away from the arm
+    core, world, mag, reports = _aligning_core(BOX_P, 0.0, side_up_mm=15.0)
+    core.st["face"] = "side"
+    assert core.do_lock()
+    d = core.st["locked"] - locked[0.0]
+    assert abs(d[2] - 0.015) < 1e-6 and np.linalg.norm(d[:2]) < 1e-6        # straight up the face
 
 
 def test_place_hover_lets_go_above_the_place_pose():
