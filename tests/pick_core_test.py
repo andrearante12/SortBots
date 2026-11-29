@@ -788,6 +788,27 @@ def test_one_box_seen_is_picked_alone():
     assert not any("next:" in note for _, note in reports)
 
 
+def test_touch_samples_from_the_pick_are_handeyes_format():
+    core, bus, mag, reports = make_core()
+    core.go_rest()
+    msg, pending = core.sample_look()
+    assert pending and pending["marker"] == 10, msg
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "handeye_samples.json"
+        path.write_text(json.dumps(POSES.samples[:2]))
+        bus.pos.update(zip(pc.ARM, POSES.samples[26]["arm_deg"]))   # the magnet on TARGET
+        msg = core.sample_touch(pending, path)
+        saved = json.loads(path.read_text())
+    assert msg.startswith("sample 3") and len(saved) == 3, msg
+    assert set(saved[-1]) == set(POSES.samples[0]) - {"pnp_cam"} | {"kind", "t"} or set(saved[-1]) >= {
+        "arm_deg", "head_deg", "p_cam", "px", "size_px", "kind", "t"}
+    assert saved[-1]["kind"] == "touch"
+    assert int(msg.split("puts the magnet ")[1].split(" mm")[0]) < 5      # TARGET is where it touched
+    # the head moved since the look: refused
+    bus.pos["head_pan"] += 3.0
+    assert "moved" in core.sample_touch(pending, Path(tempfile.gettempdir()) / "unused.json")
+
+
 def test_without_a_place_pose_it_stops_holding():
     core, bus, mag, _ = make_core(place=False)
     core.go_rest()

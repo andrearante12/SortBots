@@ -2104,6 +2104,51 @@ class PickCore:
             return "placed"
         return "aborted" if self.abort.is_set() else ("picked" if st["state"] == "holding" else "failed")
 
+    # ---- hand-eye touch samples (handeye capture --touch's LOOK and TOUCH, not its page) ------
+    def sample_look(self):
+        """handeye take_look over the pick's camera: the magnet target of whichever package
+        marker is in view, from 10 frames, and the head's measured angles. -> (message, pending
+        or None). The arm should be clear of the marker."""
+        ids = tuple(head_cam.PACKAGE_TARGETS_M)
+        ents = self.entries(ids, n=10, timeout=4.0, give_up_s=2.0)
+        by = {}
+        for e in ents:
+            by.setdefault(int(e.get("id", ids[0])), []).append(e)
+        if not by:
+            return "no package marker in view: point the head at it", None
+        mid, es = max(by.items(), key=lambda kv: len(kv[1]))
+        if len(es) < 6:
+            return f"marker {mid} seen in {len(es)}/10 frames: move the arm out of the way", None
+        pts = np.array([e["target_pt"] for e in es])
+        spread = float(np.linalg.norm(pts.std(0)) * 1000)
+        if spread > 4.0:
+            return f"target jitters {spread:.1f} mm: not taken", None
+        hp = self.head_now()
+        px = np.median([e["px"] + [e["size_px"]] for e in es], 0)
+        return (f"LOOKED at marker {mid}. Put the magnet flat on the circle, then touch"), {
+            "p_cam": [float(v) for v in np.median(pts, 0)], "head_deg": [hp["head_pan"], hp["head_tilt"]],
+            "px": [float(px[0]), float(px[1])], "size_px": float(px[2]), "marker": mid}
+
+    def sample_touch(self, pending, path):
+        """handeye take_touch: the arm's joints now (magnet flat on the circle) finish the
+        pending look's sample, appended to `path` (handeye_samples.json). -> message."""
+        pos = self.io.read()
+        moved = max(abs(pos["head_pan"] - pending["head_deg"][0]), abs(pos["head_tilt"] - pending["head_deg"][1]))
+        if moved > 1.5:   # handeye HEAD_MOVED_DEG
+            return f"the head moved {moved:.1f} deg since the look: look again"
+        path = Path(path)
+        samples = json.loads(path.read_text()) if path.is_file() else []
+        samples.append({"arm_deg": [float(pos[j]) for j in ARM], "head_deg": pending["head_deg"],
+                        "p_cam": pending["p_cam"], "px": pending["px"], "size_px": pending["size_px"],
+                        "kind": "touch", "t": time.time()})
+        path.write_text(json.dumps(samples, indent=1))
+        q = self.arm_q()
+        T = self.hc.matrix(*pending["head_deg"])
+        cam_pt = (T @ np.append(pending["p_cam"], 1.0))[:3]
+        err = np.linalg.norm(self.kin.tool_point(q, self.hc.magnet_m) - cam_pt) * 1000
+        return (f"sample {len(samples)} taken (marker {pending['marker']}): the current model puts the magnet "
+                f"{err:.0f} mm from where the camera puts the circle")
+
     def unload(self, marker_id=None):
         """The operator view's Unload: the package the place pose left in the body, out onto the
         table. The head aimed at the place pose's magnet spot, then the pick's own lock, plan and

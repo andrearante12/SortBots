@@ -1037,6 +1037,22 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                 elif action == "unload":
                     core.start()
                     result = core.unload()
+                elif action in ("sample_look", "sample_touch"):
+                    # hand-eye touch samples without handeye's page (it needs the console down,
+                    # and the arm let go): LOOK with the arm clear, TOUCH with the magnet flat on
+                    # the circle; nothing moves (2026-11-28)
+                    core.hold(True)
+                    if action == "sample_look":
+                        msg, pick["look"] = core.sample_look()
+                        result = "saved" if pick["look"] else "failed"
+                    elif not pick.get("look"):
+                        msg, result = "no look to finish: sample_look first", "failed"
+                    else:
+                        msg = core.sample_touch(pick["look"], pick_core.CALIBRATION_DIR / "robots" / "sortbots_head"
+                                                / "handeye_samples.json")
+                        result = "saved" if msg.startswith("sample") else "failed"
+                        pick["look"] = None if result == "saved" else pick["look"]
+                    core.say(msg, 1e9)
                 elif action == "finish":
                     # the arm was driven onto the package by hand: the head stays where it is
                     # (core.start() would turn it), the pick takes it from the arm's pose
@@ -1130,7 +1146,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         cmd = _json(msg.data) or {}
         if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish") and estop["on"]:
             return pick_status("FAILED", "e-stop is latched: release it first")
-        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish"):
+        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish", "sample_look", "sample_touch"):
             set_mode("manip")
             start_pick(cmd["cmd"])
         elif cmd.get("cmd") == "save_place":
