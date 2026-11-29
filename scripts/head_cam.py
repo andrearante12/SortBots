@@ -230,6 +230,14 @@ TARGET_FROM_TOP_EDGE_M = (-0.03568, -0.04793)
 PACKAGE_TARGETS_M = {10: TARGET_FROM_TOP_EDGE_M, 4: (-0.03095, -0.04404)}
 
 
+# Markers on a package's other faces, by ArUco id -> the package (its top marker's id). They carry
+# no magnet target: seen alone they say where the box is, so the robot can drive up and read the
+# top marker, which a metre off is ~10 px and decodes in some frames, not others, while a front
+# marker seen face-on reads every frame (2026-11-28). Box 10 (white): 0 on its front; box 4
+# (brown): 7 on its front.
+PACKAGE_LOCATORS = {0: 10, 7: 4}
+
+
 def target_offset(marker_id):
     """The magnet target's offset from marker `marker_id`'s top-edge midpoint (x right, y up, m)."""
     return PACKAGE_TARGETS_M.get(int(marker_id), TARGET_FROM_TOP_EDGE_M)

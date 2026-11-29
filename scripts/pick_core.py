@@ -113,6 +113,11 @@ _LAST_SEEN_HEAD = {}   # marker id -> (pan, tilt) where it was last centred, for
 # no box heights known (asked for 2026-11-28).
 PLACE_ABOVE_CANDS_M = (0.16, 0.13, 0.10)
 FIND_SURVEY_FRAMES = 6
+# A box seen only by a front marker (head_cam.PACKAGE_LOCATORS): its top is taken as this far
+# above that marker's centre for the line-up, and the robot drives up at most this many times
+# before saying the top marker won't read.
+LOCATOR_TOP_UP_M, LOCATOR_APPROACHES = 0.03, 2
+ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
 PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
@@ -151,6 +156,7 @@ class PickConfig:
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
     place_hover: bool = False  # not handeye's: release at the hover above the place pose, no descent
+    approach_any_marker: bool = False   # not handeye's: any ArUco marker, not a package's, is driven up to
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
     # unless asked, as base_back_cm), and the arm base's heading on the robot for that move
     # (the hand-eye head model at the nav pose puts it at -0.1 deg, 2026-11-28)
@@ -768,7 +774,8 @@ class PickCore:
         a tuple of ids (not handeye's): then every listed marker in each frame, each entry with
         its "id", n counting frames."""
         ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
-        self.detector.want = set(ids)
+        anyid = ANY_MARKER in ids
+        self.detector.want = None if anyid else set(ids)
         fr = self.cam.latest()
         out, last, t0 = [], (None if fr is None else fr["stamp"]), self.clock.monotonic()
         frames = 0
@@ -782,7 +789,7 @@ class PickCore:
                     ms = self.detector.markers(fr["color"], fr["depth"], fr["K"], fr.get("dist"))[0]
                 except Exception:  # a frame that fails to process counts as not seen (handeye)
                     ms = {}
-                hit = [dict(ms[i], id=i, head_deg=fr.get("head_deg")) for i in ids
+                hit = [dict(ms[i], id=i, head_deg=fr.get("head_deg")) for i in (ms if anyid else ids)
                        if ms.get(i) and ms[i].get("target_pt") is not None]
                 out += hit
                 frames += bool(hit)
@@ -1623,7 +1630,11 @@ class PickCore:
         head left there so the lock's step-aside can look past the arm."""
         st, lim, hg = self.st, self.head_lim, self.head_goal
         p0, t0_ = hg["head_pan"], hg["head_tilt"]
-        look = self.find_ids or self.marker_id
+        st["approach"] = None
+        want = self.find_ids or (self.marker_id,)
+        locs = tuple(i for i, b in head_cam.PACKAGE_LOCATORS.items() if b in want)
+        anym = (ANY_MARKER,) if self.cfg.approach_any_marker and not self.unloading else ()
+        look = (want + locs + anym) if (locs or anym or len(want) > 1) else self.marker_id
         seen = self.entries(look, n=3, timeout=1.5, give_up_s=1.0)
         if not seen and not search:
             st["flag"] = "HELD"
@@ -1655,11 +1666,25 @@ class PickCore:
                 return ok
         hp = self.head_now()
         T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
+        # a package's own markers that this search isn't for (a box already in the body) are
+        # ignored; any other marker is only a hint (approach_any_marker)
+        known = set(head_cam.PACKAGE_TARGETS_M) | set(head_cam.PACKAGE_LOCATORS)
+        seen = [e for e in seen if int(e.get("id", self.marker_id)) in want + locs
+                or int(e.get("id", self.marker_id)) not in known]
+        tops = [e for e in seen if int(e.get("id", self.marker_id)) in want]
+        if not tops:
+            return self.locate(seen, T)
+        seen = tops
         if self.find_ids:
             # a few more frames before deciding what's in view: a 2 cm marker 1.5 m off is ~11 px
             # and three frames that all held the other box missed it (2026-11-28)
-            seen = seen + self.entries(self.find_ids, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
-            seen = self.choose(seen, T)
+            more = self.entries(look, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+            for e in more:   # a box seen only by its front marker waits its turn too
+                b = head_cam.PACKAGE_LOCATORS.get(int(e.get("id", -1)))
+                if b is not None and self.st["boxes"].get(b) is None:
+                    self.st["boxes"][b] = "next"
+                    _LAST_SEEN_HEAD[b] = (hg["head_pan"], hg["head_tilt"])
+            seen = self.choose(seen + [e for e in more if int(e.get("id", -1)) in want], T)
         p_base = (T @ np.append(np.median([m["target_pt"] for m in seen], 0), 1.0))[:3]
         pan, tilt = self.aim_head_at(p_base)
         if max(abs(pan - hg["head_pan"]), abs(tilt - hg["head_tilt"])) > 2.0:
@@ -1671,6 +1696,85 @@ class PickCore:
         if not self.find_ids and st["boxes"].get(self.marker_id) != "picking":
             self.box(self.marker_id, "picking")
         self.say(f"marker {self.marker_id} in view, head {hg['head_pan']:+.0f}/{hg['head_tilt']:+.0f}", 8.0)
+        return True
+
+    def locate(self, seen, T):
+        """find_marker saw only front markers: st["approach"] = (box, where its top is, arm
+        frame) for the nearest box, marker_id that box, the head on it. True."""
+        st = self.st
+        by = {}
+        for e in seen:
+            if e.get("centre") is not None and int(e["id"]) in head_cam.PACKAGE_LOCATORS:
+                by.setdefault(head_cam.PACKAGE_LOCATORS[int(e["id"])], []).append(e)
+        if not by:
+            return self.locate_any(seen, T)
+        where = {b: (T @ np.append(np.median([m["centre"] for m in es], 0), 1.0))[:3] + [0.0, 0.0, LOCATOR_TOP_UP_M]
+                 for b, es in by.items()}
+        box = min(where, key=lambda b: float(np.hypot(where[b][0] - head_cam.PAN_AXIS_X_M, where[b][1])))
+        self.marker_id, self.find_ids = box, None
+        for b in where:
+            if b != box and st["boxes"].get(b) is None:
+                st["boxes"][b] = "next"
+                _LAST_SEEN_HEAD[b] = self.aim_head_at(where[b])
+        st["approach"] = (box, where[box])
+        st["flag"] = "HELD"
+        self.box(box, "picking")
+        self.say(f"box {box} seen by its side marker, {np.hypot(*where[box][:2]) * 100:.0f} cm off: its top marker "
+                 "doesn't read from here, so driving up to it", 1e9)
+        return True
+
+    def locate_any(self, seen, T):
+        """locate() for markers that aren't a package's (approach_any_marker): st["approach"] =
+        (None, the nearest one's centre), every package still to take wanted after the drive."""
+        st = self.st
+        by = {}
+        for e in seen:
+            if e.get("centre") is not None:
+                by.setdefault(int(e["id"]), []).append(e)
+        if not by:
+            return True
+        where = {i: (T @ np.append(np.median([m["centre"] for m in es], 0), 1.0))[:3] for i, es in by.items()}
+        i = min(where, key=lambda k: float(np.hypot(where[k][0] - head_cam.PAN_AXIS_X_M, where[k][1])))
+        st["approach"] = (None, where[i])
+        st["flag"] = "HELD"
+        self.say(f"marker {i} (not a package's) in view, {np.hypot(*where[i][:2]) * 100:.0f} cm off: driving up to "
+                 "look for a package there", 1e9)
+        return True
+
+    def approach(self):
+        """After find_marker: while it saw a box only by its front marker, line the base up as
+        for that box's top face and look again (at most LOCATOR_APPROACHES times). False with the
+        reason said if the top marker still doesn't read, or the base can't line up."""
+        st = self.st
+        if self.unloading:   # the box is in the body: the lock's step-aside, never the wheels
+            st["approach"] = None
+            return True
+        for _ in range(LOCATOR_APPROACHES):
+            if not st.get("approach"):
+                return True
+            box, p = st["approach"]
+            what = f"box {box}" if box is not None else "that marker"
+            if not self.cfg.align_base:
+                self.say(f"{what} is seen only by a side marker, and the base doesn't line up "
+                         "(align_base): drive closer by hand", 20.0)
+                return False
+            if box is None:   # an unknown marker: whichever package turns up there
+                left = tuple(i for i in getattr(self, "_run_ids", tuple(head_cam.PACKAGE_TARGETS_M))
+                             if st["boxes"].get(i) not in ("placed", "picked"))
+                self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
+            move = self.align_move_top(p)
+            if move is None:
+                if st["flag"] != "ABORTED":
+                    self.say(f"{what}: no package top marker reads from here, a side marker only: check it isn't "
+                             "covered or glared, or drive closer", 20.0)
+                return False
+            if not self.drive_xy(*move) or not self.find_marker():
+                return False
+        if st.get("approach"):
+            box = st["approach"][0]
+            self.say(f"{f'box {box}' if box is not None else 'that marker'}: drove up twice and still read no "
+                     "package top marker: check it isn't covered or glared", 20.0)
+            return False
         return True
 
     def _what(self):
@@ -1731,7 +1835,7 @@ class PickCore:
         by hand and saves that as the place pose (the operator view's Pick & hold)."""
         st = self.st
         ids = tuple(head_cam.PACKAGE_TARGETS_M) if marker_id is None else (int(marker_id),)
-        self.marker_id, self.find_ids = ids[0], (ids if len(ids) > 1 else None)
+        self.marker_id, self.find_ids, self._run_ids = ids[0], (ids if len(ids) > 1 else None), ids
         self.place_after = place
         self.abort.clear()
         if not self.mag.magnet:
@@ -1777,7 +1881,12 @@ class PickCore:
         for look in looks:
             if look is not None and not self.move_head(*look):
                 return ()
-            seen = self.entries(tuple(ids), n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+            locs = tuple(i for i, b in head_cam.PACKAGE_LOCATORS.items() if b in ids)
+            seen = self.entries(tuple(ids) + locs, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+            for e in seen:   # a front marker stands for its box, where the box's centre is
+                b = head_cam.PACKAGE_LOCATORS.get(int(e.get("id", -1)))
+                if b is not None and e.get("centre") is not None:
+                    e["id"], e["target_pt"] = b, e["centre"]
             if seen:
                 hp = self.head_now()
                 T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
@@ -1837,7 +1946,7 @@ class PickCore:
                 return "failed"
         # Unload knows where the box is: unseen there, the arm is in the way, and a head sweep
         # can't help (68 s of it before the step-aside, 2026-11-28): straight to the step-aside
-        if not self.find_marker(search=not unload) or not self.lock_and_plan():
+        if not self.find_marker(search=not unload) or not self.approach() or not self.lock_and_plan():
             return "failed"
         # from rest the joint move starts above and behind: no raise first (handeye, 2026-11-15)
         if st["face"] == "top" and not from_rest and not self.raise_clear():

@@ -92,6 +92,10 @@ pick:
   # Release at the hover above the place pose (the highest of 6/4/2 cm the arm reaches there)
   # instead of descending onto it: asked for 2026-11-28. Unload still sets the box on the table.
   place_hover: true
+  # Any ArUco marker in view that isn't a package's (or a package's front marker,
+  # head_cam.PACKAGE_LOCATORS) means "a box may be here": drive up to it and look for a package's
+  # top marker, at most twice (asked for 2026-11-28).
+  approach_any_marker: true
   # Aim correction along the line from the arm's base through the target, + = away from the
   # robot. handeye's +1 mm landed ~2 mm short on the first ROS picks (2026-11-16): +3. Still
   # ~1 mm short on the high-box picks (2026-11-20): +4, and a +4 pick still failed short: +7.

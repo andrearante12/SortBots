@@ -904,6 +904,69 @@ def test_a_top_face_out_of_reach_is_driven_up_to_and_picked():
     assert abs(math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) + 75.0) < 15.0
 
 
+class FarBoxWorld(StrafeWorld):
+    """One flat box: its top marker reads only within readable_m of the pan axis, its front
+    marker (facing the arm, 4 cm nearer and 3 cm lower than the top's target) from anywhere."""
+
+    def __init__(self, bus, p, top_id, front_id, readable_m=0.45, **kw):
+        super().__init__(bus, p, (0.0, 0.0, 1.0), **kw)
+        self.top_id, self.front_id, self.readable_m = top_id, front_id, readable_m
+
+    def entries(self, marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        p = self.p
+        rad = head_cam.arm_radial(p)
+        front = p - np.append(rad, 0.0) * 0.04 - [0.0, 0.0, 0.03]
+        near = np.hypot(p[0] - head_cam.PAN_AXIS_X_M, p[1]) < self.readable_m
+        out = []
+        for k in range(n):
+            if (self.top_id in ids or pc.ANY_MARKER in ids) and near:
+                out.append(marker_entry(self.bus, p, self.n, k, marker_id=self.top_id))
+            if self.front_id in ids or pc.ANY_MARKER in ids:
+                out.append(marker_entry(self.bus, front, (-rad[0], -rad[1], 0.0), k, marker_id=self.front_id))
+        return out
+
+
+def test_a_box_seen_only_by_its_front_marker_is_driven_up_to_and_picked():
+    # 2026-11-28: two boxes on a chair a metre off: their front markers (0, 7) read every frame,
+    # their 10 px top markers (10, 4) in none of the pick's frames
+    box = np.array([0.71, -0.124, -0.066])
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, arm_xy_m=(0.005, -0.146),
+                                        align_top_pan_deg=-75.0)
+    core.go_rest()
+    world = FarBoxWorld(bus, box, 4, 7, arm_xy=(0.005, -0.146))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick() == "placed", reports[-4:]
+    assert any("seen by its side marker" in note for _, note in reports)
+    assert world.moves and core.marker_id == 4
+    # without the line-up it says why, and nothing moves
+    core, bus, mag, reports = make_core()
+    core.go_rest()
+    world = FarBoxWorld(bus, box, 4, 7)
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick() == "failed" and world.moves == [] and not mag.coil
+    assert any("side marker" in note and "drive closer" in note for _, note in reports)
+
+
+def test_any_marker_in_view_is_driven_up_to_when_asked():
+    # approach_any_marker (asked for 2026-11-28): an id that's no package's means a box may be there
+    box = np.array([0.71, -0.124, -0.066])
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, arm_xy_m=(0.005, -0.146),
+                                        align_top_pan_deg=-75.0, approach_any_marker=True)
+    core.go_rest()
+    world = FarBoxWorld(bus, box, 4, 23, arm_xy=(0.005, -0.146))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick() == "placed", reports[-4:]
+    assert any("marker 23 (not a package's)" in note for _, note in reports)
+    assert core.marker_id == 4 and world.moves
+    # off (handeye's way): an unknown marker is nothing, and nothing moves
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True)
+    core.go_rest()
+    world = FarBoxWorld(bus, box, 4, 23)
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick() == "failed" and world.moves == [] and world.turns == []
+
+
 def test_a_top_face_below_the_arms_reach_is_refused_without_moving():
     box = np.array([0.50, 0.0, -0.45])                       # near the floor: no distance reaches it
     core, bus, mag, reports = make_core(align_base=True, align_turn=True)

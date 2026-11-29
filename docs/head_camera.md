@@ -277,6 +277,14 @@ the arm meets something (a box already there) or at the hover height (nothing th
 didn't see together are picked one PICK at a time. Unload takes the highest box it sees, the top
 of a stack.
 
+A 2 cm top marker a metre off is ~10 px and reads in some frames, not others. Markers on a box's
+other faces (`head_cam.PACKAGE_LOCATORS`: 0 on box 10's front, 7 on box 4's) read from much
+further. Seeing only one of those, the pick drives up to that box as it would for its top face,
+then reads the top marker up close (at most twice). With `approach_any_marker` (on for the robot),
+any marker that is no package's is treated the same way: drive up, look for a package's top marker
+there. A package's own markers that the pick isn't after (a box already in the body) are ignored.
+Unload never drives.
+
 ### Side faces (boxes standing on end)
 
 When the marker and circle are on a vertical side, `pick` comes in sideways. Lock reads the
