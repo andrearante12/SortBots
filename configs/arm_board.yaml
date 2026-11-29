@@ -141,4 +141,5 @@ pick:
   surface: {radius_m: 0.08, clutter_m: 0.02, edge_m: 0.03, max_tilt_deg: 10.0}
   # Which way the box's top marker ends up on the table: null keeps the pick's wrist roll, "away"
   # its top edge away from the arm (reads upright from the robot / the aisle), "toward", or degrees.
-  place_marker_up: away
+  # Off until tried on the robot (the roll changes the carry to the hover): "away" is the plan.
+  place_marker_up: null
