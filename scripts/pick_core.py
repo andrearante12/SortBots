@@ -97,6 +97,7 @@ ALIGN_MAX_BACK_M = 0.10     # the most a line-up move may back up (after its tur
 # A marker read on a face pointing more than this far from the camera is a misread normal (the
 # camera can't see a face turned away from it): look again rather than drive on it.
 FACE_VIEW_MAX_DEG = 80.0
+FACE_MIN_R_M, FACE_AGREE_DEG = 0.02, 20.0   # MarkerDetector's face fit: RANSAC margin, agreement
 # Not handeye's: the head search. handeye swept every pan at the starting tilt before trying
 # another tilt, so a marker 15 deg low was found after ~10 empty looks (24.8 s twice, 2026-11-28).
 # Now: where the marker was last found first, then the grid nearest-first, measured in fields of
@@ -285,7 +286,21 @@ class MarkerDetector:
                 # marker sits near a corner of its face; a box round it takes in the table)
                 tim = head_cam.target_in_marker(self.marker_m, head_cam.target_offset(i))
                 mid = np.asarray(centre) + R @ (tim / 2)
-                n = self.face_normal(depth, fx * mid[0] / mid[2] + ppx, fy * mid[1] / mid[2] + ppy, size_px, K)
+                um, vm = fx * mid[0] / mid[2] + ppx, fy * mid[1] / mid[2] + ppy
+                n = self.face_normal(depth, um, vm, size_px, K)
+                # Not handeye's: the same plane fitted round the marker; if the two disagree by
+                # over FACE_AGREE_DEG, one window is on bad depth, and one RANSAC plane over the
+                # whole stretch from the marker to the target is taken instead. Box 4 a metre off
+                # (an 8 px marker) put its halfway window on the steel disc, whose depth is noise:
+                # the face read 115 deg from the camera, the marker's own window 55 (2026-11-28).
+                # (The marker's PnP tilt can't referee: at 11 px it can be 70+ deg out.)
+                n_m = self.face_normal(depth, u, v, size_px, K) if n is not None else None
+                if n is not None and n_m is not None and \
+                        math.degrees(math.acos(min(1.0, abs(float(n @ n_m))))) > FACE_AGREE_DEG:
+                    r_px = max(1.2 * size_px, fx * FACE_MIN_R_M / max(0.1, float(mid[2])))
+                    ut, vt = (2 * um - u, 2 * vm - v)   # the target's pixel: mid is halfway to it
+                    n = self.face_normal_ransac(depth, min(u, ut) - r_px, max(u, ut) + r_px,
+                                                min(v, vt) - r_px, max(v, vt) + r_px, K)
                 if n is not None:
                     R = head_cam.align_z(R, n)
                 m["normal"] = [float(x) for x in R[:, 2]]
@@ -293,6 +308,39 @@ class MarkerDetector:
                 m["target_pt"] = [float(x) for x in np.asarray(centre) + R @ tim]
             out[int(i)] = m
         return out, corners, ids
+
+    @staticmethod
+    def face_normal_ransac(depth, u0, u1, v0, v1, K, inlier_m=0.004, iters=80):
+        """Unit normal of the dominant plane in the pixel box [u0, u1] x [v0, v1] (not handeye's):
+        RANSAC on 3 points, then head_cam.plane_fit on the inliers. Seeded, so a frame always
+        gives the same answer. None if too few points."""
+        fx, fy, ppx, ppy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+        h, w = depth.shape
+        u0, u1, v0, v1 = max(0, int(u0)), min(w, int(u1) + 1), max(0, int(v0)), min(h, int(v1) + 1)
+        if v1 - v0 < 4 or u1 - u0 < 4:
+            return None
+        step = max(1, int(math.sqrt((u1 - u0) * (v1 - v0) / 900)))
+        z = depth[v0:v1:step, u0:u1:step]
+        vv, uu = np.mgrid[v0:v1:step, u0:u1:step]
+        ok = (z > 0.1) & (z < 3.0)
+        if ok.sum() < 50:
+            return None
+        z, uu, vv = z[ok], uu[ok], vv[ok]
+        pts = np.stack([(uu - ppx) / fx * z, (vv - ppy) / fy * z, z], 1)
+        rng = np.random.default_rng(0)
+        best = None
+        for _ in range(iters):
+            a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
+            n = np.cross(b - a, c - a)
+            if np.linalg.norm(n) < 1e-9:
+                continue
+            n /= np.linalg.norm(n)
+            inl = np.abs((pts - a) @ n) < inlier_m
+            if best is None or inl.sum() > best.sum():
+                best = inl
+        if best is None or best.sum() < 30:
+            return None
+        return head_cam.plane_fit(pts[best], inlier_m)[1]
 
     @staticmethod
     def face_normal(depth, u, v, size_px, K):

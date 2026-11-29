@@ -1017,6 +1017,29 @@ def test_box_4s_layout_puts_its_target_where_it_was_measured():
     assert np.linalg.norm(want - (c + R @ head_cam.target_in_marker(0.02))) > 0.004   # not box 10's
 
 
+def test_a_noisy_patch_by_the_marker_doesnt_tilt_its_face():
+    # 2026-11-28: box 4's halfway window sat on the steel disc, whose depth is noise; the fit
+    # read the face 115 deg from the camera. Noise in that patch must not tilt the face.
+    K = np.array([[610.0, 0, 424.0], [0, 610.0, 240.0], [0, 0, 1]])
+    t = math.radians(35.0)
+    Rx = np.array([[1, 0, 0], [0, math.cos(t), -math.sin(t)], [0, math.sin(t), math.cos(t)]])
+    R = Rx @ np.array([[1.0, 0, 0], [0, -1, 0], [0, 0, -1]])
+    c = np.array([0.02, 0.03, 0.95])
+    color, depth = _render(K, R, c, marker_id=4, wh=(848, 480))
+    tgt = c + R @ head_cam.target_in_marker(0.02, head_cam.target_offset(4))
+    u, v = K[0, 0] * tgt[0] / tgt[2] + K[0, 2], K[1, 1] * tgt[1] / tgt[2] + K[1, 2]
+    rng = np.random.default_rng(3)
+    vv, uu = np.mgrid[0:depth.shape[0], 0:depth.shape[1]]
+    disc = (uu - u) ** 2 + (vv - v) ** 2 < 12 ** 2               # the steel disc, ~4 cm across here
+    depth[disc] += rng.normal(0, 0.03, disc.sum())                # centimetres of noise on it
+    det = pc.MarkerDetector(0.02)
+    det.want = {4}
+    ms, _, _ = det.markers(color, depth, K)
+    assert 4 in ms
+    err = np.degrees(np.arccos(np.clip(np.dot(ms[4]["normal"], R[:, 2]), -1, 1)))
+    assert err < 15.0, err
+
+
 def test_entries_reads_new_frames_from_the_camera():
     K = np.array([[910.0, 0, 640.0], [0, 910.0, 360.0], [0, 0, 1]])
     R = np.array([[1.0, 0, 0], [0, -1, 0], [0, 0, -1]])
