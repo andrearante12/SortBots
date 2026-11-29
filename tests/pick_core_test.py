@@ -961,6 +961,36 @@ def test_finish_takes_a_package_the_arm_was_driven_onto_by_hand():
     assert any(phase == "HOLDING" for phase, _ in reports)
 
 
+def test_a_side_press_feels_for_the_face_past_where_the_camera_puts_it():
+    # 2026-11-28: the camera put the face 1-2 cm nearer than it was; a fixed 8 mm press reached its
+    # goal without touching. side_feel_mm keeps going until the arm meets the face.
+    target = np.array([0.332, 0.050, 0.214])
+    rad = head_cam.arm_radial(target)
+    axis = np.array([-rad[0], -rad[1], 0.0])
+    real_face = target - axis * 0.018                          # 1.8 cm further than the camera says
+    for feel in (0.0, 40.0):
+        core, bus, mag, reports = make_core(side_pitch_deg=-18.0, side_feel_mm=feel)
+        core.go_rest()
+        core.entries = fake_entries(bus, target, _side_normal(target, 0.0))
+        prev = dict(bus.pos)
+
+        def wall(goal, bus=bus, prev=prev):
+            t_ = KIN.tool_point(np.radians([bus.pos[j] for j in pc.ARM]), HC.magnet_m)
+            if (t_ - real_face) @ axis < 0:                     # can't go through the face
+                bus.pos.update({j: prev[j] for j in pc.ARM})
+            else:
+                prev.update(bus.pos)
+        bus.on_goal = wall
+        core.auto_pick(10)
+        goals = [g[1] for g in bus.log if g[0] == "goal" and all(j in g[1] for j in pc.ARM)]
+        closest = min(float((KIN.tool_point(np.radians([g[j] for j in pc.ARM]), HC.magnet_m) - real_face) @ axis)
+                      for g in goals)                            # the nearest goal to the face, + = short of it
+        if feel:
+            assert closest <= 0.0005, closest                    # it got to the face (a goal at or past it)
+        else:
+            assert closest > 0.005, closest                      # the fixed press stopped short of it
+
+
 def test_classify_face_says_which_way_to_turn_the_box():
     # turned counter-clockwise: turn it back clockwise, and the other way round
     for yaw, way in ((22.0, "clockwise"), (-22.0, "counter-clockwise")):
@@ -997,8 +1027,8 @@ def test_a_side_held_box_comes_back_before_the_slow_swing_to_rest():
     core.move_to = lambda q, label, dps=pc.PICK_DPS: swings.append((dps, core.st["state"])) or move_to(q, label, dps)
     tips = []
     move_path = core.move_path
-    core.move_path = lambda zq, label, mps: tips.append(
-        (core.st["state"], [KIN.tool_point(q, HC.magnet_m) for _, q in zq])) or move_path(zq, label, mps)
+    core.move_path = lambda zq, label, mps, stop_when=None: tips.append(
+        (core.st["state"], [KIN.tool_point(q, HC.magnet_m) for _, q in zq])) or move_path(zq, label, mps, stop_when)
     assert core.auto_pick(10) == "placed", reports[-3:]
     held = [d for d, state in swings if state == "holding"]
     assert held and all(d == pc.SIDE_CARRY_DPS for d in held), swings

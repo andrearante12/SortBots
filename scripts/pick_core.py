@@ -69,6 +69,7 @@ PULL_IN_CM, PULL_IN_OFF_FLAT_DEG, PULL_MPS = 7.0, 12.0, 0.02
 SIDE_HIGH_M, SIDE_HOVER_M, SIDE_LIFT_M, SIDE_PRESS_MM = 0.06, 0.03, 0.08, 8.0
 SIDE_STAGE_CANDS_M = (0.20, 0.16, 0.12, 0.09, 0.06)   # not handeye's: side stand-offs, furthest first
 SIDE_HOLD_CHECK_M, SIDE_HOLD_CAME = 0.02, 0.5          # side_held: pull back this far; held if the box came half
+SIDE_FEEL_LAG_M = 0.005                                # side_feel_mm: the arm this far behind its goal is a touch
 WRIST_COMPLY_TORQUE = 100
 PRESS_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex")
 GRIP_WAIT_S = 0.5
@@ -164,6 +165,7 @@ class PickConfig:
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
     place_hover: bool = False  # not handeye's: release at the hover above the place pose, no descent
     side_hold_check: bool = False   # not handeye's: pull back and look before lifting a side face (side_held)
+    side_feel_mm: float = 0.0       # not handeye's: press a side face until it touches, up to this far past it
     place_spots_cm: tuple = ((0.0, 0.0),)   # place_hover's spots: (dx, dy) cm from the place pose, in order
     approach_any_marker: bool = False   # not handeye's: any ArUco marker, not a package's, is driven up to
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
@@ -1067,6 +1069,13 @@ class PickCore:
         # Not handeye's: the press as deep as the arm goes, down to a third of it. Far out (box 4
         # beside the arm, 2026-11-28) the touch solved but 15 mm past the face ran shoulder_lift into
         # its limit at ~10 mm, and the whole approach was refused; the press is soft, so less seats too.
+        # Not handeye's: side_feel_mm presses a side face until it touches, up to that far past
+        # where the camera puts it, instead of a fixed depth. With ~1-2 cm of camera error left
+        # along the push, a fixed 8 mm press reached its goal without ever meeting the box, and the
+        # hold check found nothing held (2026-11-28).
+        feel = st["face"] == "side" and cfg.side_feel_mm > press_mm
+        if feel:
+            press_mm = cfg.side_feel_mm
         press = None
         for frac in (1.0, 2 / 3, 1 / 2, 1 / 3):
             pz = -press_mm * frac / 1000.0
@@ -1115,8 +1124,28 @@ class PickCore:
                 if not switch_on():
                     return
                 on = True
-            if not self.move_path(press_b, "PRESSING", PRESS_MPS):
+            touch = None
+            if feel:
+                lag = {"at": None, "n": 0}
+
+                def touched(goal_deg):
+                    # the magnet held back from its goal along the push: it met the face
+                    lag["n"] += 1
+                    if lag["n"] % 5:
+                        return False
+                    d = float((kin.tool_point(self.arm_q(), mm) - kin.tool_point(np.radians(goal_deg), mm))
+                              @ st["axis"])
+                    if lag["at"] is None:
+                        lag["at"] = d
+                    return d - lag["at"] > SIDE_FEEL_LAG_M
+                touch = touched
+            if not self.move_path(press_b, "PRESSING", PRESS_MPS, stop_when=touch):
                 return
+            if feel:
+                d = float((kin.tool_point(self.arm_q(), mm) - st["locked"]) @ st["axis"])
+                log.info("press: %s %.1f cm %s the camera's face", "touched" if lag["n"] and lag["at"] is not None
+                         and d > -press_mm / 1000.0 + 0.003 else "went to", abs(d) * 100,
+                         "past" if d < 0 else "short of")
             st["flag"] = "PRESSING"
             if not on and not switch_on():
                 return
