@@ -95,7 +95,9 @@ pick:
   side_hold_check: true
   # Press a side face until the arm meets it (it lags its goal by 5 mm), up to 40 mm past where the
   # camera puts it: an 8 mm press with ~1-2 cm of camera error left never touched the box (2026-11-28).
-  side_feel_mm: 40.0
+  # 35 (asked for 5 mm less, 2026-11-29): a light standing box slides ahead of the magnet rather
+  # than stopping the arm, so the press ran to nearly the full 40.
+  side_feel_mm: 35.0
   # ...and this much higher up the face. +15 made up for the head camera's fit putting side faces
   # ~5 cm off (low-down top-face touches only, and the old magnet's 47.1 mm length). Refitted with
   # side-face touches and the uxcell's 38.1 mm on 2026-11-28 (side samples 67 -> 13 mm median): 0.

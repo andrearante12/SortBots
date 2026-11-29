@@ -1912,7 +1912,11 @@ class PickCore:
             self.box(self.marker_id, "picking")
         size = float(np.median([m.get("size_px", 99.0) for m in seen]))
         if size < FAR_MARKER_PX and self.cfg.align_base and not self.unloading:
-            st["approach"] = (self.marker_id, p_base)
+            nrm = [m["normal"] for m in seen if m.get("normal") is not None]
+            n_base = T[:3, :3] @ np.median(nrm, 0) if nrm else None
+            # the face it is on, so a side face is lined up as one (a standing box 16 px off was
+            # driven at as a top face and refused as out of reach, 2026-11-29)
+            st["approach"] = (self.marker_id, p_base, None if n_base is None else n_base / np.linalg.norm(n_base))
             self.say(f"marker {self.marker_id} is only {size:.0f} px from here, too small to lock: driving up to it",
                      1e9)
             return True
@@ -1973,7 +1977,8 @@ class PickCore:
         for _ in range(LOCATOR_APPROACHES):
             if not st.get("approach"):
                 return True
-            box, p = st["approach"]
+            box, p = st["approach"][:2]
+            n = st["approach"][2] if len(st["approach"]) > 2 else None
             what = f"box {box}" if box is not None else "that marker"
             if not self.cfg.align_base:
                 self.say(f"{what} is seen only by a side marker, and the base doesn't line up "
@@ -1983,7 +1988,8 @@ class PickCore:
                 left = tuple(i for i in getattr(self, "_run_ids", tuple(head_cam.PACKAGE_TARGETS_M))
                              if st["boxes"].get(i) not in ("placed", "picked"))
                 self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
-            move = self.align_move_top(p)
+            side = n is not None and abs(face_elev(n)) <= FACE_SIDE_DEG
+            move = self.align_move(p, n) if side else self.align_move_top(p)
             if move is None:
                 if st["flag"] != "ABORTED":
                     self.say(f"{what}: no package top marker reads from here, a side marker only: check it isn't "

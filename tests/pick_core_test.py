@@ -1292,6 +1292,23 @@ def test_a_wedged_base_backs_up_and_lines_up_again():
     assert not world.wedged
 
 
+def test_a_small_marker_on_a_side_face_is_lined_up_as_a_side_face():
+    # 2026-11-29: a standing box's 16 px marker was driven at as a top face: "out of reach"
+    class SmallSide(StrafeWorld):
+        def entries(self, marker_id, n=10, timeout=4.0, give_up_s=1.5):
+            near = np.hypot(self.p[0] - head_cam.PAN_AXIS_X_M, self.p[1]) < 0.40
+            return [dict(marker_entry(self.bus, self.p, self.n, k), size_px=30.0 if near else 12.0) for k in range(n)]
+    target = np.array([0.55, -0.10, 0.214])
+    core, bus, mag, reports = make_core(side_pitch_deg=-18.0, align_base=True, align_turn=True,
+                                        arm_xy_m=(0.005, -0.146))
+    core.go_rest()
+    world = SmallSide(bus, target, _side_normal(target, 0.0), arm_xy=(0.005, -0.146))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick(10) == "placed", reports[-4:]
+    assert any("too small to lock" in note for _, note in reports)
+    assert not any("out of the arm's reach" in note for _, note in reports)
+
+
 def test_a_top_face_below_the_arms_reach_is_refused_without_moving():
     box = np.array([0.50, 0.0, -0.45])                       # near the floor: no distance reaches it
     core, bus, mag, reports = make_core(align_base=True, align_turn=True)
