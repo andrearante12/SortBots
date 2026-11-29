@@ -70,6 +70,11 @@ pick:
   # followed by a fresh look, so a few cm off here only costs another move.
   align_turn: true
   align_face_pan_deg: 0.0
+  # A top face is lined up beside the arm instead, alongside the robot: in front, the base had
+  # to drive its nose into the chair the box sat on, came up short, and the magnet landed 6 deg
+  # off flat and the descent failed; with the box at -76 deg of pan, 22 cm out, the same box
+  # picked flat (2026-11-28).
+  align_top_pan_deg: -75.0
   arm_xy_m: [0.005, -0.146]
   # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). Jogged flush
   # onto a box on end on 2026-11-28: the tip read +15 deg up in arm_state, which is -18 here; the

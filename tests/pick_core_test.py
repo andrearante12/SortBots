@@ -892,6 +892,16 @@ def test_a_top_face_out_of_reach_is_driven_up_to_and_picked():
     assert world.moves and world.moves[0][0] > 0.30          # forward, most of the way
     assert len(world.moves) <= pc.ALIGN_MAX_MOVES
     assert any("LINING UP" in note for _, note in reports)
+    # the robot's setting: beside the arm, alongside the robot (it picked there; in front it didn't)
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, arm_xy_m=(0.005, -0.146),
+                                        align_top_pan_deg=-75.0)
+    core.go_rest()
+    world = StrafeWorld(bus, box, (0.0, 0.0, 1.0), arm_xy=(0.005, -0.146))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert world.turns and world.turns[0] > 45.0              # turned left: the box ends up on the right
+    p = world.p
+    assert abs(math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) + 75.0) < 15.0
 
 
 def test_a_top_face_below_the_arms_reach_is_refused_without_moving():

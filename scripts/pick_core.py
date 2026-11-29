@@ -158,6 +158,7 @@ class PickConfig:
     arm_yaw_deg: float = 0.0
     align_turn: bool = False            # turn the base too: the face in front of the arm
     align_face_pan_deg: float = 0.0     # where "in front" is: the bearing from the pan axis
+    align_top_pan_deg: float | None = None   # a top face's bearing instead (None: align_face_pan_deg)
     arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
     align_max_move_m: float = 0.60      # a longer line-up move is refused: drive nearer by hand
 
@@ -1341,15 +1342,17 @@ class PickCore:
         return best[int(round((len(best) - 1) * frac))] if best else None
 
     def align_move_top(self, p):
-        """align_move for a top face: turn (align_turn) so it ends up at align_face_pan_deg, and
-        drive so it is top_reach out; or straight along its bearing without the turn."""
+        """align_move for a top face: turn (align_turn) so it ends up at align_top_pan_deg (or
+        align_face_pan_deg), and drive so it is top_reach out; or straight along its bearing
+        without the turn."""
         cfg = self.cfg
         yaw = math.radians(cfg.arm_yaw_deg)
 
         def rot(a, v):
             return np.array([math.cos(a) * v[0] - math.sin(a) * v[1], math.sin(a) * v[0] + math.cos(a) * v[1]])
         bearing = math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)
-        goal = math.radians(cfg.align_face_pan_deg) if cfg.align_turn else bearing
+        pan = cfg.align_face_pan_deg if cfg.align_top_pan_deg is None else cfg.align_top_pan_deg
+        goal = math.radians(pan) if cfg.align_turn else bearing
         u = np.array([math.cos(goal), math.sin(goal)])
         r = self.top_reach(p[2], u)
         if r is None:
