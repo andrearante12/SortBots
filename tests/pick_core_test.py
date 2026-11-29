@@ -748,12 +748,21 @@ def test_align_turn_puts_the_face_in_front_of_the_arm():
     assert any("turning" in note and "right" in note for _, note in reports)
 
 
-def test_align_turn_turns_as_far_as_the_face_needs():
-    # no largest turn (asked for 2026-11-28): a side facing away from the robot is turned round to
+def test_a_face_read_as_turned_away_from_the_camera_moves_nothing():
+    # 2026-11-28 on the robot: a face read as turned 125 deg from the arm (away from the camera,
+    # which can't then see its marker) planned a 108 deg turn and 78 cm back into a table
     box = np.array([0.30, 0.0, 0.207])
     core, world, mag, reports = _aligning_core(box, 180.0, align_base=True, align_turn=True)
-    assert core.auto_pick(10) == "placed", reports[-3:]
-    assert abs(world.turns[0]) > 150.0
+    assert core.auto_pick(10) == "failed" and world.turns == [] and world.moves == [] and not mag.coil
+    assert any("can't be right" in note for _, note in reports)
+
+
+def test_align_turn_wont_back_up_blind():
+    # square and dead ahead but too close: the line-up would back the base up 15+ cm
+    box = np.array([0.15, 0.0, 0.207])
+    core, world, mag, reports = _aligning_core(box, 0.0, align_base=True, align_turn=True)
+    assert core.auto_pick(10) == "failed" and world.turns == [] and world.moves == [] and not mag.coil
+    assert any("back the base up" in note for _, note in reports)
 
 
 def test_side_aim_moves_the_target_into_the_face():
@@ -797,12 +806,16 @@ def test_without_align_base_a_turned_side_face_is_refused_in_place():
     assert not any("stepping aside" in note for _, note in reports)   # the arm can't fix a turned face
 
 
-def test_align_base_drives_as_far_as_the_face_needs():
-    # no longest move (asked for 2026-11-28, after 30 cm refused a 44 cm one)
+def test_align_base_drives_up_to_its_limit_and_no_further():
+    # 30 cm refused a 44 cm move the robot needed (2026-11-28): the limit is 60
     far = np.array([0.40, -0.60, 0.196])     # ~70 cm out: a ~45 cm drive
     core, world, mag, reports = _aligning_core(far, 0.0, align_base=True)
     assert core.auto_pick(10) == "placed", reports[-3:]
     assert np.linalg.norm(world.moves[0]) > 0.40
+    farther = np.array([0.55, -0.75, 0.196])  # a ~70 cm drive
+    core, world, mag, reports = _aligning_core(farther, 0.0, align_base=True)
+    assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil
+    assert any("drive the robot nearer" in note for _, note in reports)
 
 
 # ---- the marker detector on a rendered image -------------------------------------------------

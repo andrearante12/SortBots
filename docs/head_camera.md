@@ -291,7 +291,8 @@ pick works out where the shoulder_pan axis has to be: on the face's normal, at t
 the distances where the arm reaches that height flat (about 18-34 cm at 20 cm up). With the
 arm at rest, it strafes the base there (`LINING UP` on the page), then looks and locks again.
 The wheels have no feedback, so it repeats up to 3 times, until the face is within 5 deg of
-square and the plan solves. There is no limit on how far it drives. With
+square and the plan solves. It refuses a move over 60 cm (`align_max_move_m`) and any move
+that backs the base up more than 10 cm, since the camera can't see behind it. With
 `align_base` off (and in `handeye pick`), a turned face is refused with the way to turn the box.
 
 With `align_turn` (on for the robot), the base first turns in place so the face ends up in front
@@ -301,6 +302,10 @@ is about base_link's origin, and `arm_xy_m` is where the arm sits on the base (f
 mount and the head model, not measured), so the first move can come up a few cm short. The next
 look corrects that. Without the turn, the box stayed beside the robot and the arm swung about 90
 deg round with it on the way to the place pose.
+
+A face read as pointing more than 80 deg away from the camera is refused as a misread (the
+camera can't see a marker on a face turned away from it), and nothing moves. On 2026-11-28 a
+misread like that, with the limits taken off, backed the robot's neck into a table.
 
 A side pick is carried differently from a top one: after the 8 cm lift it pulls the box straight
 back toward the robot by 8 cm, then makes every joint move that carries it at half speed

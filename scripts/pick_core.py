@@ -88,14 +88,22 @@ MAX_RES = 4095          # scripts/head.py MAX_RES (STS3215 ticks per turn)
 ALIGN_RADII_M = tuple(round(0.14 + 0.02 * k, 2) for k in range(11))   # 14..34 cm from the pan axis
 ALIGN_OK_YAW_DEG = 5.0      # square enough to stop moving (SIDE_MAX_YAW_DEG is what it refuses)
 ALIGN_MAX_MOVES = 3
-ALIGN_MIN_STEP_M = 0.01    # under: already there. No longest move: asked for none (2026-11-28)
+# Limits on a line-up move. Taken out on 2026-11-28 and put back the same day: a face misread as
+# turned 125 deg away planned a 108 deg turn and 78 cm straight back, and the robot backed its
+# neck into a table the camera can't see. Backing up is the blind direction, so it gets its own
+# small limit.
+ALIGN_MIN_STEP_M = 0.01     # under: already there
+ALIGN_MAX_BACK_M = 0.10     # the most a line-up move may back up (after its turn)
+# A marker read on a face pointing more than this far from the camera is a misread normal (the
+# camera can't see a face turned away from it): look again rather than drive on it.
+FACE_VIEW_MAX_DEG = 80.0
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
 # about base_link's origin, which the arm's mount (arm_xy_m) is only roughly known from, so the
 # looks after each move absorb that too.
 ALIGN_OK_PAN_DEG = 15.0     # the face this close to align_face_pan_deg: no turn needed
-ALIGN_MIN_TURN_DEG = 3.0   # no largest turn either: asked for none (2026-11-28)
+ALIGN_MIN_TURN_DEG, ALIGN_MAX_TURN_DEG = 3.0, 120.0
 ALIGN_TURN_REACH = 0.75     # turned to face: this far up the reach band, to keep the base off the table
 BASE_TURN_DPS = 20.0        # scripts/base.py TURN_DPS
 # Not handeye's: carrying a box held by a side face. The swing from the lifted pose straight to
@@ -133,6 +141,7 @@ class PickConfig:
     align_turn: bool = False            # turn the base too: the face in front of the arm
     align_face_pan_deg: float = 0.0     # where "in front" is: the bearing from the pan axis
     arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
+    align_max_move_m: float = 0.60      # a longer line-up move is refused: drive nearer by hand
 
 
 @dataclasses.dataclass
@@ -712,6 +721,15 @@ class PickCore:
                 nrm = [m["normal"] for m in ents if m.get("normal") is not None]
                 n = T[:3, :3] @ np.median(nrm, 0) if nrm else np.array([0.0, 0.0, 1.0])
             n /= np.linalg.norm(n)
+            to_cam = T[:3, 3] - raw
+            view = math.degrees(math.acos(max(-1.0, min(1.0, float(n @ to_cam / np.linalg.norm(to_cam))))))
+            if view > FACE_VIEW_MAX_DEG:
+                log.info("lock refused: face normal %.0f deg from the camera (max %.0f): a misread", view,
+                         FACE_VIEW_MAX_DEG)
+                self.say(f"the marker's face reads as turned {view:.0f} deg away from the camera, which can't be "
+                         "right: not moving on it. Check the marker isn't bent or half hidden, then PICK again", 20.0)
+                st["lock_why"] = "face"
+                return False
             st["seen_p"], st["seen_n"] = raw, n   # what align_base squares up to, refused or not
             face, why = classify_face(raw, n)
             if face is None:
@@ -1149,6 +1167,19 @@ class PickCore:
                  np.linalg.norm(p[:2] - [head_cam.PAN_AXIS_X_M, 0.0]) * 100,
                  math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)), side_yaw(p, n), r * 100,
                  math.degrees(turn), mv[0] * 100, mv[1] * 100)
+        if abs(math.degrees(turn)) > ALIGN_MAX_TURN_DEG:
+            self.say(f"facing that side needs the base turned {math.degrees(turn):+.0f} deg (max "
+                     f"{ALIGN_MAX_TURN_DEG:.0f}): turn the robot toward it and PICK again", 20.0)
+            return None
+        if d > cfg.align_max_move_m:
+            self.say(f"lining up to that side face needs the base moved {d * 100:.0f} cm (max "
+                     f"{cfg.align_max_move_m * 100:.0f}): drive the robot nearer, square to the face, and PICK "
+                     "again", 20.0)
+            return None
+        if mv[0] < -ALIGN_MAX_BACK_M:
+            self.say(f"lining up would back the base up {-mv[0] * 100:.0f} cm (max {ALIGN_MAX_BACK_M * 100:.0f}), "
+                     "where the camera can't see: drive the robot back from the box by hand and PICK again", 20.0)
+            return None
         if turn == 0.0 and d < ALIGN_MIN_STEP_M:
             return None
         if getattr(self.base, "move_xy", None) is None or (turn and getattr(self.base, "turn", None) is None):
