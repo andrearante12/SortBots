@@ -264,6 +264,19 @@ Each sample is added to `handeye_samples.json` as soon as it is taken. **Cancel 
 discards a look, and **Drop last sample [z]** removes the last sample taken in this session.
 Then run `scripts/arm.sh head handeye solve` and restart `pick` to load the new model.
 
+### Packages and several at once
+
+Each package's layout (where the magnet circle sits from the midpoint of its marker's top black
+edge) is in `head_cam.PACKAGE_TARGETS_M`, by ArUco id: box 10 (35.68 mm left, 47.93 mm below)
+and box 4 (30.95 mm left, 44.04 mm below, measured 2026-11-28). Add a box there.
+
+Pick looks for every package listed. If it sees more than one, it takes the one nearest the arm,
+then the others one after another, each set down on the last at the place pose. With
+`place_hover` the place comes in from above, lowers slowly with the arm soft, and lets go when
+the arm meets something (a box already there) or at the hover height (nothing there). Boxes it
+didn't see together are picked one PICK at a time. Unload takes the highest box it sees, the top
+of a stack.
+
 ### Side faces (boxes standing on end)
 
 When the marker and circle are on a vertical side, `pick` comes in sideways. Lock reads the

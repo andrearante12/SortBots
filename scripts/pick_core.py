@@ -105,6 +105,13 @@ FIND_PAN_STEPS = (0, 25, -25, 50, -50, 75, -75)
 FIND_TILT_STEPS = (0, -15, 15, -30)
 FIND_FOV_DEG = (69.0, 42.0)
 _LAST_SEEN_HEAD = {}   # marker id -> (pan, tilt) where it was last centred, for this process
+# Not handeye's: place_hover sets a box down on whatever is already at the place pose. It comes
+# in this far above the place pose (the first that solves), lowers at PLACE_FEEL_MPS with the
+# press joints soft, and lets go when the arm lags its goal by PLACE_CONTACT_M (it sat on
+# something) or at the hover height (nothing there). Two boxes in one run stack this way, with
+# no box heights known (asked for 2026-11-28).
+PLACE_ABOVE_CANDS_M = (0.16, 0.13, 0.10)
+PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
@@ -275,14 +282,14 @@ class MarkerDetector:
                 R = cv2.Rodrigues(rvec)[0]
                 # the face's plane halfway to the target, not round the marker (handeye: the
                 # marker sits near a corner of its face; a box round it takes in the table)
-                mid = np.asarray(centre) + R @ (head_cam.target_in_marker(self.marker_m) / 2)
+                tim = head_cam.target_in_marker(self.marker_m, head_cam.target_offset(i))
+                mid = np.asarray(centre) + R @ (tim / 2)
                 n = self.face_normal(depth, fx * mid[0] / mid[2] + ppx, fy * mid[1] / mid[2] + ppy, size_px, K)
                 if n is not None:
                     R = head_cam.align_z(R, n)
                 m["normal"] = [float(x) for x in R[:, 2]]
                 m["centre"], m["R"] = [float(x) for x in centre], R.tolist()
-                m["target_pt"] = [float(x) for x in
-                                  np.asarray(centre) + R @ head_cam.target_in_marker(self.marker_m)]
+                m["target_pt"] = [float(x) for x in np.asarray(centre) + R @ tim]
             out[int(i)] = m
         return out, corners, ids
 
@@ -306,10 +313,11 @@ class MarkerDetector:
         return head_cam.plane_fit(pts)[1]
 
 
-def consolidate(ents, marker_m):
+def consolidate(ents, marker_m, from_top_edge=head_cam.TARGET_FROM_TOP_EDGE_M):
     """handeye.consolidate: one target from several frames of one marker, the median centre and
     median face orientation first, THEN the target out along the face. -> (target, normal,
-    centre spread mm, normal spread deg), camera frame; None if no frame had an orientation."""
+    centre spread mm, normal spread deg), camera frame; None if no frame had an orientation.
+    from_top_edge: the package's layout (head_cam.target_offset of its marker)."""
     ents = [m for m in ents if m.get("R") is not None]
     if not ents:
         return None
@@ -324,7 +332,7 @@ def consolidate(ents, marker_m):
     R = np.stack([x, np.cross(n, x), n], 1)
     spread_c = float(np.median(np.linalg.norm(C - c, axis=1)) * 1000)
     spread_n = float(np.degrees(np.median(np.arccos(np.clip(Rs[:, :, 2] @ n, -1, 1)))))
-    return c + R @ head_cam.target_in_marker(marker_m), n, spread_c, spread_n
+    return c + R @ head_cam.target_in_marker(marker_m, from_top_edge), n, spread_c, spread_n
 
 
 def aim_corrected(p, radial_m):
@@ -440,6 +448,9 @@ class PickCore:
         self.lo, self.hi, self.head_lim = poses.lo, poses.hi, poses.head_lim
         self._detector = detector
         self.marker_id = 10
+        # not handeye's: several packages to look for at once (auto_pick/unload with no id); the
+        # search finds any of them and picks one (find_marker), st["visible"] what it saw
+        self.find_ids = None
         # cmd_pick 1456-1460: the touches are IK seeds; side faces get their own fold of the arm
         self.seeds = [np.radians(s["arm_deg"]) for s in poses.samples]
         self.side_seeds = [np.radians([0, l_, e_, w_, 0]) for l_ in (-40, 0, 30, 60) for e_ in (-60, 0, 40, 80)
@@ -523,9 +534,11 @@ class PickCore:
                 return True
             self.clock.sleep(0.02)
 
-    def move_path(self, zq, label, mps):
+    def move_path(self, zq, label, mps, stop_when=None):
         """cmd_pick.move_path: one continuous move through straight()'s (key, q) poses, timed by
-        the magnet's travel at `mps`, eased at the two ends; abort holds. True if arrived."""
+        the magnet's travel at `mps`, eased at the two ends; abort holds. True if arrived.
+        stop_when (not handeye's): called each tick with the goal just written (degrees); True
+        holds the arm where it is and ends the move early, still True."""
         if not zq:
             return True
         q0 = self.arm_q()
@@ -541,9 +554,13 @@ class PickCore:
             d = s_ * s_ * (3 - 2 * s_) * cum[-1]
             i = min(len(cum) - 2, int(np.searchsorted(cum, d, side="right")) - 1)
             f = 0.0 if cum[i + 1] <= cum[i] else (d - cum[i]) / (cum[i + 1] - cum[i])
-            self.io.write(dict(zip(ARM, qs[i] + (qs[i + 1] - qs[i]) * f)))
+            goal = qs[i] + (qs[i + 1] - qs[i]) * f
+            self.io.write(dict(zip(ARM, goal)))
             if self.abort.is_set():
                 return self._aborted()
+            if stop_when is not None and stop_when(goal):
+                self.freeze()
+                return True
             self.mag.rearm_if_due()
             self.publish()
             if s_ >= 1.0:
@@ -684,11 +701,15 @@ class PickCore:
     # ---- the steps --------------------------------------------------------------------------
     def entries(self, marker_id, n=10, timeout=4.0, give_up_s=1.5):
         """handeye CamWorker.entries over Camera.latest(): `marker_id`'s entries with a target
-        from the next n NEW frames; none at all after give_up_s ends it early."""
-        self.detector.want = {marker_id}
+        from the next n NEW frames; none at all after give_up_s ends it early. marker_id may be
+        a tuple of ids (not handeye's): then every listed marker in each frame, each entry with
+        its "id", n counting frames."""
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        self.detector.want = set(ids)
         fr = self.cam.latest()
         out, last, t0 = [], (None if fr is None else fr["stamp"]), self.clock.monotonic()
-        while len(out) < n and self.clock.monotonic() - t0 < timeout:
+        frames = 0
+        while (len(out) if len(ids) == 1 else frames) < n and self.clock.monotonic() - t0 < timeout:
             if not out and self.clock.monotonic() - t0 > give_up_s:
                 break
             fr = self.cam.latest()
@@ -698,18 +719,27 @@ class PickCore:
                     ms = self.detector.markers(fr["color"], fr["depth"], fr["K"], fr.get("dist"))[0]
                 except Exception:  # a frame that fails to process counts as not seen (handeye)
                     ms = {}
-                m = ms.get(marker_id)
-                if m and m.get("target_pt") is not None:
-                    out.append(dict(m, head_deg=fr.get("head_deg")))
+                hit = [dict(ms[i], id=i, head_deg=fr.get("head_deg")) for i in ids
+                       if ms.get(i) and ms[i].get("target_pt") is not None]
+                out += hit
+                frames += bool(hit)
             self.clock.sleep(0.01)
         return out
 
     def do_lock(self):
         """handeye cmd_pick.do_lock: marker's target from LOCK_FRAMES frames. True if locked."""
         st, cfg = self.st, self.cfg
+        if self.find_ids and not st.get("visible"):
+            # several packages and none chosen yet (find_marker saw none, e.g. the arm hid the
+            # body): which one is seen from here
+            seen = self.entries(self.find_ids, n=3, timeout=1.5, give_up_s=1.0)
+            if seen:
+                hp = self.head_now()
+                self.choose(seen, self.hc.matrix(hp["head_pan"], hp["head_tilt"]))
         ents = self.entries(self.marker_id, n=LOCK_FRAMES, timeout=6.0)
         pts = np.array([m["target_pt"] for m in ents]).reshape(-1, 3)
-        cons = consolidate(ents, cfg.marker_m) if len(ents) >= LOCK_MIN_FRAMES else None
+        cons = (consolidate(ents, cfg.marker_m, head_cam.target_offset(self.marker_id))
+                if len(ents) >= LOCK_MIN_FRAMES else None)
         med = np.median(pts, 0) if len(pts) else None
         dist = np.linalg.norm(pts - med, axis=1) if len(pts) else np.zeros(0)
         spread = float(np.median(dist) * 1000) if len(pts) else 0.0
@@ -1297,13 +1327,53 @@ class PickCore:
             return False
         if path[0][0] < 0.04:
             log.info("place: only %.1f cm of room above the place pose (joint limits)", path[0][0] * 100)
-        if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
-            return False
-        # place_hover: let go up there (the descent pressed the box onto the place spot, 2026-11-28);
-        # an unload still sets it down on the table
+        # place_hover: let go up there (the descent pressed the box onto the place spot, 2026-11-28),
+        # felt for from higher up so a box already there is landed on; an unload still sets it
+        # down on the table
         if cfg.place_hover and not self.unloading:
-            log.info("place: releasing %.0f cm above the place pose", path[0][0] * 100)
-        elif not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
+            h_rel = path[0][0]
+            above = None
+            for h in PLACE_ABOVE_CANDS_M:
+                pts, seed = [], [path[0][1]]
+                for hh in np.arange(h_rel, h + 1e-9, 0.01):
+                    r = self._ik(kin, tool + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]),
+                                 tilt_tol_deg=3.0, axis=axis)
+                    if r is None:
+                        break
+                    pts.append((float(hh), r[0]))
+                    seed = [r[0]]
+                else:
+                    above = pts[::-1]
+                    break
+            if above is None or len(above) < 2:
+                log.info("place: no room to come in above the place pose: releasing at %.0f cm, blind",
+                         h_rel * 100)
+                if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+                    return False
+            else:
+                if not self.move_to(above[0][1], "MOVING", dps=carry_dps):
+                    return False
+                lag = {"at": None, "n": 0}
+
+                def landed(goal_deg):
+                    lag["n"] += 1
+                    if lag["n"] % 5:
+                        return False
+                    d = float(kin.tool_point(self.arm_q(), mm)[2] - kin.tool_point(np.radians(goal_deg), mm)[2])
+                    if lag["at"] is None:
+                        lag["at"] = d
+                    return d - lag["at"] > PLACE_CONTACT_M
+                self.torque_limit(cfg.press_torque)
+                try:
+                    if not self.move_path(above[1:], "DESCENDING", PLACE_FEEL_MPS, stop_when=landed):
+                        return False
+                finally:
+                    self.torque_limit(FULL_TORQUE)
+                z = float(kin.tool_point(self.arm_q(), mm)[2] - tool[2])
+                log.info("place: releasing %.1f cm above the place pose (%s)", z * 100,
+                         "sat on something" if z > h_rel + PLACE_CONTACT_M else "nothing under it")
+        elif not self.move_to(path[0][1], "MOVING", dps=carry_dps) or \
+                not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
             return False
         if self.magnet_set(False) is not False:
             self.say("placed, but the magnet did not confirm OFF: check it", 1e9)
@@ -1406,17 +1476,18 @@ class PickCore:
         head left there so the lock's step-aside can look past the arm."""
         st, lim, hg = self.st, self.head_lim, self.head_goal
         p0, t0_ = hg["head_pan"], hg["head_tilt"]
-        seen = self.entries(self.marker_id, n=3, timeout=1.5, give_up_s=1.0)
+        look = self.find_ids or self.marker_id
+        seen = self.entries(look, n=3, timeout=1.5, give_up_s=1.0)
         if not seen and not search:
             st["flag"] = "HELD"
             return True
         if not seen:
             st["flag"] = "SEARCHING"
-            self.say(f"marker {self.marker_id} not in view: searching with the head", 1e9)
+            self.say(f"{self._what()} not in view: searching with the head", 1e9)
             tried = {(round(p0), round(t0_))}
             grid = sorted(((dp, dt) for dt in FIND_TILT_STEPS for dp in FIND_PAN_STEPS),
                           key=lambda d: math.hypot(d[0] / FIND_FOV_DEG[0], d[1] / FIND_FOV_DEG[1]))
-            looks = ([_LAST_SEEN_HEAD[self.marker_id]] if self.marker_id in _LAST_SEEN_HEAD else []) + \
+            looks = [_LAST_SEEN_HEAD[i] for i in (self.find_ids or (self.marker_id,)) if i in _LAST_SEEN_HEAD] + \
                 [(p0 + dp, t0_ + dt) for dp, dt in grid]
             for pan, tilt in looks:
                 pan = min(lim["head_pan"][1], max(lim["head_pan"][0], pan))
@@ -1427,18 +1498,19 @@ class PickCore:
                 tried.add(key)
                 if not self.move_head(pan, tilt):
                     return False
-                seen = self.entries(self.marker_id, n=3, timeout=1.2, give_up_s=0.8)
+                seen = self.entries(look, n=3, timeout=1.2, give_up_s=0.8)
                 if seen:
                     break
             if not seen:
-                self.say(f"marker {self.marker_id} not found by the head search: trying with the arm stepped aside",
-                         1e9)
+                self.say(f"{self._what()} not found by the head search: trying with the arm stepped aside", 1e9)
                 ok = self.move_head(p0, t0_)
                 st["flag"] = "HELD" if ok else "ABORTED"
                 return ok
         hp = self.head_now()
-        p_base = (self.hc.matrix(hp["head_pan"], hp["head_tilt"])
-                  @ np.append(np.median([m["target_pt"] for m in seen], 0), 1.0))[:3]
+        T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
+        if self.find_ids:
+            seen = self.choose(seen, T)
+        p_base = (T @ np.append(np.median([m["target_pt"] for m in seen], 0), 1.0))[:3]
         pan, tilt = self.aim_head_at(p_base)
         if max(abs(pan - hg["head_pan"]), abs(tilt - hg["head_tilt"])) > 2.0:
             st["flag"] = "SEARCHING"
@@ -1448,6 +1520,31 @@ class PickCore:
         _LAST_SEEN_HEAD[self.marker_id] = (hg["head_pan"], hg["head_tilt"])
         self.say(f"marker {self.marker_id} in view, head {hg['head_pan']:+.0f}/{hg['head_tilt']:+.0f}", 8.0)
         return True
+
+    def _what(self):
+        ids = self.find_ids or (self.marker_id,)
+        return "marker " + " or ".join(str(i) for i in ids)
+
+    def choose(self, seen, T):
+        """find_marker with several ids: st["visible"] = {id: target (arm frame)} of every one in
+        these entries, and marker_id the one to take: the nearest the pan axis for a pick, the
+        highest (the top of a stack) for an unload. Returns that marker's entries."""
+        by = {}
+        for e in seen:
+            by.setdefault(int(e.get("id", self.marker_id)), []).append(e)
+        vis = {i: (T @ np.append(np.median([m["target_pt"] for m in es], 0), 1.0))[:3] for i, es in by.items()}
+        self.st["visible"] = vis
+        if self.unloading:
+            self.marker_id = max(vis, key=lambda i: vis[i][2])
+        else:
+            self.marker_id = min(vis, key=lambda i: float(np.hypot(vis[i][0] - head_cam.PAN_AXIS_X_M, vis[i][1])))
+        for i, p in vis.items():   # where to look for the others later (the next pick of a sequence)
+            if i != self.marker_id:
+                _LAST_SEEN_HEAD[i] = self.aim_head_at(p)
+        if len(vis) > 1:
+            log.info("seen: %s; taking marker %d first", ", ".join(f"marker {i} at {np.round(p * 100, 1)} cm"
+                                                                     for i, p in vis.items()), self.marker_id)
+        return by[self.marker_id]
 
     # ---- the public entry points ------------------------------------------------------------
     def start(self, head=None, ramp_s=2.0):
@@ -1469,7 +1566,7 @@ class PickCore:
         for j in PRESS_JOINTS:
             self.io.set_torque_limit(j, FULL_TORQUE)
 
-    def auto_pick(self, marker_id=10, place=True):
+    def auto_pick(self, marker_id=None, place=True):
         """handeye cmd_pick.auto_pick: hold, rest, find the marker, lock (stepping aside), plan,
         raise clear if not from rest, GO, descend and pick, place if a place pose is set. The
         first refusal or abort stops the chain where it is, the reason in a report.
@@ -1478,7 +1575,8 @@ class PickCore:
         place=False stops once it holds the package: the operator drives it to a new place spot
         by hand and saves that as the place pose (the operator view's Pick & hold)."""
         st = self.st
-        self.marker_id = marker_id
+        ids = tuple(head_cam.PACKAGE_TARGETS_M) if marker_id is None else (int(marker_id),)
+        self.marker_id, self.find_ids = ids[0], (ids if len(ids) > 1 else None)
         self.place_after = place
         self.abort.clear()
         if not self.mag.magnet:
@@ -1492,12 +1590,25 @@ class PickCore:
         st["state"], st["plan"] = "lock", None
         # the head may have been moved by something else since the last pick: start from where it is
         self.head_goal = self.head_now()
+        st["visible"] = {}
         result = self._chain()
+        # Not handeye's: every other package seen alongside the first goes the same way, one
+        # after another, stacked at the place pose (place_hover lands each on the last). Only
+        # the ones not yet taken are looked for, so the box just put in the body isn't found again.
+        done = [self.marker_id]
+        while (place and result == "placed" and self.find_ids and not self.abort.is_set()
+               and [i for i in st["visible"] if i not in done]):
+            left = tuple(i for i in st["visible"] if i not in done)
+            self.say(f"placed marker {done[-1]}; next: marker {', '.join(map(str, left))}", 8.0)
+            self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
+            st["state"], st["plan"], st["visible"] = "lock", None, {}
+            result = self._chain()
+            done.append(self.marker_id)
         if self.abort.is_set():
             return "aborted"
         return result
 
-    def unload(self, marker_id=10):
+    def unload(self, marker_id=None):
         """The operator view's Unload: the package the place pose left in the body, out onto the
         table. The head aimed at the place pose's magnet spot, then the pick's own lock, plan and
         press (no pull-in), then the taught table pose with the base where it is. No table pose:
@@ -1513,10 +1624,11 @@ class PickCore:
         if st["state"] == "holding":
             self.say("holding a package (magnet ON): place or release it before Unload", 20.0)
             return "failed"
-        self.marker_id = marker_id
+        ids = tuple(head_cam.PACKAGE_TARGETS_M) if marker_id is None else (int(marker_id),)
+        self.marker_id, self.find_ids = ids[0], (ids if len(ids) > 1 else None)
         self.place_after = True
         self.abort.clear()
-        st["state"], st["plan"] = "lock", None
+        st["state"], st["plan"], st["visible"] = "lock", None, {}
         self.head_goal = self.head_now()
         self.unloading = True
         try:

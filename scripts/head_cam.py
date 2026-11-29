@@ -225,6 +225,14 @@ def fit(samples, kin, pan_axis=None, tilt_fwd=0.02, magnet_m=MAGNET_FACE_M, fit_
 # 47.93 mm below the MIDPOINT OF THE MARKER'S TOP BLACK EDGE, in the marker's own axes as
 # printed (x right, y up; OpenCV's marker frame, corner 0 top-left). Same layout on every package.
 TARGET_FROM_TOP_EDGE_M = (-0.03568, -0.04793)
+# Packages whose layout differs, by ArUco id, measured the same way. Box 4 (2026-11-28): the
+# marker's top-edge midpoint is 30.95 mm right of and 44.04 mm above the magnet circle's centre.
+PACKAGE_TARGETS_M = {10: TARGET_FROM_TOP_EDGE_M, 4: (-0.03095, -0.04404)}
+
+
+def target_offset(marker_id):
+    """The magnet target's offset from marker `marker_id`'s top-edge midpoint (x right, y up, m)."""
+    return PACKAGE_TARGETS_M.get(int(marker_id), TARGET_FROM_TOP_EDGE_M)
 
 
 def target_in_marker(marker_m, from_top_edge=TARGET_FROM_TOP_EDGE_M):

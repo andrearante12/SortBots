@@ -181,7 +181,7 @@ class FakeBase:
         pass
 
 
-def marker_entry(bus, p_base, normal=(0.0, 0.0, 1.0), k=0, marker_m=0.02):
+def marker_entry(bus, p_base, normal=(0.0, 0.0, 1.0), k=0, marker_m=0.02, marker_id=10):
     """What the camera reports for a package whose magnet target is p_base (base_link), at the
     head angle the bus is at now: centre, orientation, target in the camera frame. Frame k gets
     a little deterministic noise so the medians have work to do."""
@@ -191,12 +191,13 @@ def marker_entry(bus, p_base, normal=(0.0, 0.0, 1.0), k=0, marker_m=0.02):
     x /= np.linalg.norm(x)
     Rb = np.stack([x, np.cross(n, x), n], 1)
     rng = np.random.default_rng(k)
-    c_base = np.asarray(p_base) - Rb @ head_cam.target_in_marker(marker_m) + rng.normal(0, 0.0005, 3)
+    tim = head_cam.target_in_marker(marker_m, head_cam.target_offset(marker_id))
+    c_base = np.asarray(p_base) - Rb @ tim + rng.normal(0, 0.0005, 3)
     Ti = np.linalg.inv(T)
     c = (Ti @ np.append(c_base, 1.0))[:3]
     R = Ti[:3, :3] @ Rb
-    tgt = c + R @ head_cam.target_in_marker(marker_m)
-    return {"centre": c.tolist(), "R": R.tolist(), "normal": R[:, 2].tolist(), "target_pt": tgt.tolist(),
+    tgt = c + R @ tim
+    return {"id": marker_id, "centre": c.tolist(), "R": R.tolist(), "normal": R[:, 2].tolist(), "target_pt": tgt.tolist(),
             "px": [640.0, 360.0], "size_px": 50.0}
 
 
@@ -652,6 +653,71 @@ def test_the_head_search_looks_nearby_before_sweeping_wide():
     assert np.allclose(looks[0], saved, atol=0.5), (looks, saved)
 
 
+class TwoBoxes:
+    """Top-face packages by marker id; one is gone from view once the magnet takes it."""
+
+    def __init__(self, bus, boxes):
+        self.bus, self.boxes, self.picked = bus, dict(boxes), set()
+
+    def entries(self, marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        return [marker_entry(self.bus, self.boxes[i], k=k, marker_id=i) for k in range(n) for i in ids
+                if i in self.boxes and i not in self.picked]
+
+
+def _second_target():
+    """A second top face 5 cm along from TARGET, toward the arm's centre line."""
+    return TARGET + np.array([0.0, -0.05 if TARGET[1] > 0 else 0.05, 0.0])
+
+
+def test_two_boxes_seen_are_picked_nearest_first_and_stacked():
+    # 2026-11-28: box 4 joins box 10; both seen: one run takes both, the second set down on the first
+    other = _second_target()
+    near, far = sorted((TARGET, other), key=lambda p: np.hypot(p[0] - head_cam.PAN_AXIS_X_M, p[1]))
+    core, bus, mag, reports = make_core(place_hover=True)
+    core.go_rest()
+    world = TwoBoxes(bus, {10: far, 4: near})
+    core.entries = world.entries
+    released, order = [], []
+    magnet_set = core.magnet_set
+
+    def magnet(on):
+        if on:
+            world.picked.add(core.marker_id)
+            order.append(core.marker_id)
+        else:
+            released.append(KIN.tool_point(core.arm_q(), HC.magnet_m)[2])
+        return magnet_set(on)
+    core.magnet_set = magnet
+    # box 4 sits at the place pose after the first release: the arm can't go below its top
+    top = KIN.tool_point(POSES.place_q, HC.magnet_m)[2] + 0.09
+    prev = dict(bus.pos)
+
+    def floor(goal):
+        q = np.radians([bus.pos[j] for j in pc.ARM])
+        if released and mag.coil and KIN.tool_point(q, HC.magnet_m)[2] < top:
+            bus.pos.update({j: prev[j] for j in pc.ARM})
+        else:
+            prev.update(bus.pos)
+    bus.on_goal = floor
+    assert core.auto_pick() == "placed", reports[-4:]
+    assert order == [4, 10]                                   # nearest first, then the other
+    assert len(released) == 2
+    assert released[1] > released[0] + 0.02 and abs(released[1] - top) < 0.02   # on top of box 4
+    assert any("next: marker 10" in note for _, note in reports)
+
+
+def test_one_box_seen_is_picked_alone():
+    core, bus, mag, reports = make_core()
+    core.go_rest()
+    world = TwoBoxes(bus, {4: TARGET})
+    core.entries = world.entries
+    magnet_set = core.magnet_set
+    core.magnet_set = lambda on: (world.picked.add(core.marker_id) if on else None, magnet_set(on))[1]
+    assert core.auto_pick() == "placed" and world.picked == {4}
+    assert not any("next:" in note for _, note in reports)
+
+
 def test_without_a_place_pose_it_stops_holding():
     core, bus, mag, _ = make_core(place=False)
     core.go_rest()
@@ -907,6 +973,22 @@ def test_marker_detector_recovers_the_target():
         err = np.linalg.norm(np.array(m["target_pt"]) - want) * 1000
         assert err < 3.0, f"tilt {tilt_deg}: target {err:.1f} mm off"
         assert np.degrees(np.arccos(np.clip(np.dot(m["normal"], R[:, 2]), -1, 1))) < 2.0
+
+
+def test_box_4s_layout_puts_its_target_where_it_was_measured():
+    # 2026-11-28: box 4's marker top-edge midpoint is 30.95 mm right of, 44.04 mm above the circle
+    K = np.array([[910.0, 0, 640.0], [0, 910.0, 360.0], [0, 0, 1]])
+    R = np.array([[1.0, 0, 0], [0, -1, 0], [0, 0, -1]])
+    c = np.array([0.02, -0.01, 0.36])
+    color, depth = _render(K, R, c, marker_id=4)
+    det = pc.MarkerDetector(0.02)
+    det.want = {4}
+    ms, _, _ = det.markers(color, depth, K)
+    assert 4 in ms
+    top_edge = c + R @ np.array([0.0, 0.01, 0.0])
+    want = top_edge + R @ np.array([-0.03095, -0.04404, 0.0])
+    assert np.linalg.norm(np.array(ms[4]["target_pt"]) - want) * 1000 < 3.0
+    assert np.linalg.norm(want - (c + R @ head_cam.target_in_marker(0.02))) > 0.004   # not box 10's
 
 
 def test_entries_reads_new_frames_from_the_camera():
