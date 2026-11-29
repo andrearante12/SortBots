@@ -739,6 +739,7 @@ def test_the_second_box_goes_in_the_other_half_of_the_basket():
     other = _second_target()
     spots = ((0.0, 0.0), (0.8, 15.5))
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    pc._FILLED_SPOTS.clear()
     core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=spots)
     core.go_rest()
     world = TwoBoxes(bus, {10: other, 4: TARGET, 5: TARGET + [0.0, 0.0, 0.0]})
@@ -775,6 +776,25 @@ def test_the_second_box_goes_in_the_other_half_of_the_basket():
     world.picked.discard(5)
     assert core.auto_pick(5) == "placed", reports[-4:]
     assert released[2][2] > right[2] + 0.06 and np.linalg.norm(released[2][:2] - left[:2]) < 0.01
+    pc._FILLED_SPOTS.clear()
+
+
+def test_a_half_filled_earlier_is_tried_last():
+    # 2026-11-28: the right half filled by the last pick, the next box goes straight to the left
+    # (still felt for: no box was really there in this fake, so it lands on the floor)
+    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.add(0)
+    place = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+    core.go_rest()
+    released = []
+    magnet_set = core.magnet_set
+    core.magnet_set = lambda on: (released.append(KIN.tool_point(core.arm_q(), HC.magnet_m)) if not on else None,
+                                  magnet_set(on))[1]
+    assert core.auto_pick(10) == "placed"
+    assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
+    assert pc._FILLED_SPOTS == {0, 1}
+    pc._FILLED_SPOTS.clear()
 
 
 def test_one_box_seen_is_picked_alone():
@@ -1190,6 +1210,42 @@ def test_a_blocked_base_stops_lining_up_and_picks_from_where_it_is():
     core.base, core.entries = world, world.entries
     assert core.auto_pick(10) == "placed", reports[-4:]
     assert len(world.moves) == 1                           # one try, then it picks from here
+
+
+class WedgedWorld(StrafeWorld):
+    """A base wedged against something: no line-up move goes anywhere until it backs straight up."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.wedged = True
+
+    def move_xy(self, dx, dy, speed):
+        if self.wedged and dx < 0 and abs(dy) < 1e-9:
+            self.wedged = False                     # backing straight off frees it
+        elif self.wedged:
+            self.moves.append((dx, dy))
+            return True
+        return super().move_xy(dx, dy, speed)
+
+    def turn(self, deg, dps):
+        if self.wedged:
+            self.turns.append(deg)
+            return True
+        return super().turn(deg, dps)
+
+
+def test_a_wedged_base_backs_up_and_lines_up_again():
+    # 2026-11-28: lining up to box 10 the base stuck against the table; backing up a bit and trying
+    # again got it there by hand, so the pick does that itself
+    target = np.array([0.30, 0.17, 0.214])
+    core, bus, mag, reports = make_core(side_pitch_deg=-18.0, align_base=True, align_turn=True,
+                                        arm_xy_m=(0.005, -0.146))
+    core.go_rest()
+    world = WedgedWorld(bus, target, _side_normal(target, -33.0), slip=1.0, arm_xy=(0.005, -0.146))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick(10) == "placed", reports[-4:]
+    assert any("backing up" in note for _, note in reports)
+    assert not world.wedged
 
 
 def test_a_top_face_below_the_arms_reach_is_refused_without_moving():

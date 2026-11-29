@@ -126,6 +126,10 @@ ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
 # aside can't help that. The base drives up to it first (approach), as for a front marker.
 FAR_MARKER_PX = 16.0
 PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
+# place_spots_cm indices this process put a box in: tried last, so the next box goes straight to an
+# empty half (asked for 2026-11-28). Still felt for, so a half emptied by hand is found; Unload
+# clears it.
+_FILLED_SPOTS = set()
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
@@ -137,6 +141,7 @@ ALIGN_TURN_REACH = 0.75     # turned to face: this far up the reach band, to kee
 BASE_TURN_DPS = 20.0        # scripts/base.py TURN_DPS
 ALIGN_TOP_PITCH_DEG = 3.0   # a top face counts as lined up with the magnet this near its taught pitch
 ALIGN_BLOCKED_M = 0.02      # a line-up that moved the box less than this: the base is blocked
+ALIGN_RECOVER_BACK_M, ALIGN_RECOVERIES = 0.10, 2   # blocked and not pickable: back straight off, retry
 # Not handeye's: carrying a box held by a side face. The swing from the lifted pose straight to
 # rest (~90 deg of pan with the shoulder and elbow folding, at PICK_DPS, the box cantilevered off
 # the magnet's face) jerked the arm on the first side pick (2026-11-28). The box is pulled back
@@ -1256,7 +1261,8 @@ class PickCore:
         has the base moved under it and is looked at again, up to ALIGN_MAX_MOVES times."""
         st, cfg = self.st, self.cfg
         before = None   # where the box was before the last move
-        for moves in range(ALIGN_MAX_MOVES + 1):
+        moves, allowed, recoveries = 0, ALIGN_MAX_MOVES, 0
+        while True:
             st["seen_p"] = st["seen_n"] = None
             planned = self.lock_with_step_aside() and self.do_plan()
             p, n = st["seen_p"], st["seen_n"]
@@ -1267,9 +1273,21 @@ class PickCore:
             if before is not None and float(np.linalg.norm(p[:2] - before[:2])) < ALIGN_BLOCKED_M:
                 log.info("align: the box moved %.1f cm after the last line-up: the base looks blocked",
                          float(np.linalg.norm(p[:2] - before[:2])) * 100)
-                if not planned:
-                    self.say("the base didn't move the box any nearer (blocked?) and it isn't pickable from here: "
-                             "move the robot or the box", 20.0)
+                if planned:
+                    return True
+                # Back straight off and line up again (asked for 2026-11-28: a base wedged against
+                # the table came free that way): ALIGN_RECOVERIES times, ALIGN_MAX_MOVES more each.
+                if recoveries < ALIGN_RECOVERIES and getattr(self.base, "move_xy", None) is not None:
+                    recoveries += 1
+                    allowed = moves + ALIGN_MAX_MOVES
+                    self.say(f"the base looks blocked: backing up {ALIGN_RECOVER_BACK_M * 100:.0f} cm and lining up "
+                             "again", 1e9)
+                    if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                        return False
+                    before = None
+                    continue
+                self.say("the base didn't move the box any nearer (blocked?) and it isn't pickable from here: "
+                         "move the robot or the box", 20.0)
                 return planned
             if face_elev(n) >= 90.0 - FACE_TOP_DEG:
                 # a top face out of reach (box 4 on a chair seat 71 cm out, 2026-11-28): the base
@@ -1279,24 +1297,24 @@ class PickCore:
                 flat = planned and abs((st["pitch_top"] or cfg.pitch_deg) - cfg.pitch_deg) <= ALIGN_TOP_PITCH_DEG
                 if flat:
                     return True
-                if moves == ALIGN_MAX_MOVES:
+                if moves >= allowed:
                     if not planned:
-                        self.say(f"the top face still isn't reachable after {ALIGN_MAX_MOVES} base moves: drive "
+                        self.say(f"the top face still isn't reachable after {moves} base moves: drive "
                                  "nearer by hand", 20.0)
                     return planned
                 move = self.align_move_top(p)
                 if move is None or not self.drive_xy(*move) or not self.find_marker():
                     return False
-                before = p
+                before, moves = p, moves + 1
                 continue
             if abs(face_elev(n)) > FACE_SIDE_DEG:
                 return planned
             if planned and abs(side_yaw(p, n)) <= ALIGN_OK_YAW_DEG and (
                     not cfg.align_turn or abs(self.face_bearing_off(p)) <= ALIGN_OK_PAN_DEG):
                 return True
-            if moves == ALIGN_MAX_MOVES:
+            if moves >= allowed:
                 if not planned:
-                    self.say(f"the side face still isn't pickable after {ALIGN_MAX_MOVES} base moves: line the "
+                    self.say(f"the side face still isn't pickable after {moves} base moves: line the "
                              "robot up by hand", 20.0)
                 return planned
             move = self.align_move(p, n)
@@ -1304,8 +1322,7 @@ class PickCore:
                 return planned   # said why; a plan within SIDE_MAX_YAW_DEG still goes ahead
             if not self.drive_xy(*move) or not self.find_marker():
                 return False
-            before = p
-        return False
+            before, moves = p, moves + 1
 
     def face_bearing_off(self, p):
         """Degrees from align_face_pan_deg round to the face centre's bearing from the pan axis."""
@@ -1615,9 +1632,14 @@ class PickCore:
             # the box sits on something above the floor is taken: up, and the next. The last one
             # is stacked on (left/right halves of the basket, 2026-11-28).
             spots = [np.array([dx / 100.0, dy / 100.0, 0.0]) for dx, dy in (cfg.place_spots_cm or [(0.0, 0.0)])]
+            order = sorted(range(len(spots)), key=lambda i: i in _FILLED_SPOTS)
+            if order != list(range(len(spots))):
+                log.info("place: spot(s) %s filled earlier: trying %s first",
+                         ", ".join(str(i + 1) for i in sorted(_FILLED_SPOTS)), order[0] + 1)
             tried = 0
-            for k, off in enumerate(spots):
-                last = k == len(spots) - 1
+            for n_, k in enumerate(order):
+                off = spots[k]
+                last = n_ == len(order) - 1
                 # the place pose's tilt turned with the pan to this spot: a 5-joint arm can't hold
                 # the same direction in space at another bearing
                 b = (math.atan2(tool[1] + off[1], tool[0] + off[0] - head_cam.PAN_AXIS_X_M)
@@ -1657,13 +1679,15 @@ class PickCore:
                 z = float(kin.tool_point(self.arm_q(), mm)[2] - tool[2])
                 taken = z > h_rel + PLACE_CONTACT_M
                 if taken and not last:
+                    _FILLED_SPOTS.add(k)
                     log.info("place: spot %d taken (sat on something %.1f cm up): trying spot %d", k + 1, z * 100,
-                             k + 2)
+                             order[n_ + 1] + 1)
                     if not self.move_to(above[0][1], "MOVING", dps=carry_dps):
                         return False
                     continue
                 log.info("place: releasing %.1f cm above the place pose at spot %d (%s)", z * 100, k + 1,
                          "on top of a box: every spot taken" if taken else "nothing under it")
+                _FILLED_SPOTS.add(k)
                 break
         elif not self.move_to(path[0][1], "MOVING", dps=carry_dps) or \
                 not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
@@ -2200,6 +2224,7 @@ class PickCore:
         self.abort.clear()
         st["state"], st["plan"], st["visible"] = "lock", None, {}
         self.head_goal = self.head_now()
+        _FILLED_SPOTS.clear()   # a box is coming out: which half is left isn't known; feel again
         self.unloading = True
         try:
             result = self._chain(unload=True)
