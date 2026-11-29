@@ -797,6 +797,35 @@ def test_a_half_filled_earlier_is_tried_last():
     pc._FILLED_SPOTS.clear()
 
 
+def test_a_half_with_a_box_seen_in_it_is_tried_last():
+    # place_look (asked for 2026-11-28): the camera sees a box's marker in the right half, so the
+    # new one goes straight to the left (nothing is really there in this fake: no touch needed)
+    pc._FILLED_SPOTS.clear()
+    place = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    core, bus, mag, reports = make_core(place_hover=True, place_look=True,
+                                        place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+    core.go_rest()
+
+    def entries(marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        out = []
+        for k in range(n):
+            if 10 in ids or pc.ANY_MARKER in ids:
+                out.append(marker_entry(bus, TARGET, k=k, marker_id=10))
+            if pc.ANY_MARKER in ids:        # box 4 in the right half, its side marker up
+                out.append(marker_entry(bus, place + [0.0, 0.0, 0.02], k=k, marker_id=7))
+        return out
+    core.entries = entries
+    released = []
+    magnet_set = core.magnet_set
+    core.magnet_set = lambda on: (released.append(KIN.tool_point(core.arm_q(), HC.magnet_m)) if not on else None,
+                                  magnet_set(on))[1]
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert core.st["spots_seen_taken"] == {0}
+    assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
+    pc._FILLED_SPOTS.clear()
+
+
 def test_one_box_seen_is_picked_alone():
     core, bus, mag, reports = make_core()
     core.go_rest()

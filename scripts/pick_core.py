@@ -130,6 +130,7 @@ PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # empty half (asked for 2026-11-28). Still felt for, so a half emptied by hand is found; Unload
 # clears it.
 _FILLED_SPOTS = set()
+PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means a box is there
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
@@ -172,6 +173,7 @@ class PickConfig:
     side_hold_check: bool = False   # not handeye's: pull back and look before lifting a side face (side_held)
     side_feel_mm: float = 0.0       # not handeye's: press a side face until it touches, up to this far past it
     place_spots_cm: tuple = ((0.0, 0.0),)   # place_hover's spots: (dx, dy) cm from the place pose, in order
+    place_look: bool = False   # not handeye's: look in the basket before placing (look_in_basket)
     approach_any_marker: bool = False   # not handeye's: any ArUco marker, not a package's, is driven up to
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
     # unless asked, as base_back_cm), and the arm base's heading on the robot for that move
@@ -1632,7 +1634,11 @@ class PickCore:
             # the box sits on something above the floor is taken: up, and the next. The last one
             # is stacked on (left/right halves of the basket, 2026-11-28).
             spots = [np.array([dx / 100.0, dy / 100.0, 0.0]) for dx, dy in (cfg.place_spots_cm or [(0.0, 0.0)])]
-            order = sorted(range(len(spots)), key=lambda i: i in _FILLED_SPOTS)
+            seen = st.get("spots_seen_taken")
+            # what the camera saw in the basket first, then what this process filled; the touch
+            # below has the last word either way
+            order = sorted(range(len(spots)), key=lambda i: ((i in seen) if seen is not None else False,
+                                                             seen is None and i in _FILLED_SPOTS))
             if order != list(range(len(spots))):
                 log.info("place: spot(s) %s filled earlier: trying %s first",
                          ", ".join(str(i + 1) for i in sorted(_FILLED_SPOTS)), order[0] + 1)
@@ -1704,6 +1710,32 @@ class PickCore:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
+
+    def look_in_basket(self, q_pl):
+        """Not handeye's (place_look): with the package lifted, the arm is out over the pick, clear
+        of the basket: turn the head onto the place pose and read every marker there. The
+        place_spots_cm indices with a marker within PLACE_TAKEN_R_M of them (at basket height), or
+        None if the head couldn't get there. The head goes back where it was."""
+        kin, mm, cfg = self.kin, self.hc.magnet_m, self.cfg
+        tool = kin.tool_point(q_pl, mm)
+        back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
+        if not self.move_head(*self.aim_head_at(tool)):
+            return None
+        try:
+            ents = self.entries((ANY_MARKER,), n=5, timeout=2.0, give_up_s=1.5)
+            hp = self.head_now()
+            T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
+            pts = [(T @ np.append(e["centre"], 1.0))[:3] for e in ents if e.get("centre") is not None]
+        finally:
+            self.move_head(*back)
+        taken = set()
+        for k, (dx, dy) in enumerate(cfg.place_spots_cm):
+            c = tool + [dx / 100.0, dy / 100.0, 0.0]
+            if any(np.linalg.norm(p[:2] - c[:2]) < PLACE_TAKEN_R_M and -0.08 < p[2] - c[2] < 0.25 for p in pts):
+                taken.add(k)
+        log.info("place: looked in the basket: %d marker sightings; spot(s) %s taken", len(pts),
+                 ", ".join(str(k + 1) for k in sorted(taken)) or "none")
+        return taken
 
     def _above_path(self, spot, q_seed, h_rel, q_pl, axis, lo_f, hi_f):
         """do_place's way down onto a spot: (height, q) from the first of PLACE_ABOVE_CANDS_M that
@@ -2260,6 +2292,10 @@ class PickCore:
             return "failed"
         self.descend_and_pick()
         q_pl = st["table_q"] if unload else st["place_q"]
+        st["spots_seen_taken"] = None
+        if (st["state"] == "holding" and q_pl is not None and getattr(self, "place_after", True) and not unload
+                and self.cfg.place_look and len(self.cfg.place_spots_cm or ()) > 1):
+            st["spots_seen_taken"] = self.look_in_basket(q_pl)
         if st["state"] == "holding" and q_pl is not None and getattr(self, "place_after", True):
             if self.do_place(q_pl, base_back=not unload):
                 return "placed"

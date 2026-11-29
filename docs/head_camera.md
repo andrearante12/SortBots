@@ -281,6 +281,9 @@ of a stack.
 robot the basket's right half (the place pose) and left half (+0.8, +15.5, where a box laid out by
 hand sat). Each is felt for from above in order; one where the box lands on something is taken,
 and the arm rises and tries the next. With every spot taken it stacks on the last.
+With `place_look` the pick first turns the head into the basket, once the package is lifted and the
+arm is out over the pick (clear of the basket): a half with any marker in it is tried last. Without
+a look, halves this process filled are tried last; Unload forgets them. The touch decides.
 
 A 2 cm top marker a metre off is ~10 px and reads in some frames, not others. Markers on a box's
 other faces (`head_cam.PACKAGE_LOCATORS`: 0 on box 10's front, 7 on box 4's) read from much

@@ -110,6 +110,10 @@ pick:
   # when laid out by hand (camera, 2026-11-28: +0.8, +15.5). A half the box lands on something in
   # is taken; with both taken it stacks on the left one.
   place_spots_cm: [[0.0, 0.0], [0.8, 15.5]]
+  # With the package lifted (the arm out over the pick, clear of the basket), look in the basket
+  # first: a half with a marker in it is tried last. The touch still decides (a box lying
+  # marker-down shows nothing).
+  place_look: true
   # Any ArUco marker in view that isn't a package's (or a package's front marker,
   # head_cam.PACKAGE_LOCATORS) means "a box may be here": drive up to it and look for a package's
   # top marker, at most twice (asked for 2026-11-28).
