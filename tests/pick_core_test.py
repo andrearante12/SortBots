@@ -881,6 +881,29 @@ def test_align_turn_puts_the_face_in_front_of_the_arm():
     assert any("turning" in note and "right" in note for _, note in reports)
 
 
+def test_a_top_face_out_of_reach_is_driven_up_to_and_picked():
+    # 2026-11-28: box 4 flat on a chair seat, its top 71 cm out: "top face NOT reachable"
+    box = np.array([0.71, -0.124, -0.066])
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, arm_xy_m=(0.005, -0.146))
+    core.go_rest()
+    world = StrafeWorld(bus, box, (0.0, 0.0, 1.0), arm_xy=(0.005, -0.146))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert world.moves and world.moves[0][0] > 0.30          # forward, most of the way
+    assert len(world.moves) <= pc.ALIGN_MAX_MOVES
+    assert any("LINING UP" in note for _, note in reports)
+
+
+def test_a_top_face_below_the_arms_reach_is_refused_without_moving():
+    box = np.array([0.50, 0.0, -0.45])                       # near the floor: no distance reaches it
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True)
+    core.go_rest()
+    world = StrafeWorld(bus, box, (0.0, 0.0, 1.0))
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick(10) == "failed" and world.moves == [] and world.turns == [] and not mag.coil
+    assert any("out of the arm's reach from any distance" in note for _, note in reports)
+
+
 def test_a_face_read_as_turned_away_from_the_camera_moves_nothing():
     # 2026-11-28 on the robot: a face read as turned 125 deg from the arm (away from the camera,
     # which can't then see its marker) planned a 108 deg turn and 78 cm back into a table

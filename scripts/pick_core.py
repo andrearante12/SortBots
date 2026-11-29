@@ -123,6 +123,7 @@ ALIGN_OK_PAN_DEG = 15.0     # the face this close to align_face_pan_deg: no turn
 ALIGN_MIN_TURN_DEG, ALIGN_MAX_TURN_DEG = 3.0, 120.0
 ALIGN_TURN_REACH = 0.75     # turned to face: this far up the reach band, to keep the base off the table
 BASE_TURN_DPS = 20.0        # scripts/base.py TURN_DPS
+ALIGN_TOP_PITCH_DEG = 3.0   # a top face counts as lined up with the magnet this near its taught pitch
 # Not handeye's: carrying a box held by a side face. The swing from the lifted pose straight to
 # rest (~90 deg of pan with the shoulder and elbow folding, at PICK_DPS, the box cantilevered off
 # the magnet's face) jerked the arm on the first side pick (2026-11-28). The box is pulled back
@@ -1177,8 +1178,26 @@ class PickCore:
             st["seen_p"] = st["seen_n"] = None
             planned = self.lock_with_step_aside() and self.do_plan()
             p, n = st["seen_p"], st["seen_n"]
-            if (not cfg.align_base or p is None or self.abort.is_set()
-                    or abs(face_elev(n)) > FACE_SIDE_DEG):
+            if not cfg.align_base or p is None or self.abort.is_set():
+                return planned
+            if face_elev(n) >= 90.0 - FACE_TOP_DEG:
+                # a top face out of reach (box 4 on a chair seat 71 cm out, 2026-11-28): the base
+                # brings it in front of the arm, within reach. In reach with the magnet within
+                # ALIGN_TOP_PITCH_DEG of flat: picked from here. Reachable only steeper (a short
+                # wheel move): moved again, since that descent often didn't solve.
+                flat = planned and abs((st["pitch_top"] or cfg.pitch_deg) - cfg.pitch_deg) <= ALIGN_TOP_PITCH_DEG
+                if flat:
+                    return True
+                if moves == ALIGN_MAX_MOVES:
+                    if not planned:
+                        self.say(f"the top face still isn't reachable after {ALIGN_MAX_MOVES} base moves: drive "
+                                 "nearer by hand", 20.0)
+                    return planned
+                move = self.align_move_top(p)
+                if move is None or not self.drive_xy(*move) or not self.find_marker():
+                    return False
+                continue
+            if abs(face_elev(n)) > FACE_SIDE_DEG:
                 return planned
             if planned and abs(side_yaw(p, n)) <= ALIGN_OK_YAW_DEG and (
                     not cfg.align_turn or abs(self.face_bearing_off(p)) <= ALIGN_OK_PAN_DEG):
@@ -1266,12 +1285,20 @@ class PickCore:
                  np.linalg.norm(p[:2] - [head_cam.PAN_AXIS_X_M, 0.0]) * 100,
                  math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)), side_yaw(p, n), r * 100,
                  math.degrees(turn), mv[0] * 100, mv[1] * 100)
+        return self._limit_move(turn, mv)
+
+    def _limit_move(self, turn, mv):
+        """(dx, dy, turn deg) for drive_xy, or None with the reason said: a turn over
+        ALIGN_MAX_TURN_DEG, a move over align_max_move_m, backing up over ALIGN_MAX_BACK_M, no
+        base; None quietly when already there."""
+        cfg = self.cfg
+        d = float(np.linalg.norm(mv))
         if abs(math.degrees(turn)) > ALIGN_MAX_TURN_DEG:
-            self.say(f"facing that side needs the base turned {math.degrees(turn):+.0f} deg (max "
+            self.say(f"facing that box needs the base turned {math.degrees(turn):+.0f} deg (max "
                      f"{ALIGN_MAX_TURN_DEG:.0f}): turn the robot toward it and PICK again", 20.0)
             return None
         if d > cfg.align_max_move_m:
-            self.say(f"lining up to that side face needs the base moved {d * 100:.0f} cm (max "
+            self.say(f"lining up to that box needs the base moved {d * 100:.0f} cm (max "
                      f"{cfg.align_max_move_m * 100:.0f}): drive the robot nearer, square to the face, and PICK "
                      "again", 20.0)
             return None
@@ -1285,6 +1312,62 @@ class PickCore:
             self.say("no base to line up with: turn the box to face the arm's base", 20.0)
             return None
         return float(mv[0]), float(mv[1]), math.degrees(turn)
+
+    def top_reach(self, z, u, frac=0.5):
+        """The distance from the shoulder_pan axis, along bearing u (unit, arm frame), to put a
+        top face at height z for a pick from above: `frac` of the way up the longest run of
+        ALIGN_RADII_M where the contact, a point halfway up and the lowest hover all solve with the
+        magnet within ALIGN_TOP_PITCH_DEG of the taught pitch. None if none does. (Any of
+        do_plan's fallbacks let in spots 22 deg off flat whose straight descent didn't solve.)"""
+        st, cfg = self.st, self.cfg
+        roll = float(self.arm_q()[4])
+        keep = {k: st[k] for k in ("face", "axis", "locked")}
+        pitches = [cfg.pitch_deg + d for d in (0,) + PITCH_FALLBACK_DEG if abs(d) <= ALIGN_TOP_PITCH_DEG]
+        runs, run = [], []
+        try:
+            st["face"], st["axis"] = "top", np.array([0.0, 0.0, 1.0])
+            for r in ALIGN_RADII_M:
+                st["locked"] = np.array([head_cam.PAN_AXIS_X_M + u[0] * r, u[1] * r, float(z)])
+                if any(all(self.face_ik(self.along(h), self.seeds, roll, pitch=pa, tol=2.0) is not None
+                           for h in (0.0, TOP_HOVER_CANDS_M[-1] / 2, TOP_HOVER_CANDS_M[-1])) for pa in pitches):
+                    run.append(r)
+                elif run:
+                    runs.append(run)
+                    run = []
+        finally:
+            st.update(keep)
+        runs.append(run)
+        best = max(runs, key=len)
+        return best[int(round((len(best) - 1) * frac))] if best else None
+
+    def align_move_top(self, p):
+        """align_move for a top face: turn (align_turn) so it ends up at align_face_pan_deg, and
+        drive so it is top_reach out; or straight along its bearing without the turn."""
+        cfg = self.cfg
+        yaw = math.radians(cfg.arm_yaw_deg)
+
+        def rot(a, v):
+            return np.array([math.cos(a) * v[0] - math.sin(a) * v[1], math.sin(a) * v[0] + math.cos(a) * v[1]])
+        bearing = math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)
+        goal = math.radians(cfg.align_face_pan_deg) if cfg.align_turn else bearing
+        u = np.array([math.cos(goal), math.sin(goal)])
+        r = self.top_reach(p[2], u)
+        if r is None:
+            self.say(f"the top face {p[2] * 100:.0f} cm up is out of the arm's reach from any distance: raise or "
+                     "lower the box", 20.0)
+            return None
+        turn = (bearing - goal + math.pi) % (2 * math.pi) - math.pi
+        if abs(math.degrees(turn)) < ALIGN_MIN_TURN_DEG:
+            turn = 0.0
+        o = np.asarray(cfg.arm_xy_m, float)
+        f = o + rot(yaw, p[:2])
+        f_new = o + rot(yaw, np.array([head_cam.PAN_AXIS_X_M, 0.0]) + r * u)
+        mv = rot(-turn, f - rot(turn, f_new))
+        log.info("align (top face): %.1f cm from the pan axis at %+.0f deg of pan, %.0f cm up; wanted %.0f cm out: "
+                 "turn %+.0f deg, then base %+.1f cm forward, %+.1f cm left",
+                 np.linalg.norm(p[:2] - [head_cam.PAN_AXIS_X_M, 0.0]) * 100, math.degrees(bearing), p[2] * 100,
+                 r * 100, math.degrees(turn), mv[0] * 100, mv[1] * 100)
+        return self._limit_move(turn, mv)
 
     def drive_xy(self, dx, dy, turn_deg=0.0):
         """Turn the base turn_deg (+ counter-clockwise) in place, then strafe it (dx forward, dy
