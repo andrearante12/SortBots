@@ -54,19 +54,18 @@ def merged(cfg: dict | None) -> dict:
 
 
 def frame_points(depth_m: np.ndarray, K, T: np.ndarray, c: dict, mask: np.ndarray | None = None):
-    """(N, 3) points in T's frame of the usable depth pixels, every `stride`-th; with `mask`
-    (HxW bool, same image), only the pixels it marks."""
+    """(N, 3) points in T's frame of the usable depth pixels, every `stride`-th, and (N,) bool:
+    which of them `mask` (HxW bool, same image) marks (all, without one)."""
     K = np.asarray(K, float)
     fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
     s = int(c["stride"])
     vs, us = np.mgrid[0:depth_m.shape[0]:s, 0:depth_m.shape[1]:s]
     z = depth_m[::s, ::s].astype(np.float64)
     ok = np.isfinite(z) & (z > c["min_range_m"]) & (z < c["max_range_m"])
-    if mask is not None:
-        ok &= np.asarray(mask, bool)[::s, ::s]
+    marked = np.asarray(mask, bool)[::s, ::s][ok] if mask is not None else np.ones(int(ok.sum()), bool)
     us, vs, z = us[ok], vs[ok], z[ok]
     cam = np.stack([(us - cx) * z / fx, (vs - cy) * z / fy, z], axis=1)
-    return cam @ np.asarray(T, float)[:3, :3].T + np.asarray(T, float)[:3, 3]
+    return cam @ np.asarray(T, float)[:3, :3].T + np.asarray(T, float)[:3, 3], marked
 
 
 def _ransac_plane(pts, inlier_m, iters=120, seed=0):
@@ -168,11 +167,15 @@ def find_surface(depth_m, K, T, near=None, cfg=None, mask=None):
         n_points                points on the plane
     """
     c = merged(cfg)
-    pts = frame_points(depth_m, K, T, c, mask)
+    pts, marked = frame_points(depth_m, K, T, c, mask)
     if near is not None:
-        pts = pts[np.hypot(pts[:, 0] - near[0], pts[:, 1] - near[1]) < c["near_m"]]
+        keep = np.hypot(pts[:, 0] - near[0], pts[:, 1] - near[1]) < c["near_m"]
+        pts, marked = pts[keep], marked[keep]
+    # A segmenter's mask (the table class) picks the plane and its outline: its masks take in the
+    # legs and bleed over the edges, so only its points ON the plane count. What sits on the table
+    # is judged from every point: a mask may or may not include the clutter on top.
     zs = pts[:, 2]
-    band = pts[(zs >= c["min_z"]) & (zs <= c["max_z"])]
+    band = pts[marked & (zs >= c["min_z"]) & (zs <= c["max_z"])]
     if len(band) < c["min_plane_pts"]:
         return None, f"too few depth points near there ({len(band)}): is the table in view?"
     edges = np.arange(c["min_z"], c["max_z"] + c["bin_m"], c["bin_m"])
@@ -197,7 +200,7 @@ def find_surface(depth_m, K, T, near=None, cfg=None, mask=None):
     occ = (above > c["clear_m"]) & (above < c["max_above_m"])
 
     cell = float(c["cell_m"])
-    xy_on = pts[on, :2]
+    xy_on = pts[on & marked, :2]
     origin = xy_on.min(0) - 3 * cell
     span = xy_on.max(0) + 3 * cell - origin
     shape = (int(span[1] / cell) + 2, int(span[0] / cell) + 2)
@@ -228,7 +231,7 @@ def find_surface(depth_m, K, T, near=None, cfg=None, mask=None):
     z_c = float(p0[2])
     return {"level": True, "z": z_c, "normal": n, "tilt_deg": tilt, "point": p0, "origin": origin, "cell_m": cell,
             "surface": surface, "occupied": occupied, "free": free, "rect": rect,
-            "n_points": int(on.sum())}, None
+            "n_points": int((on & marked).sum())}, None
 
 
 def cell_xyz(s, i, j):
