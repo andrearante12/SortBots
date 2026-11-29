@@ -27,6 +27,8 @@ and a servo board takes one owner: anything that moves either goes through here.
                                               {"cmd": "unload"} the package in the body out
                                               onto the table pose (pick_core.unload), and
                                               {"cmd": "save_table"} saves that pose;
+                                              {"cmd": "finish"} takes the package the arm was
+                                              driven onto by hand: magnet on, lift, place;
                                               {"cmd": "rest"} back to the taught rest pose,
                                               releasing the magnet first if it's on;
                                               {"cmd": "cancel"} holds the arm where it is
@@ -1035,6 +1037,11 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                 elif action == "unload":
                     core.start()
                     result = core.unload()
+                elif action == "finish":
+                    # the arm was driven onto the package by hand: the head stays where it is
+                    # (core.start() would turn it), the pick takes it from the arm's pose
+                    core.head_goal = core.head_now()
+                    result = core.pick_from_here()
                 else:
                     core.start()
                     result = core.auto_pick(place=action != "pick_hold")
@@ -1054,7 +1061,8 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         abort.clear()
         pick["thread"] = threading.Thread(target=run, daemon=True)
         log.info(f"pick: starting {action}")
-        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table"}.get(action, "pick and place"),
+        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table",
+                                 "finish": "taking the package from here"}.get(action, "pick and place"),
                     busy=True)
         pick["thread"].start()
 
@@ -1120,9 +1128,9 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
 
     def on_pick_request(msg):
         cmd = _json(msg.data) or {}
-        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload") and estop["on"]:
+        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish") and estop["on"]:
             return pick_status("FAILED", "e-stop is latched: release it first")
-        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload"):
+        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish"):
             set_mode("manip")
             start_pick(cmd["cmd"])
         elif cmd.get("cmd") == "save_place":

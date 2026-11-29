@@ -2031,6 +2031,79 @@ class PickCore:
                     - [head_cam.PAN_AXIS_X_M, 0.0])))))
         return ()
 
+    def pick_from_here(self, place=True):
+        """Not handeye's: the arm was driven onto a package by hand; take it from there. The
+        magnet's own direction says which face (top or side), the magnet goes on, a side face gets
+        the hold check, then the pick's own lift and place (asked for 2026-11-28, after a manual
+        approach). -> "placed" | "picked" | "failed" | "aborted"."""
+        st, kin, mm = self.st, self.kin, self.hc.magnet_m
+        self.abort.clear()
+        self.place_after = place
+        if not self.mag.magnet:
+            self.say("no magnet board: plug in the ESP32 and restart", 20.0)
+            return "failed"
+        if st["state"] == "holding":
+            self.say("holding a package (magnet ON): place or release it first", 20.0)
+            return "failed"
+        if not st["arm_held"]:
+            self.hold(True)
+        for j in PRESS_JOINTS:   # start()'s reset: a crashed press can leave the RAM limit low
+            self.io.set_torque_limit(j, FULL_TORQUE)
+        q = self.arm_q()
+        z = kin.flange(q)[:3, 2]
+        p = kin.tool_point(q, mm)
+        elev = face_elev(z)
+        if elev >= 90.0 - FACE_TOP_DEG:
+            st["face"], st["axis"] = "top", np.array([0.0, 0.0, 1.0])
+        elif abs(elev) <= FACE_SIDE_DEG:
+            # level: a side face is vertical, and a flush magnet reads a few deg off level in the
+            # model (side_pitch_deg), which would tilt the pull-back and the lift
+            st["face"], st["axis"] = "side", np.array([z[0], z[1], 0.0]) / np.linalg.norm(z[:2])
+        else:
+            self.say(f"the magnet points {elev:.0f} deg up: neither a top nor a side face", 20.0)
+            return "failed"
+        st["locked"], st["high_m"], st["hover_m"] = p.copy(), SIDE_HIGH_M, SIDE_HOVER_M
+        st["pitch_top"], st["state"], st["plan"] = None, "lock", None
+        # which package, for the hold check's look: whichever known marker is in view
+        self.head_goal = self.head_now()
+        ids = tuple(head_cam.PACKAGE_TARGETS_M)
+        seen = self.entries(ids, n=3, timeout=1.5, give_up_s=1.0)
+        self.marker_id = int(seen[0].get("id", ids[0])) if seen else ids[0]
+        log.info("from here: %s face, magnet at %s cm, marker %s", st["face"], np.round(p * 100, 1),
+                 self.marker_id if seen else "not in view")
+        for attempt in (1, 2):
+            if self.magnet_set(True) is True:
+                break
+            if attempt == 2:
+                self.say("the magnet did NOT confirm ON: not lifting", 1e9)
+                st["flag"] = "ABORTED"
+                return "failed"
+            self.clock.sleep(0.3)
+        self.clock.sleep(GRIP_WAIT_S)
+        settled = self.model_pitch(q)
+        if st["face"] == "side" and self.cfg.side_hold_check and seen:
+            held = self.side_held(0.0, settled)
+            if held is False or (held is None and st["flag"] == "ABORTED"):
+                return "aborted" if self.abort.is_set() else "failed"
+        q = self.arm_q()
+        p = kin.tool_point(q, mm)
+        z_now = float((p - st["locked"]) @ st["axis"])
+        up = (self.lift_path(p, SIDE_LIFT_M, settled) if st["face"] == "side"
+              else self.straight(z_now, HIGH_M, 0.01, pitch=settled))
+        if up is None:
+            self.say("magnet ON and holding, but the lift isn't solvable from here: drive it up by hand", 1e9)
+            st["state"], st["flag"] = "holding", "HOLDING"
+            return "picked"
+        if not self.move_path(up, "LIFTING", LIFT_MPS):
+            self.say("ABORTED during the lift: holding, magnet still ON", 1e9)
+            st["state"] = "holding"
+            return "aborted"
+        st["state"], st["flag"] = "holding", "HOLDING"
+        self.say("HOLDING: magnet on, lifted", 1e9)
+        if place and st["place_q"] is not None and self.do_place(st["place_q"]):
+            return "placed"
+        return "aborted" if self.abort.is_set() else ("picked" if st["state"] == "holding" else "failed")
+
     def unload(self, marker_id=None):
         """The operator view's Unload: the package the place pose left in the body, out onto the
         table. The head aimed at the place pose's magnet spot, then the pick's own lock, plan and

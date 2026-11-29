@@ -909,6 +909,37 @@ def test_a_side_face_the_magnet_didnt_grab_is_backed_off_not_lifted():
             assert any("didn't hold the box" in note for _, note in reports)
 
 
+def test_finish_takes_a_package_the_arm_was_driven_onto_by_hand():
+    # 2026-11-28: the arm jogged onto a standing box; "finish" does the rest
+    target = np.array([0.332, 0.050, 0.214])
+    rad = head_cam.arm_radial(target)
+    axis = np.array([-rad[0], -rad[1], 0.0])
+    core, bus, mag, reports = make_core(side_pitch_deg=-18.0, side_hold_check=True)
+    core.go_rest()
+    core.st.update(face="side", axis=axis, locked=target.copy())
+    q = core.face_ik(target, core.seeds, 0.0)[0]          # where a hand-jog onto the face leaves it
+    bus.pos.update(zip(pc.ARM, np.degrees(q)))
+    core.st.update(face="top", axis=np.array([0.0, 0.0, 1.0]), locked=None)
+    at_on = {}
+    magnet_set = core.magnet_set
+
+    def magnet(on):
+        if on and "tool" not in at_on:
+            at_on["tool"] = KIN.tool_point(core.arm_q(), HC.magnet_m)
+        return magnet_set(on)
+    core.magnet_set = magnet
+
+    def entries(marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        p_ = target.copy()
+        if mag.coil and "tool" in at_on:
+            p_ = p_ + KIN.tool_point(core.arm_q(), HC.magnet_m) - at_on["tool"]
+        return [marker_entry(bus, p_, _side_normal(target, 0.0), k, marker_id=10) for k in range(n)]
+    core.entries = entries
+    assert core.pick_from_here() == "placed", reports[-3:]
+    assert core.st["face"] == "side"
+    assert any(phase == "HOLDING" for phase, _ in reports)
+
+
 def test_classify_face_says_which_way_to_turn_the_box():
     # turned counter-clockwise: turn it back clockwise, and the other way round
     for yaw, way in ((22.0, "clockwise"), (-22.0, "counter-clockwise")):
