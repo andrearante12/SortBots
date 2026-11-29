@@ -46,30 +46,48 @@ class FakeClock:
         self.t += s
 
 
+def _sent():
+    out = []
+    return out, lambda x, y=0.0: out.append((x, y))
+
+
 def test_base_moves_for_dist_over_speed_and_stops():
-    sent, clock = [], FakeClock()
-    base = pr.CmdVelBase(sent.append, lambda: {"state": "driving"}, threading.Event(), clock=clock)
+    clock = FakeClock()
+    sent, publish = _sent()
+    base = pr.CmdVelBase(publish, lambda: {"state": "driving"}, threading.Event(), clock=clock)
     assert base.move(-0.15, 0.05)
     assert abs(clock.t - 3.0) < 0.1
-    assert all(x == -0.05 for x in sent[:-3]) and sent[-3:] == [0.0] * 3
+    assert all(v == (-0.05, 0.0) for v in sent[:-3]) and sent[-3:] == [(0.0, 0.0)] * 3
+
+
+def test_base_strafes_in_one_straight_line():
+    clock = FakeClock()
+    sent, publish = _sent()
+    base = pr.CmdVelBase(publish, lambda: {"state": "driving"}, threading.Event(), clock=clock)
+    assert base.move_xy(0.03, 0.04, 0.05)               # 5 cm at 5 cm/s: 1 s, 3:4 forward:left
+    assert abs(clock.t - 1.0) < 0.1
+    assert all(abs(x - 0.03) < 1e-9 and abs(y - 0.04) < 1e-9 for x, y in sent[:-3])
+    assert sent[-3:] == [(0.0, 0.0)] * 3
 
 
 def test_base_gives_up_without_wheels():
-    sent, clock = [], FakeClock()
-    base = pr.CmdVelBase(sent.append, lambda: {"state": "error"}, threading.Event(), clock=clock)
+    clock = FakeClock()
+    sent, publish = _sent()
+    base = pr.CmdVelBase(publish, lambda: {"state": "error"}, threading.Event(), clock=clock)
     assert not base.move(0.15, 0.05)
-    assert clock.t < 1.5 and sent[-1] == 0.0      # stopped soon after START_S, wheels zeroed
+    assert clock.t < 1.5 and sent[-1] == (0.0, 0.0)      # stopped soon after START_S, wheels zeroed
 
 
 def test_base_stops_on_abort():
-    sent, clock, abort = [], FakeClock(), threading.Event()
+    clock, abort = FakeClock(), threading.Event()
+    sent, publish = _sent()
     def state():
         if clock.t > 1.0:
             abort.set()
         return {"state": "driving"}
-    base = pr.CmdVelBase(sent.append, state, abort, clock=clock)
+    base = pr.CmdVelBase(publish, state, abort, clock=clock)
     assert not base.move(0.15, 0.05)
-    assert clock.t < 1.5 and sent[-1] == 0.0
+    assert clock.t < 1.5 and sent[-1] == (0.0, 0.0)
 
 
 def _img(h, w, enc, data, sec=1, ns=0, step=None):

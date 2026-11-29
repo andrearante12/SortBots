@@ -629,6 +629,87 @@ def test_pick_and_hold_skips_the_saved_place():
     assert mag.coil and core.st["state"] == "holding"
 
 
+# ---- squaring the base up to a side face (align_base) ------------------------------------------
+# The box of 2026-11-28 on the robot: a side face 11.6 cm from the pan axis (the arm reaches a
+# side that low from ~18 cm), first turned 22 deg away from the arm.
+BOX_P = np.array([0.025, -0.115, 0.196])
+
+
+def _side_normal(p, yaw_deg):
+    """A level normal turned yaw_deg (+ = counter-clockwise from above) from facing the pan axis."""
+    w = -head_cam.arm_radial(p)
+    c, s_ = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+    return np.array([c * w[0] - s_ * w[1], s_ * w[0] + c * w[1], 0.0])
+
+
+class StrafeWorld:
+    """A box fixed in the room and a base that strafes under it: move_xy(dx, dy) shifts the box
+    by -(dx, dy) * slip in the arm's frame (arm_yaw 0), as wheels that come up short would."""
+
+    def __init__(self, bus, p, n, slip=0.85):
+        self.bus, self.p, self.n, self.slip, self.moves = bus, np.array(p, float), np.array(n, float), slip, []
+
+    def move_xy(self, dx, dy, speed):
+        self.moves.append((dx, dy))
+        self.p[:2] -= np.array([dx, dy]) * self.slip
+        return True
+
+    def move(self, dist_m, *a, **kw):
+        return self.move_xy(dist_m, 0.0, 0.05)
+
+    def entries(self, marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        return [marker_entry(self.bus, self.p, self.n, k) for k in range(n)]
+
+
+def _aligning_core(p, yaw_deg, **cfg):
+    core, bus, mag, reports = make_core(**cfg)
+    core.go_rest()
+    world = StrafeWorld(bus, p, _side_normal(p, yaw_deg))
+    core.base, core.entries = world, world.entries
+    return core, world, mag, reports
+
+
+def test_classify_face_says_which_way_to_turn_the_box():
+    # turned counter-clockwise: turn it back clockwise, and the other way round
+    for yaw, way in ((22.0, "clockwise"), (-22.0, "counter-clockwise")):
+        n = _side_normal(BOX_P, yaw)
+        assert abs(pc.side_yaw(BOX_P, n) + yaw) < 1e-6
+        face, why = pc.classify_face(BOX_P, n)
+        assert face is None and f"22 deg {way} (" in why, why
+
+
+def test_side_reach_is_inside_the_arms_flat_band():
+    core, _, _, _ = make_core()
+    core.go_rest()
+    r = core.side_reach(BOX_P, _side_normal(BOX_P, 0.0))
+    assert r is not None and 0.17 <= r <= 0.34, r
+    assert core.st["face"] == "top" and core.st["locked"] is None   # the probe leaves st alone
+
+
+def test_align_base_squares_up_to_a_turned_side_face_and_picks():
+    core, world, mag, reports = _aligning_core(BOX_P, 22.0, align_base=True)
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert 1 <= len(world.moves) <= pc.ALIGN_MAX_MOVES
+    assert world.moves[0][1] > 0.05          # the box is on the arm's right, too near: base goes left
+    assert core.st["face"] == "side"
+    assert abs(pc.side_yaw(world.p, world.n)) <= pc.ALIGN_OK_YAW_DEG + 1.0
+    assert any("LINING UP" in note for _, note in reports)
+
+
+def test_without_align_base_a_turned_side_face_is_refused_in_place():
+    core, world, mag, reports = _aligning_core(BOX_P, 22.0)
+    assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil
+    assert any("22 deg clockwise" in note for _, note in reports)
+    assert not any("stepping aside" in note for _, note in reports)   # the arm can't fix a turned face
+
+
+def test_align_base_refuses_a_move_longer_than_its_limit():
+    far = np.array([0.40, -0.60, 0.196])     # ~70 cm out: a ~45 cm drive, past ALIGN_MAX_STEP_M
+    core, world, mag, reports = _aligning_core(far, 0.0, align_base=True)
+    assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil
+    assert any("drive the robot nearer" in note for _, note in reports)
+
+
 # ---- the marker detector on a rendered image -------------------------------------------------
 def _render(K, R, c, marker_id=10, marker_m=0.02, wh=(1280, 720)):
     """A DICT_4X4_50 marker on a plane (marker frame R, centre c, camera frame) into a white

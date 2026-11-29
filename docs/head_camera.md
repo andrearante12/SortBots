@@ -285,6 +285,15 @@ A side pick:
 
 The face has to be about 20-25 cm from the pan axis (closer at greater height).
 
+**Lining the base up (the operator view's Pick, `align_base` in `configs/arm_board.yaml`).**
+A side face that is turned away, too near or too far no longer has to be fixed by hand. The
+pick works out where the shoulder_pan axis has to be: on the face's normal, at the middle of
+the distances where the arm reaches that height flat (about 18-34 cm at 20 cm up). With the
+arm at rest, it strafes the base there (`LINING UP` on the page), then looks and locks again.
+The wheels have no feedback, so it repeats up to 3 times, until the face is within 5 deg of
+square and the plan solves. It refuses a move over 30 cm: drive nearer first. With
+`align_base` off (and in `handeye pick`), a turned face is refused with the way to turn the box.
+
 Side-face flat poses (`r` with the magnet held flat on a side) are stored with `"face":
 "side"`. Their mean is the side pitch until `--side-pitch-deg` is given. Side-face touch
 samples are taken with the same LOOK/TOUCH buttons. They also let `solve` fit the magnet

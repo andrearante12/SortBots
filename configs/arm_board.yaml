@@ -58,6 +58,10 @@ pick:
   # base_driver), forward again after. 0: picks and places never drive the wheels (2026-11-20,
   # asked for after trying 10 cm; also 0 from 2026-11-16 while the base board wasn't fitted).
   base_back_cm: 0
+  # A side face (box on end) the arm can't take flat from here, turned away or too near or far:
+  # strafe the base onto the face's normal at a reach the arm takes flat, look again, up to 3
+  # moves of at most 30 cm (pick_core ALIGN_*). The wheels move only with the arm at rest.
+  align_base: true
   # Aim correction along the line from the arm's base through the target, + = away from the
   # robot. handeye's +1 mm landed ~2 mm short on the first ROS picks (2026-11-16): +3. Still
   # ~1 mm short on the high-box picks (2026-11-20): +4, and a +4 pick still failed short: +7.

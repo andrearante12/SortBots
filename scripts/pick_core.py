@@ -80,6 +80,15 @@ LOCK_FRAMES, LOCK_MIN_FRAMES, LOCK_MAX_SPREAD_MM = 20, 12, 8.0
 LOCK_ASIDE_DEG = 40.0
 BASE_SPEED_MPS = 0.05   # scripts/base.py SPEED_MPS: the speed handeye's place backs off at
 MAX_RES = 4095          # scripts/head.py MAX_RES (STS3215 ticks per turn)
+# Not handeye's: the base lines up a side face (PickConfig.align_base). A side face is picked
+# flat only from its normal, at a reach that depends on its height (about 18-34 cm from the
+# pan axis at 20 cm up, the arm model, 2026-11-28), so the wheels put the shoulder_pan axis
+# there, square to the face, instead of refusing. The wheels have no feedback (time x speed),
+# so each move is followed by a fresh look and lock, up to ALIGN_MAX_MOVES.
+ALIGN_RADII_M = tuple(round(0.14 + 0.02 * k, 2) for k in range(11))   # 14..34 cm from the pan axis
+ALIGN_OK_YAW_DEG = 5.0      # square enough to stop moving (SIDE_MAX_YAW_DEG is what it refuses)
+ALIGN_MAX_MOVES = 3
+ALIGN_MIN_STEP_M, ALIGN_MAX_STEP_M = 0.01, 0.30   # under: already there; over: drive it nearer by hand
 
 
 @dataclasses.dataclass
@@ -99,6 +108,11 @@ class PickConfig:
     side_press_mm: float = SIDE_PRESS_MM
     radial_mm: float = 1.0
     head: tuple = PICK_HEAD
+    # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
+    # unless asked, as base_back_cm), and the arm base's heading on the robot for that move
+    # (the hand-eye head model at the nav pose puts it at -0.1 deg, 2026-11-28)
+    align_base: bool = False
+    arm_yaw_deg: float = 0.0
 
 
 @dataclasses.dataclass
@@ -286,20 +300,34 @@ def aim_corrected(p, radial_m):
     return p + np.array([*(d / n * radial_m), 0.0])
 
 
+def face_elev(n):
+    """Degrees a face's normal points above level."""
+    return math.degrees(math.asin(max(-1.0, min(1.0, float(n[2])))))
+
+
+def side_yaw(p, n):
+    """Signed degrees from a side face's level normal round to the direction back to the
+    shoulder_pan axis, seen from above: + = the box has to turn counter-clockwise to face it."""
+    want = -head_cam.arm_radial(p)
+    nh = n[:2] / max(1e-6, np.linalg.norm(n[:2]))
+    return math.degrees(math.atan2(float(nh[0] * want[1] - nh[1] * want[0]), float(nh @ want)))
+
+
 def classify_face(p, n):
     """handeye cmd_pick.classify_face: (("top", up) or ("side", the normal turned into the arm's
     plane), None) or (None, why) for a slanted face or a side face not facing the arm."""
-    elev = math.degrees(math.asin(max(-1.0, min(1.0, float(n[2])))))
+    elev = face_elev(n)
     if elev >= 90.0 - FACE_TOP_DEG:
         return ("top", np.array([0.0, 0.0, 1.0])), None
     if abs(elev) > FACE_SIDE_DEG:
         return None, f"the marked face is slanted ({elev:.0f} deg up): only a top or a side face can be picked"
     rad = head_cam.arm_radial(p)
-    nh = n[:2] / max(1e-6, np.linalg.norm(n[:2]))
-    yaw = math.degrees(math.acos(max(-1.0, min(1.0, float(nh @ -rad)))))
+    signed = side_yaw(p, n)
+    yaw = abs(signed)
     if yaw > SIDE_MAX_YAW_DEG:
+        way = "counter-clockwise" if signed > 0 else "clockwise"
         return None, (f"the marked side faces {yaw:.0f} deg away from the arm (max {SIDE_MAX_YAW_DEG:.0f}): turn "
-                      "the box so that side faces the arm's base")
+                      f"the box {yaw:.0f} deg {way} (seen from above) so that side faces the arm's base")
     ax = np.array([-rad[0] * math.cos(math.radians(elev)), -rad[1] * math.cos(math.radians(elev)),
                    math.sin(math.radians(elev))])
     if yaw > 4.0:
@@ -664,6 +692,7 @@ class PickCore:
                 nrm = [m["normal"] for m in ents if m.get("normal") is not None]
                 n = T[:3, :3] @ np.median(nrm, 0) if nrm else np.array([0.0, 0.0, 1.0])
             n /= np.linalg.norm(n)
+            st["seen_p"], st["seen_n"] = raw, n   # what align_base squares up to, refused or not
             face, why = classify_face(raw, n)
             if face is None:
                 self.say(why, 20.0)
@@ -992,6 +1021,106 @@ class PickCore:
         st["state"], st["flag"] = "holding", "HOLDING"
         self.say("HOLDING: magnet on, lifted", 1e9)
 
+    # ---- squaring the base up to a side face (not handeye's) ---------------------------------
+    def lock_and_plan(self):
+        """lock_with_step_aside, then do_plan. With align_base, a side face the arm can't take
+        from here (turned away, too near or too far, or more than ALIGN_OK_YAW_DEG off square)
+        has the base moved under it and is looked at again, up to ALIGN_MAX_MOVES times."""
+        st, cfg = self.st, self.cfg
+        for moves in range(ALIGN_MAX_MOVES + 1):
+            st["seen_p"] = st["seen_n"] = None
+            planned = self.lock_with_step_aside() and self.do_plan()
+            p, n = st["seen_p"], st["seen_n"]
+            if (not cfg.align_base or p is None or self.abort.is_set()
+                    or abs(face_elev(n)) > FACE_SIDE_DEG):
+                return planned
+            if planned and abs(side_yaw(p, n)) <= ALIGN_OK_YAW_DEG:
+                return True
+            if moves == ALIGN_MAX_MOVES:
+                if not planned:
+                    self.say(f"the side face still isn't pickable after {ALIGN_MAX_MOVES} base moves: line the "
+                             "robot up by hand", 20.0)
+                return planned
+            move = self.align_move(p, n)
+            if move is None:
+                return planned   # said why; a plan within SIDE_MAX_YAW_DEG still goes ahead
+            if not self.drive_xy(*move) or not self.find_marker():
+                return False
+        return False
+
+    def side_reach(self, p, n):
+        """The distance from the shoulder_pan axis to put a side face at (height p[2], normal n
+        once squared up) for a flat pick: the middle of the longest run of ALIGN_RADII_M where
+        the high, hover and contact poses all solve. None if none does."""
+        st = self.st
+        e = math.radians(face_elev(n))
+        nh = n[:2] / max(1e-6, np.linalg.norm(n[:2]))
+        axis = np.array([nh[0] * math.cos(e), nh[1] * math.cos(e), math.sin(e)])
+        roll = float(self.arm_q()[4])
+        keep = {k: st[k] for k in ("face", "axis", "locked")}
+        runs, run = [], []
+        try:
+            for r in ALIGN_RADII_M:
+                st["face"], st["axis"] = "side", axis
+                st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r, float(p[2])])
+                if all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0) is not None
+                       for d in (SIDE_HIGH_M, SIDE_HOVER_M, 0.0)):
+                    run.append(r)
+                elif run:
+                    runs.append(run)
+                    run = []
+        finally:
+            st.update(keep)
+        runs.append(run)
+        best = max(runs, key=len)
+        return best[(len(best) - 1) // 2] if best else None
+
+    def align_move(self, p, n):
+        """The base move (forward, left, metres in base_link) that puts the shoulder_pan axis on
+        the face's normal at side_reach, or None with the reason said (a move under
+        ALIGN_MIN_STEP_M is None quietly: already there)."""
+        r = self.side_reach(p, n)
+        if r is None:
+            self.say(f"the side face {p[2] * 100:.0f} cm up is out of the arm's flat reach from any distance: "
+                     "raise or lower the box", 20.0)
+            return None
+        nh = n[:2] / max(1e-6, np.linalg.norm(n[:2]))
+        t = p[:2] + nh * r - np.array([head_cam.PAN_AXIS_X_M, 0.0])
+        c, s = math.cos(math.radians(self.cfg.arm_yaw_deg)), math.sin(math.radians(self.cfg.arm_yaw_deg))
+        mv = np.array([c * t[0] - s * t[1], s * t[0] + c * t[1]])
+        d = float(np.linalg.norm(mv))
+        log.info("align: face %.1f cm from the pan axis, %+.0f deg off square; wanted %.0f cm out: base %+.1f cm "
+                 "forward, %+.1f cm left", np.linalg.norm(p[:2] - [head_cam.PAN_AXIS_X_M, 0.0]) * 100,
+                 side_yaw(p, n), r * 100, mv[0] * 100, mv[1] * 100)
+        if d < ALIGN_MIN_STEP_M:
+            return None
+        if d > ALIGN_MAX_STEP_M:
+            self.say(f"lining up to that side face needs the base moved {d * 100:.0f} cm (max "
+                     f"{ALIGN_MAX_STEP_M * 100:.0f}): drive the robot nearer, square to the face, and PICK again", 20.0)
+            return None
+        if getattr(self.base, "move_xy", None) is None:
+            self.say("no base to line up with: turn the box to face the arm's base", 20.0)
+            return None
+        return float(mv[0]), float(mv[1])
+
+    def drive_xy(self, dx, dy):
+        """Strafe the base (dx forward, dy left, metres) with the arm at rest. True if it ran the
+        whole way."""
+        st = self.st
+        if st["rest_q"] is None or self.mag.on:
+            self.say("lining up needs the arm at rest with the magnet off", 20.0)
+            return False
+        if np.max(np.abs(self.arm_q() - st["rest_q"])) > math.radians(3) and not self.go_rest():
+            return False
+        st["flag"] = "MOVING"
+        self.say(f"LINING UP: base {dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left, then looking again", 1e9)
+        if not self.base.move_xy(dx, dy, BASE_SPEED_MPS):
+            st["flag"] = "ABORTED"
+            self.say("ABORTED: base stopped", 1e9)
+            return False
+        st["flag"] = "HELD"
+        return True
+
     def drive_base(self, dist_m):
         """handeye cmd_pick.drive_base: True if the base ran the whole way."""
         self.st["flag"] = "MOVING"
@@ -1086,6 +1215,11 @@ class PickCore:
         self.publish()
         if self.do_lock():
             return True
+        if st.get("lock_why") == "face":
+            # seen and steady, but the face is slanted or turned away: moving the arm doesn't
+            # change that (handeye steps aside anyway, saying the marker is hidden)
+            st["flag"] = "HELD"
+            return False
         q0 = self.arm_q()
         for d in (LOCK_ASIDE_DEG, -LOCK_ASIDE_DEG):
             q = q0.copy()
@@ -1288,7 +1422,7 @@ class PickCore:
             st["flag"] = "SEARCHING"
             if not self.move_head(*self.aim_head_at(self.kin.tool_point(st["place_q"], self.hc.magnet_m))):
                 return "failed"
-        if not self.find_marker() or not self.lock_with_step_aside() or not self.do_plan():
+        if not self.find_marker() or not self.lock_and_plan():
             return "failed"
         # from rest the joint move starts above and behind: no raise first (handeye, 2026-11-15)
         if st["face"] == "top" and not from_rest and not self.raise_clear():

@@ -144,8 +144,9 @@ class MagnetIO:
 
 
 class CmdVelBase:
-    """pick_core's Base: a straight move by publishing cmd_vel, the way the drive pad does.
-    publish(x) sends a Twist with linear.x = x; base_state() is base_driver's last status."""
+    """pick_core's Base: a straight move (or a strafe, move_xy) by publishing cmd_vel, the way
+    the drive pad does. publish(x, y) sends a Twist with linear.x = x, linear.y = y (m/s,
+    forward and left); base_state() is base_driver's last status."""
 
     HZ = 20
     START_S = 0.8   # base_driver opens the board on the first command; this long to say "driving"
@@ -154,19 +155,23 @@ class CmdVelBase:
         self.publish, self.base_state, self.abort, self.clock = publish, base_state, abort, clock
 
     def move(self, dist_m, speed_mps):
-        speed = abs(float(speed_mps))
-        if speed <= 0 or dist_m == 0:
+        return self.move_xy(dist_m, 0.0, speed_mps)
+
+    def move_xy(self, dx_m, dy_m, speed_mps):
+        """dx forward, dy left (metres) in one straight line at speed_mps."""
+        speed, dist = abs(float(speed_mps)), math.hypot(dx_m, dy_m)
+        if speed <= 0 or dist == 0:
             return True
-        x = math.copysign(speed, dist_m)
+        vx, vy = dx_m / dist * speed, dy_m / dist * speed
         t0 = self.clock.monotonic()
-        end = t0 + abs(dist_m) / speed
+        end = t0 + dist / speed
         ok = True
         try:
             while self.clock.monotonic() < end:
                 if self.abort.is_set():
                     ok = False
                     break
-                self.publish(x)
+                self.publish(vx, vy)
                 st = self.base_state() or {}
                 if self.clock.monotonic() - t0 > self.START_S and st.get("state") != "driving":
                     ok = False   # no wheels (board unplugged, busy, error): stop before the arm swings
@@ -174,5 +179,5 @@ class CmdVelBase:
                 self.clock.sleep(1.0 / self.HZ)
         finally:
             for _ in range(3):
-                self.publish(0.0)
+                self.publish(0.0, 0.0)
         return ok
