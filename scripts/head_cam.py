@@ -234,8 +234,9 @@ PACKAGE_TARGETS_M = {10: TARGET_FROM_TOP_EDGE_M, 4: (-0.03095, -0.04404)}
 # no magnet target: seen alone they say where the box is, so the robot can drive up and read the
 # top marker, which a metre off is ~10 px and decodes in some frames, not others, while a front
 # marker seen face-on reads every frame (2026-11-28). Box 10 (white): 0 on its front; box 4
-# (brown): 7 on its front.
-PACKAGE_LOCATORS = {0: 10, 7: 4}
+# (brown): 7 on its front and 5 on another side (read beside 4 and 7; unknown, it sent the robot
+# after box 4 once that was in the basket).
+PACKAGE_LOCATORS = {0: 10, 7: 4, 5: 4}
 
 
 def target_offset(marker_id):

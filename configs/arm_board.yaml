@@ -99,7 +99,9 @@ pick:
   # ...and this much higher up the face. +15 made up for the head camera's fit putting side faces
   # ~5 cm off (low-down top-face touches only, and the old magnet's 47.1 mm length). Refitted with
   # side-face touches and the uxcell's 38.1 mm on 2026-11-28 (side samples 67 -> 13 mm median): 0.
-  side_up_mm: 0.0
+  # Then +12: with the press joints soft the arm sags, and two picks after the refit seated 1.0 and
+  # 1.1 cm under the disc centre, too low for a good grip (2026-11-28).
+  side_up_mm: 12.0
   # Release at the hover above the place pose (the highest of 6/4/2 cm the arm reaches there)
   # instead of descending onto it: asked for 2026-11-28. Unload still sets the box on the table.
   place_hover: true
