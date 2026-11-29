@@ -12,6 +12,10 @@ thread, through these adapters (pick_core's duck-typed interfaces):
                 gives up if /<id>/base_status doesn't say "driving" soon: handeye's
                 drive_base returning False, which stops the place before the arm swings
 
+    SurfaceQuery  SurfaceSeg: asks nodes/dynamic_segment.py for a surface class's mask
+                (/<id>/surface_query -> /<id>/camera/surface_seg + surface_query/result)
+    pin_in_arm  a map point (a Drop pin) in the arm's frame, from one map -> camera_link lookup
+
 No ROS imports at module level: the tests drive these with fakes.
 """
 from __future__ import annotations
@@ -191,3 +195,90 @@ class CmdVelBase:
             for _ in range(3):
                 self.publish(0.0, 0.0, 0.0)
         return ok
+
+
+# camera_link <- the optical frame: arm_driver.LINK_FROM_OPTICAL (the same numbers; this module
+# can't import the node)
+LINK_FROM_OPTICAL = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+
+
+def arm_in_map(T_map_link, hc, pan_deg, tilt_deg):
+    """map <- the SO-101 arm's base frame (pick_core's frame), 4x4: map -> camera_link as TF has
+    it, through the optical frame, back to the arm by the head model at these head angles. The
+    live head TF is made from the same model, so the two agree whatever the head's angle."""
+    import numpy as np
+    L = np.eye(4)
+    L[:3, :3] = LINK_FROM_OPTICAL
+    return np.asarray(T_map_link, float) @ L @ np.linalg.inv(hc.matrix(pan_deg, tilt_deg))
+
+
+def pin_in_arm(T_map_arm, xy, z_arm):
+    """A map pin (x, y) in the arm's frame, at height z_arm there (the map has no table height:
+    the look goes where a table top would be). Map and arm z are both up on a level robot."""
+    import numpy as np
+    p = (np.linalg.inv(np.asarray(T_map_arm, float)) @ np.array([float(xy[0]), float(xy[1]), 0.0, 1.0]))[:3]
+    p[2] = float(z_arm)
+    return p
+
+
+def tf_matrix(tf):
+    """4x4 of a geometry_msgs/TransformStamped."""
+    import numpy as np
+    q, t = tf.transform.rotation, tf.transform.translation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                  [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                  [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, (t.x, t.y, t.z)
+    return T
+
+
+class SurfaceQuery:
+    """pick_core's SurfaceSeg over nodes/dynamic_segment.py's query: mask(cls) publishes
+    {"cls", "id"} and waits for the answer with that id, and the mask image with its stamp.
+    publish(text) sends on /<id>/surface_query; on_result / on_mask are the two subscriptions'
+    callbacks. The segmenter is off on the robot unless asked for (run_robot.sh --dynamic-seg
+    model): then nothing answers, and the place goes on from the depth alone, saying so."""
+
+    def __init__(self, publish, timeout_s=3.0, clock=time):
+        self.publish, self.timeout_s, self.clock = publish, timeout_s, clock
+        self.lock = threading.Lock()
+        self.result = self.masks = None
+        self.n = 0
+
+    def on_result(self, msg):
+        import json
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        with self.lock:
+            self.result = d
+
+    def on_mask(self, msg):
+        import numpy as np
+        a = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step)[:, :msg.width] > 0
+        with self.lock:
+            self.masks = (msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, a)
+
+    def mask(self, cls):
+        import json
+        self.n += 1
+        qid = f"q{self.n}-{int(self.clock.time() * 1000) % 100000}"
+        with self.lock:
+            self.result = None
+        self.publish(json.dumps({"cls": cls, "id": qid}))
+        t0 = self.clock.monotonic()
+        while self.clock.monotonic() - t0 < self.timeout_s:
+            with self.lock:
+                r, m = self.result, self.masks
+            if r is not None and r.get("id") == qid:
+                if r.get("error"):
+                    return None, r["error"]
+                if not r.get("n"):
+                    return None, f"no {cls} detected"
+                if m is not None and abs(m[0] - float(r.get("stamp", -1))) < 1e-3:
+                    return m[1], ""
+            self.clock.sleep(0.02)
+        return None, f"no answer from the segmenter in {self.timeout_s:.0f} s (is dynamic_seg running?)"
