@@ -1003,6 +1003,19 @@ def test_a_top_marker_too_small_to_lock_is_driven_up_to_first():
     assert not any("stepping aside" in note for _, note in reports)
 
 
+def test_a_blocked_base_stops_lining_up_and_picks_from_where_it_is():
+    # 2026-11-28: three corrections into the chair beside the box moved it under a centimetre;
+    # it was pickable (steeper) all along, and the 15 mm press was all that didn't solve
+    box = np.array([0.177, -0.261, -0.060])
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, arm_xy_m=(0.005, -0.146),
+                                        align_top_pan_deg=-75.0, radial_mm=7.0)
+    core.go_rest()
+    world = StrafeWorld(bus, box, (0.0, 0.0, 1.0), slip=0.0, arm_xy=(0.005, -0.146))   # wheels go nowhere
+    core.base, core.entries = world, world.entries
+    assert core.auto_pick(10) == "placed", reports[-4:]
+    assert len(world.moves) == 1                           # one try, then it picks from here
+
+
 def test_a_top_face_below_the_arms_reach_is_refused_without_moving():
     box = np.array([0.50, 0.0, -0.45])                       # near the floor: no distance reaches it
     core, bus, mag, reports = make_core(align_base=True, align_turn=True)

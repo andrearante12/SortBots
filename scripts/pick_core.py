@@ -133,6 +133,7 @@ ALIGN_MIN_TURN_DEG, ALIGN_MAX_TURN_DEG = 3.0, 120.0
 ALIGN_TURN_REACH = 0.75     # turned to face: this far up the reach band, to keep the base off the table
 BASE_TURN_DPS = 20.0        # scripts/base.py TURN_DPS
 ALIGN_TOP_PITCH_DEG = 3.0   # a top face counts as lined up with the magnet this near its taught pitch
+ALIGN_BLOCKED_M = 0.02      # a line-up that moved the box less than this: the base is blocked
 # Not handeye's: carrying a box held by a side face. The swing from the lifted pose straight to
 # rest (~90 deg of pan with the shoulder and elbow folding, at PICK_DPS, the box cantilevered off
 # the magnet's face) jerked the arm on the first side pick (2026-11-28). The box is pulled back
@@ -1040,12 +1041,23 @@ class PickCore:
         st, cfg, kin, mm = self.st, self.cfg, self.kin, self.hc.magnet_m
         h_on = cfg.magnet_on_mm / 1000.0
         press_mm = cfg.side_press_mm if st["face"] == "side" else cfg.press_mm
-        if st["face"] == "top" and st.get("pitch_app") is not None and st["pitch_app"] != st["pitch_top"]:
+        blend = st["face"] == "top" and st.get("pitch_app") is not None and st["pitch_app"] != st["pitch_top"]
+        if blend:
             down = self.straight_blend(st["hover_m"], CONTACT_ABOVE_M, 0.005)
-            press = self.straight_blend(CONTACT_ABOVE_M, -press_mm / 1000.0, 0.004)
         else:
             down = self.straight(st["hover_m"], CONTACT_ABOVE_M, 0.01)
-            press = self.straight(CONTACT_ABOVE_M, -press_mm / 1000.0, 0.004)
+        # Not handeye's: the press as deep as the arm goes, down to a third of it. Far out (box 4
+        # beside the arm, 2026-11-28) the touch solved but 15 mm past the face ran shoulder_lift into
+        # its limit at ~10 mm, and the whole approach was refused; the press is soft, so less seats too.
+        press = None
+        for frac in (1.0, 2 / 3, 1 / 2, 1 / 3):
+            pz = -press_mm * frac / 1000.0
+            press = (self.straight_blend(CONTACT_ABOVE_M, pz, 0.004) if blend
+                     else self.straight(CONTACT_ABOVE_M, pz, 0.004))
+            if press is not None:
+                if frac < 1.0:
+                    log.info("press: %.0f mm past the face (%.0f doesn't solve here)", press_mm * frac, press_mm)
+                break
         if down is None or press is None:
             self.say(f"the approach to the {st['face']} face isn't solvable from here", 1e9)
             return
@@ -1187,11 +1199,21 @@ class PickCore:
         from here (turned away, too near or too far, or more than ALIGN_OK_YAW_DEG off square)
         has the base moved under it and is looked at again, up to ALIGN_MAX_MOVES times."""
         st, cfg = self.st, self.cfg
+        before = None   # where the box was before the last move
         for moves in range(ALIGN_MAX_MOVES + 1):
             st["seen_p"] = st["seen_n"] = None
             planned = self.lock_with_step_aside() and self.do_plan()
             p, n = st["seen_p"], st["seen_n"]
             if not cfg.align_base or p is None or self.abort.is_set():
+                return planned
+            # The base moved but the box didn't, relative to it: it is up against something (three
+            # corrections into a chair beside the box, 2026-11-28). Stop moving; pick if it can.
+            if before is not None and float(np.linalg.norm(p[:2] - before[:2])) < ALIGN_BLOCKED_M:
+                log.info("align: the box moved %.1f cm after the last line-up: the base looks blocked",
+                         float(np.linalg.norm(p[:2] - before[:2])) * 100)
+                if not planned:
+                    self.say("the base didn't move the box any nearer (blocked?) and it isn't pickable from here: "
+                             "move the robot or the box", 20.0)
                 return planned
             if face_elev(n) >= 90.0 - FACE_TOP_DEG:
                 # a top face out of reach (box 4 on a chair seat 71 cm out, 2026-11-28): the base
@@ -1209,6 +1231,7 @@ class PickCore:
                 move = self.align_move_top(p)
                 if move is None or not self.drive_xy(*move) or not self.find_marker():
                     return False
+                before = p
                 continue
             if abs(face_elev(n)) > FACE_SIDE_DEG:
                 return planned
@@ -1225,6 +1248,7 @@ class PickCore:
                 return planned   # said why; a plan within SIDE_MAX_YAW_DEG still goes ahead
             if not self.drive_xy(*move) or not self.find_marker():
                 return False
+            before = p
         return False
 
     def face_bearing_off(self, p):
