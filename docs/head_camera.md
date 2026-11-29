@@ -277,6 +277,11 @@ the arm meets something (a box already there) or at the hover height (nothing th
 didn't see together are picked one PICK at a time. Unload takes the highest box it sees, the top
 of a stack.
 
+`place_spots_cm` splits the place into spots (cm from the place pose's magnet point): on the
+robot the basket's right half (the place pose) and left half (+0.8, +15.5, where a box laid out by
+hand sat). Each is felt for from above in order; one where the box lands on something is taken,
+and the arm rises and tries the next. With every spot taken it stacks on the last.
+
 A 2 cm top marker a metre off is ~10 px and reads in some frames, not others. Markers on a box's
 other faces (`head_cam.PACKAGE_LOCATORS`: 0 on box 10's front, 7 on box 4's) read from much
 further. Seeing only one of those, the pick drives up to that box as it would for its top face,

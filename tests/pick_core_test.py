@@ -733,6 +733,50 @@ def test_a_box_out_of_frame_at_the_start_is_looked_for_where_it_was_last_seen():
     pc._LAST_SEEN_HEAD.clear()
 
 
+def test_the_second_box_goes_in_the_other_half_of_the_basket():
+    # 2026-11-28: the basket split left/right (place_spots_cm); a half the box lands on something
+    # in is taken, and only with both taken does it stack
+    other = _second_target()
+    spots = ((0.0, 0.0), (0.8, 15.5))
+    place = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=spots)
+    core.go_rest()
+    world = TwoBoxes(bus, {10: other, 4: TARGET, 5: TARGET + [0.0, 0.0, 0.0]})
+    core.entries = world.entries
+    released = []
+    magnet_set = core.magnet_set
+
+    def magnet(on):
+        if on:
+            world.picked.add(core.marker_id)
+        else:
+            released.append(KIN.tool_point(core.arm_q(), HC.magnet_m))
+        return magnet_set(on)
+    core.magnet_set = magnet
+    # a box sits wherever one was released: the arm stops 9 cm over it
+    prev = dict(bus.pos)
+
+    def floor(goal):
+        t = KIN.tool_point(np.radians([bus.pos[j] for j in pc.ARM]), HC.magnet_m)
+        if mag.coil and any(np.linalg.norm(t[:2] - r[:2]) < 0.06 and t[2] < r[2] + 0.09 for r in released):
+            bus.pos.update({j: prev[j] for j in pc.ARM})
+        else:
+            prev.update(bus.pos)
+    bus.on_goal = floor
+    for _ in range(2):
+        world.boxes = {i: b for i, b in world.boxes.items() if i not in world.picked}
+        assert core.auto_pick(10 if 10 not in world.picked else 4) == "placed", reports[-4:]
+    right, left = released
+    assert np.linalg.norm(right[:2] - place[:2]) < 0.01                          # the right half first
+    assert np.linalg.norm(left[:2] - (place[:2] + [0.008, 0.155])) < 0.01       # then the left
+    assert abs(left[2] - right[2]) < 0.01                                        # on the floor, not stacked
+    # a third: both halves taken, so it stacks on the last one
+    world.boxes = {5: TARGET}
+    world.picked.discard(5)
+    assert core.auto_pick(5) == "placed", reports[-4:]
+    assert released[2][2] > right[2] + 0.06 and np.linalg.norm(released[2][:2] - left[:2]) < 0.01
+
+
 def test_one_box_seen_is_picked_alone():
     core, bus, mag, reports = make_core()
     core.go_rest()

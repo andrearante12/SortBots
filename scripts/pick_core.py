@@ -161,6 +161,7 @@ class PickConfig:
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
     place_hover: bool = False  # not handeye's: release at the hover above the place pose, no descent
+    place_spots_cm: tuple = ((0.0, 0.0),)   # place_hover's spots: (dx, dy) cm from the place pose, in order
     approach_any_marker: bool = False   # not handeye's: any ArUco marker, not a package's, is driven up to
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
     # unless asked, as base_back_cm), and the arm base's heading on the robot for that move
@@ -1515,25 +1516,31 @@ class PickCore:
         # down on the table
         if cfg.place_hover and not self.unloading:
             h_rel = path[0][0]
-            above = None
-            for h in PLACE_ABOVE_CANDS_M:
-                pts, seed = [], [path[0][1]]
-                for hh in np.arange(h_rel, h + 1e-9, 0.01):
-                    r = self._ik(kin, tool + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]),
-                                 tilt_tol_deg=3.0, axis=axis)
-                    if r is None:
-                        break
-                    pts.append((float(hh), r[0]))
-                    seed = [r[0]]
-                else:
-                    above = pts[::-1]
+            # Not handeye's: place_spots_cm, tried in order. Each is felt for from above; one where
+            # the box sits on something above the floor is taken: up, and the next. The last one
+            # is stacked on (left/right halves of the basket, 2026-11-28).
+            spots = [np.array([dx / 100.0, dy / 100.0, 0.0]) for dx, dy in (cfg.place_spots_cm or [(0.0, 0.0)])]
+            tried = 0
+            for k, off in enumerate(spots):
+                last = k == len(spots) - 1
+                # the place pose's tilt turned with the pan to this spot: a 5-joint arm can't hold
+                # the same direction in space at another bearing
+                b = (math.atan2(tool[1] + off[1], tool[0] + off[0] - head_cam.PAN_AXIS_X_M)
+                     - math.atan2(tool[1], tool[0] - head_cam.PAN_AXIS_X_M))
+                ax = np.array([math.cos(b) * axis[0] - math.sin(b) * axis[1],
+                               math.sin(b) * axis[0] + math.cos(b) * axis[1], axis[2]])
+                above = self._above_path(tool + off, path[0][1], h_rel, q_pl, ax, lo_f, hi_f)
+                if above is None:
+                    log.info("place: spot %d (%+.0f, %+.0f cm) doesn't solve from above: skipped", k + 1,
+                             off[0] * 100, off[1] * 100)
+                    if not last or tried:
+                        continue
+                    log.info("place: no room to come in above the place pose: releasing at %.0f cm, blind",
+                             h_rel * 100)
+                    if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+                        return False
                     break
-            if above is None or len(above) < 2:
-                log.info("place: no room to come in above the place pose: releasing at %.0f cm, blind",
-                         h_rel * 100)
-                if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
-                    return False
-            else:
+                tried += 1
                 if not self.move_to(above[0][1], "MOVING", dps=carry_dps):
                     return False
                 lag = {"at": None, "n": 0}
@@ -1553,8 +1560,16 @@ class PickCore:
                 finally:
                     self.torque_limit(FULL_TORQUE)
                 z = float(kin.tool_point(self.arm_q(), mm)[2] - tool[2])
-                log.info("place: releasing %.1f cm above the place pose (%s)", z * 100,
-                         "sat on something" if z > h_rel + PLACE_CONTACT_M else "nothing under it")
+                taken = z > h_rel + PLACE_CONTACT_M
+                if taken and not last:
+                    log.info("place: spot %d taken (sat on something %.1f cm up): trying spot %d", k + 1, z * 100,
+                             k + 2)
+                    if not self.move_to(above[0][1], "MOVING", dps=carry_dps):
+                        return False
+                    continue
+                log.info("place: releasing %.1f cm above the place pose at spot %d (%s)", z * 100, k + 1,
+                         "on top of a box: every spot taken" if taken else "nothing under it")
+                break
         elif not self.move_to(path[0][1], "MOVING", dps=carry_dps) or \
                 not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
             return False
@@ -1570,6 +1585,23 @@ class PickCore:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
+
+    def _above_path(self, spot, q_seed, h_rel, q_pl, axis, lo_f, hi_f):
+        """do_place's way down onto a spot: (height, q) from the first of PLACE_ABOVE_CANDS_M that
+        solves down to h_rel over `spot` with the place pose's tilt, highest first; None."""
+        kin, mm = self.kin, self.hc.magnet_m
+        for h in PLACE_ABOVE_CANDS_M:
+            pts, seed = [], [q_seed]
+            for hh in np.arange(h_rel, h + 1e-9, 0.01):
+                r = self._ik(kin, spot + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]), tilt_tol_deg=3.0, axis=axis)
+                if r is None:
+                    break
+                pts.append((float(hh), r[0]))
+                seed = [r[0]]
+            else:
+                if len(pts) >= 2:
+                    return pts[::-1]
+        return None
 
     def lock_with_step_aside(self):
         """handeye cmd_pick.lock_with_step_aside: lock; if not seen, swing shoulder_pan
