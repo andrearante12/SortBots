@@ -24,6 +24,8 @@ Interfaces (duck-typed; the node fills them from its topics and drivers):
     Magnet    on(seconds) / off() / rearm() (re-send on inside the firmware's 30 s cap) /
               status() -> "ON" / "OFF" / None (can't say). Confirmation is by status(), as
               handeye's MagnetLink trusts only what the board reports.
+    SurfaceSeg (optional) mask(cls) -> (HxW bool aligned to the depth, or None, why): the pixels
+              the segmenter calls a surface class now (the free-spot place)
     Base      move(dist_m, speed_mps) -> bool, + forward; False if it stopped short. It must
               watch the same abort Event and stop the wheels on it.
     abort     threading.Event: checked where handeye's moves read "any key". Abort holds the arm
@@ -546,8 +548,9 @@ class PickCore:
     MOVING_FLAGS = ("MOVING", "DESCENDING", "PRESSING", "LIFTING", "SEARCHING")
 
     def __init__(self, io, cam, magnet, base, kin, headcam, poses, cfg=None, *, abort=None, report=None,
-                 clock=time, detector=None):
+                 clock=time, detector=None, seg=None):
         self.io, self.cam, self.base, self.kin, self.hc = io, cam, base, kin, headcam
+        self.seg = seg   # not handeye's: SurfaceSeg, seg.mask(cls) -> (HxW bool or None, why)
         self.cfg = cfg or PickConfig()
         self.poses = poses
         self.abort = abort or threading.Event()
@@ -1886,12 +1889,13 @@ class PickCore:
         hp = self.head_now()
         return np.nan_to_num(med, nan=0.0), np.asarray(K, float), (hp["head_pan"], hp["head_tilt"])
 
-    def survey_surface(self, look=None, want=None, mask=None):
+    def survey_surface(self, look=None, want=None, cls=None):
         """Look at the table and choose where the package goes: st["spot"] (arm frame, on the
         plane) and st["surface"]. -> "ok", "none" (no table seen there: a caller may fall back to
         the table pose) or "refused" (a table, but level/free/reachable it isn't), the reason said.
-        The arm must be out of the view (at rest). want: the point to come nearest (x, y); mask:
-        HxW bool, the pixels a segmenter calls the surface class (M3)."""
+        The arm must be out of the view (at rest). want: the point to come nearest (x, y); cls: a
+        surface class (configs/dynamic_segment.yaml surface_classes) the segmenter is asked for,
+        whose mask picks the plane; none found, the most-agreed plane near `look`, said so."""
         st = self.st
         st["spot"] = st["surface"] = None
         look = self.look_point() if look is None else np.asarray(look, float)
@@ -1907,8 +1911,21 @@ class PickCore:
             return "none"
         depth, K, head = fr
         T = self.hc.matrix(*head)
-        m = mask() if callable(mask) else mask
+        m = None
+        if cls is not None:
+            m, mwhy = (None, "no segmenter") if self.seg is None else self.seg.mask(cls)
+            if m is not None and np.asarray(m).shape != depth.shape:
+                m, mwhy = None, f"its mask is {np.asarray(m).shape}, the depth {depth.shape}"
+            if m is not None and not np.any(m):
+                m, mwhy = None, f"no {cls} in view"
         s, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface, mask=m)
+        if m is not None and s is None:
+            log.info("surface: no plane in the %s mask (%s): trying the depth alone", cls, why)
+            mwhy, m = why, None
+            s, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface)
+        if cls is not None and m is None and s is not None:
+            self.say(f"the segmenter found no {cls} ({mwhy}): using the flattest surface near the spot instead",
+                     8.0)
         if s is None:
             self.say(f"no table found where it was looked for: {why}", 20.0)
             return "none"
@@ -2541,12 +2558,15 @@ class PickCore:
         return (f"sample {len(samples)} taken (marker {pending['marker']}): the current model puts the magnet "
                 f"{err:.0f} mm from where the camera puts the circle")
 
-    def unload(self, marker_id=None):
+    def unload(self, marker_id=None, look=None, want=None, cls=None):
         """The operator view's Unload: the package the place pose left in the body, out onto the
         table. The head aimed at the place pose's magnet spot, then the pick's own lock, plan and
         press (no pull-in), then the taught table pose with the base where it is. No table pose:
         it holds the package for the pad, and Save table keeps where it's driven to. Not in
-        handeye. -> "placed" | "picked" | "failed" | "aborted"."""
+        handeye. -> "placed" | "picked" | "failed" | "aborted".
+        look / want / cls (a drop at a map pin, arm frame): the free spot is looked for there,
+        nearest `want`, on what the segmenter calls `cls`; never the taught table pose, which is
+        another table."""
         st, cfg = self.st, self.cfg
         st["spot"] = None
         if st["place_q"] is None:
@@ -2566,14 +2586,15 @@ class PickCore:
         self.head_goal = self.head_now()
         _FILLED_SPOTS.clear()   # a box is coming out: which half is left isn't known; feel again
         # the table first, the arm at rest and nothing held: a refusal leaves the box in the body
-        if cfg.unload_target == "free_spot":
+        drop = look is not None
+        if cfg.unload_target == "free_spot" or drop:
             if not st["arm_held"]:
                 self.hold(True)
             if st["rest_q"] is not None and np.max(np.abs(self.arm_q() - st["rest_q"])) > math.radians(3) \
                     and not self.go_rest():
                 return "failed"
-            got = self.survey_surface()
-            if got == "refused" or (got == "none" and st["table_q"] is None):
+            got = self.survey_surface(look=look, want=want, cls=cls)
+            if got == "refused" or (got == "none" and (st["table_q"] is None or drop)):
                 return "aborted" if self.abort.is_set() else "failed"
             if got == "none":
                 self.say("no table seen: unloading onto the taught table pose", 8.0)

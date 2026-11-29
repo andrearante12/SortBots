@@ -1548,26 +1548,32 @@ TABLE_Z = -0.14                       # the table top, arm frame (the table pose
 TABLE = (-0.25, 0.25, -0.55, -0.12)   # x0, x1, y0, y1: beside the robot, where the table pose is
 
 
-def render_table(T, table=TABLE, z=TABLE_Z, boxes=(), tilt_deg=0.0, W=848, H=480):
+def render_table(T, table=TABLE, z=TABLE_Z, boxes=(), tilt_deg=0.0, tops=(), W=848, H=480, ids=False):
     """Depth (m, along the optical axis) a D435 at T sees of: a table top z (tilted tilt_deg
-    about y), box tops (x0, x1, y0, y1, height over the table), the floor 0.81 m down."""
+    about y), box tops (x0, x1, y0, y1, height over the table), other flat tops (x0, x1, y0, y1,
+    z), the floor 0.81 m down. ids: also which was hit per pixel (1 the table, 2 a box, 3 a top)."""
     vs, us = np.mgrid[0:H, 0:W]
     d = np.stack([(us - SPOT_K[0, 2]) / SPOT_K[0, 0], (vs - SPOT_K[1, 2]) / SPOT_K[1, 1], np.ones((H, W))], -1)
     dw, o = d @ T[:3, :3].T, T[:3, 3]
     best = np.full((H, W), np.inf)
+    which = np.zeros((H, W), int)
 
-    def hit(z0, x0, x1, y0, y1, slope=0.0):
+    def hit(z0, x0, x1, y0, y1, slope=0.0, k=0):
         # the plane z = z0 + slope (x - x0): o + t dw on it
         den = dw[..., 2] - slope * dw[..., 0]
         t = (z0 + slope * (o[0] - x0) - o[2]) / np.where(np.abs(den) < 1e-9, 1e-9, den)
         q = o + t[..., None] * dw
-        ok = (t > 0) & (q[..., 0] >= x0) & (q[..., 0] <= x1) & (q[..., 1] >= y0) & (q[..., 1] <= y1)
-        np.copyto(best, np.where(ok & (t < best), t, best))
-    hit(z, *table, slope=math.tan(math.radians(tilt_deg)))
+        ok = (t > 0) & (q[..., 0] >= x0) & (q[..., 0] <= x1) & (q[..., 1] >= y0) & (q[..., 1] <= y1) & (t < best)
+        np.copyto(best, np.where(ok, t, best))
+        which[ok] = k
+    hit(z, *table, slope=math.tan(math.radians(tilt_deg)), k=1)
     for x0, x1, y0, y1, h in boxes:
-        hit(z + h, x0, x1, y0, y1)
+        hit(z + h, x0, x1, y0, y1, k=2)
+    for x0, x1, y0, y1, zt in tops:
+        hit(zt, x0, x1, y0, y1, k=3)
     hit(-0.81, -5, 5, -5, 5)
-    return np.where(np.isfinite(best), best, 0.0).astype(np.float32)
+    depth = np.where(np.isfinite(best), best, 0.0).astype(np.float32)
+    return (depth, which) if ids else depth
 
 
 class TableCam:
@@ -1656,6 +1662,53 @@ def test_survey_refusals():
     # no table at all: "none", which Unload may fall back from
     core, *_, reports = _spot_core(table=(9, 9, 9, 9))
     assert core.survey_surface() == "none"
+
+
+class TableSeg:
+    """pick_core's SurfaceSeg: the pixels where the rendered table is, legs and edge bleed
+    left out (a real mask takes them in; only the plane's points count anyway)."""
+
+    def __init__(self, cam, found=True):
+        self.cam, self.found, self.asked = cam, found, []
+
+    def mask(self, cls):
+        self.asked.append(cls)
+        if not self.found:
+            return None, "no table detected"
+        key = (round(self.cam.bus.pos["head_pan"], 3), round(self.cam.bus.pos["head_tilt"], 3))
+        return render_table(HC.matrix(*key), ids=True, **self.cam.scene)[1] == 1, ""
+
+
+# A wider top 6 cm higher right behind a small table (a bench): the depth alone takes it for the table
+BENCH = (-0.40, 0.40, -0.85, -0.34, TABLE_Z + 0.06)
+
+
+def test_the_segmenters_table_mask_picks_the_plane_over_a_bigger_one():
+    core, bus, mag, reports = _spot_core(tops=[BENCH], table=(-0.12, 0.12, -0.34, -0.12))
+    core.cfg = pc.dataclasses.replace(core.cfg, surface_look_m=(0.0, -0.30, TABLE_Z))
+    assert core.survey_surface() in ("ok", "refused")
+    assert abs(core.st["surface"]["z"] - BENCH[4]) < 0.01        # depth alone: the bench
+    core.seg = TableSeg(core.cam)
+    assert core.survey_surface(cls="table") == "ok", reports[-2:]
+    assert core.seg.asked == ["table"] and abs(core.st["surface"]["z"] - TABLE_Z) < 0.005
+    assert -0.34 < core.st["spot"][1] < -0.12
+
+
+def test_no_table_from_the_segmenter_falls_back_to_the_depth_and_says_so():
+    core, bus, mag, reports = _spot_core(boxes=[CLUTTER])
+    core.seg = TableSeg(core.cam, found=False)
+    assert core.survey_surface(cls="table") == "ok"
+    assert any("found no table" in note for _, note in reports)
+
+
+def test_a_drop_never_falls_back_to_the_taught_table_pose():
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+    core.cam = TableCam(bus, table=(9, 9, 9, 9))
+    core.st["table_q"] = POSES.place_q.copy()
+    core.start()
+    core.go_rest()
+    assert core.unload(10, look=np.array([0.0, -0.25, TABLE_Z]), want=(0.0, -0.25), cls="table") == "failed"
+    assert not [x for x in bus.log if x[0] == "magnet" and x[1] == "on"]
 
 
 def _unload_onto_table(pkg_h=0.08, **cfg):
