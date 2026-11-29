@@ -63,8 +63,9 @@ docker/jetson's container) adds the RealSense driver per robot
 (sortbots_realsense.launch.py, which publishes the sim's camera topic names),
 switches RTAB-Map to visual odometry with no IMU wait, and anchors each robot
 with its `real` spawn entry in configs/robots.yaml. Everything else is the
-same graph. run_robot.sh also turns Nav2/task_manager/magnet_pick off,
-because without a base driver there is nothing for them to move.
+same graph. run_robot.sh starts Nav2, the explorer and task_manager only
+with --nav (CPU on the Orin), and never magnet_pick: the real arm's pick is
+nodes/arm_driver.py's.
 """
 import os
 
@@ -192,12 +193,17 @@ def _make_per_robot_actions(
                 launch_arguments={"robot_id": rid}.items(),
             ))
 
+        # On the real robot the dashboard extras and the obstacle tracker run at nice 10 (as
+        # RTAB-Map does): at load 11 on the Orin with Nav2 up (2026-11-19) they starved the wheel
+        # driver and rosbridge, and the drive pad lagged.
+        low = ["nice", "-n", "10"] if platform == "real" else []
+
         # Dashboard camera tiles: a colourised depth view (any platform, it
         # only needs camera/depth) and, on real hardware, RTAB-Map's tracked
         # keypoints as JSON for the canvas overlay (sim never runs
         # rgbd_odometry, so there is no odom_info to reduce).
         actions.append(ExecuteProcess(
-            cmd=[
+            cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "depth_colorizer.py"),
                 "--robot-id", rid,
@@ -207,7 +213,7 @@ def _make_per_robot_actions(
         # Both platforms: RTAB-Map's keypoints on real hardware, an ORB stand-in
         # on camera/rgb in sim (no odom_info there). On demand either way.
         actions.append(ExecuteProcess(
-            cmd=[
+            cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "feature_overlay.py"),
                 "--robot-id", rid,
@@ -221,11 +227,12 @@ def _make_per_robot_actions(
         # camera/depth, so it doesn't depend on the depth filter below, and the
         # sensors view draws its boxes over the head camera.
         actions.append(ExecuteProcess(
-            cmd=[
+            cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "obstacle_detector.py"),
                 "--robot-id", rid,
-            ],
+            ] + (["--overlay", os.path.join(REPO_ROOT, "configs", "obstacle_detector_real.yaml")]
+                 if platform == "real" else []),
             output="screen",
         ))
         # The magnet plates in front of the robot, in the map frame (/<id>/packages):
@@ -242,6 +249,31 @@ def _make_per_robot_actions(
                 ],
                 output="screen",
             ))
+        # The omni base on /<id>/cmd_vel, the same Twist the sim's base takes, so the
+        # drive pad (and later Nav2) drive both platforms. Real only: Isaac drives the sim's
+        # wheels itself. It opens the wheel board only while commands arrive, so the Robot
+        # view's drive bridge can still have it the rest of the time (nodes/base_driver.py).
+        if platform == "real":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+            ))
+        # The arm's board: the pan/tilt head on /<id>/head_cmd (the camera tile's sliders),
+        # the arm next. One process owns that board (nodes/arm_driver.py). Real only: Isaac
+        # moves the sim's head itself.
+        if platform == "real":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "arm_driver.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+            ))
         # Live obstacles from raw depth, at camera rate, in base_link: what is
         # in front of the robot NOW, independent of odometry and SLAM (and of
         # where SLAM runs). Real robot only for now — sim's Nav2 reads the
@@ -252,6 +284,10 @@ def _make_per_robot_actions(
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "obstacle_cloud.py"),
                     "--robot-id", rid,
+                    # 12 cm, not 5: a 1 deg camera-pitch error lifts the floor ~5 cm at 3 m,
+                    # and ~6k floor points a frame (1.5-4.4 m out) were marked as obstacles
+                    # (2026-11-19). Matches configs/nav2_real.yaml's min_obstacle_height.
+                    "--min-height-m", "0.12",
                 ],
                 output="screen",
             ))
@@ -340,16 +376,22 @@ def _make_per_robot_actions(
                 output="screen",
             ))
 
+        nav2_args = {"robot_id": rid, "use_sim_time": use_sim_time}
+        if platform == "real":
+            # Slow, CPU-light, on the real obstacle cloud: configs/nav2_real.yaml says why.
+            nav2_args["overlay_file"] = os.path.join(REPO_ROOT, "configs", "nav2_real.yaml")
+            nav2_args["node_prefix"] = "nice -n 10"
+            nav2_args["depth_to_cloud"] = "false"
         actions.append(IncludeLaunchDescription(
             _include("sortbots_nav2.launch.py"),
-            launch_arguments={"robot_id": rid, "use_sim_time": use_sim_time}.items(),
+            launch_arguments=nav2_args.items(),
             condition=IfCondition(nav2),
         ))
 
-        # fleet_tasks:="" follows task_manager (the sim, unchanged). The real
-        # robot runs no task_manager until a base driver exists, which also kept
-        # it out of the auction: alive on the gateway's board, never bidding
-        # (2026-11-14, the 1 robot + gateway demo). run_robot.sh --fleet-tasks.
+        # fleet_tasks:="" follows task_manager: the sim, and the real robot under
+        # run_robot.sh --nav. Without --nav the real robot runs no task_manager,
+        # which also kept it out of the auction: alive on the gateway's board,
+        # never bidding (2026-11-14). run_robot.sh --fleet-tasks starts it anyway.
         fleet_flag = context.launch_configurations.get("fleet_tasks", "")
         fleet_cond = IfCondition(fleet_flag) if fleet_flag else IfCondition(task_manager)
 
@@ -419,6 +461,8 @@ def _make_per_robot_actions(
         explorer_cmd = lambda autostart: [
             "python3", os.path.join(REPO_ROOT, "nodes", "explorer.py"), "--robot-id", rid,
             *(["--autostart"] if autostart else []),
+            # Wall-clock budgets for the real base's speed (configs/explorer_real.yaml).
+            *(["--overlay", os.path.join(REPO_ROOT, "configs", "explorer_real.yaml")] if platform == "real" else []),
             "--ros-args", "-p", ["use_sim_time:=", use_sim_time],
         ]
         if shared:

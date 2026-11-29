@@ -82,14 +82,18 @@ gateway, dual band), `hw_measured.yaml` (lab router measurements, layered last),
 The link, the robot's status and the task auction, shown on the gateway laptop's
 operator view. The routers are already set up (steps 1-6 above).
 
-1. **Same waypoints on both ends.** Tasks name waypoints. The gateway resolves the
+1. **Robot:** `scripts/jetson.sh bridge start BUNDLE`, then the `real_fleet_demo`
+   scenario (`docs/real-robot.md`): `real_nav` (a saved map, localize, Nav2,
+   task_manager) whose fleet_tasks bids in the auction. Pick a saved map that has
+   waypoints, and wait for RTAB-Map to localize before requesting a task. Keep
+   the E-STOP in reach. `run_robot.sh --fleet-tasks` without `--nav` bids too,
+   but nothing drives what it wins (link and auction only, no Nav2 CPU).
+2. **Same waypoints on both ends.** Tasks name waypoints. The gateway resolves the
    names from its own `data/nav_waypoints.json` (`real` set), and the robot from
-   its own copy. Copy the robot's file to the laptop, or point both at one file
-   with `SORTBOTS_NAV_WAYPOINTS`. A name the gateway doesn't have is rejected. A
-   name at a different place makes the bid wrong.
-2. **Robot:** `scripts/jetson.sh bridge start BUNDLE`, then the robot stack
-   (`docs/real-robot.md`). `fleet_radio.py` and `fleet_tasks.py --robot-id robot_0`
-   must be running for it to appear on the board.
+   its own copy, which loading the saved map rewrites with that map's set. So
+   copy the robot's file to the laptop **after** the map is loaded, or point the
+   gateway at the copy with `SORTBOTS_NAV_WAYPOINTS`. A name the gateway doesn't
+   have is rejected. A name at a different place makes the bid wrong.
 3. **Gateway laptop** (needs only docker):
    ```bash
    scripts/gateway.sh build                              # once
@@ -98,7 +102,8 @@ operator view. The routers are already set up (steps 1-6 above).
    ```
    Open `http://localhost:8081/`. The robot appears from the board with its
    liveness and battery. A task sent to "Any robot" goes through the auction, and
-   its row follows the board: bidding, the winner, done. Without the browser, use
+   its row follows the board: bidding, the winner, the robot driving to the pickup
+   and then the dropoff, done. Without the browser, use
    `scripts/gateway.sh request A B`.
 4. **Expect these behaviors:**
    - The gateway is the robot's only peer. A gateway down for more than 6 s
@@ -119,4 +124,5 @@ operator view. The routers are already set up (steps 1-6 above).
 Checked on the two lab routers on 2026-11-14 (fake pose, no Nav2): link up, robot
 alive at 0.0-0.2 s, task won about 1 s after the request. After a gateway
 restart the task came back with its names. A task finished while the gateway was
-down was closed and not run twice.
+down was closed and not run twice. Not yet run: a won task driven by Nav2
+(`real_fleet_demo`, needs the camera and the base).

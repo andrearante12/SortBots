@@ -23,10 +23,14 @@
   const HOST = window.location.hostname || "localhost";
   // Over https (Tailscale Funnel, 2026-10-28) the browser forbids ws:// and http://
   // sub-requests (mixed content), and Funnel only exposes 443/8443/10000, so the
-  // funnel maps 8443 -> rosbridge 9090 and 10000 -> web_video_server 8080.
+  // funnel maps 8443 -> rosbridge 9090.
   const SECURE = window.location.protocol === "https:";
   const ROSBRIDGE_URL = SECURE ? `wss://${HOST}:8443` : `ws://${HOST}:9090`;
-  const VIDEO_BASE = SECURE ? `https://${HOST}:10000` : `http://${HOST}:8080`;
+  // Camera frames come from serve.py (same origin), never web_video_server's 8080:
+  // 3.1.0 deadlocks for good with ~4 /snapshot requests in flight (2026-11-28), and
+  // Split mode in two tabs was exactly that. serve.py sends one request per topic
+  // upstream and shares it between tabs (webui/snapshot_proxy.py).
+  const snapshotUrl = (topic) => `/api/snapshot?topic=${encodeURIComponent(topic)}&_=${Date.now()}`;
   // A robot whose base_link transform hasn't updated for this long is "not responding".
   const ONLINE_TTL_MS = 5000;
   // explore_status / task_status are heartbeats; silence means the node is gone.
@@ -51,7 +55,7 @@
   let selected = null;
   let tool = "select";
   let view3d = false; // main stage is the 3D point cloud
-  let stageView = "2d"; // "2d" map | "3d" cloud | "sim" (Isaac's own render, sim only)
+  let stageView = "2d"; // "2d" map | "3d" cloud | "sim" (Isaac's own render, sim only) | "drive" (real base, operator_drive.js)
   let waypoints = []; // [{name, x, y, yaw}], the server's copy — also the task endpoints
   let gateway = null; // {x, y}: the fleet gateway pin (comms overlay), server's copy
   let platform = null; // "sim" | "real", from serve.py; the Teleport tool is sim-only
@@ -66,12 +70,75 @@
   let knownBox = null; // [minX, minY, maxX, maxY] of non-unknown cells, world metres
   let dirty = true;
 
+  // -- the robot's computer rebooting or dropping off Wi-Fi ----------------------------------
+  // The page is served by the robot's own console, so while it is down nothing at this address
+  // answers: a fresh load can only show the browser's error. A page that is ALREADY open can do
+  // better, and say what has come back as the robot boots (2026-11-16: it sat on a stale view).
+  // Stages: the GUI server answers (/api/session), the live link (rosbridge), the robot stack
+  // (session + robots online). Shown once the server has been gone OUTAGE_SHOW_MS, so a Wi-Fi
+  // blip doesn't flash it; it closes by itself OUTAGE_DONE_MS after the robots are back.
+  const OUTAGE_SHOW_MS = 4000, OUTAGE_DONE_MS = 2500;
+  const outage = {
+    downAt: null, serverAt: null, rosAt: null, rosUp: false, doneAt: null, timer: null, dismissed: false,
+    server(ok) {
+      const now = performance.now();
+      if (!ok && this.downAt === null) { this.downAt = now; this.serverAt = this.rosAt = this.doneAt = null; this.dismissed = false; }
+      if (ok && this.downAt !== null && this.serverAt === null) {
+        this.serverAt = now;
+        // the console restarted: what it serves may have changed (branch, consoles, robots)
+        refreshRoster(); loadVersion(); loadConsoles();
+      }
+      this.tick();
+    },
+    ros(up) {
+      this.rosUp = up;
+      if (up && this.downAt !== null && this.rosAt === null) this.rosAt = performance.now();
+      this.tick();
+    },
+    tick() {
+      if (this.downAt === null) return;
+      const now = performance.now(), el = $("#outage");
+      if (!el) return;
+      const mmss = (ms) => { const t = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`; };
+      const since = (t) => (t === null ? "" : mmss(t - this.downAt));
+      const list = [...robots.values()], up = list.filter(online).length;
+      const running = session && session.state === "running", starting = session && session.state === "starting";
+      let stack, stackOk = false;
+      if (this.serverAt === null) stack = "";
+      else if (!controlAvailable) { stack = "no session control on this console"; stackOk = true; }
+      else if (running && list.length && up === list.length) { stack = `${up} of ${list.length} online`; stackOk = true; }
+      else if (running) stack = `starting: ${up} of ${list.length || "?"} robots online`;
+      else if (starting) stack = PHASE_TEXT[session.phase] || session.phase_label || "starting";
+      else { stack = "not started"; stackOk = true; }
+      const done = this.serverAt !== null && this.rosUp && stackOk;
+      if (done && this.doneAt === null) this.doneAt = now;
+      if (!done) this.doneAt = null;
+      if (this.doneAt !== null && now - this.doneAt > OUTAGE_DONE_MS) {
+        this.downAt = null; el.hidden = true; clearInterval(this.timer); this.timer = null; return;
+      }
+      if (now - this.downAt < OUTAGE_SHOW_MS || this.dismissed) return;
+      el.hidden = false;
+      if (!this.timer) this.timer = setInterval(() => this.tick(), 1000);
+      const row = (ok, pend, text, at) => `<li class="${ok ? "ok" : pend ? "pend" : "wait"}"><i>${ok ? "&#10003;" : pend ? "&hellip;" : "&middot;"}</i><span>${text}</span><time>${at}</time></li>`;
+      $("#outage-title").textContent = done ? "Robot back online" : this.serverAt === null ? "Robot offline: rebooting or out of Wi-Fi" : "Robot coming back";
+      $("#outage-time").textContent = mmss(now - this.downAt);
+      $("#outage-steps").innerHTML =
+        row(this.serverAt !== null, this.serverAt === null, this.serverAt === null ? "Waiting for the robot's computer (a boot takes about a minute)" : "GUI server back", since(this.serverAt)) +
+        row(this.rosUp && this.rosAt !== null, this.serverAt !== null && !this.rosUp, "Live link (rosbridge)", since(this.rosAt)) +
+        row(stackOk && this.serverAt !== null, this.serverAt !== null && !stackOk, `Robot stack${stack ? ": " + esc(stack) : ""}`, "");
+      const late = this.serverAt === null && now - this.downAt > 180000;
+      $("#outage-hint").hidden = !late;
+      $("#outage-start").hidden = !(this.serverAt !== null && controlAvailable && !running && !starting);
+    },
+  };
+
   // -- rosbridge --------------------------------------------------------------
 
   const ros = new ROSLIB.Ros({ url: ROSBRIDGE_URL });
-  ros.on("connection", () => { $("#link-down").hidden = true; });
+  ros.on("connection", () => { $("#link-down").hidden = true; outage.ros(true); });
   ros.on("close", () => {
     $("#link-down").hidden = false;
+    outage.ros(false);
     setTimeout(() => ros.connect(ROSBRIDGE_URL), 2000);
   });
   ros.on("error", (e) => { $("#link-down").hidden = false; console.error("rosbridge error", e); });
@@ -246,20 +313,38 @@
   // (<id>/odom, or base_link when it had no odom TF). Both are placed in `map` once, on
   // arrival, with the poses /tf gives right then, so a marker stays put while the robot
   // carries on moving instead of swinging around with it until the next message.
+  // The Kalman look-ahead (`pred`, points in the world frame) and the position
+  // covariance (`cov`) go through the world frame's full pose, not just its yaw.
   function obstaclesInMap(p, base, world) {
     const c = Math.cos(base.yaw), s = Math.sin(base.yaw);
     const toMap = (x, y) => [base.x + c * x - s * y, base.y + s * x + c * y];
-    const vyaw = world ? world.yaw : base.yaw;
-    const vc = Math.cos(vyaw), vs = Math.sin(vyaw);
+    const w = world || base, vc = Math.cos(w.yaw), vs = Math.sin(w.yaw);
+    const wToMap = (x, y) => [w.x + vc * x - vs * y, w.y + vs * x + vc * y];
     return (p.obstacles || []).map((o) => {
       const [x0, y0] = o.min, [x1, y1] = o.max, v = o.vel || [0, 0];
+      let cov = null;
+      if (o.cov) { // R C R^T for the 2x2 [[sxx, sxy], [sxy, syy]]
+        const [a, b, d] = o.cov;
+        cov = [vc * (vc * a - vs * b) - vs * (vc * b - vs * d),
+               vs * (vc * a - vs * b) + vc * (vc * b - vs * d),
+               vs * (vs * a + vc * b) + vc * (vs * b + vc * d)];
+      }
       return {
         id: o.track_id, moving: !!o.moving, speed: o.speed_mps || 0, range: o.range_m,
         at: toMap(o.centroid[0], o.centroid[1]),
         corners: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([a, b]) => toMap(a, b)),
         vel: [vc * v[0] - vs * v[1], vs * v[0] + vc * v[1]],
+        pred: (o.pred || []).map(([h, x, y]) => [h, ...wToMap(x, y)]),
+        cov,
       };
     });
+  }
+  // 2-sigma ellipse axes (semi-major, semi-minor, angle) of a [sxx, sxy, syy] covariance.
+  function covEllipse(cov) {
+    const [a, b, d] = cov, tr = (a + d) / 2, det = a * d - b * b;
+    const disc = Math.sqrt(Math.max(0, tr * tr - det));
+    const l1 = Math.max(tr + disc, 1e-9), l2 = Math.max(tr - disc, 1e-9);
+    return [2 * Math.sqrt(l1), 2 * Math.sqrt(l2), Math.abs(b) < 1e-12 ? (a >= d ? 0 : Math.PI / 2) : Math.atan2(l1 - a, b)];
   }
   function onObstacles(r, p) {
     r.obstacles = p; r.obstaclesAt = performance.now();
@@ -297,6 +382,25 @@
         ctx.lineTo(ex - Math.cos(ang - 0.45) * 8, ey - Math.sin(ang - 0.45) * 8);
         ctx.lineTo(ex - Math.cos(ang + 0.45) * 8, ey - Math.sin(ang + 0.45) * 8);
         ctx.closePath(); ctx.fill();
+        // The Kalman look-ahead: a dotted line through the predicted points and a
+        // 2-sigma ellipse of the position uncertainty at the last one — where the
+        // costmap's predicted ribbon ends. Faint, so it never reads as a plan.
+        if (o.pred && o.pred.length) {
+          ctx.globalAlpha = 0.6; ctx.setLineDash([3, 4]); ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.moveTo(a, b);
+          for (const [, px, py] of o.pred) { const [qa, qb] = toPx(px, py); ctx.lineTo(qa, qb); }
+          ctx.stroke(); ctx.setLineDash([]);
+          // The end point solid: it is where the costmap's predicted ribbon ends.
+          const [, lx, ly] = o.pred[o.pred.length - 1], [la, lb] = toPx(lx, ly);
+          ctx.globalAlpha = 1; ctx.beginPath(); ctx.arc(la, lb, 3.5, 0, 7); ctx.fill();
+          if (o.cov) {
+            const [r1, r2, ang] = covEllipse(o.cov);
+            ctx.globalAlpha = 0.15; ctx.beginPath();
+            ctx.ellipse(la, lb, Math.max(3, r1 * view.scale), Math.max(3, r2 * view.scale), -ang, 0, 7);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1; ctx.lineWidth = 2;
+        }
         const label = `moving · ${o.speed.toFixed(1)} m/s`;
         const tw = ctx.measureText(label).width + 10;
         ctx.fillRect(a - tw / 2, b - 30, tw, 16);
@@ -392,6 +496,9 @@
     const r = robots.get(id), p = r && r.obstacles;
     c.perc.hidden = !packageWorld();
     if (r && packageWorld()) return drawCamPlates(c, g, r);
+    // Manipulation mode: the boxes are the table and the package the arm is working on, and
+    // they covered what the operator was aiming at (2026-11-16). Back in nav mode.
+    if (r && r.mode && r.mode.mode === "manip") return;
     if (!p || performance.now() - r.obstaclesAt > OBSTACLE_TTL_MS || !p.w || !p.h) return;
     g.font = '600 10px "IBM Plex Sans", system-ui, sans-serif'; g.textBaseline = "bottom";
     // Each picture showing gets the boxes: the depth is aligned to colour, so the same
@@ -453,8 +560,10 @@
     ctx.closePath();
   }
   function actorShape(a, p) {
-    if (a.shape === "cylinder") return ["circle", [p.x, p.y], a.radius];
-    const [sx, sy] = a.size, c = Math.cos(p.yaw), s = Math.sin(p.yaw);
+    // usd actors (a person, a forklift) carry the floor footprint the metrics
+    // score against: a disc (radius) or a rectangle along their heading.
+    if (a.shape === "cylinder" || (a.shape === "usd" && a.radius)) return ["circle", [p.x, p.y], a.radius];
+    const [sx, sy] = a.shape === "usd" ? a.footprint : a.size, c = Math.cos(p.yaw), s = Math.sin(p.yaw);
     return ["poly", [[sx / 2, sy / 2], [-sx / 2, sy / 2], [-sx / 2, -sy / 2], [sx / 2, -sy / 2]]
       .map(([x, y]) => [p.x + c * x - s * y, p.y + s * x + c * y])];
   }
@@ -639,7 +748,7 @@
       id, color: COLORS[robots.size % COLORS.length], pose: null, linkAt: -Infinity, plan: [],
       explore: null, exploreAt: -Infinity, task: null, taskAt: -Infinity, queueDepth: 0,
       nav: null, seenStamp: {}, odom: null, odomAt: -Infinity,
-      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity,
+      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity, head: null, headAt: -Infinity, arm: null, armAt: -Infinity, mode: null,
     };
     robots.set(id, r);
     // Kept so removeRobot can drop them when a run leaves this robot out.
@@ -664,8 +773,61 @@
       r.boxesAt = performance.now();
       drawCamObstacles(id);
     });
+    // The real head (nodes/arm_driver.py): where it is, in the sim's radians, so the sliders
+    // under the camera tile show and track it as they do the sim's (syncHeads).
+    sub(`/${id}/head_state`, "std_msgs/String", { throttle_rate: 200, queue_length: 1 }).subscribe((msg) => {
+      let h;
+      try { h = JSON.parse(msg.data); } catch (e) { return; }
+      const was = r.head && r.head.state;
+      // A report without a pose (arm_driver couldn't read one this time) keeps the last pose:
+      // blanking it hid the sliders and the head pad every other second (2026-11-16).
+      if (typeof h.pan !== "number" && r.head && typeof r.head.pan === "number") { h.pan = r.head.pan; h.tilt = r.head.tilt; }
+      else if (typeof h.pan === "number") r.headAt = performance.now();
+      const wasBoard = r.head && r.head.board;
+      r.head = h; r.headMsgAt = performance.now();
+      if ((h.state === "busy" || h.state === "error") && h.state !== was) toast(`${nameOf(id)}: head ${h.state}. ${h.message || ""}`);
+      noteBoard(id, "arm/head board", wasBoard, h);
+      syncHeads();
+    });
+    // The real arm and magnet (arm_driver's arm_state): shows the arm pad, reports refusals.
+    sub(`/${id}/arm_state`, "std_msgs/String", { throttle_rate: 200, queue_length: 1 }).subscribe((msg) => {
+      let a;
+      try { a = JSON.parse(msg.data); } catch (e) { return; }
+      const was = r.arm && r.arm.state, wasMag = r.arm && r.arm.magnet && r.arm.magnet.state;
+      r.arm = a; r.armAt = performance.now();
+      if ((a.state === "busy" || a.state === "error") && a.state !== was) toast(`${nameOf(id)}: arm ${a.state}. ${a.message || ""}`);
+      if (a.magnet && a.magnet.state === "error" && wasMag !== "error") toast(`${nameOf(id)}: ${a.magnet.message}`);
+      if (a.note) toast(`${nameOf(id)}: ${a.note}`);
+      syncArmPads();
+    });
+    // Nav / manipulation (arm_driver): every page follows the robot's mode, so the pad in front
+    // is the one that mode is for. Head is a manipulation pad, so manip leaves it in front.
+    sub(`/${id}/robot_mode`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
+      let m;
+      try { m = JSON.parse(msg.data); } catch (e) { return; }
+      const was = r.mode && r.mode.mode, wasNote = r.mode && r.mode.note;
+      r.mode = m;
+      if (m.note && m.note !== wasNote) toast(`${nameOf(id)}: ${m.note}`);
+      const c = cams.get(id);
+      if (c && m.mode !== was) { c.padMode = m.mode === "manip" ? "arm" : "drive"; applyPadMode(c); }
+      if (c) syncHeadLock(c, r);
+      if (m.mode !== was) drawCamObstacles(id);   // clear or restore the boxes now, not on the next obstacle message
+      if (c) syncPickLine(c);
+    });
     sub(`/${id}/pick_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
       try { r.pick = JSON.parse(msg.data); } catch (e) { /* keep the last one */ }
+      const c = cams.get(id);
+      if (c) syncPickLine(c);
+    });
+    // The real base (nodes/base_driver.py): say why the pad doesn't move it. Without this
+    // a held arrow on a board the Robot view holds, or one unplugged, did nothing silently.
+    sub(`/${id}/base_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
+      let b;
+      try { b = JSON.parse(msg.data); } catch (e) { return; }
+      const was = r.base && r.base.state, wasBoard = r.base && r.base.board;
+      r.base = b; r.baseAt = performance.now();
+      if ((b.state === "busy" || b.state === "error") && b.state !== was) toast(`${nameOf(id)}: base ${b.state}. ${b.message || ""}`);
+      noteBoard(id, "wheel board", wasBoard, b);
     });
 
     // Only the twist is used (speed / turn rate on the card); the pose comes from /tf.
@@ -1008,9 +1170,28 @@
       turn: tw ? `${Math.round((tw.angular.z * 180) / Math.PI)}°/s` : "—",
       togo,
       batt: battOf(r) == null ? "—" : `${battOf(r).toFixed(0)}%`,
+      hw: hardwareOf(r),
     };
   }
-  const FACTS = [["pos", "Position"], ["heading", "Heading"], ["speed", "Speed"], ["turn", "Turn rate"], ["togo", "To go"], ["obst", "Obstacles"], ["batt", "Battery"]];
+  const FACTS = [["pos", "Position"], ["heading", "Heading"], ["speed", "Speed"], ["turn", "Turn rate"], ["togo", "To go"], ["obst", "Obstacles"], ["batt", "Battery"], ["hw", "Hardware"]];
+  // The real robot's boards, as the drivers' own checks see them (feetech.probe's words). The
+  // drivers look every few seconds and reconnect by themselves; this line and the toasts are
+  // how the operator knows, instead of finding out from a press that did nothing (2026-11-19).
+  const BOARD_WORD = { ok: "ok", no_usb: "unplugged", no_power: "no power", busy: "in use by another program", unknown: "checking…" };
+  const boardWord = (b) => b.board === "partial" ? `servo${b.missing.length > 1 ? "s" : ""} ${b.missing.join(", ")} not answering` : BOARD_WORD[b.board] || b.board;
+  const BOARD_TTL_MS = 5000;
+  function noteBoard(id, what, was, b) {
+    if (!b.board || b.board === was || !was || was === "unknown" || b.board === "unknown") return;
+    toast(`${nameOf(id)}: ${what} ${b.board === "ok" ? "connected" : boardWord(b)}`);
+  }
+  function hardwareOf(r) {
+    const now = performance.now(), parts = [];
+    if (r.head && r.head.board && now - r.headMsgAt < BOARD_TTL_MS) parts.push(`Arm/head ${boardWord(r.head)}`);
+    if (r.base && r.base.board && now - r.baseAt < BOARD_TTL_MS) parts.push(`Wheels ${boardWord(r.base)}`);
+    const m = r.arm && r.arm.magnet;
+    if (m && now - r.armAt < BOARD_TTL_MS) parts.push(`Magnet ${m.state === "error" ? "not answering" : m.state === "ok" ? "ok" : "checking…"}`);
+    return parts.length ? parts.join(" · ") : "—";
+  }
   // Only the board knows it (fleet_tasks.py: a real BatteryState, or the sim model).
   const battOf = (r) => { const fr = fleetOf(r); return fr && typeof fr.battery_pct === "number" ? fr.battery_pct : null; };
 
@@ -1039,7 +1220,7 @@
         <div class="l2">${st.tag === "on a task" ? tile.title + (tile.sub ? ` · ${tile.sub}` : "") : esc(st.detail) + (r.queueDepth ? ` · ${r.queueDepth} waiting` : "")}</div>
         ${isOpen ? `<div class="more">
           <div class="cam-slot" data-cam="${esc(r.id)}"></div>
-          <dl class="facts" data-id="${esc(r.id)}">${FACTS.map(([k, label]) => `<div${k === "pos" ? ' class="wide"' : k === "obst" ? ' class="full"' : ""}><dt>${label}</dt><dd data-f="${k}">${esc(f[k])}</dd></div>`).join("")}</dl>
+          <dl class="facts" data-id="${esc(r.id)}">${FACTS.map(([k, label]) => `<div${k === "pos" ? ' class="wide"' : k === "obst" || k === "hw" ? ' class="full"' : ""}><dt>${label}</dt><dd data-f="${k}">${esc(f[k])}</dd></div>`).join("")}</dl>
           <div class="acts"><button class="btn small" data-act="stop">Stop</button>
             <button class="btn small" data-act="explore">${st.tag === "exploring" ? "Stop exploring" : "Explore"}</button>
             ${busy ? `<button class="btn small" data-act="clear" title="Cancel this robot's current task and everything queued behind it">Clear tasks</button>` : ""}</div>
@@ -1050,8 +1231,8 @@
     renderTargets();
   }
 
-  // Camera tile per open robot: short /snapshot polls, never MJPEG, and always
-  // qos_profile=sensor_data (see app.js for the failure mode both avoid). The element
+  // Camera tile per open robot: short /api/snapshot polls, never MJPEG; serve.py adds
+  // qos_profile=sensor_data upstream (see app.js for the failure mode both avoid). The element
   // outlives list rebuilds (renderFleet re-slots it), so the picture doesn't blink.
   // Camera, depth or both stacked, per card; a new card starts on whichever was picked last.
   const CAM_TOPIC = { rgb: "camera/rgb", depth: "camera/depth_color" };
@@ -1070,10 +1251,22 @@
       <button type="button" class="featbtn" data-cam-features aria-pressed="false" title="Show the visual features RTAB-Map is tracking (green = inlier driving the pose, amber = matched to the map, grey = detected only)">Features</button>
       <span class="featstat"></span>
       <div class="camsel" role="group" aria-label="Camera view"><button type="button" data-cam-mode="rgb">Camera</button><button type="button" data-cam-mode="depth">Depth</button><button type="button" data-cam-mode="split" title="Camera and depth, stacked">Split</button></div>
+      <div class="padmode" role="tablist" aria-label="What the pad controls" hidden><button type="button" data-padmode="drive" role="tab" title="Nav mode: drive the base, mapping runs (M switches)">Nav</button><button type="button" data-padmode="arm" role="tab" title="Manipulation mode: the arm, pick and rest, and the head (keys I/K/J/L, H centres); mapping pauses">Manip</button></div>
       <div class="drive" role="group" aria-label="Drive by hand" title="Drive by hand: hold an arrow. Keys W/A/S/D move, Q/E rotate, Space stops (they drive the robot in control)">
         <span></span><button type="button" data-drive="fwd" aria-label="Forward">&#9650;</button><span></span>
         <button type="button" data-drive="left" aria-label="Strafe left">&#9664;</button><button type="button" data-drive="stop" aria-label="Stop">&#9632;</button><button type="button" data-drive="right" aria-label="Strafe right">&#9654;</button>
         <button type="button" data-drive="rot-left" aria-label="Rotate left">&#8634;</button><button type="button" data-drive="back" aria-label="Back">&#9660;</button><button type="button" data-drive="rot-right" aria-label="Rotate right">&#8635;</button>
+        <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s, 30 deg/s" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s, 60 deg/s" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s, 90 deg/s" hidden>L3</button>
+      </div>
+      <div class="pickline" hidden><b></b><span></span></div>
+      <div class="armpad" role="group" aria-label="Move the arm" hidden>
+        <div class="tp hand" title="Drag to move the hand: up = away, down = toward, left / right; let go and it stops. Keys: arrows"><i class="ax t">away</i><i class="ax b">toward</i><i class="ax l">left</i><i class="ax r">right</i><b class="knob"></b></div>
+        <div class="tp z" title="Drag up / down to raise / lower the hand. Keys: Page Up / Page Down"><i class="ax t">up</i><i class="ax b">down</i><b class="knob"></b></div>
+        <div class="side">
+          <button type="button" data-wf="1" title="Wrist up (hold, or the Z key)">wrist &#8593;</button><button type="button" data-wf="-1" title="Wrist down (hold, or the X key)">wrist &#8595;</button>
+          <div class="lv" role="group" aria-label="Arm speed" title="Arm speed (keys 1-4); Space stops the arm"><button type="button" data-lv="0">L1</button><button type="button" data-lv="1">L2</button><button type="button" data-lv="2">L3</button><button type="button" data-lv="3">L4</button></div>
+          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><button type="button" data-arm-act="unload" title="Look down into the body, pick the package there and put it on the taught table pose (the base stays put: drive up to the table first)">Unload</button><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button></div></details></div>
+        </div>
       </div>`;
     const perc = document.createElement("div");
     perc.className = "perc"; perc.hidden = true;
@@ -1087,6 +1280,9 @@
           mode: camDefault, timers: {}, token: 0, headAt: -Infinity, headSent: 0, features: false, featSub: null, featData: null, featAt: -Infinity };
     cams.set(id, c);
     wireHead(id, c);
+    wireHeadKeys(id, c);
+    wireArmPad(id, c, el.querySelector(".armpad"));
+    wirePadMode(id, c, el);
     syncCamButtons(c);
     wireDrivePad(id, el.querySelector(".drive"));
     return c;
@@ -1111,11 +1307,60 @@
       if (performance.now() - c.headSent >= 1000 / HEAD_HZ) send();
     });
     c.head.addEventListener("change", send); // the last position, whatever the rate limit dropped
+    c.headSend = send;
+  }
+  // Head keys (2026-11-20, replacing the Head tab's pad): hold I/K to look up/down, J/L
+  // left/right; H centres. They move the sliders, which stay the one source of what is sent,
+  // so a key and a drag can't disagree. Tilt > 0 looks down, pan > 0 left.
+  const HEAD_KEY_RAD_S = 1.2, HEAD_KEYS = { i: ["tilt", -1], k: ["tilt", 1], j: ["pan", 1], l: ["pan", -1] };
+  function wireHeadKeys(id, c) {
+    const setAxis = (key, rad) => {
+      const inp = c.head.querySelector(`[data-head="${key}"]`);
+      inp.value = Math.max(Number(inp.min), Math.min(Number(inp.max), rad));
+      c.head.querySelector(`[data-head-out="${key}"]`).textContent = headText(Number(inp.value));
+    };
+    const held = new Set();
+    let timer = null, last = 0;
+    const step = () => {
+      const now = performance.now(), dt = (now - last) / 1000; last = now;
+      c.headAt = now;
+      for (const k of held) {
+        const [key, sign] = HEAD_KEYS[k];
+        setAxis(key, Number(c.head.querySelector(`[data-head="${key}"]`).value) + sign * HEAD_KEY_RAD_S * dt);
+      }
+      c.headSend();
+    };
+    const stop = () => { clearInterval(timer); timer = null; c.headSend(); };
+    c.headKeys = {
+      down(e) {
+        const k = e.key.toLowerCase();
+        if (k === "h") { c.headAt = performance.now(); setAxis("pan", 0); setAxis("tilt", 0); c.headSend(); return true; }
+        if (!HEAD_KEYS[k]) return false;
+        held.add(k);
+        if (!timer) { last = performance.now(); timer = setInterval(step, 1000 / HEAD_HZ); }
+        return true;
+      },
+      up(e) { if (held.delete(e.key.toLowerCase()) && !held.size && timer) stop(); },
+      release() { if (held.size) { held.clear(); stop(); } },
+      handles: (e) => e.key.toLowerCase() === "h" || !!HEAD_KEYS[e.key.toLowerCase()],
+    };
+  }
+  // Nav holds the real head forward (arm_driver ignores head_cmd there): the sliders say so
+  // instead of springing back. The sim has no robot_mode, so its head stays free.
+  function syncHeadLock(c, r) {
+    const locked = !!(r && r.mode && r.mode.mode === "nav");
+    for (const s of c.head.querySelectorAll("[data-head]")) s.disabled = locked;
+    c.head.title = locked ? "Nav mode holds the camera forward (mapping assumes it). Manip to aim it." : "";
   }
   function syncHeads() {
     for (const [id, c] of cams) {
-      const h = worldTruth && worldTruth.head && worldTruth.head[id];
+      // The sim's ground truth, or the real head's own report (arm_driver's head_state).
+      const r = robots.get(id);
+      const real = r && r.head && typeof r.head.pan === "number" && performance.now() - r.headAt < 3000 ? r.head : null;
+      const h = (worldTruth && worldTruth.head && worldTruth.head[id]) || real;
       c.head.hidden = !h;
+      c.hasHead = !!h;
+      applyPadMode(c);
       if (!h || performance.now() - c.headAt < HEAD_HANDS_OFF_MS) continue; // not under the operator's hand
       for (const [key] of HEAD_AXES) {
         c.head.querySelector(`[data-head="${key}"]`).value = h[key];
@@ -1142,11 +1387,32 @@
   const drives = new Map(); // id -> {held: Set, timer}
   const driveOf = (id) => drives.get(id) || drives.set(id, { held: new Set(), timer: null }).get(id);
 
+  // The real base's speed levels: XLeRobot's three, the same as configs/drive_base.yaml's
+  // speed_levels and the Robot view's gamepad. base_driver clamps to the top one whatever is sent.
+  // Each page starts at L1, so a stray touch after a reload never starts fast. The sim keeps
+  // DRIVE_LINEAR_MPS (its base's URDF limit): the levels are a real-robot thing.
+  const DRIVE_LEVELS = [[0.1, 30], [0.2, 60], [0.3, 90]];
+  function driveScale(id) {
+    if (platform !== "real") return [1, 1];
+    const [mps, dps] = DRIVE_LEVELS[driveOf(id).level || 0];
+    return [mps / DRIVE_LINEAR_MPS, (dps * Math.PI / 180) / DRIVE_ANGULAR_RADPS];
+  }
   function drivePublish(id) {
     const d = driveOf(id);
     let x = 0, y = 0, z = 0;
     for (const cmd of d.held) { const v = DRIVE_VECTORS[cmd]; x += v[0]; y += v[1]; z += v[2]; }
-    publish(`/${id}/cmd_vel`, "geometry_msgs/Twist", { linear: { x, y, z: 0 }, angular: { x: 0, y: 0, z } });
+    const [kl, ka] = driveScale(id);
+    x *= kl; y *= kl; z *= ka;
+    if (platform === "real") {
+      // Stamped with the send time on its own topic: nodes/base_driver.py drops a command
+      // that arrives backlogged (rosbridge behind under load) instead of replaying it late.
+      const t = Date.now();
+      publish(`/${id}/cmd_vel_pad`, "geometry_msgs/TwistStamped", {
+        header: { stamp: { sec: Math.floor(t / 1000), nanosec: (t % 1000) * 1e6 }, frame_id: "teleop" },
+        twist: { linear: { x, y, z: 0 }, angular: { x: 0, y: 0, z } } });
+    } else {
+      publish(`/${id}/cmd_vel`, "geometry_msgs/Twist", { linear: { x, y, z: 0 }, angular: { x: 0, y: 0, z } });
+    }
     const c = cams.get(id);
     if (c) for (const b of c.el.querySelectorAll("[data-drive]")) b.classList.toggle("held", d.held.has(b.dataset.drive));
   }
@@ -1178,6 +1444,19 @@
     drivePublish(id);
   }
   function wireDrivePad(id, pad) {
+    const levels = pad.querySelectorAll("[data-drive-level]");
+    const showLevel = () => levels.forEach((b) => {
+      b.hidden = platform !== "real";
+      b.classList.toggle("sel", Number(b.dataset.driveLevel) === (driveOf(id).level || 0));
+    });
+    for (const b of levels) b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      driveOf(id).level = Number(b.dataset.driveLevel);
+      showLevel();
+      if (driveOf(id).held.size) drivePublish(id);   // a held arrow changes speed right away
+    });
+    pad.showLevel = showLevel;
+    showLevel();
     for (const b of pad.querySelectorAll("[data-drive]")) {
       const cmd = b.dataset.drive;
       b.addEventListener("pointerdown", (e) => { e.preventDefault(); e.stopPropagation(); b.setPointerCapture(e.pointerId); driveStart(id, cmd); });
@@ -1190,6 +1469,197 @@
     pad.addEventListener("pointerdown", () => { pad.classList.add("on"); clearTimeout(fade); });
     pad.addEventListener("pointerup", () => { clearTimeout(fade); fade = setTimeout(() => pad.classList.remove("on"), 3000); });
   }
+  // -- the real arm (nodes/arm_driver.py on /<id>/arm_cmd) -------------------------------------
+  // Hold a button to move the HAND that way (arm_driver solves the joints); the pad re-sends
+  // at 10 Hz while held, the deadman, and a stop the moment nothing is held. Several held
+  // buttons add up (out + up = diagonal), like the drive pad. Magnet toggles; Pick asks the
+  // pick node for the one-button pick and place.
+  // handeye.py's touchpad (its page, 2026-11-13): a 2D pad for the hand (up = away, right =
+  // clockwise from above) and a tall one for height, proportional to how far the finger is from
+  // the centre, re-sent every 80 ms while a finger is down and zeroed when it lifts.
+  const ARM_SEND_MS = 80, ARM_DEAD = 0.08;
+  const armCmd = (id, cmd) => publishString(`/${id}/arm_cmd`, JSON.stringify(cmd));
+  function wireArmPad(id, c, pad) {
+    c.armPad = pad;
+    c.pickLine = pad.parentElement.querySelector(".pickline");
+    const J = { out: 0, left: 0, up: 0, tilt: 0, wf: 0, roll: 0 };
+    let timer = null, level = null;
+    const live = () => Object.values(J).some((v) => v);
+    const send = () => armCmd(id, level == null ? { jog: { ...J } } : { jog: { ...J }, level });
+    // A stop goes out only when the pad WAS moving the arm: arm_driver aborts a running pick on
+    // any stop or pad touch, and a stop sent on a mere focus change (window blur, a screenshot
+    // tool) aborted a pick that had just locked on (2026-11-16).
+    const update = () => {
+      if (live()) { if (!timer) { send(); timer = setInterval(send, ARM_SEND_MS); } }
+      else if (timer) { clearInterval(timer); timer = null; armCmd(id, { stop: true }); }
+    };
+    const dz = (v) => (Math.abs(v) < ARM_DEAD ? 0 : v);
+    function dragger(el, f) {
+      const knob = el.querySelector(".knob");
+      const at = (e) => {
+        const r = el.getBoundingClientRect();
+        const dx = Math.max(-1, Math.min(1, (e.clientX - r.left) / r.width * 2 - 1));
+        const dy = Math.max(-1, Math.min(1, (e.clientY - r.top) / r.height * 2 - 1));
+        f(dx, dy);
+        knob.style.left = `${(dx + 1) * 50}%`; knob.style.top = `${(dy + 1) * 50}%`;
+        update();
+      };
+      const end = () => { f(0, 0); knob.style.left = "50%"; knob.style.top = "50%"; update(); };
+      el.addEventListener("pointerdown", (e) => { e.preventDefault(); e.stopPropagation(); el.setPointerCapture(e.pointerId); el.classList.add("on"); at(e); });
+      el.addEventListener("pointermove", (e) => { if (el.hasPointerCapture(e.pointerId)) at(e); });
+      for (const n of ["pointerup", "pointercancel", "lostpointercapture"]) el.addEventListener(n, () => { el.classList.remove("on"); end(); });
+      el.addEventListener("click", (e) => e.stopPropagation()); // not a card click
+    }
+    dragger(pad.querySelector(".tp.hand"), (dx, dy) => { J.out = dz(-dy); J.left = dz(-dx); });
+    dragger(pad.querySelector(".tp.z"), (dx, dy) => { J.up = dz(-dy); });
+    for (const b of pad.querySelectorAll("[data-wf]")) {
+      b.addEventListener("pointerdown", (e) => { e.preventDefault(); e.stopPropagation(); b.setPointerCapture(e.pointerId); b.classList.add("held"); J.wf = Number(b.dataset.wf); update(); });
+      for (const n of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(n, () => { b.classList.remove("held"); J.wf = 0; update(); });
+      b.addEventListener("click", (e) => e.stopPropagation());
+    }
+    for (const b of pad.querySelectorAll("[data-lv]")) b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      level = Number(b.dataset.lv);
+      armCmd(id, { jog: { ...J }, level }); // takes effect now, even with no finger down
+      pad.querySelectorAll("[data-lv]").forEach((x) => x.classList.toggle("sel", x === b));
+    });
+    addEventListener("blur", () => { if (!live()) return; for (const k in J) J[k] = 0; update(); });
+    // Keyboard teleop (2026-11-20): the page's keydown hands keys here while this robot is
+    // selected with the Arm pad showing. Arrows move the hand, Page Up/Down raise and lower it,
+    // Z/X tilt the wrist; WASDQE stay the base's. Held keys re-send like a held finger, so
+    // letting go stops the arm through the same deadman. No magnet key: a stray press would
+    // drop a package.
+    const ARM_KEYS = { arrowup: ["out", 1], arrowdown: ["out", -1], arrowleft: ["left", 1], arrowright: ["left", -1],
+                       pageup: ["up", 1], pagedown: ["up", -1], z: ["wf", 1], x: ["wf", -1] };
+    const heldKeys = new Set();
+    const fromKeys = () => {
+      for (const ax of ["out", "left", "up", "wf"]) {
+        let v = 0;
+        for (const k of heldKeys) if (ARM_KEYS[k][0] === ax) v += ARM_KEYS[k][1];
+        J[ax] = Math.max(-1, Math.min(1, v));
+      }
+      update();
+    };
+    c.armKeys = {
+      down(e) {
+        const k = e.key.toLowerCase();
+        if (ARM_KEYS[k]) { heldKeys.add(k); fromKeys(); return true; }
+        if (/^[1-4]$/.test(k)) { pad.querySelector(`[data-lv="${Number(k) - 1}"]`).click(); return true; }
+        return false;
+      },
+      up(e) { if (heldKeys.delete(e.key.toLowerCase())) fromKeys(); },
+      stop() { heldKeys.clear(); for (const ax in J) J[ax] = 0; update(); },
+      release() { if (heldKeys.size) { heldKeys.clear(); fromKeys(); } },
+    };
+    pad.querySelector('[data-arm-act="magnet"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      const r = robots.get(id), m = r && r.arm && r.arm.magnet;
+      const on = !(m && (m.want === "on"));
+      armCmd(id, { magnet: on ? "on" : "off" });
+      toast(`${nameOf(id)}: magnet ${on ? "on" : "off"}`);
+    });
+    pad.querySelector('[data-arm-act="rest"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      const r = robots.get(id);
+      if (!r || !r.pick) return toast(`${nameOf(id)}: the arm's pick node isn't running`);
+      publishString(`/${id}/pick_request`, JSON.stringify({ cmd: "rest" }));
+    });
+    pad.querySelector('[data-arm-act="pick"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      // A pick node publishes a latched pick_status; without one nothing would answer.
+      const r = robots.get(id);
+      if (!r || !r.pick) return toast(`${nameOf(id)}: pick and place isn't running on this robot yet`);
+      publishString(`/${id}/pick_request`, JSON.stringify({ cmd: "auto" }));
+      toast(`${nameOf(id)}: pick and place started`);
+    });
+    // The ⋯ menu holds the teaching buttons: shut once one is used or the pointer goes elsewhere.
+    const more = pad.querySelector(".armmore");
+    more.querySelector(".menu").addEventListener("click", () => { more.open = false; });
+    document.addEventListener("pointerdown", (e) => { if (more.open && !more.contains(e.target)) more.open = false; });
+    // Teaching a new place spot: pick and keep holding, drive there with the pad, save it.
+    // Hidden once the place pose was taught (2026-11-19); drop `hidden` on the two buttons to
+    // teach a new one. Unload and Save table (2026-11-20) are the reverse: the body out onto a
+    // table pose taught the same way (Unload with none saved picks and holds).
+    for (const [act, msg] of [["pick_hold", "pick, then hold for you to place"], ["save_place", "saving the place pose"],
+                              ["unload", "unloading onto the table"], ["save_table", "saving the table pose"]]) {
+      pad.querySelector(`[data-arm-act="${act}"]`).addEventListener("click", (e) => {
+        e.stopPropagation();
+        const r = robots.get(id);
+        if (!r || !r.pick) return toast(`${nameOf(id)}: pick and place isn't running on this robot yet`);
+        publishString(`/${id}/pick_request`, JSON.stringify({ cmd: act }));
+        toast(`${nameOf(id)}: ${msg}`);
+      });
+    }
+    let fade = null;
+    pad.addEventListener("pointerdown", () => { pad.classList.add("on"); clearTimeout(fade); });
+    pad.addEventListener("pointerup", () => { clearTimeout(fade); fade = setTimeout(() => pad.classList.remove("on"), 3000); });
+  }
+  function syncArmPads() {
+    for (const [id, c] of cams) {
+      if (!c.armPad) continue;
+      const r = robots.get(id), a = r && r.arm && performance.now() - r.armAt < 3000 ? r.arm : null;
+      c.hasArm = !!a;
+      applyPadMode(c);
+      if (!a) continue;
+      if (typeof a.level === "number") c.armPad.querySelectorAll("[data-lv]").forEach((x) => x.classList.toggle("sel", Number(x.dataset.lv) === a.level));
+      const mag = c.armPad.querySelector('[data-arm-act="magnet"]');
+      const on = a.magnet && a.magnet.board === "ON";
+      mag.classList.toggle("on", !!on);
+      mag.textContent = on ? "Magnet ON" : "Magnet";
+    }
+  }
+
+  // -- one pad at a time over the camera: Nav (drive) / Manip (arm) (2026-11-16: all at once
+  // covered the picture; the Head tab became keys, 2026-11-20). Manip is offered only when an
+  // arm reports in (arm_state); the choice is remembered per browser.
+  const PAD_MODE_KEY = "sortbots.padMode";
+  function wirePadMode(id, c, el) {
+    c.robotId = id;
+    c.padModeEl = el.querySelector(".padmode");
+    c.drivePad = el.querySelector(".drive");
+    try { c.padMode = localStorage.getItem(PAD_MODE_KEY) || "drive"; } catch (e) { c.padMode = "drive"; }
+    for (const b of c.padModeEl.querySelectorAll("[data-padmode]")) b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      c.padMode = b.dataset.padmode;
+      try { localStorage.setItem(PAD_MODE_KEY, c.padMode); } catch (err) { /* per-page only */ }
+      // Nav and Manip are the ROBOT's mode (arm_driver pauses mapping in manipulation; nav
+      // holds the camera at its mount pose and ignores head_cmd). Without an arm there is no
+      // mode to set (the sim, a bare base).
+      const robotMode = { drive: "nav", arm: "manip" }[c.padMode];
+      if (robotMode && c.hasArm) publishString(`/${id}/robot_mode_cmd`, JSON.stringify({ mode: robotMode }));
+      applyPadMode(c);
+    });
+    applyPadMode(c);
+  }
+  function applyPadMode(c) {
+    if (!c.padModeEl) return;
+    const can = { drive: true, arm: !!c.hasArm };
+    const mode = can[c.padMode] ? c.padMode : "drive";
+    for (const b of c.padModeEl.querySelectorAll("[data-padmode]")) {
+      b.hidden = !can[b.dataset.padmode];
+      b.classList.toggle("on", b.dataset.padmode === mode);
+      b.setAttribute("aria-selected", String(b.dataset.padmode === mode));
+    }
+    c.padModeEl.hidden = !can.arm;   // drive alone: nothing to switch
+    c.drivePad.hidden = mode !== "drive";
+    if (c.armPad) c.armPad.hidden = mode !== "arm";
+    syncPickLine(c);
+  }
+  // The pick's phase and its own words (pick_status from arm_driver), over the picture in Arm
+  // mode: the page showed nothing while a pick searched, locked or failed (2026-11-16).
+  const PICK_PHASE_TONE = { FAILED: "bad", ABORTED: "bad", BUSY: "warn", PLACED: "ok", PICKED: "ok", REST: "ok", SAVED: "ok", IDLE: "" };
+  function syncPickLine(c) {
+    if (!c.pickLine) return;
+    const r = c.robotId && robots.get(c.robotId), p = r && r.pick, m = r && r.mode;
+    const show = c.padMode === "arm" && c.hasArm && p && p.phase;
+    c.pickLine.hidden = !show;
+    if (!show) return;
+    const mapping = m && m.mode === "manip" ? (m.mapping === "paused" ? " · mapping paused" : m.mapping === "unavailable" ? "" : " · pausing mapping…") : "";
+    c.pickLine.querySelector("b").textContent = p.phase;
+    c.pickLine.querySelector("span").textContent = (p.note || "") + mapping;
+    c.pickLine.dataset.tone = PICK_PHASE_TONE[p.phase] ?? (p.busy ? "busy" : "");
+  }
+
   // Keys drive the robot in control (the open card clicked into last), from anywhere on
   // the page except a form field; losing focus mid-drive releases everything, since the
   // keyup would never arrive.
@@ -1197,15 +1667,47 @@
     if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.target.closest && e.target.closest("input, select, textarea")) return;
     if (!selected || !open.has(selected)) return;
-    if (e.code === "Space") { e.preventDefault(); return driveRelease(selected); }
+    // The Drive view owns WASD for the real base (operator_drive.js): a key must never
+    // drive a ROS robot and the plugged-in one at once.
+    if (stageView === "drive") return;
+    // WASDQE drive the base whatever pad is up; the arm's keys (arrows, Page Up/Down, Z/X) only
+    // with the Arm pad showing, so they never move an arm nobody is looking at. Numbers set the
+    // speed of the pad that's up; Space stops both.
+    const cam = cams.get(selected);
+    const armUp = !!(cam && cam.padMode === "arm" && cam.armKeys && !cam.armPad.hidden);
+    // M flips Nav / Manip: the same as clicking the other tab (it sets the robot's mode too).
+    if (e.key.toLowerCase() === "m" && cam && cam.hasArm && cam.padModeEl) {
+      e.preventDefault();
+      cam.padModeEl.querySelector(`[data-padmode="${cam.padMode === "arm" ? "drive" : "arm"}"]`).click();
+      return;
+    }
+    if (e.code === "Space") { e.preventDefault(); if (armUp) cam.armKeys.stop(); if (cam && cam.headKeys) cam.headKeys.release(); return driveRelease(selected); }
+    if (armUp && cam.armKeys.down(e)) { e.preventDefault(); return; }
+    // The head (I/K/J/L, H centres): any pad, but the real robot ignores head_cmd in Nav.
+    if (cam && cam.headKeys && cam.hasHead && cam.headKeys.handles(e)) {
+      e.preventDefault();
+      const r = robots.get(selected);
+      if (r && r.mode && r.mode.mode === "nav") return toast(`${nameOf(selected)}: Nav holds the head forward; switch to Manip to aim it`);
+      cam.headKeys.down(e);
+      return;
+    }
+    if (/^[1-9]$/.test(e.key) && cam && cam.drivePad) {
+      const b = cam.drivePad.querySelector(`[data-drive-level="${Number(e.key) - 1}"]`);
+      if (b && !b.hidden) { e.preventDefault(); b.click(); }
+      return;
+    }
     const cmd = DRIVE_KEYS[e.key.toLowerCase()];
     if (cmd) { e.preventDefault(); driveStart(selected, cmd); }
   });
   addEventListener("keyup", (e) => {
+    for (const c of cams.values()) { if (c.armKeys) c.armKeys.up(e); if (c.headKeys) c.headKeys.up(e); }
     const cmd = DRIVE_KEYS[e.key.toLowerCase()];
     if (cmd) for (const id of drives.keys()) driveStop(id, cmd);
   });
-  const releaseAllDrives = () => { for (const [id, d] of drives) if (d.held.size) driveRelease(id); };
+  const releaseAllDrives = () => {
+    for (const [id, d] of drives) if (d.held.size) driveRelease(id);
+    for (const c of cams.values()) { if (c.armKeys) c.armKeys.release(); if (c.headKeys) c.headKeys.release(); }
+  };
   addEventListener("blur", releaseAllDrives);
   document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAllDrives(); });
   // -- SLAM feature overlay (nodes/feature_overlay.py, real platform) -------------------------
@@ -1301,7 +1803,7 @@
           msg.textContent = `No ${label} feed`;
           c.timers[feed] = setTimeout(tick, 3000);
         };
-        probe.src = `${VIDEO_BASE}/snapshot?topic=/${id}/${CAM_TOPIC[feed]}&qos_profile=sensor_data&_=${Date.now()}`;
+        probe.src = snapshotUrl(`/${id}/${CAM_TOPIC[feed]}`);
       };
       pic.style.backgroundImage = ""; msg.textContent = `Connecting to ${label}…`;
       tick();
@@ -1443,6 +1945,166 @@
     el.title = lines.join("\n");
   }
 
+  // -- sim or real, and the other consoles (serve.py /api/consoles) ---------------------------------
+  // One console per backend: the Jetson's serves the real robot, a desktop's the Isaac sim.
+  // The chip says which this page is driving, so a drive pad press is never a surprise, and
+  // its menu jumps to the other consoles (configs/consoles.yaml).
+  let consoles = [];
+  async function loadConsoles() {
+    let body;
+    try { const r = await fetch("/api/consoles"); if (!r.ok) return; body = await r.json(); } catch (e) { return; }
+    const chip = $("#platform-chip"), plat = body.platform;
+    if (plat !== "sim" && plat !== "real") { chip.hidden = true; return; }
+    consoles = body.consoles || [];
+    chip.hidden = false;
+    chip.dataset.platform = plat;
+    $("#estop-latch").hidden = plat !== "real";
+    $("#platform-label").textContent = plat === "real" ? "REAL" : "SIM";
+    chip.title = plat === "real" ? "Driving the real robot (this console runs on the robot)" : "Driving the Isaac simulation";
+    const here = location.host;
+    const list = $("#platform-list");
+    list.replaceChildren();
+    for (const c of consoles) {
+      const li = document.createElement("li");
+      let cur = false;
+      try { cur = new URL(c.url, location.href).host === here; } catch (e) { /* bad url: listed, not marked */ }
+      const a = document.createElement(cur ? "span" : "a");
+      if (!cur) a.href = c.url;
+      a.className = "console" + (cur ? " here" : "");
+      a.dataset.platform = c.platform;
+      a.innerHTML = `<b></b><span class="name"></span><span class="url"></span>`;
+      a.querySelector("b").textContent = c.platform === "real" ? "REAL" : "SIM";
+      a.querySelector(".name").textContent = c.name + (cur ? " (this page)" : "");
+      a.querySelector(".url").textContent = c.url;
+      li.appendChild(a);
+      list.appendChild(li);
+    }
+    $("#platform-none").hidden = consoles.some((c) => { try { return new URL(c.url, location.href).host !== here; } catch (e) { return false; } });
+  }
+  $("#platform-chip").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("#platform-pop");
+    pop.hidden = !pop.hidden;
+    $("#platform-chip").setAttribute("aria-expanded", String(!pop.hidden));
+  });
+  document.addEventListener("click", (e) => {
+    const pop = $("#platform-pop");
+    if (!pop.hidden && !pop.contains(e.target)) { pop.hidden = true; $("#platform-chip").setAttribute("aria-expanded", "false"); }
+  });
+
+  // -- the live map: save / load / clear without a restart ------------------------------------------
+  // serve.py's /api/map/{save,load,clear}: RTAB-Map's backup, load_database (on a COPY of the
+  // library file) and reset + reset_odom. Load and Clear throw away whatever wasn't saved, so
+  // both take a second click within CONFIRM_MS.
+  const MAPS_CONFIRM_MS = 4000;
+  const mapsRobot = () => (selected && robots.has(selected) ? selected : "robot_0");
+  const mapsLive = () => !!(session && session.state === "running" && !session.read_only);
+  function mapsMsg(text, bad) { const m = $("#maps-msg"); m.textContent = text || ""; m.hidden = !text; m.classList.toggle("bad", !!bad); }
+  function syncMapsBtn() { $("#maps-btn").hidden = !mapsLive(); if (!mapsLive()) $("#maps-pop").hidden = true; }
+  function armConfirm(btn, label, armedLabel) {
+    // First click arms (the label asks), a second within MAPS_CONFIRM_MS returns true.
+    if (btn.dataset.armed) { clearTimeout(btn._t); delete btn.dataset.armed; btn.textContent = label; return true; }
+    btn.dataset.armed = "1"; btn.textContent = armedLabel;
+    btn._t = setTimeout(() => { delete btn.dataset.armed; btn.textContent = label; }, MAPS_CONFIRM_MS);
+    return false;
+  }
+  async function mapsCall(url, body, busyText) {
+    mapsMsg(busyText);
+    for (const b of $("#maps-pop").querySelectorAll("button")) b.disabled = true;
+    try {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out.error || res.statusText);
+      return out;
+    } catch (e) {
+      mapsMsg(`Failed: ${e.message}`, true);
+      return null;
+    } finally {
+      for (const b of $("#maps-pop").querySelectorAll("button")) b.disabled = false;
+    }
+  }
+  // Extend (mapping) or Localize only, live (serve.py /api/map/mode -> RTAB-Map's set_mode_*).
+  // Never switched in this session: whatever the scenario started it in.
+  let mapsMode = "mapping";
+  function showMapsMode() {
+    for (const b of $("#maps-mode").querySelectorAll("[data-mode]")) b.classList.toggle("active", b.dataset.mode === mapsMode);
+  }
+  async function fetchMapsMode() {
+    let m = null;
+    try { m = (await (await fetch(`/api/map/mode?robot_id=${encodeURIComponent(mapsRobot())}`)).json()).mode; } catch (e) { /* fall back */ }
+    mapsMode = m || (session && session.run && session.run.localize ? "localize" : "mapping");
+    showMapsMode();
+  }
+  for (const b of document.querySelectorAll("#maps-mode [data-mode]")) b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (b.dataset.mode === mapsMode) return;
+    const out = await mapsCall("/api/map/mode", { mode: b.dataset.mode, robot_id: mapsRobot() },
+      b.dataset.mode === "localize" ? "Switching to localize only…" : "Switching to mapping…");
+    if (!out) return;
+    mapsMode = out.mode; showMapsMode();
+    mapsMsg(mapsMode === "localize" ? "Localize only: the map is used as it is and never changes." : "Mapping: the map grows as the robot drives.");
+    toast(mapsMode === "localize" ? "Map: localize only" : "Map: extending");
+  });
+  async function refreshMaps() {
+    fetchMapsMode();
+    const loaded = session && session.map_name;
+    $("#maps-current").textContent = loaded ? `· loaded from ${loaded}` : "· not saved yet";
+    const name = $("#maps-name");
+    if (!name.value) {
+      const d = new Date(), p2 = (n) => String(n).padStart(2, "0");
+      name.value = loaded || `map-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`;
+    }
+    let maps = [];
+    try { maps = (await (await fetch("/api/maps")).json()).maps || []; } catch (e) { /* list stays empty */ }
+    const list = $("#maps-list");
+    list.innerHTML = maps.map((m) => {
+      const area = m.coverage && m.coverage.known_m2 != null ? `${Math.round(m.coverage.known_m2)} m²` : "";
+      const when = (m.updated || m.created || "").slice(0, 10);
+      return `<li><span class="nm" title="${esc(m.description || m.title || m.name)}">${esc(m.name)}</span><span class="sub">${esc([area, when].filter(Boolean).join(" · "))}</span><button class="btn small" type="button" data-load="${esc(m.name)}">Load</button></li>`;
+    }).join("");
+    $("#maps-empty").hidden = maps.length > 0;
+    for (const b of list.querySelectorAll("[data-load]")) b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!armConfirm(b, "Load", "Replace live map?")) return mapsMsg("Loading replaces the live map: anything not saved is lost. Click again to load.");
+      // Loaded in whichever mode the toggle shows: Extend keeps adding to it, Localize only uses it as is.
+      const out = await mapsCall("/api/map/load", { name: b.dataset.load, robot_id: mapsRobot(), mode: mapsMode }, `Loading ${b.dataset.load}…`);
+      if (out) {
+        mapsMsg(`Loaded ${b.dataset.load} (${mapsMode === "localize" ? "localize only" : "extending it"}). Point the camera at somewhere it has seen and the robot snaps into the map.`);
+        toast(`Map ${b.dataset.load} loaded`); pollSession();
+      }
+    });
+  }
+  $("#maps-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("#maps-pop");
+    pop.hidden = !pop.hidden;
+    $("#maps-btn").setAttribute("aria-expanded", String(!pop.hidden));
+    if (!pop.hidden) { mapsMsg(""); $("#maps-name").value = ""; refreshMaps(); }
+  });
+  document.addEventListener("click", (e) => {
+    const pop = $("#maps-pop");
+    if (!pop.hidden && !pop.contains(e.target) && e.target.id !== "maps-btn") { pop.hidden = true; $("#maps-btn").setAttribute("aria-expanded", "false"); }
+  });
+  $("#maps-save").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("#maps-name").value.trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) return mapsMsg("Name: lowercase letters, digits, - and _", true);
+    // Blocking on the server: the grid off /map plus RTAB-Map's own backup of its database.
+    const out = await mapsCall("/api/map/save", { name, robot_id: mapsRobot() }, `Saving ${name}… (tens of seconds)`);
+    if (!out) return;
+    const pending = out.db_state && out.db_state !== "complete";
+    mapsMsg(pending ? `Saved ${name}: the grid is in, the pose graph is still pending (it completes on the next stop).` : `Saved ${name}.`);
+    toast(`Map saved as ${name}`);
+    refreshMaps();
+  });
+  $("#maps-clear").addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const b = e.currentTarget;
+    if (!armConfirm(b, "Clear map", "Wipe it? Click again")) return mapsMsg("Clearing wipes the live map and restarts at the origin: anything not saved is lost.");
+    const out = await mapsCall("/api/map/clear", { robot_id: mapsRobot() }, "Clearing…");
+    if (out) { mapsMsg("Cleared: mapping starts over from here."); toast("Map cleared"); }
+  });
+
   // -- gateway pin (comms overlay) -------------------------------------------------------------------
   // Where the fleet's gateway / access point stands, per platform (serve.py:
   // data/comms_gateway.json). Not a waypoint: nothing drives there.
@@ -1474,6 +2136,7 @@
         $('#tools [data-t="tp"]').hidden = platform !== "sim";
         if (platform !== "sim" && tool === "tp") setTool("select");
         $('#view [data-v="sim"]').hidden = platform !== "sim";
+        for (const c of cams.values()) { const pad = c.el.querySelector(".drive"); if (pad && pad.showLevel) pad.showLevel(); }
         if (platform !== "sim" && stageView === "sim") setView("2d");
         try { if (platform === "sim" && stageView === "2d" && localStorage.getItem("sortbots.mapView") === "sim") setView("sim"); } catch (e) { /* stay on the map */ }
       }
@@ -1788,14 +2451,23 @@
     if (!show) return;
     const starting = !!boot || (session && session.state === "stopping");
     const real = platform === "real", what = real ? "robot stack" : "simulation";
-    $("#empty-title").textContent = boot ? "Starting up" : session && session.state === "stopping" ? "Stopping"
-      : controlAvailable ? `${real ? "Robot stack" : "Simulation"} not running` : "Waiting for the robots";
-    $("#empty-sub").textContent = boot ? boot.text : starting ? "" : controlAvailable
-      ? `Start the ${what} to see your robots and give them tasks.`
-      : "No robot is reporting yet. Check that the robot console is running.";
+    // Searching: the stack is up (or this console can't start one) and no robot is reporting.
+    // Before it's up, the start-up phases keep their progress bar.
+    const list = [...robots.values()];
+    const searching = (session && session.state === "running") || !controlAvailable;
+    $("#empty-radar").hidden = !searching;
+    $("#empty-boot").hidden = searching || !boot;
+    if (searching) {
+      $("#empty-title").textContent = "No robots found";
+      $("#empty-sub").textContent = list.length ? `Searching… (${list.filter(online).length} of ${list.length} online)` : "Searching for robots…";
+    } else {
+      $("#empty-title").textContent = boot ? "Starting up" : session && session.state === "stopping" ? "Stopping"
+        : `${real ? "Robot stack" : "Simulation"} not running`;
+      $("#empty-sub").textContent = boot ? boot.text : starting ? "" : `Start the ${what} to see your robots and give them tasks.`;
+    }
     $("#empty-go").textContent = `Start ${what}`;
-    $("#empty-go").hidden = starting || !controlAvailable;
-    $("#empty-test").hidden = starting || !controlAvailable || real; // tests drive Isaac
+    $("#empty-go").hidden = starting || searching || !controlAvailable;
+    $("#empty-test").hidden = starting || searching || !controlAvailable || real; // tests drive Isaac
   }
 
   // A session started with demo: true (the Fleet demo preset) runs the task demo by
@@ -1860,9 +2532,11 @@
           refreshRoster();
         }
       }
-    } catch (e) { /* the console is down; keep the last known state */ }
+      outage.server(true);
+    } catch (e) { outage.server(false); /* the console is down; keep the last known state */ }
     renderHeader();
-    sessionTimer = setTimeout(pollSession, sessionActive() && session.state !== "running" ? 1000 : 3000);
+    syncMapsBtn();
+    sessionTimer = setTimeout(pollSession, outage.downAt !== null || (sessionActive() && session.state !== "running") ? 1000 : 3000);
   }
 
   function openSession() {
@@ -2049,6 +2723,40 @@
       saveWaypoints(waypoints.filter((w) => w.name !== del));
     }
   });
+  // E-STOP (real robot): latch /<id>/estop on every robot (nodes/base_driver.py brakes and then
+  // ignores all driving; arm_driver aborts a pick; the explorer stops), and cancel goals here
+  // too. Sent three times: a Bool lost on a flaky link must not leave the robot moving. The
+  // button reads the latch back from base_status, so every open page shows it, and release
+  // takes a second click within 4 s.
+  function sendEstop(on) {
+    for (const id of robots.keys()) {
+      for (let i = 0; i < 3; i++) setTimeout(() => publish(`/${id}/estop`, "std_msgs/Bool", { data: on }), i * 150);
+      if (on) stopRobot(id);
+    }
+  }
+  const estopLatched = () => [...robots.values()].some((r) => r.base && r.base.estop && performance.now() - (r.baseAt || 0) < 5000);
+  function syncEstop() {
+    const b = $("#estop-latch");
+    const on = estopLatched();
+    b.classList.toggle("latched", on);
+    if (!b.dataset.armed) b.textContent = on ? "E-STOPPED · Release" : "E-STOP";
+    b.title = on ? "E-stop is latched on the robot: wheels braked, all driving refused. Click twice to release"
+                 : "Emergency stop: brake every robot's wheels NOW and refuse all driving (pad, Nav2, explore) until released";
+  }
+  $("#estop-latch").addEventListener("click", () => {
+    const b = $("#estop-latch");
+    if (!estopLatched()) { sendEstop(true); b.classList.add("latched"); b.textContent = "E-STOPPED · Release"; toast("E-STOP: every robot braked"); return; }
+    if (!b.dataset.armed) {
+      b.dataset.armed = "1"; b.textContent = "Release? Click again";
+      setTimeout(() => { delete b.dataset.armed; syncEstop(); }, 4000);
+      return;
+    }
+    delete b.dataset.armed;
+    sendEstop(false);
+    toast("E-stop released: driving allowed again");
+  });
+  setInterval(syncEstop, 500);
+
   // Stop all: halt every robot NOW (it is still the emergency button), then end the
   // sim, asking only what can't be undone: whether this run's map is kept. Same server
   // calls as the session panel's Stop and Save & finish, so nobody has to go through
@@ -2118,10 +2826,24 @@
     stopCall("/api/session/finish", { name }, `Saving ${name}, then shutting the sim down…`);
   });
   $("#session-chip").addEventListener("click", openSession);
+  $("#outage-start").addEventListener("click", () => { $("#outage").hidden = true; openSession(); });
+  $("#outage-close").addEventListener("click", () => { outage.dismissed = true; $("#outage").hidden = true; });
   $("#empty-go").addEventListener("click", openSession);
   $("#sp-x").addEventListener("click", closeSession);
+  // Keyboard shortcuts: the ? button or key (not while typing); Esc, × or a click outside closes.
+  const keysDlg = $("#keys-dlg");
+  $("#keys-btn").addEventListener("click", () => { keysDlg.hidden = !keysDlg.hidden; });
+  $("#kd-x").addEventListener("click", () => { keysDlg.hidden = true; });
+  keysDlg.addEventListener("click", (e) => { if (e.target === keysDlg) keysDlg.hidden = true; });
+  addEventListener("keydown", (e) => {
+    if (e.key !== "?" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target.closest && e.target.closest("input, select, textarea")) return;
+    e.preventDefault();
+    keysDlg.hidden = !keysDlg.hidden;
+  });
   $("#session").addEventListener("click", (e) => { if (e.target.id === "session") closeSession(); });
   addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#keys-dlg").hidden) { $("#keys-dlg").hidden = true; return; }
     if (e.key === "Escape" && !$("#stop-dlg").hidden) { closeStopDialog(); return; }
     if (e.key === "Escape") {
       if (drag) { drag = null; press = null; dirty = true; canvas.style.cursor = "grab"; return; } // abandon a send mid-drag
@@ -2129,6 +2851,7 @@
       return;
     }
     if (e.target.closest && e.target.closest("input, select, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (stageView === "drive") return; // map tools have no map to act on
     const t = { v: "select", f: "wp", r: "gw", t: "tp" }[e.key.toLowerCase()];
     if (t && !(t === "tp" && platform !== "sim")) setTool(t);
   });
@@ -2146,6 +2869,7 @@
     if (v === true) v = "3d"; else if (v === false) v = "2d";
     if (v === "3d" && !window.sortbotsCloud) v = "2d";
     if (v === "sim" && platform !== "sim") v = "2d";
+    if (v === "drive" && !(window.sortbotsDrive && window.sortbotsDrive.available)) v = "2d";
     stageView = v; view3d = v === "3d";
     const onMap = v === "2d";
     for (const b of document.querySelectorAll("#view button")) b.classList.toggle("active", b.dataset.v === v);
@@ -2159,6 +2883,10 @@
       window.sortbotsCloud.show(); syncCloudRobots();
     } else if (cloudMounted) window.sortbotsCloud.hide();
     setSimView(v === "sim");
+    $("#driveview").hidden = v !== "drive";
+    $("#stage").classList.toggle("driving", v === "drive");
+    // operator_drive.js starts and stops its camera polls and gamepad loop on this.
+    dispatchEvent(new CustomEvent("sortbots:view", { detail: v }));
     if (onMap) { setTool(tool); dirty = true; }
     try { localStorage.setItem("sortbots.mapView", v); } catch (e) { /* this tab only */ }
   }
@@ -2187,7 +2915,7 @@
       probe.onload = () => { if (token !== simView.token) return; pic.style.backgroundImage = `url(${probe.src})`; msg.textContent = ""; simView.timer = setTimeout(tick, 250); };
       // The first frames take a moment: the render product is created on the first beat.
       probe.onerror = () => { if (token !== simView.token) return; if (!pic.style.backgroundImage) msg.textContent = "Starting the sim camera…"; simView.timer = setTimeout(tick, 1500); };
-      probe.src = `${VIDEO_BASE}/snapshot?topic=/sim/view/rgb&qos_profile=sensor_data&_=${Date.now()}`;
+      probe.src = snapshotUrl("/sim/view/rgb");
     };
     tick();
   }
@@ -2444,7 +3172,7 @@
 
   // -- boot ----------------------------------------------------------------------------------------------------------------------
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
-  refreshRoster(); loadWaypoints(); loadGateway(); pollSession(); loadVersion();
+  refreshRoster(); loadWaypoints(); loadGateway(); pollSession(); loadVersion(); loadConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
   try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
   setInterval(loadWaypoints, 10000); // another operator may have added pins
@@ -2454,5 +3182,5 @@
   setInterval(refreshRoster, 15000);
 
   // Test hook: the offline test (tests/operator_test.mjs) drives state through here.
-  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion };
+  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion, loadConsoles };
 })();

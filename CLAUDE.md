@@ -27,12 +27,22 @@ real` scenarios run `scripts/run_robot.sh` → `sortbots_bringup.launch.py
 platform:=real`. Runbook: `docs/real-robot.md`.
 
 - The real stack uses `use_sim_time:=false`, RTAB-Map visual odometry, and no IMU
-  (a plain D435 has none, so `wait_imu_to_init` must be false). Nav2 is off until
-  a base driver exists.
+  (a plain D435 has none, so `wait_imu_to_init` must be false). Nav2, the
+  explorer and task_manager run only with `run_robot.sh --nav` (`real_explore`,
+  `real_nav`); `nodes/base_driver.py` drives the wheels from `cmd_vel`.
 - `/etc/nv_tegra_release` isn't visible inside the container, so
   `SORTBOTS_PLATFORM=real` has to be set there. `scripts/jetson.sh` sets it.
 - The container's DDS is localhost-only on purpose, so a desktop sim on the LAN
   can't cross-talk with `/robot_0/*`.
+- Driving it by hand and its one-button pick and place need no ROS: the operator
+  view's **Robot** view, `serve.py --drive` on the machine the robot is plugged
+  into (`docs/drive.md`). The arm's own tools (`scripts/arm.sh`, `handeye pick`)
+  run in the `lerobot` env; one process owns a servo board or the D435 at a time.
+- The arm's calibration is in the repo (`configs/calibration/`), not only in
+  `~/.cache`: `scripts/calibration.sh install` on a new machine, `save` and commit
+  after recalibrating. On the Jetson the Robot view runs on the host (miniforge's
+  lerobot env) with the ROS console stopped, reached by SSH tunnel
+  (`docs/real-robot.md`).
 
 ## Layout
 
@@ -50,7 +60,7 @@ This is **not a colcon workspace** — there is no `src/`, no `package.xml`, no
 | `hardware/` | the real magnet end effector's CAD (`magnet_effector/`, CadQuery in its own `hardware/.venv`, never the sim/ROS/lerobot envs); `params.py` is the source of truth for the TCP offset `simtest/magnet.py` uses |
 | pick and place | `nodes/{package_detector,package_vision,box_geometry,magnet_pick,pick_planner,arm_kin}.py`: camera → plate pose → dock → IK, numpy only (no torch in the stack). The `pick_*` tests, `--perception oracle`, the envelope numbers and what is not yet verified live: `docs/manipulation.md` |
 | `maps/` | saved map library — named, committed snapshots of explored maps |
-| `splat/` | optional Gaussian-splat reconstruction of saved maps; runs on the WORKSTATION in its own conda env `splat`, never on the Jetson (`scripts/splat.sh`, `docs/real-robot.md`) |
+| `splat/` | optional Gaussian-splat reconstruction of saved maps; runs on the WORKSTATION in its own env (conda `splat`, or a uv venv where there is no conda; `scripts/install_splat.sh`), never on the Jetson; no ROS needed (`splat/rtabmap_db.py`). Shown in the operator view's 3D cloud → Splat (`scripts/splat.sh`, `docs/real-robot.md`) |
 | `commsim/` | fleet comms simulation (mesh, Zenoh, task auction), system python3 only; `core/protocol.py` is the allocator `nodes/fleet_tasks.py` runs, `viz/demo.py` the model behind the operator's Comms overlay (`docs/commsim.md`) |
 | `docs/` | the project docs, one page per topic; `README.md` indexes them |
 

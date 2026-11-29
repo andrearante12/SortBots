@@ -27,12 +27,19 @@
 # (launch/sortbots_slam_workstation.launch.py, tasks/slam_offload.md@6501799). The
 # default `all` maps on the Jetson as before, at lower CPU priority.
 #
-# Not started, on purpose: Nav2, task_manager, magnet_pick and the explorer.
-# There is no base driver yet, so nothing would move; the dashboard's drive
-# pad publishes /<id>/cmd_vel into the void until nodes/base_driver.py exists.
-# --fleet-tasks starts nodes/fleet_tasks.py anyway, so the robot bids in the
-# fleet auction and the gateway's board shows what it wins (the comms demo).
-# Nothing works a won task: it stays claimed until cancelled on the board.
+# --nav adds Nav2, the explorer and task_manager (configs/nav2_real.yaml,
+# explorer_real.yaml): the operator view's Explore button, click-to-go and the Tasks
+# pane's point-to-point tasks then work as in the sim. Off by default: Nav2 is real CPU
+# on the Orin next to RTAB-Map, and the Jetson has browned out under load. task_manager
+# rides on --nav because without Nav2 every task it took would just fail; on the robot
+# its tasks are nav-only (pickup/dropoff dwell, or goto). Never started: magnet_pick
+# (the arm's pick is nodes/arm_driver.py's).
+# nodes/base_driver.py drives the wheels from /<id>/cmd_vel (the drive pad, or Nav2),
+# capped at configs/drive_base.yaml's ros.speed_level and latched by /<id>/estop.
+# --fleet-tasks starts nodes/fleet_tasks.py without --nav, so the robot bids in the
+# fleet auction and the gateway's board shows what it wins, but nothing drives a won
+# task (it stays claimed until cancelled on the board). With --nav it already runs
+# beside task_manager, which drives the task (2026-11-28, docs/commsim.md "Demo").
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -60,6 +67,7 @@ PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry rtabmap_viz
                    fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py recon_cloud_merge.py \
                    depth_colorizer.py feature_overlay.py obstacle_cloud.py \
                    obstacle_detector.py package_detector.py map_handoff.py rtabmap_sync \
+                   base_driver.py arm_driver.py \
                    sortbots_bringup.launch.py)
 KEEP_CONSOLE=false
 
@@ -79,6 +87,11 @@ stop_pipeline() {
     pkill -9 -f "$p" 2>/dev/null || true
   done
   sleep 1
+  # An STS3215 keeps its last speed: a base_driver that only died to the -9 above
+  # (it releases the wheels on SIGINT, but a hung one wouldn't) leaves the base
+  # rolling. Zero the wheels now that nothing holds their board. Skips a board
+  # the Robot view's drive bridge holds; that one has its own watchdog.
+  python3 "$REPO_ROOT/nodes/base_driver.py" --stop 2>&1 | sed 's/^/  /' || true
   # SIGKILLed Fast DDS participants never unlink their shared-memory segments
   # (16 MB each with configs/dds/fastdds_large_shm.xml), and /dev/shm is RAM —
   # the Orin's 8 GB, shared with the GPU. On the bench, 1,058 leaked segments
@@ -94,7 +107,7 @@ if [[ "${1:-}" == "stop" ]]; then
   exit 0
 fi
 
-ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; FLEET_TASKS=false
+ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -103,8 +116,9 @@ while [[ $# -gt 0 ]]; do
     --map)      MAP_DB="$2"; shift 2;;
     --keep-console) KEEP_CONSOLE=true; shift;;
     --slam-role) SLAM_ROLE="$2"; shift 2;;
+    --nav)      NAV=true; shift;;
     --fleet-tasks) FLEET_TASKS=true; shift;;
-    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
   esac
 done
@@ -161,6 +175,12 @@ ROS_ENV="source '$ROS_SETUP'; \
 #   (tasks/slam_offload.md@6501799) that delivered 1.6 Hz of 11.7 Hz published, and
 #   odometry processed 23 of 832 frames. Unset it to compare.
 
+# Only with --fleet-tasks: left unset, the launch starts fleet_tasks with
+# task_manager (--nav). Passing fleet_tasks:=false by default switched the
+# auction off under --nav (found merging main, 2026-11-28).
+FLEET_ARG=""
+[[ -n "$FLEET_TASKS" ]] && FLEET_ARG="fleet_tasks:=$FLEET_TASKS"
+
 echo "[run_robot] launching RTAB-Map + RealSense D435 for $ROBOT_ID..."
 # use_sim_time:=false — there is no /clock on hardware, and with it true every
 # node's clock would sit at zero waiting for one.
@@ -168,8 +188,7 @@ setsid bash -c "$ROS_ENV; \
   exec ros2 launch '$REPO_ROOT/launch/sortbots_bringup.launch.py' \
        platform:=real robot_id:=$ROBOT_ID robot_ids:=$ROBOT_ID \
        use_sim_time:=false rviz:=false \
-       nav2:=false task_manager:=false fleet_tasks:=$FLEET_TASKS \
-       scripted_pick:=false explore:=false \
+       nav2:=$NAV task_manager:=$NAV scripted_pick:=false explore:=$NAV explore_autostart:=false $FLEET_ARG \
        webui:=$WEBUI dashboard_port:=$DASHBOARD_PORT \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE" \
@@ -199,7 +218,7 @@ cat <<EOF
   SortBots robot is UP  ($ROBOT_ID, RealSense D435)
     * Web dashboard : http://localhost:$DASHBOARD_PORT/  (or the tailnet URL above)
         - head camera, live SLAM map, 3D reconstruction
-        - drive pad / nav goals do nothing yet: no base driver
+        - drive pad (base_driver); $( [[ "$NAV" == "true" ]] && echo "Nav2 + tasks + Explore ON" || echo "no Nav2: click-to-go, tasks and Explore need --nav" )
     * RTAB-Map      : visual odometry, no IMU; mapping $( [[ "$SLAM_ROLE" == "robot" ]] && echo "on the WORKSTATION (keyframes sent from here)" || echo "here, at nice 10" )
     * Map           : $MAP_DB $( [[ "$LOCALIZE" == "true" ]] && echo "(localization — read-only)" || { [[ "$RESUME" == "true" ]] && echo "(resumed — extending existing map)" || echo "(mapping — rebuilt this run)"; } )
   Log  : $BRINGUP_LOG

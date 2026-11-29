@@ -345,13 +345,16 @@ REAL_RUN_FLAGS = {
     # all = map on the Jetson; robot = map on the workstation from the robot's
     # keyframe stream (tasks/slam_offload.md@6501799). Real-only: sim has no Jetson.
     "slam_role": _choice("--slam-role", {"all", "robot"}),
-    # The fleet auction without task_manager (scripts/run_robot.sh
-    # --fleet-tasks): the robot bids and the gateway's board shows it win.
+    # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.
+    "nav": _switch("--nav", when=True),
+    # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
+    # bids and the gateway's board shows it win; nothing drives the task. --nav runs
+    # fleet_tasks anyway, beside task_manager.
     "fleet_tasks": _switch("--fleet-tasks", when=True),
 }
 
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
-    "slam_role": "all", "fleet_tasks": False}
+    "slam_role": "all", "nav": False, "fleet_tasks": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
@@ -947,6 +950,29 @@ def clear_map_blocking(robot_id: str = "robot_0") -> dict:
     _ros_service_call(f"/{rid}/rgbd_odometry/reset_odom", "std_srvs/srv/Empty", "{}")
     _publish_recon_reset(rid)
     return {"cleared": True, "robot_id": rid}
+
+
+# What set_map_mode_blocking last put each robot's RTAB-Map in, keyed (session_id, robot_id):
+# RTAB-Map has no service that reports it, and a new session starts in its scenario's mode.
+_MAP_MODE: dict[tuple, str] = {}
+MAP_MODES = {"localize": "set_mode_localization", "mapping": "set_mode_mapping"}
+
+
+def set_map_mode_blocking(mode: str, robot_id: str = "robot_0", session_id=None) -> dict:
+    """Switch the running RTAB-Map between mapping (the graph grows; a loaded map is extended)
+    and localization only (the map is used as it is, never changed), live, through RTAB-Map's
+    own set_mode_* services: no restart, unlike a localize scenario."""
+    if mode not in MAP_MODES:
+        raise maps_lib.MapError(f"mode must be one of {sorted(MAP_MODES)}")
+    rid = _check_robot_id(robot_id)
+    _ros_service_call(f"/{rid}/rtabmap/{MAP_MODES[mode]}", "std_srvs/srv/Empty", "{}")
+    _MAP_MODE[(session_id, rid)] = mode
+    return {"mode": mode, "robot_id": rid}
+
+
+def map_mode(robot_id: str = "robot_0", session_id=None):
+    """The mode set_map_mode_blocking set in this session, or None (the scenario's own)."""
+    return _MAP_MODE.get((session_id, str(robot_id)))
 
 
 def load_map_blocking(name: str, robot_id: str = "robot_0") -> dict:

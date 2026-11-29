@@ -65,6 +65,7 @@ window.fetch = (url, opts) => {
   }
   if (u.startsWith('/api/session') && !u.startsWith('/api/session/') && window.__fakeSession) return json(window.__fakeSession);
   if (u.startsWith('/api/version') && window.__fakeVersion) return json(window.__fakeVersion);
+  if (u.startsWith('/api/consoles') && window.__fakeConsoles) return json(window.__fakeConsoles);
   if (u.startsWith('/api/robots') && window.__fakeRobots) return json({ default: window.__fakeRobots[0], robots: window.__fakeRobots });
   // Stop all's dialog: record, never stop anything real.
   if ((u.startsWith('/api/session/stop') || u.startsWith('/api/session/finish')) && opts && opts.method === 'POST') {
@@ -83,6 +84,25 @@ window.fetch = (url, opts) => {
   if (u.startsWith('/api/tests/cancel')) { window.__testRun = { ...window.__testRun, running: false, exit: 130 }; return json(window.__testRun); }
   if (u.startsWith('/api/tests/results')) return json({ results: window.__testResults });
   if (u.startsWith('/api/tests/report')) return json({ markdown: '# crossing_yield\\nrecall 0.12' });
+  // The Drive view (operator_drive.js): a fake bridge, seeded from sessionStorage before
+  // a load because the page asks /api/drive as it loads. Never the real serve.py --drive.
+  if (u.startsWith('/api/drive')) {
+    if (window.__fakeDrive === undefined) window.__fakeDrive = JSON.parse(sessionStorage.getItem('__fakeDrive') || 'null');
+    const d = window.__fakeDrive;
+    if (!d) return json({ enabled: false, reason: 'drive is off' });
+    window.__drivePosts = window.__drivePosts || [];
+    if (u.startsWith('/api/drive/cmd')) { window.__drivePosts.push({ t: performance.now(), ...JSON.parse(opts.body) }); return json({ ok: true }); }
+    if (u.startsWith('/api/drive/robot/start')) {
+      if (d.arm_board) { window.__pickStarted = true; Object.assign(d, { pick_starting: true, pick_log: ['loading the camera'] }); return json({ ok: true, starting: true, mode: 'arm' }); }
+      Object.assign(d, d.onStart || {}, { running: true, note: "The arm isn't plugged in: camera and wheels only." }); return json({ ok: true, mode: 'drive' });
+    }
+    if (u.startsWith('/api/drive/robot/stop')) {
+      if (d.backend === 'handeye' || d.pick_starting) window.__pickStopped = true; else window.__driveStopped = true;
+      Object.assign(d, { running: false, backend: undefined, pick: undefined, pick_starting: false, note: null }); return json({ ok: true });
+    }
+    if (u.startsWith('/api/drive/pick') || u.startsWith('/api/drive/abort')) { (window.__drivePicks = window.__drivePicks || []).push(u.split('/').pop()); return json({ ok: true }); }
+    return json(d);
+  }
   return realFetch(url, opts);
 };
 window.confirm = () => true;
@@ -182,7 +202,9 @@ async function main() {
                { cwd: REPO_ROOT, env: { ...process.env, SORTBOTS_SESSIONS_DIR: sessionsDir,
                  // The gateway pin is saved by the real serve.py: never into data/.
                  SORTBOTS_COMMS_GATEWAY: path.join(sessionsDir, 'comms_gateway.json') } });
-  await waitFor(async () => (await fetch(`http://127.0.0.1:${PORT}/operator.html`)).ok, { what: 'serve.py' });
+  // Read the body, not just .ok: an unread response left undici's parser paused, and once the page
+  // outgrew its buffer the socket's end tripped an assert inside undici (node 24, 2026-11-16).
+  await waitFor(async () => { const r = await fetch(`http://127.0.0.1:${PORT}/operator.html`); await r.arrayBuffer(); return r.ok; }, { what: 'serve.py' });
   const roster = (await (await fetch(`http://127.0.0.1:${PORT}/api/robots`)).json()).robots || [];
   check('roster has at least two robots', roster.length >= 2, roster.join(','));
   const [r0, r1] = roster;
@@ -202,6 +224,13 @@ async function main() {
   }, { what: 'headless chrome' });
 
   const pageErrors = [];
+  const snapshotUrls = []; // every camera frame the page asked for
+  // Frames go through serve.py's /api/snapshot (same origin), never web_video_server's
+  // :8080 straight from the browser: 3.1.0 deadlocks with ~4 in flight (2026-11-28).
+  const snapshotsViaServe = (topic) => {
+    const mine = snapshotUrls.filter((u) => new URL(u).searchParams.get('topic') === topic);
+    return mine.length > 0 && mine.every((u) => { const x = new URL(u); return x.port === String(PORT) && x.pathname === '/api/snapshot'; });
+  };
   const page = cdp(target.webSocketDebuggerUrl, (m, cdpApi) => {
     if (m.method === 'Runtime.exceptionThrown') {
       const d = m.params.exceptionDetails; pageErrors.push(d.exception?.description || d.text); return;
@@ -213,6 +242,12 @@ async function main() {
         responseHeaders: [{ name: 'Content-Type', value: 'application/javascript' }],
         body: Buffer.from(ROSLIB_STUB).toString('base64') });
     }
+    if (request.url.includes('/api/drive/frame')) { // a 1x1 picture: the Drive view's camera
+      return cdpApi.send('Fetch.fulfillRequest', { requestId, responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'image/png' }],
+        body: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' });
+    }
+    if (request.url.includes('/snapshot')) snapshotUrls.push(request.url);
     if (request.url.includes('/snapshot') || request.url.includes('fonts.googleapis')) {
       return cdpApi.send('Fetch.failRequest', { requestId, errorReason: 'Failed' });
     }
@@ -326,6 +361,7 @@ async function main() {
     const panes = JSON.parse(await page.eval(`JSON.stringify([...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].map((p) => ({ w: p.offsetWidth, msg: p.textContent })))`));
     check(`${vp.label}: split shows the camera and the depth`, panes.length === 2 && panes.every((p) => p.w > 0), JSON.stringify(panes));
     check(`${vp.label}: split streams both feeds`, /camera/.test(panes[0].msg) && /depth/.test(panes[1].msg), JSON.stringify(panes));
+    check(`${vp.label}: split polls both feeds through serve.py`, snapshotsViaServe(`/${r0}/camera/rgb`) && snapshotsViaServe(`/${r0}/camera/depth_color`), JSON.stringify(snapshotUrls.slice(-4)));
     check(`${vp.label}: split stacks them vertically`, await page.eval(`(() => { const p = [...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')]; return p[0].offsetLeft === p[1].offsetLeft && p[0].offsetTop < p[1].offsetTop; })()`));
     await emit('/sim/world', { data: JSON.stringify({ world: 't', title: 't', props: [], actors: [], marks: [], packages: [{ id: 'pkg_0', label: 'b', size: [0.1, 0.1, 0.1], color: [0.7, 0.6, 0.4], magnet_face: '+x', z: 0, marker: 0 }] }) });
     await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'dock', target: [-6.5, 11.49, 1.0] }) });
@@ -351,6 +387,10 @@ async function main() {
     await page.eval(`(() => { const s = document.querySelector('${headSel} [data-head="tilt"]'); s.value = '0.8'; s.dispatchEvent(new Event('input', { bubbles: true })); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     const headCmd = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/head_cmd').at(-1) || null)`));
     check(`${vp.label}: moving a slider commands the head`, !!headCmd && headCmd.msg.name[1] === 'head_tilt_joint' && headCmd.msg.position[1] === 0.8 && headCmd.msg.position[0] === 0.1, JSON.stringify(headCmd));
+    // Unload / Save table (2026-11-20): the arm pad's reverse of Pick, one pick_request each.
+    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
+    const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
+    check(`${vp.label}: Unload and Save table send their pick requests`, JSON.stringify(pickReqs) === '["unload","save_table"]', JSON.stringify(pickReqs));
     await click(`#fleet .robot[data-id="${r0}"] [data-cam-mode="depth"]`);
     await sleep(100);
     check(`${vp.label}: leaving split shows one picture again`, (await page.eval(`[...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].filter((p) => p.offsetWidth).length`)) === 1);
@@ -393,7 +433,9 @@ async function main() {
     const obstacles = (moving) => ({ data: JSON.stringify({ stamp: 1, frame: `${r0}/base_link`, world_frame: null, floor_z: 0,
       w: 848, h: 480, count: 2, moving: moving ? 1 : 0, obstacles: [
         { track_id: 4, moving, speed_mps: 1.2, vel: [0, -1.2], centroid: [2.0, 0, 0.9], min: [1.9, -0.2, 0.1], max: [2.1, 0.2, 1.7],
-          extent_m: 0.4, height_m: 1.7, range_m: 1.9, bearing_deg: 0, n: 900, uv: [380, 60, 470, 470], clipped: false, hits: 8 },
+          extent_m: 0.4, height_m: 1.7, range_m: 1.9, bearing_deg: 0, n: 900, uv: [380, 60, 470, 470], clipped: false, hits: 8,
+          // Kalman look-ahead in the (base_link) world frame: 1.5 s of walking to the robot's right.
+          pos_w: [2.0, 0], cov: [0.01, 0, 0.02], pred: [[0.5, 2.0, -0.6], [1.0, 2.0, -1.2], [1.5, 2.0, -1.8]] },
         { track_id: 2, moving: false, speed_mps: 0, vel: [0, 0], centroid: [3.0, 1.0, 0.3], min: [2.9, 0.8, 0.1], max: [3.1, 1.2, 0.5],
           extent_m: 0.4, height_m: 0.5, range_m: 3.0, bearing_deg: 18, n: 200, uv: [100, 300, 200, 400], clipped: false, hits: 30 },
       ] }) });
@@ -416,7 +458,12 @@ async function main() {
     const [ax, ay] = await page.eval(`window.__operator.toPx(${ahead[0]}, ${ahead[1]})`);
     // The marker, its 1 s velocity arrow and its label, all around the obstacle.
     const near = await redPx('#map', ax, ay, 90), all = await redPx('#map');
-    check(`${vp.label}: a moving obstacle is marked on the map 2 m ahead of its robot`, near > 30 && near === all, `near=${near} all=${all}`);
+    // The 1.5 s look-ahead point: 1.8 m to the robot's right of the obstacle, in map.
+    const pend = [ahead[0] + 1.8 * Math.sin(0.5), ahead[1] - 1.8 * Math.cos(0.5)];
+    const [px, py] = await page.eval(`window.__operator.toPx(${pend[0]}, ${pend[1]})`);
+    const atPred = await redPx('#map', px, py, 10);
+    check(`${vp.label}: a moving obstacle is marked on the map 2 m ahead of its robot`, near > 30, `near=${near} all=${all}`);
+    check(`${vp.label}: ... with its predicted path drawn out to the 1.5 s point`, atPred > 3, `atPred=${atPred}`);
     check(`${vp.label}: the card counts obstacles, moving ones and the nearest`, (await f0('obst')) === '2, 1 moving · nearest 1.9 m', await f0('obst'));
     check(`${vp.label}: the camera tile boxes the obstacles`, (await redPx(`#fleet .robot[data-id="${r0}"] canvas.obst`)) > 50);
     await emit(`/${r0}/obstacle_tracks`, obstacles(false));
@@ -429,11 +476,13 @@ async function main() {
     check(`${vp.label}: ... from the camera tile`, (await redPx(`#fleet .robot[data-id="${r0}"] canvas.obst`)) === 0);
     check(`${vp.label}: ... and from the card`, (await f0('obst')) === '—', await f0('obst'));
     const tfm = await page.eval(`JSON.stringify([
-      window.__operator.obstaclesInMap({ obstacles: [{ track_id: 1, centroid: [1, 0, 0], min: [1, 0, 0], max: [1, 0, 0], vel: [1, 0] }] }, { x: 1, y: 2, yaw: Math.PI / 2 }, { yaw: 0 })[0],
-      window.__operator.obstaclesInMap({ obstacles: [{ track_id: 1, centroid: [1, 0, 0], min: [1, 0, 0], max: [1, 0, 0], vel: [1, 0] }] }, { x: 1, y: 2, yaw: Math.PI / 2 }, null)[0]])`);
+      window.__operator.obstaclesInMap({ obstacles: [{ track_id: 1, centroid: [1, 0, 0], min: [1, 0, 0], max: [1, 0, 0], vel: [1, 0], pred: [[1, 5, 0]], cov: [0.04, 0, 0.01] }] }, { x: 1, y: 2, yaw: Math.PI / 2 }, { x: 0, y: 0, yaw: 0 })[0],
+      window.__operator.obstaclesInMap({ obstacles: [{ track_id: 1, centroid: [1, 0, 0], min: [1, 0, 0], max: [1, 0, 0], vel: [1, 0], pred: [[1, 1, 0]], cov: [0.04, 0, 0.01] }] }, { x: 1, y: 2, yaw: Math.PI / 2 }, null)[0]])`);
     const [wOdom, wBase] = JSON.parse(tfm), close = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 1e-9);
     check(`${vp.label}: obstacle positions go base_link -> map, velocity stays in its world frame`, close(wOdom.at, [1, 3]) && close(wOdom.vel, [1, 0]), tfm);
     check(`${vp.label}: velocity without a world frame is rotated like a position`, close(wBase.vel, [0, 1]), tfm);
+    check(`${vp.label}: predicted points go through the world frame's pose, covariance rotates with it`,
+      close(wOdom.pred[0], [1, 5, 0]) && close(wBase.pred[0], [1, 1, 3]) && close(wBase.cov, [0.01, 0, 0.04]), tfm);
     // That wait also outlasted ONLINE_TTL_MS for both robots; a live one keeps sending /tf.
     await emit('/tf', tf('map', `${r0}/base_link`, -3, 2, 0.5));
     await emit('/tf', tf('map', `${r1}/base_link`, 4, -2, 3.1));
@@ -545,7 +594,7 @@ async function main() {
       }
       return n; })()`);
     check(`${vp.label}: no walker drawn without a sim world`, (await greenNear(1, 1, 30)) === 0);
-    await emit('/sim/world', { data: JSON.stringify({ world: 'aisle_crossing', title: 'Aisle crossing', props: [],
+    await emit('/sim/world', { data: JSON.stringify({ world: 'person_crossing', title: 'Person crossing', props: [],
       actors: [{ id: 'walker_1', label: 'walker', shape: 'cylinder', radius: 0.3, color: [0.1, 0.75, 0.2], path: [[-1, 1], [3, 1]], mode: 'pingpong' }] }) });
     await emit('/sim/ground_truth', { data: JSON.stringify({ wt: 4.2, running: true, actors: { walker_1: { x: 1, y: 1, yaw: 0, moving: true } } }) });
     await sleep(300);
@@ -1104,6 +1153,7 @@ async function main() {
   check('sim view: opening it shows the sim picture instead of the map',
         (await visible('#simview')) && !(await visible('#map')) && !(await visible('#comms-toggle')) && !(await visible('#tools')));
   check('sim view: opening it asks Isaac to render', JSON.stringify(await beats()) === '[true]', JSON.stringify(await beats()));
+  check('sim view: polls the render through serve.py', snapshotsViaServe('/sim/view/rgb'), JSON.stringify(snapshotUrls.slice(-2)));
   check('sim view: says it is waiting for the first frame', /Starting the sim camera/.test(await $text('#simview .msg')), await $text('#simview .msg'));
   await sleep(2300);
   check('sim view: keeps asking while open (a heartbeat, so a closed tab stops costing)', (await beats()).filter((b) => b).length >= 2, JSON.stringify(await beats()));
@@ -1191,6 +1241,18 @@ async function main() {
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'e' }))`);
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'w' }))`);
+  // Arm keyboard teleop (2026-11-20): with the Arm pad up, arrows and Page Up/Down move the hand.
+  await emit(`/${r1}/arm_state`, { data: JSON.stringify({ engaged: true, state: 'holding', level: 1 }) }); await sleep(150);
+  await page.eval(`window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('[data-padmode="arm"]').click()`); await sleep(100);
+  await page.eval(`window.__published.length = 0; window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown' }))`);
+  await sleep(250);
+  const armJogs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)))`));
+  check('arm keys: Up + Page Down jog the hand away and down, re-sent while held', armJogs.length >= 2 && armJogs.every((m) => m.jog && m.jog.out === 1 && m.jog.up === -1), JSON.stringify(armJogs.slice(0, 2)));
+  check('arm keys: and never drive the base', (await twists()).length === 0, JSON.stringify(await twists()));
+  await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keyup', { key: 'PageDown' }))`); await sleep(150);
+  const armLast = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)).at(-1) || null)`));
+  check('arm keys: letting go stops the arm', !!armLast && armLast.stop === true, JSON.stringify(armLast));
+  await page.eval(`window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('[data-padmode="drive"]').click()`);
   await shot('drive-pad');
   await page.eval(`window.__operator.select(null)`);
 
@@ -1205,6 +1267,31 @@ async function main() {
   check('branch: amber, with the restart command, when the server code is older than the checkout',
         await page.eval(`document.getElementById('build').classList.contains('stale') && /systemctl --user restart sortbots-console/.test(document.getElementById('build').title)`));
   await page.eval(`window.__fakeVersion = null; window.__operator.loadVersion()`); await sleep(200);
+
+  // -- SIM / REAL chip and the console menu -----------------------------------------------------------
+  console.log('\n--- platform chip ---');
+  await waitFor(async () => /\S/.test(await $text('#platform-label')), { what: 'the platform chip', tries: 20 });
+  check('platform: the header says SIM on a sim console', (await visible('#platform-chip')) && (await $text('#platform-label')) === 'SIM');
+  await page.eval(`window.__fakeConsoles = { platform: 'real', consoles: [
+    { name: 'Jetson', url: location.origin + '/', platform: 'real' },
+    { name: 'Workstation', url: 'http://workstation.example:8081/', platform: 'sim' }] }; window.__operator.loadConsoles()`);
+  await sleep(200);
+  check('platform: REAL, in the go colour, on the robot\'s console',
+        (await $text('#platform-label')) === 'REAL' && await page.eval(`document.getElementById('platform-chip').dataset.platform === 'real'`));
+  await page.eval(`document.getElementById('platform-chip').click()`); await sleep(100);
+  check('platform: the menu opens and marks this page, linking only the other console',
+        (await visible('#platform-pop')) && await page.eval(`(() => {
+          const here = document.querySelector('#platform-list .console.here'), links = [...document.querySelectorAll('#platform-list a.console')];
+          return here && /this page/.test(here.textContent) && links.length === 1 && links[0].href === 'http://workstation.example:8081/' && document.getElementById('platform-none').hidden;
+        })()`));
+  await page.eval(`document.body.click()`); await sleep(100);
+  check('platform: a click elsewhere closes the menu', !(await visible('#platform-pop')));
+  await page.eval(`window.__fakeConsoles = null; window.__operator.loadConsoles()`); await sleep(200);
+
+  // -- the real base's status: say why the pad doesn't move it --------------------------------------
+  await page.eval(`window.__emit('/robot_0/base_status', { data: JSON.stringify({ state: 'busy', message: 'The wheel board is in use by pid 42 (drive_bridge.py)' }) })`);
+  await sleep(150);
+  check('base: a busy wheel board is toasted with its holder', /base busy.*pid 42/.test(await page.eval(`document.body.innerText`)));
 
   // -- phones ---------------------------------------------------------------------------------------
   console.log('\n--- phone ---');
@@ -1386,6 +1473,122 @@ async function main() {
   check('3d: the chosen view survives a reload', await visible('#cloud'));
   await click('#view [data-v="2d"]'); await sleep(200);
   check('3d: back to 2D restores the map and tools', await visible('#map') && await visible('#tools') && !(await visible('#cloud')));
+
+  // -- Drive view: the real base + D435 over serve.py --drive (operator_drive.js) -------------
+  console.log('\n--- drive view ---');
+  await page.eval(`localStorage.clear(); sessionStorage.removeItem('__fakeDrive')`); await load();
+  check('drive: no Drive view unless serve.py offers it (--drive, localhost)', !(await visible('#view [data-v="drive"]')));
+  await page.eval(`sessionStorage.setItem('__fakeDrive', JSON.stringify({ enabled: true, running: false, arm_board: false,
+    speed_levels: [{ xy_mps: 0.1, theta_dps: 30 }, { xy_mps: 0.2, theta_dps: 60 }, { xy_mps: 0.3, theta_dps: 90 }],
+    onStart: { camera: { ok: true, fps: 29.7, error: null }, base: { ok: false, error: 'wheel servos {9, 10, 11}: missing id 11', ids: { l: 9, b: 10, r: 11 }, port: '/dev/ttyACM0' } } }))`);
+  await load();
+  check('drive: offered when serve.py says this browser may drive', await visible('#view [data-v="drive"]'));
+  check('drive: the view is called Robot, not the map tool\'s "Drive"', (await $text('#view [data-v="drive"]')) === 'Robot');
+  check('drive: the map\'s empty screen points to the Robot view', await page.eval(`!document.getElementById('empty-robot').hidden`));
+  await click('#view [data-v="drive"]'); await sleep(200); await load();
+  check('drive: the Robot view is reopened on reload when it was the last one', await visible('#driveview'));
+  await click('#view [data-v="2d"]'); await sleep(200);
+  await click('#empty-robot'); await sleep(200);
+  check('drive: its button opens the Robot view', await visible('#driveview'));
+  await click('#view [data-v="2d"]'); await sleep(200);
+  await click('#view [data-v="drive"]'); await sleep(300);
+  check('drive: the view swaps the map for the camera', await visible('#driveview') && !(await visible('#map')) && !(await visible('#tools')));
+  check('drive: not started says so, offers one Start, and the arm light says it is unplugged', /Not started/.test(await $text('#dv-msg')) && /no arm plugged in/.test(await $text('#dv-msg'))
+        && await visible('#dv-connect') && !(await visible('#dv-disconnect')) && /No arm/.test(await $text('#dv-arm')), await $text('#dv-msg'));
+  check('drive: the map\'s "not running" overlay stays off the camera', !(await visible('#empty')) && !(await visible('#link-down')));
+  await click('#dv-connect'); await sleep(1300);
+  check('drive: no arm: Start drives the camera and wheels in the same view, without asking, and says why', await visible('#dv-disconnect') && !(await visible('#dv-connect'))
+        && await visible('#driveview') && /arm isn't plugged in/.test(await $text('#dv-err')), await $text('#dv-err'));
+  check('drive: camera frames are shown', /url\(/.test(await page.eval(`document.querySelector('#driveview .pic').style.backgroundImage`)) && /fps/.test(await $text('#dv-cam')));
+  check('drive: a wheel bus problem is spelled out, camera still up', /missing id 11/.test(await $text('#dv-err')) && await visible('#dv-err')
+        && (await page.eval(`document.getElementById('dv-base').className`)).includes('bad'), await $text('#dv-err'));
+  await shot('drive-view');
+  // A fake standard-mapping pad: axes [lx, ly, rx, ry], buttons by index (7 = RT, 12/13 = d-pad).
+  await page.eval(`window.__pad = { id: 'Xbox Wireless Controller (STANDARD GAMEPAD)', connected: true, mapping: 'standard',
+      axes: [0, -1, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
+    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [window.__pad] });
+    window.__drivePosts = [];`);
+  await sleep(400);
+  check('drive: a stick without the RT deadman sends nothing', (await page.eval(`window.__drivePosts.length`)) === 0 && /Hold RT/.test(await $text('#dv-cmd')));
+  check('drive: the pad is named', /Xbox Wireless Controller/.test(await $text('#dv-pad')), await $text('#dv-pad'));
+  await page.eval(`window.__pad.buttons[7] = { pressed: true, value: 1 }; window.__drivePosts = []`); await sleep(500);
+  const dvDriving = await page.eval(`window.__drivePosts`);
+  check('drive: RT + left stick up drives forward at speed 1, ~20 Hz', dvDriving.length >= 6 && dvDriving.every((c) => c.x === 0.1 && c.y === 0 && c.w === 0), `${dvDriving.length} posts, last ${JSON.stringify(dvDriving.at(-1))}`);
+  check('drive: the readout shows the live command', /forward 0\.10/.test(await $text('#dv-cmd')) && (await page.eval(`document.getElementById('dv-live').classList.contains('on')`)));
+  await page.eval(`window.__pad.buttons[12] = { pressed: true, value: 1 }`); await sleep(150);
+  await page.eval(`window.__pad.buttons[12] = { pressed: false, value: 0 }`); await sleep(200);
+  check('drive: d-pad up is one speed level per press', (await page.eval(`window.__drivePosts.at(-1).x`)) === 0.2 && /Speed 2\/3/.test(await $text('#dv-level')));
+  await page.eval(`window.__pad.axes = [-1, 0, 0.5, 0]`); await sleep(150);
+  const dvStrafe = await page.eval(`window.__drivePosts.at(-1)`);
+  check('drive: left stick left strafes left, right stick right turns clockwise', dvStrafe.x === 0 && dvStrafe.y === 0.2 && dvStrafe.w < 0, JSON.stringify(dvStrafe));
+  await page.eval(`window.__pad.axes = [0.7, -0.7, 0, 0]`); await sleep(150);
+  const dvDiag = await page.eval(`window.__drivePosts.at(-1)`);
+  check('drive: a diagonal is no faster than straight', Math.hypot(dvDiag.x, dvDiag.y) <= 0.2 + 1e-3, JSON.stringify(dvDiag));
+  await page.eval(`window.__pad.buttons[7] = { pressed: false, value: 0 }`); await sleep(150);
+  const dvN1 = await page.eval(`window.__drivePosts.length`); await sleep(400);
+  const dvLast = await page.eval(`window.__drivePosts.at(-1)`);
+  check('drive: letting go of RT sends one stop, then nothing', dvLast.x === 0 && dvLast.y === 0 && dvLast.w === 0 && (await page.eval(`window.__drivePosts.length`)) === dvN1, `${JSON.stringify(dvLast)}`);
+  await page.eval(`Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [] }); window.__drivePosts = []; window.__published.length = 0`);
+  await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'w', code: 'KeyW', text: 'w' }); await sleep(250);
+  const dvKeyed = await page.eval(`window.__drivePosts.at(-1)`);
+  await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'w', code: 'KeyW' }); await sleep(150);
+  check('drive: no pad, W drives forward while held and stops on release',
+        dvKeyed && dvKeyed.x > 0 && (await page.eval(`window.__drivePosts.at(-1).x`)) === 0, JSON.stringify(dvKeyed));
+  check('drive: WASD in the Drive view never reaches a ROS robot\'s cmd_vel', !(await page.eval(`window.__published.some((p) => /cmd_vel/.test(p.topic))`)));
+  await page.eval(`Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [window.__pad] }); window.__pad.buttons[7] = { pressed: true, value: 1 }`);
+  await sleep(200);
+  await click('#view [data-v="2d"]'); await sleep(150);
+  const dvN2 = await page.eval(`window.__drivePosts.length`); await sleep(400);
+  check('drive: leaving the view stops driving, even with RT still held', (await page.eval(`window.__drivePosts.length`)) === dvN2
+        && (await page.eval(`window.__drivePosts.at(-1).x`)) === 0 && await visible('#map'));
+  await click('#view [data-v="drive"]'); await sleep(200);
+  await page.eval(`window.__pad.buttons[7] = { pressed: false, value: 0 }`); await sleep(150);
+  await click('#dv-disconnect'); await sleep(400);
+  check('drive: Stop stops it (no arm: no question asked)', (await page.eval(`!!window.__driveStopped`)) && await visible('#dv-connect'));
+  await page.eval(`window.__pad.buttons[0] = { pressed: true, value: 1 }`); await sleep(150);
+  await page.eval(`window.__pad.buttons[0] = { pressed: false, value: 0 }`); await sleep(150);
+  check('drive: A without the arm running says what it needs, and sends nothing', /needs the arm/.test(await $text('#dv-err'))
+        && !(await page.eval(`(window.__drivePicks || []).length`)) && !(await visible('#dv-pick')), await $text('#dv-err'));
+  // handeye pick running: it owns the hardware, the view goes through it, A is pick-and-place.
+  await page.eval(`sessionStorage.setItem('__fakeDrive', JSON.stringify({ enabled: true, running: true, backend: 'handeye',
+    speed_levels: [{ xy_mps: 0.1, theta_dps: 30 }, { xy_mps: 0.2, theta_dps: 60 }, { xy_mps: 0.3, theta_dps: 90 }],
+    camera: { ok: true }, base: { ok: true }, pick: { flag: 'HELD', state: 'lock', title: 'Pick: lock the target', msg: '', place_set: true } }))`);
+  await load(); await click('#view [data-v="drive"]'); await sleep(400);
+  check('drive (handeye): Pick & place, Abort and Stop offered, no Start', await visible('#dv-pick') && await visible('#dv-abort')
+        && !(await visible('#dv-connect')) && await visible('#dv-disconnect'));
+  check('drive (handeye): the pick\'s state is shown', /HELD/.test(await $text('#dv-pickst')) && /lock the target/.test(await $text('#dv-pickst')), await $text('#dv-pickst'));
+  await shot('drive-view-handeye');
+  await page.eval(`window.__pad = { id: 'Xbox Wireless Controller (STANDARD GAMEPAD)', connected: true, mapping: 'standard', axes: [0, 0, 0, 0],
+      buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
+    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [window.__pad] }); window.__drivePicks = [];`);
+  await sleep(150);
+  await page.eval(`window.__pad.buttons[0] = { pressed: true, value: 1 }`); await sleep(400);
+  check('drive (handeye): pad A is ONE pick-and-place, however long it is held', JSON.stringify(await page.eval(`window.__drivePicks`)) === '["pick"]', JSON.stringify(await page.eval(`window.__drivePicks`)));
+  await page.eval(`window.__pad.buttons[0] = { pressed: false, value: 0 }; window.__pad.buttons[1] = { pressed: true, value: 1 }`); await sleep(200);
+  check('drive (handeye): pad B aborts', (await page.eval(`window.__drivePicks.at(-1)`)) === 'abort');
+  await page.eval(`window.__pad.buttons[1] = { pressed: false, value: 0 }; window.__fakeDrive.pick = { flag: 'DESCENDING', state: 'planned', title: 'Pick: plan ready', msg: 'descending' }`);
+  await sleep(800);
+  check('drive (handeye): the arm light is on', (await page.eval(`document.getElementById('dv-arm').className`)).includes('ok'));
+  check('drive (handeye): Stop is offered', await visible('#dv-disconnect'));
+  await page.eval(`window.confirm = () => false`);
+  await click('#dv-disconnect'); await sleep(200);
+  check('drive (handeye): Stop arm asks first (torque goes off), and a No stops nothing', !(await page.eval(`!!window.__pickStopped`)));
+  await page.eval(`window.confirm = () => true`);
+  check('drive (handeye): while the arm moves the status is marked and Pick is greyed out', (await page.eval(`document.getElementById('dv-pickst').classList.contains('moving')`))
+        && (await page.eval(`document.getElementById('dv-pick').disabled`)));
+  await click('#dv-disconnect'); await sleep(600);
+  check('drive (handeye): Stop (confirmed) quits the pick; Start is back', (await page.eval(`!!window.__pickStopped`)) && await visible('#dv-connect'));
+  await page.eval(`window.__fakeDrive.arm_board = true`); await sleep(700);
+  check('drive: arm plugged in: the light and the message say Start runs the pick', /Arm/.test(await $text('#dv-arm')) && !/No arm/.test(await $text('#dv-arm'))
+        && /pick program/.test(await $text('#dv-msg')), await $text('#dv-msg'));
+  await page.eval(`window.confirm = () => false`);
+  await click('#dv-connect'); await sleep(200);
+  check('drive: Start arm asks first (the arm moves to rest), and a No starts nothing', !(await page.eval(`!!window.__pickStarted`)));
+  await page.eval(`window.confirm = () => true`);
+  await click('#dv-connect'); await sleep(900);
+  check('drive: Start arm starts the pick and shows it booting', (await page.eval(`!!window.__pickStarted`)) && /Starting the arm/.test(await $text('#dv-msg'))
+        && /loading the camera/.test(await $text('#dv-msg')) && !(await visible('#dv-connect')) && await visible('#dv-disconnect'), await $text('#dv-msg'));
+  await page.eval(`sessionStorage.removeItem('__fakeDrive'); localStorage.clear()`); await load();
 
   // -- light / dark: follows the system until the toggle pins a choice ------------------------
   console.log('\n--- theme ---');

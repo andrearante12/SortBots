@@ -98,3 +98,21 @@ def test_real_fleet_tasks_starts_the_auction_without_task_manager(tmp_path):
     off = _validate(tmp_path, {"name": "r", "platform": "real", "run": {}})
     assert "--fleet-tasks" in sm.build_argv(on["run"], "real")
     assert "--fleet-tasks" not in sm.build_argv(off["run"], "real")
+
+
+def test_real_fleet_demo_drives_its_tasks(tmp_path):
+    """The demo's robot must drive what it wins: --nav brings task_manager, and
+    fleet_tasks with it. The first version (fleet_tasks alone) never moved."""
+    import yaml
+    from pathlib import Path
+    spec = yaml.safe_load((Path(__file__).resolve().parents[1]
+                           / "configs/scenarios/real_fleet_demo.yaml").read_text())
+    argv = sm.build_argv(_validate(tmp_path, spec)["run"], "real")
+    assert "--nav" in argv and "--localize" in argv
+
+
+def test_real_nav_flag_reaches_run_robot():
+    # real_explore: Nav2 + the explorer on the robot (run_robot.sh --nav); off by default.
+    import session as sm
+    assert "--nav" in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": True}, "real")
+    assert "--nav" not in sm.build_argv(dict(sm.REAL_RUN_DEFAULTS), "real")
