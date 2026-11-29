@@ -146,6 +146,14 @@
   #platform-pop .console[data-platform="sim"] b { color: var(--info); }
   #platform-pop .console .url { font-size: .76rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #platform-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
+  #drop-pop { position: absolute; z-index: 4; width: 220px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+              box-shadow: 0 6px 24px var(--shadow); padding: 10px 12px; }
+  #drop-pop h3 { margin: 0 0 8px; font-size: .9rem; }
+  #drop-pop h3 .muted { font-weight: 400; color: var(--muted); font-size: .8rem; }
+  #drop-pop label { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop-pop select { flex: 1; min-width: 0; padding: 3px 6px; }
+  #drop-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
+  #drop-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
   #maps-btn { padding: 3px 10px; font-size: .84rem; }
   #maps-pop { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 6; width: 380px; max-width: calc(100vw - 24px);
               background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px var(--shadow); padding: 12px; }
@@ -880,6 +888,7 @@
     <div class="seg" id="tools" role="toolbar" aria-label="Map tools">
       <button data-t="select" class="active" aria-label="Drive" title="Drive (V). Drag a robot to send it driving there (drop on a pin to use it); click a robot for its camera; drag the map to pan"><span class="ic">&#8598;</span><span class="lbl">Drive</span></button>
       <button data-t="tp" hidden aria-label="Teleport" title="Teleport (T), sim only. Drag a robot and drop it to move it there instantly (drop on a pin to take its heading). For setting a scene up; localization follows"><span class="ic">&#10070;</span><span class="lbl">Teleport</span></button>
+      <button data-t="drop" aria-label="Drop" title="Drop (P). Click the table the selected robot should set its package down on, pick the surface, confirm. Click again (or Esc) to cancel"><span class="ic">&#8615;</span><span class="lbl">Drop</span></button>
     </div>
     <span id="coverage" hidden title="Area of the map the fleet has seen"><b id="cov-n"></b> mapped</span>
     <!-- The live map: save it to the library, load one, or start over, all while the stack
@@ -967,6 +976,15 @@
 <main id="stage">
   <canvas id="map"></canvas>
   <canvas id="comms" hidden></canvas>
+  <!-- The Drop tool's confirm (2026-11-28): opens at the clicked point. No marker at a drop
+       station: the robot drives there and finds a free spot on that surface class in depth
+       (task_manager's drop task, /<id>/surface_query), so the class is all it is told. -->
+  <div id="drop-pop" hidden role="dialog" aria-label="Drop the package here">
+    <h3>Drop here <span id="drop-at" class="muted"></span></h3>
+    <label>On <select id="drop-cls" aria-label="Surface to set it down on"></select></label>
+    <p class="hint" id="drop-who"></p>
+    <div class="row end"><button class="btn small" type="button" id="drop-cancel">Cancel</button><button class="btn small primary" type="button" id="drop-go">Drop</button></div>
+  </div>
   <!-- Map orientation gizmo (2026-11-20): the map frame's x (red) and y (green) axes as they
        lie on screen, z (blue) out of it. Drag around the ring to turn the 2D map about z, so the
        map and costmap line up with the room as you see it. The view only: the map, its frame
@@ -1126,7 +1144,7 @@
 <div id="keys-dlg" class="veil" hidden>
   <div class="card" role="dialog" aria-labelledby="kd-title">
     <h3 id="kd-title">Keyboard shortcuts <button class="x" id="kd-x" type="button" title="Close (Esc)" aria-label="Close">&times;</button></h3>
-    <h4>Robot (click its card first)</h4><table><tr><td><kbd>W</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>D</kbd></td><td>drive forward, back, left, right</td></tr><tr><td><kbd>Q</kbd> <kbd>E</kbd></td><td>turn left, right</td></tr><tr><td><kbd>M</kbd></td><td>switch Nav / Manip</td></tr><tr><td><kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></td><td>head left, down, up, right (in Nav, mapping pauses while it's turned)</td></tr><tr><td><kbd>C</kbd></td><td>head back: the nav pose in Nav (mapping resumes), else centred</td></tr><tr><td><kbd>1</kbd>&ndash;<kbd>4</kbd></td><td>speed of the pad showing</td></tr><tr><td><kbd>Space</kbd></td><td>stop the base, arm and head</td></tr></table><h4>Manip</h4><table><tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>arm away, toward</td></tr><tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>arm left, right</td></tr><tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>arm up, down</td></tr><tr><td><kbd>Z</kbd> <kbd>X</kbd></td><td>wrist up, down</td></tr></table><h4>Map</h4><table><tr><td><kbd>V</kbd></td><td>drive tool</td></tr><tr><td><kbd>F</kbd></td><td>add waypoint</td></tr><tr><td><kbd>R</kbd></td><td>place the gateway</td></tr><tr><td><kbd>T</kbd></td><td>teleport (sim)</td></tr><tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>collapse or reopen the robot list, task list</td></tr><tr><td><kbd>{</kbd> <kbd>}</kbd></td><td>turn the 2D map 15° left, right (or drag the dial, bottom-right; double-click it to reset)</td></tr><tr><td><kbd>Esc</kbd></td><td>close, or deselect the robot</td></tr><tr><td><kbd>?</kbd></td><td>this list</td></tr></table>
+    <h4>Robot (click its card first)</h4><table><tr><td><kbd>W</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>D</kbd></td><td>drive forward, back, left, right</td></tr><tr><td><kbd>Q</kbd> <kbd>E</kbd></td><td>turn left, right</td></tr><tr><td><kbd>M</kbd></td><td>switch Nav / Manip</td></tr><tr><td><kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></td><td>head left, down, up, right (in Nav, mapping pauses while it's turned)</td></tr><tr><td><kbd>C</kbd></td><td>head back: the nav pose in Nav (mapping resumes), else centred</td></tr><tr><td><kbd>1</kbd>&ndash;<kbd>4</kbd></td><td>speed of the pad showing</td></tr><tr><td><kbd>Space</kbd></td><td>stop the base, arm and head</td></tr></table><h4>Manip</h4><table><tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>arm away, toward</td></tr><tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>arm left, right</td></tr><tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>arm up, down</td></tr><tr><td><kbd>Z</kbd> <kbd>X</kbd></td><td>wrist up, down</td></tr></table><h4>Map</h4><table><tr><td><kbd>V</kbd></td><td>drive tool</td></tr><tr><td><kbd>F</kbd></td><td>add waypoint</td></tr><tr><td><kbd>R</kbd></td><td>place the gateway</td></tr><tr><td><kbd>T</kbd></td><td>teleport (sim)</td></tr><tr><td><kbd>P</kbd></td><td>drop the carried package on a table</td></tr><tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>collapse or reopen the robot list, task list</td></tr><tr><td><kbd>{</kbd> <kbd>}</kbd></td><td>turn the 2D map 15° left, right (or drag the dial, bottom-right; double-click it to reset)</td></tr><tr><td><kbd>Esc</kbd></td><td>close, or deselect the robot</td></tr><tr><td><kbd>?</kbd></td><td>this list</td></tr></table>
   </div>
 </div>
 <div id="session" hidden>
