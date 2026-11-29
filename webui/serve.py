@@ -161,6 +161,24 @@ def _read_comms_gateways() -> dict:
 
 
 CONSOLES_FILE = Path(__file__).resolve().parent.parent / "configs" / "consoles.yaml"
+SEGMENT_CONFIG = Path(__file__).resolve().parent.parent / "configs" / "dynamic_segment.yaml"
+
+
+def _load_surface_classes(path: Path | None = None) -> dict:
+    """configs/dynamic_segment.yaml's surface_classes: what the operator view's Drop tool
+    offers to set a package down on. Anything unreadable falls back to ["table"], the one
+    surface class the export was given (2026-11-28): a broken YAML must not leave the Drop
+    popover with an empty list and nothing to send."""
+    fallback = {"classes": ["table"]}
+    try:
+        raw = yaml.safe_load((path or SEGMENT_CONFIG).read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        return fallback
+    classes = raw.get("surface_classes") if isinstance(raw, dict) else None
+    if not isinstance(classes, list):
+        return fallback
+    classes = [str(c).strip() for c in classes if isinstance(c, (str, int, float)) and str(c).strip()]
+    return {"classes": classes} if classes else fallback
 
 # The robot's Power off button (operator view, REAL only). The console runs in a container
 # with no say over the host, so it only drops this file; the host's sortbots-poweroff.path
@@ -264,6 +282,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_json(_load_comms_gateway())
         elif route == "/api/consoles":
             self._serve_json({"platform": PLATFORM, "consoles": _load_consoles()})
+        elif route == "/api/surface_classes":
+            self._serve_json(_load_surface_classes())
         elif route == "/api/version":
             now = _git_state()
             self._serve_json({**now, "started": _STARTED,

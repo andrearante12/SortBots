@@ -55,7 +55,9 @@
   let waypoints = []; // [{name, x, y, yaw}], the server's copy — also the task endpoints
   let gateway = null; // {x, y}: the fleet gateway pin (comms overlay), server's copy
   let platform = null; // "sim" | "real", from serve.py; the Teleport tool is sim-only
-  let tasks = []; // [{id, kind: "goto"|"pickup", goto, pickup, dropoff, robot, state, at, reason}]
+  let tasks = []; // [{id, kind: "goto"|"pickup"|"drop", goto, pickup, dropoff, drop, robot, state, at, reason}]
+  let surfaceClasses = ["table"]; // what a Drop can set a package down on (serve.py /api/surface_classes)
+  let dropAt = null; // {x, y}: the Drop tool's clicked point while its confirm is open
   let session = null; // last /api/session body, null until the first answer
   const START_WAIT_MS = 30000;
   let startAskedAt = null; // when a start was asked for, until the session says it is starting
@@ -851,6 +853,22 @@
       for (const r of [14, 19]) { ctx.beginPath(); ctx.arc(a, b - 2, r, -2.2, -0.95); ctx.stroke(); }
       ctx.fillStyle = palette.ink; ctx.fillText("Gateway", a, b + 21);
     }
+    // Drop pins: the point being confirmed, and every drop task until it ends, in its robot's
+    // colour. A ring with a down-tick, not a diamond: nothing is stored there, unlike a waypoint.
+    const dropPin = (x, y, color, label) => {
+      const [a, b] = toPx(x, y);
+      ctx.strokeStyle = color; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(a, b, 7, 0, 7); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(a, b - 16); ctx.lineTo(a, b - 4); ctx.moveTo(a - 4, b - 8); ctx.lineTo(a, b - 4); ctx.lineTo(a + 4, b - 8); ctx.stroke();
+      ctx.fillStyle = color; ctx.beginPath(); ctx.arc(a, b, 2.5, 0, 7); ctx.fill();
+      ctx.fillStyle = palette.ink; ctx.fillText(label, a, b + 19);
+    };
+    for (const t of tasks) {
+      if (t.kind !== "drop" || !t.drop || FINISHED.includes(t.state)) continue;
+      const r = robots.get(t.robot);
+      dropPin(t.drop.x, t.drop.y, r ? r.color : palette.ink, `Drop · ${t.drop.cls}`);
+    }
+    if (dropAt) dropPin(dropAt.x, dropAt.y, (robots.get(selected) || {}).color || palette.ink, "Drop?");
 
     drawObstacles();
     drawMovers();
@@ -1098,7 +1116,7 @@
   function upsertTask(robotId, summary, state) {
     let t = tasks.find((x) => x.id === summary.task_id);
     if (!t) { t = { id: summary.task_id, kind: summary.kind || "pickup", robot: robotId, state, at: Date.now() }; tasks.push(t); }
-    if (summary.kind) Object.assign(t, { kind: summary.kind, goto: summary.goto, pickup: summary.pickup, dropoff: summary.dropoff });
+    if (summary.kind) Object.assign(t, { kind: summary.kind, goto: summary.goto, pickup: summary.pickup, dropoff: summary.dropoff, drop: summary.drop });
     if (t.state !== state) t.at = Date.now();
     t.robot = robotId; t.state = state;
     return t;
@@ -1132,6 +1150,7 @@
     DONE: ["done", "done"], FAILED: ["failed", "failed"], CANCELLED: ["cancelled", ""],
   }[t.state] || [t.state.toLowerCase(), "active"]);
   const taskTitle = (t) => (t.kind === "goto" && t.goto ? `Go to ${esc(t.goto)}`
+    : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)})`
     : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}` : `Task ${esc(t.id)}`);
 
   function renderTasks() {
@@ -2449,6 +2468,51 @@
   // -- gateway pin (comms overlay) -------------------------------------------------------------------
   // Where the fleet's gateway / access point stands, per platform (serve.py:
   // data/comms_gateway.json). Not a waypoint: nothing drives there.
+  // -- Drop tool (2026-11-28) ------------------------------------------------------------------
+  // Set the package the selected robot carries down on a table the operator points at: no
+  // marker at a drop station, the robot finds a free spot on that surface class in depth.
+  // The classes are the segmenter's surface_classes; ["table"] whenever serve.py can't say.
+  async function loadSurfaceClasses() {
+    try {
+      const body = await (await fetch("/api/surface_classes")).json();
+      const c = Array.isArray(body.classes) ? body.classes.filter((x) => typeof x === "string" && x) : [];
+      surfaceClasses = c.length ? c : ["table"];
+    } catch (e) { surfaceClasses = ["table"]; }
+    const keep = $("#drop-cls").value;
+    $("#drop-cls").innerHTML = surfaceClasses.map((c) => `<option>${esc(c)}</option>`).join("");
+    if (surfaceClasses.includes(keep)) $("#drop-cls").value = keep;
+  }
+  function openDropPop(x, y, px, py) {
+    if (!selected) return toast("Select the robot carrying the package first, then click where to drop it");
+    dropAt = { x, y }; dirty = true;
+    const pop = $("#drop-pop"), st = $("#stage").getBoundingClientRect(), cr = canvas.getBoundingClientRect();
+    $("#drop-at").textContent = `(${x.toFixed(1)}, ${y.toFixed(1)})`;
+    $("#drop-who").textContent = `${nameOf(selected)} drives there and sets its package down on a free spot.`;
+    pop.hidden = false;
+    // Beside the pin, kept inside the stage so a click near an edge doesn't push it off.
+    const ox = cr.left - st.left, oy = cr.top - st.top;
+    pop.style.left = `${Math.max(8, Math.min(st.width - pop.offsetWidth - 8, ox + px + 14))}px`;
+    pop.style.top = `${Math.max(8, Math.min(st.height - pop.offsetHeight - 8, oy + py + 14))}px`;
+    $("#drop-cls").focus();
+  }
+  function closeDropPop() {
+    if (!dropAt && $("#drop-pop").hidden) return;
+    dropAt = null; $("#drop-pop").hidden = true; dirty = true;
+  }
+  $("#drop-cancel").addEventListener("click", closeDropPop);
+  $("#drop-go").addEventListener("click", () => {
+    if (!dropAt) return;
+    if (!selected) { closeDropPop(); return toast("Select the robot carrying the package first"); }
+    const drop = { x: +dropAt.x.toFixed(3), y: +dropAt.y.toFixed(3), cls: $("#drop-cls").value || surfaceClasses[0] };
+    const who = queueTask({ drop }, selected);
+    // Back to Drive: a robot carries one package, so a second click is never another drop.
+    setTool("select"); renderTasks();
+    toast(`Drop on ${drop.cls} queued for ${nameOf(who)}`);
+  });
+  $("#drop-pop").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.id !== "drop-cancel") { e.preventDefault(); $("#drop-go").click(); }
+  });
+
   async function loadGateway() {
     try {
       const body = await (await fetch("/api/comms_gateway")).json();
@@ -2599,11 +2663,11 @@
 
   // One dispatch path for the forms and the demo loader, so a demo task is
   // byte-identical to a hand-added one once queued (same topic, same optimistic
-  // row). `spec` is {goto} or {pickup, dropoff}; `who` is a robot id.
+  // row). `spec` is {goto}, {pickup, dropoff} or {drop: {x, y, cls}}; `who` is a robot id.
   function queueTask(spec, who) {
     const id = Math.random().toString(16).slice(2, 10);
     publishString(`/${who}/dispatch_task`, JSON.stringify({ ...spec, task_id: id }));
-    tasks.push({ id, kind: spec.goto ? "goto" : "pickup", ...spec, robot: who, state: "QUEUED", at: Date.now() });
+    tasks.push({ id, kind: spec.goto ? "goto" : spec.drop ? "drop" : "pickup", ...spec, robot: who, state: "QUEUED", at: Date.now() });
     return who;
   }
 
@@ -2924,10 +2988,13 @@
       const b = $(id);
       b.classList.toggle("active", t === tt); b.setAttribute("aria-pressed", String(t === tt));
     }
-    canvas.style.cursor = t === "wp" || t === "gw" ? "crosshair" : "grab";
+    canvas.style.cursor = t === "wp" || t === "gw" || t === "drop" ? "crosshair" : "grab";
+    if (t !== "drop") closeDropPop();
+    else loadSurfaceClasses(); // the YAML may have changed since the page loaded
     dirty = true; // the gateway pin shows with its tool
   }
-  for (const b of document.querySelectorAll("#tools button")) b.addEventListener("click", () => setTool(b.dataset.t));
+  // Drop toggles like the task bar's tools: clicking it again cancels the mode.
+  for (const b of document.querySelectorAll("#tools button")) b.addEventListener("click", () => setTool(b.dataset.t === "drop" && tool === "drop" ? "select" : b.dataset.t));
   $("#wp-add").addEventListener("click", () => setTool(tool === "wp" ? "select" : "wp"));
   $("#gw-add").addEventListener("click", () => setTool(tool === "gw" ? "select" : "gw"));
 
@@ -2953,7 +3020,8 @@
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
     const [wx, wy] = toWorld(px, py);
     // Pressing on a robot starts a send, not a pan, whatever the tool but waypoints.
-    const robot = tool === "wp" ? null : robotAt(px, py);
+    // Nor in Drop: a table can stand right next to the robot that is to use it.
+    const robot = tool === "wp" || tool === "drop" ? null : robotAt(px, py);
     press = { px, py, wx, wy, moved: false, cx: view.cx, cy: view.cy, robot: robot ? robot.id : null };
     canvas.setPointerCapture(e.pointerId);
   });
@@ -2969,7 +3037,7 @@
     }
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
     if (!press) { // hover: say what a press here would do
-      if (tool !== "wp") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
+      if (tool !== "wp" && tool !== "drop") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
       return;
     }
     if (Math.hypot(px - press.px, py - press.py) > 6) press.moved = true;
@@ -2981,7 +3049,7 @@
       dirty = true;
       return;
     }
-    if (press.moved && (tool === "select" || tool === "tp")) { // drag pans
+    if (press.moved && (tool === "select" || tool === "tp" || tool === "drop")) { // drag pans
       view.moved = true;
       const [ox, oy] = screenToWorldDelta(px - press.px, py - press.py);   // turned with the view
       view.cx = press.cx - ox;
@@ -3016,6 +3084,7 @@
       }
       return;
     }
+    if (tool === "drop") { if (!p.moved) openDropPop(p.wx, p.wy, p.px, p.py); return; } // a drag only panned
     const [wx, wy] = toWorld(px, py);
     const yaw = p.moved ? Math.atan2(wy - p.wy, wx - p.wx) : 0; // heading from the drag
     if (tool === "wp") {
@@ -3201,6 +3270,7 @@
     if (e.key === "Escape" && !$("#stop-dlg").hidden) { closeStopDialog(); return; }
     if (e.key === "Escape") {
       if (drag) { drag = null; press = null; dirty = true; canvas.style.cursor = "grab"; return; } // abandon a send mid-drag
+      if (tool === "drop") { if (dropAt) closeDropPop(); else setTool("select"); return; } // the confirm first, then the mode
       if (!$("#session").hidden) closeSession(); else if (selected) select(null);
       return;
     }
@@ -3210,7 +3280,7 @@
     if (stageView === "drive") return; // map tools have no map to act on
     // { / } (Shift+[ / ]) turn the 2D map 15 deg left / right (the view only; the dial does it by hand)
     if (e.key === "{" || e.key === "}") { e.preventDefault(); return setMapRot(view.rot + (e.key === "{" ? 1 : -1) * Math.PI / 12); }
-    const t = { v: "select", f: "wp", r: "gw", t: "tp" }[e.key.toLowerCase()];
+    const t = { v: "select", f: "wp", r: "gw", t: "tp", p: "drop" }[e.key.toLowerCase()];
     if (t && !(t === "tp" && platform !== "sim")) setTool(t);
   });
   // The orientation dial: drag around its centre and the map turns by as much as the pointer
@@ -3269,7 +3339,7 @@
     $("#stage").classList.toggle("driving", v === "drive");
     // operator_drive.js starts and stops its camera polls and gamepad loop on this.
     dispatchEvent(new CustomEvent("sortbots:view", { detail: v }));
-    if (onMap) { setTool(tool); dirty = true; }
+    if (onMap) { setTool(tool); dirty = true; } else closeDropPop(); // its pin is on the 2D map
     try { localStorage.setItem("sortbots.mapView", v); } catch (e) { /* this tab only */ }
   }
 
@@ -3563,7 +3633,7 @@
 
   // -- boot ----------------------------------------------------------------------------------------------------------------------
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
-  refreshRoster(); loadWaypoints(); loadGateway(); pollSession(); loadVersion(); loadConsoles();
+  refreshRoster(); loadWaypoints(); loadGateway(); loadSurfaceClasses(); pollSession(); loadVersion(); loadConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
   try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
   setInterval(loadWaypoints, 10000); // another operator may have added pins
@@ -3584,5 +3654,5 @@
   setInterval(refreshRoster, 15000);
 
   // Test hook: the offline test (tests/operator_test.mjs) drives state through here.
-  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion, loadConsoles };
+  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, get surfaceClasses() { return surfaceClasses; }, get dropAt() { return dropAt; }, get tool() { return tool; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion, loadConsoles };
 })();
