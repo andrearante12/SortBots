@@ -303,7 +303,9 @@ face's direction from depth, so this needs no setting:
 
 A side pick:
 
-1. Approaches along the face's normal from 6 cm out.
+1. Lines up on the face's normal as far back as the arm reaches (20, 16, 12, 9 or 6 cm out),
+   then pushes straight out along it. (From a fixed 6 cm, the joint move swung the forearm out
+   past the box and knocked packages over, 2026-11-28.)
 2. Stops 3 cm from the face.
 3. Switches the magnet on 10 mm from the face.
 4. Presses `--side-press-mm` (default 8 mm) with the wrist soft.

@@ -862,6 +862,22 @@ def _aligning_core(p, yaw_deg, arm_xy=(0.0, 0.0), **cfg):
     return core, world, mag, reports
 
 
+def test_a_side_face_is_come_at_from_far_back_then_pushed_straight_out():
+    # 2026-11-28: a joint move to 6 cm off the face swung the forearm past the box and knocked
+    # packages over; now it ends well back on the face's line and the rest is a straight push
+    target = np.array([0.332, 0.050, 0.214])
+    rad = head_cam.arm_radial(target)
+    axis = np.array([-rad[0], -rad[1], 0.0])
+    core, bus, mag, reports = make_core(side_pitch_deg=-18.0)
+    core.go_rest()
+    core.st.update(face="side", axis=axis, locked=target.copy(), state="lock", plan=None, hover_m=pc.SIDE_HOVER_M)
+    assert core.do_plan()
+    assert core.st["high_m"] >= 0.12, core.st["high_m"]
+    pts = [KIN.tool_point(q, HC.magnet_m) for _, q in core.st["plan"]["steps"]]
+    off = [float(np.linalg.norm(np.cross(p_ - target, axis))) for p_ in pts]   # off the face's line
+    assert max(off) < 0.006, max(off)
+
+
 def test_classify_face_says_which_way_to_turn_the_box():
     # turned counter-clockwise: turn it back clockwise, and the other way round
     for yaw, way in ((22.0, "clockwise"), (-22.0, "counter-clockwise")):

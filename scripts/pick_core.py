@@ -67,6 +67,7 @@ PITCH_FALLBACK_DEG = (-3, 3, -6, 6, -9, 9, -12, -15, -18, -21)
 LIFT_PRE_M, LIFT_TILT_DEG = 0.015, 15.0
 PULL_IN_CM, PULL_IN_OFF_FLAT_DEG, PULL_MPS = 7.0, 12.0, 0.02
 SIDE_HIGH_M, SIDE_HOVER_M, SIDE_LIFT_M, SIDE_PRESS_MM = 0.06, 0.03, 0.08, 8.0
+SIDE_STAGE_CANDS_M = (0.20, 0.16, 0.12, 0.09, 0.06)   # not handeye's: side stand-offs, furthest first
 WRIST_COMPLY_TORQUE = 100
 PRESS_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex")
 GRIP_WAIT_S = 0.5
@@ -912,25 +913,39 @@ class PickCore:
                                 st["hover_m"])
         hi_m, hv_m = st["high_m"], st["hover_m"]
         pa = st["pitch_app"]
-        sols = {n: self.face_ik(self.along(dz), seeds + [q_now], roll, pitch=pa if n != "contact" else None,
-                                tol=2.0 if pa is not None and n != "contact" else None)
-                for n, dz in (("high", hi_m), ("hover", hv_m), ("contact", 0.0))}
-        bad = [n for n, v_ in sols.items() if v_ is None]
-        if bad:
+        # Not handeye's: a side face is come at from as far back along its normal as solves (the
+        # arm stays tucked near the robot on the joint move there), then pushed straight out to
+        # the hover. From 6 cm the joint move swung the forearm out low past the box and up into
+        # place, knocking packages over (2026-11-28).
+        cands = tuple(c for c in SIDE_STAGE_CANDS_M if c > hv_m) if st["face"] == "side" else (hi_m,)
+        for hi_m in cands:
+            sols = {n: self.face_ik(self.along(dz), seeds + [q_now], roll, pitch=pa if n != "contact" else None,
+                                    tol=2.0 if pa is not None and n != "contact" else None)
+                    for n, dz in (("high", hi_m), ("hover", hv_m), ("contact", 0.0))}
+            bad = [n for n, v_ in sols.items() if v_ is None]
+            if bad and bad != ["high"]:
+                break    # the hover or the contact: no stand-off helps
+            if bad:
+                continue
+            steps, seed = [], [sols["high"][0]]
+            for dz in np.arange(hi_m - 0.01, hv_m - 1e-6, -0.01):
+                r = self.face_ik(self.along(dz), seed, roll, pitch=pa, tol=2.0 if pa is not None else None)
+                if r is None:
+                    break
+                steps.append((float(dz), r[0]))
+                seed = [r[0]]
+            if len(steps) >= round((hi_m - hv_m) / 0.01):
+                break
+            bad = ["path"]
+        if bad and bad != ["path"]:
             self.say(f"{st['face']} face NOT reachable with the magnet flat: {', '.join(bad)}. "
                      + ("Move the package closer to the arm" if st["face"] == "top" else
                         "A side face needs to be ~20-30 cm from the base and facing it"), 20.0)
             return False
-        steps, seed = [], [sols["high"][0]]
-        for dz in np.arange(hi_m - 0.01, hv_m - 1e-6, -0.01):
-            r = self.face_ik(self.along(dz), seed, roll, pitch=pa, tol=2.0 if pa is not None else None)
-            if r is None:
-                break
-            steps.append((float(dz), r[0]))
-            seed = [r[0]]
-        if len(steps) < round((hi_m - hv_m) / 0.01):
+        if bad:
             self.say("approach path not solvable with the magnet flat: move the package", 20.0)
             return False
+        st["high_m"] = hi_m
         st["plan"], st["state"], st["flag"] = {"high": sols["high"][0], "steps": steps}, "planned", "PLANNED"
         span = max(abs(np.degrees(sols["high"][0] - q_now)))
         tilt = (f", magnet at {st['pitch_top']:+.0f} deg" if st["face"] == "top" and st["pitch_top"] != cfg.pitch_deg
