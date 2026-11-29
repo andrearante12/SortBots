@@ -367,11 +367,11 @@ Side-face flat poses (`r` with the magnet held flat on a side) are stored with `
 samples are taken with the same LOOK/TOUCH buttons. They also let `solve` fit the magnet
 length, which magnet-down touches alone cannot separate from the camera height.
 
-### Setting it down on a table (Unload)
+### Setting it down on a table (Unload, Drop)
 
-There are no markers at a drop station. Unload (a package task's PLACING step too) looks at
-the table with the head camera first, with the arm at rest and the package still in the body,
-and chooses a free spot on it (`scripts/surface_spot.py`, numpy only):
+There are no markers at a drop station. Unload (and a Drop task, below) looks at the table with
+the head camera first, with the arm at rest and the package still in the body, and chooses a
+free spot on it (`scripts/surface_spot.py`, numpy only):
 
 1. The depth frame (median of 3) goes into the arm's frame through the head model. Points more
    than 60 cm from where it looked are dropped, as are the floor and the robot's own body.
@@ -395,7 +395,7 @@ the one already used live.
 
 It refuses, with the package left in the body, when the plane isn't level, nothing is free, or
 the free part is out of reach (too low, a chair seat, or too far). With no table seen at all,
-Unload falls back to the taught table pose. `unload_target: table_q` brings
+Unload falls back to the taught table pose; a Drop never does. `unload_target: table_q` brings
 back the old taught pose.
 
 `place_marker_up` (M2) turns the wrist roll at the place so the box's top marker ends up with
@@ -403,10 +403,16 @@ its top edge `away` from the arm (it reads upright from the robot, or the aisle 
 `toward` it, or at a heading in degrees. The marker's direction is read at the lock and carried
 in the flange's frame. It is off on the robot until tried there.
 
-From depth alone, a table packed solid with boxes of one height reads as a table at the
-boxes' tops. With the 38.1 mm magnet the arm reaches a table 14 cm under its base only down to
-~7 cm over it (offline model, 2026-11-29): a box shorter than that falls the difference, and
-the status says so.
+A Drop gives the survey a surface class (`table`): the segmenter's mask of it picks the plane
+(`/robot_0/surface_query`, answered by `nodes/dynamic_segment.py` on
+`/robot_0/surface_query/result`, the mask on `/robot_0/camera/surface_seg`), but only the mask's points on the plane count, because the masks include the legs and
+bleed at the edges. With no mask (the segmenter off, or nothing detected), it uses the depth
+alone and says so. From depth alone, a table packed solid with boxes of one height reads as a
+table at the boxes' tops: the mask is the fix for that.
+
+With the 38.1 mm magnet the arm reaches a table 14 cm under its base only down to ~7 cm
+over it (offline model, 2026-11-29): a box shorter than that falls the difference, and the
+status says so.
 
 ## Diagnostics
 
