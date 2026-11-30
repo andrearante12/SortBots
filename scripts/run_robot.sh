@@ -62,7 +62,7 @@ PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry rtabmap_viz
                    controller_server planner_server smoother_server behavior_server \
                    bt_navigator waypoint_follower velocity_smoother lifecycle_manager \
                    collision_monitor component_container \
-                   task_manager.py scripted_pick.py magnet_pick.py explorer.py \
+                   task_manager.py zone_survey.py scripted_pick.py magnet_pick.py explorer.py \
                    rtabmap_cloud_pump.py recon_cloud_relay.py \
                    map_merge.py static_transform_publisher \
                    fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py dynamic_segment.py recon_cloud_merge.py \

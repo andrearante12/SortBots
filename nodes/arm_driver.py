@@ -852,6 +852,20 @@ def _json(text):
     return v if isinstance(v, dict) else None
 
 
+def task_result(action, result) -> str:
+    """A package task's answer on /pick_result ("picked" / "placed" / "failed", the words
+    task_manager and the sim's magnet_pick share) from pick_core's result for `action`.
+    Auto's "placed" is the box set down in the robot's own basket: for the task that is the
+    PICK done. A pick left holding the box on the magnet (no place pose, or the place refused)
+    is a failure: it isn't carried across the room on the magnet. Unload's "placed" is on the
+    table: the place done."""
+    if action == "auto":
+        return "picked" if result == "placed" else "failed"
+    if action == "unload":
+        return "placed" if result == "placed" else "failed"
+    return "failed"
+
+
 def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     import rclpy
     from rclpy.clock import Clock, ClockType
@@ -1114,7 +1128,10 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     result = core.pick_from_here()
                 else:
                     core.start()
-                    result = core.auto_pick(place=action != "pick_hold")
+                    # {"id": N}: that box only (a package task); none: every package in view
+                    mid = args.get("id")
+                    result = core.auto_pick(marker_id=None if mid is None else int(mid),
+                                            place=action != "pick_hold")
                     if action == "pick_hold" and result == "picked":
                         core.say("holding it: drive the arm to the place spot with the pad, then Save place", 1e9)
             except Exception as e:   # the thread must always end in a status, never silently
@@ -1123,6 +1140,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             # The pick's own last words say WHY ("magnet is ON: release before going to rest");
             # a bare "failed" in their place told the operator nothing (2026-11-16).
             pick["held"] = core.marker_id if core.st["state"] == "holding" else None
+            pick["result"] = result
             pick_status(result.upper(), note or said["text"] or result, busy=False, result=result,
                         **({"boxes": said["boxes"]} if said["boxes"] else {}),
                         **({"marker": said["marker"]} if said["marker"] is not None else {}))
@@ -1197,15 +1215,29 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                              lambda msg: set_mode((_json(msg.data) or {}).get("mode")), 10)
     publish_mode()
 
+    # task_manager's half of a package task (task_manager.py, the real robot): a request that
+    # carries a task_id is answered on /pick_result once the pick's thread has ended, so the
+    # nav mode task_manager asks for next isn't refused as "a pick is running".
+    result_pub = node.create_publisher(String, f"/{robot_id}/pick_result", 10)
+
+    def reply_task(cmd, result):
+        if cmd.get("task_id") is not None:
+            out = task_result(cmd.get("cmd"), result)
+            log.info(f"task {cmd['task_id']}: {cmd.get('cmd')} -> {result} -> pick_result {out}")
+            result_pub.publish(String(data=out))
+
     def on_pick_request(msg):
         cmd = _json(msg.data) or {}
         if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish") and estop["on"]:
+            reply_task(cmd, "failed")
             return pick_status("FAILED", "e-stop is latched: release it first")
         if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish", "sample_look", "sample_touch"):
             set_mode("manip")
             if pick["thread"] is None:
                 pick["args"] = cmd
             start_pick(cmd["cmd"])
+            if pick["thread"] is None or pick["args"] is not cmd:
+                reply_task(cmd, "failed")      # refused (busy, no arm, calibration): say so now
         elif cmd.get("cmd") == "cargo_clear":
             # the basket was emptied (or filled) by hand: forget what the robot thinks it carries
             import pick_core
@@ -1256,6 +1288,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         for sub in pick["subs"]:
             node.destroy_subscription(sub)
         pick["subs"], pick["thread"] = [], None
+        reply_task(pick["args"], pick.pop("result", "failed"))
         if head.bus is not None:
             try:
                 pos = head._read(head.bus)

@@ -442,11 +442,29 @@ def _make_per_robot_actions(
             cmd=[
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "task_manager.py"),
-                "--robot-id", rid,
+                # the platform picks the waypoint set AND the package task's shape (the real
+                # pick's marker + Unload, or the sim's magnet_pick): never left to the env alone
+                "--robot-id", rid, "--platform", platform,
             ],
             output="screen",
             condition=IfCondition(task_manager),
         ))
+
+        # The zone survey: task_manager's look round a pick or drop zone, head tilted down,
+        # before the real pick's own base moves go to work there (nodes/zone_survey.py). Real
+        # only for now: it hands the head back by asking arm_driver for nav mode, and the sim
+        # has no arm_driver, so its head would stay down. task_manager skips the survey when
+        # this isn't running. Idle it is one 5 Hz head_state subscription.
+        if platform == "real":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "zone_survey.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+                condition=IfCondition(task_manager),
+            ))
 
         # Fleet auction (commsim's allocator): wins tasks for this robot and
         # hands them to task_manager as `fleet-<id>`. Every robot bids: tasks

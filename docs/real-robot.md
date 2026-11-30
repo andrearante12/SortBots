@@ -146,6 +146,83 @@ ros2 topic pub --once /robot_0/cancel_task std_msgs/String '{data: all}'
 Speed is capped at 0.15 m/s (`configs/nav2_real.yaml`) under base_driver's own cap. The
 E-STOP latches in base_driver and stops Nav2's output from reaching the wheels.
 
+### A package task
+
+Nav to the pickup, pick the box into the basket, nav to the drop-off, unload it onto the
+table. `task_manager` drives it, and `arm_driver` runs the same pick as the Robot view's
+buttons:
+
+| Step | task_manager state / `step` | What runs |
+|---|---|---|
+| drive to the pickup's stage pose | `NAV_TO_PICKUP` | Nav2 |
+| look round it | `PICKING` / `survey` | `nodes/zone_survey.py` |
+| pick that box into the basket | `PICKING` / `pick` | `pick_request {"cmd": "auto", "id": marker}` (Pick) |
+| back to nav mode | `PICKING` / `nav_mode` | `robot_mode_cmd nav`, wait for `/robot_mode` |
+| drive to the drop-off's stage pose | `NAV_TO_DROPOFF` | Nav2 |
+| look round it | `PLACING` / `survey` | `nodes/zone_survey.py` |
+| put it on the table | `PLACING` / `place` | `pick_request {"cmd": "unload", "id": marker}` (Unload) |
+
+A failed step ends the task `FAILED`, with `reason` on `/robot_0/task_status`. A pick that
+ends holding the box on the magnet (no place pose, or the place refused) counts as
+failed: the box isn't carried across the room on the magnet.
+
+**Before the first one:**
+
+1. Teach the poses the pick uses, as for the buttons: the place pose (the basket) and the
+   table pose (Unload). Clear the cargo if the basket was emptied by hand.
+2. The box must be in `configs/packages.yaml`. Its top marker id is the task's `marker`.
+3. **Pickup waypoint:** a stage pose the pick can work from. Put it ~0.8–1.2 m from the
+   box, facing it, with the box on the arm's side or ahead. From there the pick finds the
+   marker with the head and lines the base up itself: at most 60 cm of move and 120° of
+   turn (`configs/arm_board.yaml`, `pick_core` `ALIGN_*`). Farther than that is refused.
+4. **Drop-off waypoint:** Unload uses a taught joint pose and doesn't move the base. The
+   waypoint must therefore put the table under that pose. Nav2 stops within 0.25 m and
+   0.25 rad of the goal, which is coarse for this. Until the drop has its own surface
+   detection and final approach, check the stop by eye on the first runs.
+
+**Dispatch** from a shell in the container (`scripts/jetson.sh shell`). The operator view's
+Tasks pane can't send package tasks yet.
+
+```bash
+ros2 topic pub --once /robot_0/dispatch_task std_msgs/String \
+  '{data: "{\"task_id\": \"p1\", \"marker\": 10, \"pickup\": \"shelf\", \"dropoff\": \"table\"}"}'
+ros2 topic echo /robot_0/task_status        # state, step, reason
+ros2 topic echo /robot_0/zone_status        # the survey's verdict and grid
+ros2 topic pub --once /robot_0/cancel_task std_msgs/String '{data: all}'
+```
+
+`pickup` or `dropoff` null means "here": no Nav2 leg. `"survey": false` skips the surveys.
+
+**The zone survey.** At the nav tilt the floor is out of view for the first ~1.2–1.7 m,
+and the obstacle band starts 12 cm up. The pick's line-up moves (including backing up)
+drive on `cmd_vel` outside Nav2's costmaps and collision monitor. RTAB-Map adds nothing
+then either: manipulation pauses it, and `real_nav` localizes read-only. So at each stage
+pose, with the base stopped and still in nav mode, `zone_survey.py` does this:
+
+1. Turns the head through the poses in `configs/zone_survey.yaml`: camera ~50° down to the
+   front, both sides and the arm's side, then ~35° for a table top.
+2. Takes a few depth frames at each pose. It drops points inside the robot's own box, fits
+   the floor, and marks obstacles from 3 cm up near the robot (12 cm far out). Points below
+   the floor are marked as a step down.
+3. Builds a 5 cm grid in the map frame.
+
+It passes when 85% of the 0.4–1.2 m ring round the robot was seen in front and on both
+sides, and nothing stands within 10 cm of the footprint. It can't see behind the mast, so
+the rear is reported but not gated. A base that moves during the survey fails it. At the
+end it asks for nav mode, which hands the head back. Results:
+
+- `/robot_0/zone_status` (latched): the verdict, the floor fit per head pose, and the grid
+  as text rows (`.` free, `#` occupied, `v` step down, `?` unseen).
+- `/robot_0/zone_cloud` (latched, map frame, 1 cm voxels): every non-self point it saw. This
+  is the input meant for the drop's surface detection, which isn't built yet.
+- `data/zones/<zone>.json` and `.npy`: the last survey of each zone.
+
+**Not yet tuned on the robot:** the self box, the obstacle height and the head poses. On
+the first runs set `gate: false`: the verdict is still reported, and the task goes on
+whatever it says. Survey bare floor at a stage pose first. Any `#` cell next to the body
+means the self box is too small. Floor cells reading `#` far out mean the height threshold
+is too low.
+
 ### Turning the head while mapping
 
 The camera sits on the pan/tilt head, so its pose relative to the body changes when the

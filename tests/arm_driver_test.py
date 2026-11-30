@@ -507,3 +507,16 @@ def test_live_mount_is_the_measured_mount_at_the_nav_pose_and_follows_the_head()
     for T in (up, down, side):                                      # rigid, and stays on the head
         assert np.allclose(T[:3, :3] @ T[:3, :3].T, np.eye(3), atol=1e-9)
         assert np.linalg.norm(T[:3, 3] - mount[:3, 3]) < 0.15
+
+
+@pytest.mark.parametrize("action,result,want", [
+    ("auto", "placed", "picked"),      # in the basket: the task's pick is done
+    ("auto", "picked", "failed"),      # left holding it on the magnet: not carried like that
+    ("auto", "aborted", "failed"),
+    ("auto", "failed", "failed"),
+    ("unload", "placed", "placed"),    # on the table: the task's place is done
+    ("unload", "picked", "failed"),
+    ("rest", "rest", "failed"),
+])
+def test_task_result_maps_pick_core_onto_the_task_words(action, result, want):
+    assert ad.task_result(action, result) == want

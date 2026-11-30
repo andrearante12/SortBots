@@ -28,6 +28,26 @@ and places it:
     task_manager --[[/<robot>/pick_request: JSON]]--> magnet_pick
     magnet_pick  --[[/<robot>/pick_result: "picked" | "placed" | "failed"]]--> task_manager
 
+On the REAL robot (--platform real) a package task is the real pick's shape instead:
+`{"package": label, "marker": 10, "pickup": wp, "dropoff": wp}`, and its other half is
+nodes/arm_driver.py (scripts/pick_core.py), not magnet_pick:
+
+    PICKING:  [zone survey] -> pick_request {"cmd": "auto", "id": marker, "task_id"}
+              arm_driver picks that box into the robot's basket and answers "picked"
+    then:     robot_mode_cmd {"mode": "nav"}, wait for /robot_mode to say nav (the pick
+              leaves the robot in manipulation mode: mapping paused, the head off its pose)
+    PLACING:  [zone survey] -> pick_request {"cmd": "unload", "id": marker, "task_id"}
+              arm_driver puts it on the taught table pose and answers "placed"
+
+The zone survey (nodes/zone_survey.py) looks round the stage pose with the head tilted down
+before the arm and the pick's own base moves go to work: /zone_survey_cmd out,
+/zone_survey_result back, and a survey that says the zone isn't seen or something stands
+against the robot fails the task (docs/real-robot.md, "A package task"). It runs when the
+task doesn't say "survey": false and a zone_survey node is subscribed; with none, it is
+skipped with a warning, so the sim and a robot without it keep working. The state names
+stay PICKING / PLACING (the dashboard's labels); `step` in the status says which part runs:
+"survey", "pick", "nav_mode".
+
 A package task's legs are each a name, a pose dict {name, x, y, yaw}, or null,
 and null means "no Nav2 leg": the controller finds the package and docks on its
 own (the robot starts wherever it is, which is the point of the pick tests). The
@@ -118,6 +138,13 @@ NAV_RETRY_SEC = 3.0
 # what normally end a stuck pick, long before this does.
 PICK_TIMEOUT_SEC = 300.0
 
+# The zone survey: ~6 head poses of a few seconds each (configs/zone_survey.yaml). Steady clock.
+SURVEY_TIMEOUT_SEC = 90.0
+# Real robot, after a pick: arm_driver takes a moment to leave manipulation mode (it refuses
+# while the pick's thread is still winding down), so the request is re-sent until it holds.
+MODE_TIMEOUT_SEC = 15.0
+MODE_RESEND_SEC = 2.0
+
 
 class Task:
     """One queued job, its waypoints resolved to poses AT DISPATCH.
@@ -136,7 +163,8 @@ class Task:
 
     def __init__(self, kind: str, stops: list[Waypoint | None], task_id: str | None = None,
                  carrying: bool = False, package: str | None = None,
-                 place: dict | None = None, cargo: dict | None = None):
+                 place: dict | None = None, cargo: dict | None = None,
+                 marker: int | None = None, survey: bool = True):
         self.task_id = task_id or uuid.uuid4().hex[:8]
         self.kind = kind
         self.stops = stops
@@ -152,6 +180,10 @@ class Task:
         # the other plates in view: {size: [x, y, z], face: "+x", at: {x, y}} (roughly
         # where it is, the shelf slot; not its pose or which way it faces).
         self.cargo = cargo or {}
+        # Real robot: the ArUco id on the box's top face, which is how the real pick tells it
+        # from the others in view (configs/packages.yaml); and whether to survey each zone.
+        self.marker = marker
+        self.survey = survey
         self.first_try: float | None = None   # monotonic; see NAV_STARTUP_GRACE_SEC
 
     def summary(self) -> dict:
@@ -161,7 +193,8 @@ class Task:
         return {"task_id": self.task_id, "kind": "pickup",
                 "pickup": name(self.stops[0]), "dropoff": name(self.stops[1]),
                 **({"carrying": True} if self.carrying else {}),
-                **({"package": self.package} if self.package else {})}
+                **({"package": self.package} if self.package else {}),
+                **({"marker": self.marker} if self.marker is not None else {})}
 
     def first_leg_needs_nav(self) -> bool:
         """Does popping this task need Nav2? Not when it starts with a pick that has no
@@ -207,6 +240,20 @@ class TaskManager(Node):
             String, f"/{robot_id}/pick_result", self._on_pick_result, 10
         )
         self._pick_deadline: float | None = None   # monotonic; see PICK_TIMEOUT_SEC
+        # The real robot's package task (module docstring): the zone survey's pair, and the
+        # nav / manipulation mode arm_driver keeps.
+        self.real = platform == "real"
+        self.step: str | None = None              # which part of PICKING / PLACING runs
+        self.reason: str | None = None            # why the task that just ended failed
+        self.survey_pub = self.create_publisher(String, f"/{robot_id}/zone_survey_cmd", 10)
+        self.create_subscription(
+            String, f"/{robot_id}/zone_survey_result", self._on_survey_result, 10
+        )
+        self._survey: dict | None = None          # {deadline, kind, then}: a survey under way
+        self.mode_pub = self.create_publisher(String, f"/{robot_id}/robot_mode_cmd", 10)
+        self.create_subscription(String, f"/{robot_id}/robot_mode", self._on_robot_mode, 10)
+        self.robot_mode: str | None = None
+        self._mode_wait: dict | None = None       # {deadline, sent, then}: waiting for nav mode
 
         self.create_subscription(
             String, f"/{robot_id}/dispatch_task", self._on_dispatch, 10
@@ -262,6 +309,8 @@ class TaskManager(Node):
             payload = json.loads(msg.data)
             task_id = payload.get("task_id")
             package = payload.get("package")
+            if self.real and package is None and isinstance(payload.get("marker"), int):
+                package = str(payload["marker"])     # the real pick names a box by its marker
             if "goto" in payload:
                 kind, names = "goto", [payload["goto"]]
             elif package:
@@ -274,8 +323,21 @@ class TaskManager(Node):
         # Re-read the working set so a waypoint placed on the map since this
         # node started still resolves (the old stations file was load-once).
         self.waypoints = load_waypoints(self.platform)
-        place = cargo = None
-        if package:
+        place = cargo = marker = None
+        survey = payload.get("survey", True) is not False
+        if package and self.real:
+            # The real pick finds the box by its top marker and puts it in the basket; the drop
+            # is Unload onto the taught table pose, so no size, face or place (module docstring).
+            marker = payload.get("marker")
+            if not (isinstance(marker, int) and not isinstance(marker, bool) and 0 <= marker < 50):
+                self._reject(task_id, "a real package task needs marker (the box's ArUco id, "
+                                      "0-49, configs/packages.yaml), pickup and dropoff")
+                return
+            package = str(package)
+            stops = self._resolve_legs(names, task_id)
+            if stops is None:
+                return
+        elif package:
             place = payload.get("place")
             at, size, face = payload.get("at"), payload.get("size"), payload.get("face")
             nums = lambda d, keys: isinstance(d, dict) and all(  # noqa: E731
@@ -303,7 +365,8 @@ class TaskManager(Node):
                 return
             stops = [self.waypoints[n] for n in names]
         task = Task(kind, stops, task_id=task_id, carrying=bool(payload.get("carrying", False)),
-                    package=package or None, place=place, cargo=cargo)
+                    package=package or None, place=place, cargo=cargo,
+                    marker=marker, survey=survey)
         self.queue.append(task)
         self.get_logger().info(
             f"queued {kind} task {task.task_id}: "
@@ -330,6 +393,8 @@ class TaskManager(Node):
                 self._nav_goal_handle.cancel_goal_async()
             if self._pick_deadline is not None:        # mid pick/place: stop the arm, magnet off
                 self._send_pick_request({"cmd": "cancel"})
+            if self._survey is not None:               # mid survey: the head goes back to nav
+                self._send(self.survey_pub, {"cmd": "cancel"})
             self._end_task("CANCELLED")
         elif dropped:
             self.get_logger().info(f"dropped {dropped} queued task(s) for {target!r}")
@@ -356,23 +421,50 @@ class TaskManager(Node):
         # on a fresh session. Holding the queue lets it start the moment Nav2 does.
         # A package task that starts with a pick has no Nav2 leg to wait for (the
         # controller docks on its own), so it runs even when Nav2 is not up at all.
+        now = time.monotonic()
+        if self._mode_wait is not None:
+            w = self._mode_wait
+            if self.robot_mode == "nav":
+                self._mode_wait = None
+                w["then"]()
+            elif now >= w["deadline"]:
+                self._mode_wait = None
+                self._end_task("FAILED", reason="the robot stayed in manipulation mode "
+                                                f"{MODE_TIMEOUT_SEC:.0f} s after the pick")
+            elif now - w["sent"] >= MODE_RESEND_SEC:
+                w["sent"] = now
+                self._send(self.mode_pub, {"mode": "nav"})
+            return
+        if self._survey is not None and now >= self._survey["deadline"]:
+            self._send(self.survey_pub, {"cmd": "cancel"})
+            self._end_task("FAILED", reason=f"no zone survey result in {SURVEY_TIMEOUT_SEC:.0f} s")
+            return
         if (self.state == "IDLE" and self.queue and self.explorer.may_start_task()
                 and (self.nav_client.server_is_ready() or not self.queue[0].first_leg_needs_nav())
                 and time.monotonic() >= self._hold_until):
             self.current_task = self.queue.popleft()
             if self.current_task.first_try is None:
                 self.current_task.first_try = time.monotonic()
-            if self.current_task.kind == "goto":
-                self._start_nav(self.current_task.stops[0], next_state="NAV_TO_GOAL")
-            elif self.current_task.carrying:
-                if self.current_task.stops[1] is None:
-                    self._begin_place()
+            task = self.current_task
+
+            def first_leg():
+                if task.kind == "goto":
+                    self._start_nav(task.stops[0], next_state="NAV_TO_GOAL")
+                elif task.carrying:
+                    if task.stops[1] is None:
+                        self._arrived("drop")
+                    else:
+                        self._start_nav(task.stops[1], next_state="NAV_TO_DROPOFF")
+                elif task.stops[0] is None:
+                    self._arrived("pick")
                 else:
-                    self._start_nav(self.current_task.stops[1], next_state="NAV_TO_DROPOFF")
-            elif self.current_task.stops[0] is None:
-                self._begin_pick()
+                    self._start_nav(task.stops[0], next_state="NAV_TO_PICKUP")
+            # A real package task on a robot an operator left in manipulation mode: nav first,
+            # so the head is on its pose and mapping runs before anything drives
+            if self.real and task.package and self.robot_mode == "manip":
+                self._to_nav_mode(first_leg)
             else:
-                self._start_nav(self.current_task.stops[0], next_state="NAV_TO_PICKUP")
+                first_leg()
         elif self.state == "IDLE" and self.explorer.on_idle(not self.queue):
             self._explore_cmd("start")
             self.get_logger().info("task queue empty — resumed the exploration a task interrupted")
@@ -391,6 +483,7 @@ class TaskManager(Node):
 
     def _start_nav(self, wp: Waypoint, next_state: str) -> None:
         x, y, yaw = wp.x, wp.y, wp.yaw
+        self.step = None
 
         goal = NavigateToPose.Goal()
         goal.pose = PoseStamped()
@@ -456,9 +549,9 @@ class TaskManager(Node):
             return
 
         if self.state == "NAV_TO_PICKUP":
-            self._begin_pick() if task.package else self._begin_dwell("PICKING")
+            self._arrived("pick") if task.package else self._begin_dwell("PICKING")
         elif self.state == "NAV_TO_DROPOFF":
-            self._begin_place() if task.package else self._begin_dwell("PLACING")
+            self._arrived("drop") if task.package else self._begin_dwell("PLACING")
         elif self.state == "NAV_TO_GOAL":
             self._end_task("DONE")
 
@@ -469,19 +562,86 @@ class TaskManager(Node):
         msg.data = json.dumps(body)
         self.pick_request_pub.publish(msg)
 
+    def _send(self, pub, body: dict) -> None:
+        msg = String()
+        msg.data = json.dumps(body)
+        pub.publish(msg)
+
+    # -- arriving at a zone: the survey (package tasks) ------------------------------------------
+
+    def _arrived(self, kind: str) -> None:
+        """At a zone's stage pose, or starting there: survey it if the task asks and a survey
+        node is up, then the pick ("pick") or the place ("drop")."""
+        task = self.current_task
+        then = self._begin_pick if kind == "pick" else self._begin_place
+        if not task.survey:
+            return then()
+        if self.survey_pub.get_subscription_count() == 0:
+            self.get_logger().warn(f"no zone_survey node: {kind} without a survey of the zone",
+                                   throttle_duration_sec=30.0)
+            return then()
+        leg = task.stops[0 if kind == "pick" else 1]
+        self.step = "survey"
+        self._survey = {"deadline": time.monotonic() + SURVEY_TIMEOUT_SEC, "kind": kind, "then": then}
+        self._set_state("PICKING" if kind == "pick" else "PLACING")
+        self._send(self.survey_pub, {"cmd": "survey", "task_id": task.task_id, "kind": kind,
+                                     "zone": leg.name if leg is not None else "here"})
+
+    def _on_survey_result(self, msg: String) -> None:
+        try:
+            res = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        task, sv = self.current_task, self._survey
+        if task is None or sv is None or not isinstance(res, dict) or res.get("task_id") != task.task_id:
+            return            # a late answer for a task that is gone
+        self._survey = None
+        if res.get("ok"):
+            self.get_logger().info(f"zone survey ok: {res.get('note', '')}")
+            sv["then"]()
+        else:
+            self._end_task("FAILED", reason=f"zone survey: {res.get('note') or 'not ok'}")
+
+    # -- the real robot's mode ---------------------------------------------------------------------
+
+    def _on_robot_mode(self, msg: String) -> None:
+        try:
+            self.robot_mode = (json.loads(msg.data) or {}).get("mode")
+        except (json.JSONDecodeError, AttributeError):
+            pass
+
+    def _to_nav_mode(self, then) -> None:
+        """Ask arm_driver for nav mode and run `then` once /robot_mode says so (_tick)."""
+        self.step = "nav_mode"
+        self.robot_mode = None       # only an answer from after this request counts
+        now = time.monotonic()
+        self._mode_wait = {"deadline": now + MODE_TIMEOUT_SEC, "sent": now, "then": then}
+        self._send(self.mode_pub, {"mode": "nav"})
+        self._publish_status()
+
+    # -- the pick and the place ------------------------------------------------------------------
+
     def _begin_pick(self) -> None:
         task = self.current_task
+        self.step = "pick"
         self._set_state("PICKING")
         self._pick_deadline = time.monotonic() + PICK_TIMEOUT_SEC
-        self._send_pick_request({"cmd": "attach", "package": task.package,
-                                 "task_id": task.task_id, **task.cargo})
+        if self.real:
+            self._send_pick_request({"cmd": "auto", "id": task.marker, "task_id": task.task_id})
+        else:
+            self._send_pick_request({"cmd": "attach", "package": task.package,
+                                     "task_id": task.task_id, **task.cargo})
 
     def _begin_place(self) -> None:
         task = self.current_task
+        self.step = "place"
         self._set_state("PLACING")
         self._pick_deadline = time.monotonic() + PICK_TIMEOUT_SEC
-        self._send_pick_request({"cmd": "detach", "package": task.package,
-                                 "task_id": task.task_id, "place": task.place, **task.cargo})
+        if self.real:
+            self._send_pick_request({"cmd": "unload", "id": task.marker, "task_id": task.task_id})
+        else:
+            self._send_pick_request({"cmd": "detach", "package": task.package,
+                                     "task_id": task.task_id, "place": task.place, **task.cargo})
 
     def _on_pick_result(self, msg: String) -> None:
         """The controller's answer. Only meaningful while this task is in the matching
@@ -492,16 +652,29 @@ class TaskManager(Node):
             return
         if result == "failed":
             self.get_logger().error(f"pick controller failed in {self.state} for task {task.task_id}")
-            self._end_task("FAILED")
+            self._end_task("FAILED", reason=f"the {'pick' if self.state == 'PICKING' else 'place'} "
+                                            "failed (pick_status says why)")
         elif result == "picked" and self.state == "PICKING":
             self._pick_deadline = None
-            if task.place is None:
+            if self.real:
+                # in the basket; the robot is in manipulation mode until told otherwise
+                def on():
+                    if task is not self.current_task:
+                        return
+                    if task.stops[1] is None:
+                        self._arrived("drop")
+                    else:
+                        self._start_nav(task.stops[1], next_state="NAV_TO_DROPOFF")
+                self._to_nav_mode(on)
+            elif task.place is None:
                 self._end_task("DONE")
             elif task.stops[1] is None:
-                self._begin_place()
+                self._arrived("drop")
             else:
                 self._start_nav(task.stops[1], next_state="NAV_TO_DROPOFF")
         elif result == "placed" and self.state == "PLACING":
+            if self.real:
+                self._send(self.mode_pub, {"mode": "nav"})   # leave it ready to drive
             self._end_task("DONE")
 
     def _begin_dwell(self, state: str) -> None:
@@ -512,13 +685,21 @@ class TaskManager(Node):
         self._set_state(state)
         self._dwell_deadline = time.monotonic() + DWELL_SEC
 
-    def _end_task(self, final: str) -> None:
-        # DONE / FAILED / CANCELLED go out with the task id, then IDLE without.
+    def _end_task(self, final: str, reason: str | None = None) -> None:
+        # DONE / FAILED / CANCELLED go out with the task id (and a FAILED with why), then IDLE
+        # without.
+        if reason:
+            self.get_logger().error(f"task {self.current_task.task_id if self.current_task else None}: {reason}")
+        self.reason = reason
         self._set_state(final)
+        self.reason = None
         self.current_task = None
         self._dwell_deadline = None
         self._pick_deadline = None
         self._nav_goal_handle = None
+        self._survey = None
+        self._mode_wait = None
+        self.step = None
         self._set_state("IDLE")
 
     def _set_state(self, state: str) -> None:
@@ -535,6 +716,8 @@ class TaskManager(Node):
             "queue_depth": len(self.queue),
             "queue": [t.summary() for t in self.queue],
             **({"task": self.current_task.summary()} if self.current_task else {}),
+            **({"step": self.step} if self.current_task and self.step else {}),
+            **({"reason": self.reason} if self.reason else {}),
             **extra,
         }
         msg = String()
