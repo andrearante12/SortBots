@@ -194,8 +194,24 @@ def _validate(s: dict) -> None:
         raise ScenarioError("config.world.cell_m: expected 0.05..0.5 m")
     if cfg["network"]["model"] not in ("ideal", "radio"):
         raise ScenarioError("config.network.model: ideal | radio")
-    if cfg["intent"]["transport"] not in ("status", "message"):
+    ic = cfg["intent"]
+    if ic["transport"] not in ("status", "message"):
         raise ScenarioError("config.intent.transport: status | message")
+    if ic["plan"] not in ("hold", "spacetime"):
+        raise ScenarioError("config.intent.plan: hold | spacetime")
+    stc = ic["spacetime"]
+    for key in ("window_s", "wait_s", "speed_factor", "max_expansions", "max_dev_m", "sep_m"):
+        if not _num(stc[key]) or stc[key] <= 0:
+            raise ScenarioError(f"config.intent.spacetime.{key}: a number > 0")
+    for key in ("pad_s", "pad_per_s", "lead_s", "trail_s", "stand_s", "end_s", "replan_s"):
+        if not _num(stc[key]) or stc[key] < 0:
+            raise ScenarioError(f"config.intent.spacetime.{key}: a number >= 0")
+    mc = ic["map_check"]
+    if not isinstance(mc["enabled"], bool):
+        raise ScenarioError("config.intent.map_check.enabled: true | false")
+    for key in ("radius_m", "backoff_s"):
+        if not _num(mc[key]) or mc[key] < 0:
+            raise ScenarioError(f"config.intent.map_check.{key}: a number >= 0")
     if cfg["network"]["capacity"] not in ("enforced", "unlimited"):
         raise ScenarioError("config.network.capacity: enforced | unlimited")
     if cfg["status"]["recipients"] not in ("all", "radius"):

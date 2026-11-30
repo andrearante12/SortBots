@@ -292,3 +292,26 @@ def test_side_files_linked_out_are_not_read(results, tmp_path):
     replay._cache.clear()
     p = replay.pack("bench/20261126T010203Z_smoke/delivery_smoke_r3_s1_default", results)
     assert p["score"] is None
+
+
+def test_planned_stops_are_marked_apart_from_trouble(runs, tmp_path):
+    """A space-time plan's wait (and an intent hold) is marked where the robot
+    stood, as its own kind: the page draws it as a pause, not an X."""
+    src = runs / "ideal"
+    d = tmp_path / "planned"
+    d.mkdir()
+    (d / "scenario.json").write_text((src / "scenario.json").read_text())
+    (d / "summary.json").write_text((src / "summary.json").read_text())
+    with gzip.open(src / "events.jsonl.gz", "rt") as f:
+        evs = [json.loads(line) for line in f]
+    at = next(i for i, e in enumerate(evs) if e["s"] == "gt" and e["t"] >= 6.0)
+    evs[at + 1:at + 1] = [
+        {"s": "nav", "t": evs[at]["t"], "rid": "robot_0", "event": "wait", "for_s": 2.5},
+        {"s": "nav", "t": evs[at]["t"], "rid": "robot_1", "event": "yield", "to": "robot_0"}]
+    with gzip.open(d / "events.jsonl.gz", "wt") as f:
+        f.writelines(json.dumps(e) + "\n" for e in evs)
+    p = replay.pack("planned", tmp_path)
+    w = next(m for m in p["marks"] if m[1] == "wait")
+    assert w[2] == "robot_0" and w[3] == "planned wait (2.5 s)" and w[4] is not None
+    y = next(m for m in p["marks"] if m[1] == "yield")
+    assert y[3] == "yield (robot_0)"

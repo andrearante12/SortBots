@@ -249,6 +249,19 @@ def test_path_intents_run_clean_on_both_transports():
         assert v["nav"]["yield_timeouts"] == 0
 
 
+def test_space_time_planning_and_the_map_check_run_clean():
+    for transport in ("status", "message"):
+        s, summary = run(scenario(robots=5, config={"intent": {
+            "enabled": True, "transport": transport, "plan": "spacetime",
+            "map_check": {"enabled": True}}}))
+        v = score(s, [{"metric": "fleet_tasks"}, {"metric": "contacts"}, {"metric": "nav"}])
+        assert v["fleet_tasks"]["done"] == 3 and v["contacts"]["robot"] == 0, transport
+        assert v["fleet_tasks"]["duplicates"] == 0
+        # the same truth map everywhere: nothing to fix
+        assert summary["nav"]["fix_sent"] == 0
+        assert "st_plans" in summary["nav"]
+
+
 def test_radio_network_runs_and_reports_load():
     s, _ = run(scenario(config={"network": {"model": "radio"}}))
     v = score(s, [{"metric": "comms"}, {"metric": "fleet_tasks"}])

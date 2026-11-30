@@ -969,6 +969,22 @@ class Sim:
         if r.alive:
             r.on_intent(m, self.now)
 
+    def send_mapfix(self, r: Robot, k: int, idx: np.ndarray, reply: bool) -> None:
+        """intent.map_check: cells of r's map to robot k, where k's announced
+        path and r's map differ (Robot._map_check), or k's answer of the
+        ones it knows newer. Best-effort and priced as a map patch of as
+        many cells; a lost one goes again on a later intent after
+        map_check.backoff_s, while the maps still differ. Not a patch: it
+        takes no sequence number, so it can't hide (or fake) a gap."""
+        self._send("mapfix", r.node, np.array([k + 1]), self._map_bytes(len(idx)), False,
+                   self._deliver_mapfix, (r.k, reply, r.belief.cells_payload(idx)))
+
+    def _deliver_mapfix(self, node: int, payload) -> None:
+        src, reply, (idx, st, ts) = payload
+        r = self.robots[node - 1]
+        if r.alive:
+            r.on_mapfix(src, reply, idx, st, ts, self.now)
+
     def share_obstacle(self, r: Robot, o: dict) -> None:
         dsts = self._robots_near((r.x, r.y), float(self.cfg["obstacle_share"]["radius_m"]),
                                  exclude=r.node)

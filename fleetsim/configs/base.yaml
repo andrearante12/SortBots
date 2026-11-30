@@ -242,6 +242,57 @@ intent:                       # path intents (fleetsim/intent.py; docs/fleetsim.
   yield_max_s: 20.0           # holding longer for one peer: stop yielding to it for as long
   aging_s: 15.0               # every this long spent yielding on a leg climbs one rank in class
   max_pts: 8                  # points per intent (~12 B each on the wire)
+  # What the lower-priority robot of a conflict does (docs/fleetsim.md
+  # "Space-time planning"):
+  #   hold       hold at a safe point on its path until the conflict clears
+  #              (the keys above)
+  #   spacetime  plan its path in space and time around the intents of the
+  #              robots that outrank it: another aisle, or a wait where
+  #              waiting is cheaper (fleetsim/spacetime.py). The hold stays
+  #              as the fallback when the search finds nothing.
+  plan: hold
+  spacetime:
+    window_s: 15.0            # peers are planned around this far ahead; past it the static plan
+                              # (re-planned as intents change: RHCR's window)
+    # A cell is taken while a peer it plans around is announced within sep_m
+    # of it, from pad_s (+ pad_per_s per second ahead) before to as long
+    # after. sep_m is what the local layer lets pass, not its 0.6 m between
+    # centres: the camera places a peer at the nearest point it sees of it,
+    # ~0.2 m short of its centre, so at 0.7 m plans that were clear on paper
+    # were stopped anyway; at 0.9 m the stops for peers fell by 2/3
+    # (bench_narrow and bench_steady at 10 robots, 2026-11-28). Two robots
+    # then can't pass on the centre line of a 2.4 m aisle (0.85 m off it at
+    # most), as the local layer never let them without stopping.
+    sep_m: 0.9
+    pad_s: 0.5
+    pad_per_s: 0.1
+    # ...and from lead_s earlier to trail_s later still, for the local layer:
+    # stop_replan stops for a peer within reach of the 0.9 m of path ahead
+    # (nav.stop_distance_m), ~1.9 s of driving at 0.475 m/s, not for where it
+    # will be when the robot gets there, so crossing a peer's path a moment
+    # in front of it, or a moment behind, stops one of them.
+    lead_s: 0.0
+    trail_s: 0.0
+    wait_s: 0.5               # the search's wait step
+    speed_factor: 0.95        # predicted speed = max_speed_mps x this; turns, stops and starts are
+                              # modelled (intent.timed), not folded into the speed as above
+    stand_s: 10.0             # a peer standing still is taken where it stands this long (every
+                              # robot plans round it: it plans round no one); it says so again at hz
+    end_s: 2.0                # a peer whose path ends (its goal) stays there this long after
+    max_expansions: 20000     # states the search may expand; past it, the static path and the hold
+    max_dev_m: 0.15           # thinning an intent to max_pts may move it this much (space and time
+                              # at once, intent.thin); where it would move more, it is cut short
+    replan_s: 1.0             # a conflict re-plans at most this often
+  # Check each heard intent against this robot's own map: a path through a
+  # cell this robot knows is occupied means their maps differ there, so it
+  # sends the peer what it knows around it (`mapfix`), and the peer answers
+  # with any of those cells it knows newer (docs/fleetsim.md "Intent map
+  # check"). With it on, intents are thinned as with spacetime (max_dev_m),
+  # so a thinned corner can't cut through a rack and look like a conflict.
+  map_check:
+    enabled: false
+    radius_m: 0.6             # the cells sent: what this robot knows this close to where they differ
+    backoff_s: 5.0            # one fix per peer and tile per this long
 
 # Traffic rules on each robot's own map (fleetsim/traffic.py; docs/fleetsim.md
 # "Traffic: keep right and single-lane passages"). Off: the local layer alone.

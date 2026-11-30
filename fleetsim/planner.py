@@ -148,13 +148,13 @@ class Costmap:
                     return j
         return None
 
-    def plan(self, start, goal, *, goal_tol_m: float = 0.5,
-             max_expansions: int = 200_000) -> list[tuple[float, float]] | None:
-        """Cell-centre path start -> goal (world xy), or None. A goal inside
-        lethal space snaps to the nearest free cell within goal_tol_m (a pin
-        placed close to a shelf); a start inside it (the robot just learned
-        of a wall beside it) first steps to the nearest free cell within
-        1 m, the escape Nav2's recovery would do."""
+    def ends(self, start, goal, goal_tol_m: float) -> tuple[int, int, list] | None:
+        """(start cell, goal cell, prefix) to search between, or None. A goal
+        inside lethal space snaps to the nearest free cell within goal_tol_m
+        (a pin placed close to a shelf); a start inside it (the robot just
+        learned of a wall beside it) first steps to the nearest free cell
+        within 1 m, the escape Nav2's recovery would do: `prefix` is then
+        the start cell's centre, to drive before the searched path."""
         g = self.grid
         si, gi = g.index(*start), g.index(*goal)
         if si is None or gi is None:
@@ -170,6 +170,17 @@ class Costmap:
                 return None
             prefix = [g.centre_of(si)]
             si = esc
+        return si, gi, prefix
+
+    def plan(self, start, goal, *, goal_tol_m: float = 0.5,
+             max_expansions: int = 200_000) -> list[tuple[float, float]] | None:
+        """Cell-centre path start -> goal (world xy), or None (see `ends` for
+        a start or goal in lethal space)."""
+        g = self.grid
+        e = self.ends(start, goal, goal_tol_m)
+        if e is None:
+            return None
+        si, gi, prefix = e
         if si == gi:
             return prefix + [g.centre_of(gi)]
         w, h, wint, nbrs = g.width, g.height, self.wint, self._nbrs

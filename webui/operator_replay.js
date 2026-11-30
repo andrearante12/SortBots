@@ -38,7 +38,7 @@
   const slider = $("#rp-slider");
 
   const SPEEDS = [1, 2, 5, 10, 30, 60];
-  const MARK_FADE_S = 4;        // a contact / blocked marker stays on the floor this long
+  const MARK_FADE_S = 4;        // a contact / blocked / planned-stop marker stays on the floor this long
   const FEED_N = 6;
   const RUNS_REFRESH_MS = 10000;
   // Mark kind -> [CSS token, label]. Colour = what kind of trouble, so the timeline
@@ -47,7 +47,11 @@
     contact: ["--stop", "Contact"], failed: ["--stop", "Task failed"], gave_up: ["--stop", "Gave up"],
     blocked: ["--warnink", "Blocked"], plan_failed: ["--warnink", "No path"], empty_shelf: ["--warnink", "Empty shelf"],
     recovery: ["--faint", "Recovery"], done: ["--go", "Delivered"], disturb: ["--info", "Disturbance"],
+    wait: ["--info", "Planned wait"], yield: ["--info", "Yield"], pass_hold: ["--info", "Passage hold"],
   };
+  // Stops the robot planned (fleetsim/replay.py PLANNED_MARKS): a pause glyph on
+  // the floor, not an X, and not on the timeline's trouble row.
+  const PLANNED = new Set(["wait", "yield", "pass_hold"]);
   const CARRY = new Set(["NAV_TO_DROPOFF", "PLACING"]);
   const FETCH = new Set(["NAV_TO_PICKUP", "AWAIT_PICK", "PICKING"]);
 
@@ -489,7 +493,10 @@
       const [a, b] = px(x, y), r = 6;
       ctx.globalAlpha = 1 - (T - t) / MARK_FADE_S;
       ctx.strokeStyle = css(MARK[kind][0]); ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(a - r, b - r); ctx.lineTo(a + r, b + r); ctx.moveTo(a + r, b - r); ctx.lineTo(a - r, b + r); ctx.stroke();
+      ctx.beginPath();
+      if (PLANNED.has(kind)) { ctx.moveTo(a - 3, b - r); ctx.lineTo(a - 3, b + r); ctx.moveTo(a + 3, b - r); ctx.lineTo(a + 3, b + r); }
+      else { ctx.moveTo(a - r, b - r); ctx.lineTo(a + r, b + r); ctx.moveTo(a + r, b - r); ctx.lineTo(a - r, b + r); }
+      ctx.stroke();
     }
     ctx.globalAlpha = 1;
     window.__replayFrames = (window.__replayFrames || 0) + 1;
@@ -528,7 +535,7 @@
     // Deliveries along the bottom, trouble along the top: a stuck stretch and the
     // tasks it delayed are then visibly the same minutes.
     for (const m of run.marks) {
-      const def = MARK[m[1]]; if (!def) continue;
+      const def = MARK[m[1]]; if (!def || PLANNED.has(m[1])) continue;
       tctx.fillStyle = css(def[0]);
       const top = m[1] === "done" ? H * 0.55 : 0, h = m[1] === "done" ? H * 0.45 : H * 0.5;
       tctx.fillRect(Math.round(xOf(m[0])), top, 1, h);

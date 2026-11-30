@@ -277,7 +277,148 @@ Next steps that would address what the stops actually are: lane discipline
 (keep right of the aisle centre when travelling against a peer's intent,
 so head-on meetings pass without stopping), and detours that treat a
 higher-priority peer's intent as a temporary cost on the costmap (another
-aisle, rather than waiting).
+aisle, rather than waiting). Both are now built: keep right is
+`traffic.keep_right` ("Traffic" below), and the detour grew into planning
+in space and time ("Space-time planning", next).
+
+## Space-time planning (2026-11-28): built, off by default
+
+`intent.plan: spacetime` (`fleetsim/spacetime.py`, with `intent.enabled`).
+The hold decides only *when* the lower-priority robot of a conflict moves.
+Space-time planning also decides *where*: the robot plans its path in space
+and time around the intents of the robots that outrank it, so it can take
+another aisle, or wait where waiting is cheaper, and it announces that plan
+in turn. It is decentralised prioritised planning (each robot plans around
+the ones above it and ignores the ones below, which plan around it), with
+RHCR's window: only the first `window_s` (15 s) are planned around peers.
+
+No message is added. The intents already carry each robot's timed points,
+on Status, once per change. What changes is what a robot does with them.
+
+How it plans:
+- **Static first.** A* as always, then the path is timed as the robot will
+  drive it (`intent.timed`: the follower's stop and turn in place at a
+  corner, its start again after a stop) and checked against the peers. Most
+  plans meet none and cost what they did; only the rest run the search.
+- **Reservations.** Per cell, when a peer it plans around is announced
+  within `sep_m` (0.9 m) of it, padded 0.5 s plus 0.1 s per second ahead.
+  A peer standing still counts whatever its rank: it plans round no one.
+- **The search.** A* over (cell, time) with a wait move, a 90-degree or
+  sharper turn costing its stop, turn and start. A wait costs what driving
+  as long would, so a wait and a detour compare in the same units. Its
+  heuristic is the exact static cost-to-go, from a backward A* resumed on
+  demand (WHCA*'s Reverse Resumable A*), so it runs straight down the
+  static path wherever no peer is in the way.
+- **Smoothing in time.** The search's cell path is smoothed with each
+  shortcut timed as it will be driven and held off the peers at those
+  times. Where the robot would run more than 0.75 s ahead of the plan's
+  schedule at a vertex, it waits there to keep it.
+- **Re-planning.** Every 0.25 s the robot checks its path against what it
+  has heard. A conflict with a newer intent than the path was planned
+  against re-plans (at most once a second); a planned wait re-plans on any
+  change, since the peer may have passed. If the plan still meets a peer,
+  the hold is the fallback, and the local layer the backstop for both.
+
+What it took to work, each found by tracing why robots still stopped
+(bench_narrow, 10 and 20 robots):
+- **The smoother removed the detours.** It only knew walls, so it
+  straightened every sidestep back through the peer. Every re-plan of a
+  head-on pair on the open floor came out the same straight line.
+- **0.9 m, not 0.6 m.** The camera places a peer at the nearest point it
+  sees of it, ~0.2 m short of its centre, so the local layer stops for
+  peers further off than its 0.6 m between centres. Planned at 0.7 m, the
+  robots were planned clear and stopped anyway; at 0.9 m the stops for
+  peers fell by two thirds. Two robots can then no longer pass on the
+  centre line of a 2.4 m aisle, which the local layer never let them do
+  without stopping either.
+- **Standing robots for everyone.** Robots going home were stopped by
+  parked ones: only outranking peers were planned around, and a parked
+  robot outranks no one.
+- **Time as driven, not as searched.** The search times its path cell by
+  cell; the smoothed path cuts the corners and gets there sooner (up to
+  ~1.7 s over 10 m on a diagonal), and a dodge (out and back) costs the
+  follower ~3 s of turning in place. An optimal plan passes a peer with
+  nothing to spare, so either error put it into the peer: of the plans
+  made, 535 of 620 met a peer as driven the moment they were made, before
+  the smoother was made to time its shortcuts and keep to the schedule.
+- **What didn't help.** Widening the reservations for the local layer's
+  look-ahead (`lead_s`, `trail_s`): no consistent effect at 10 or 20
+  robots, so 0. Holding the smoother to the check's slack (cutting into the
+  margin): stops for peers doubled. Sampling the smoother at the check's
+  moments instead of every half cell: worse again (162 s against 111 s).
+  About 40 % of plans still meet a peer within 0.7 m as driven when made;
+  those fall to the hold and the next re-plan.
+
+Cost: a run with it takes ~1.5x the wall time of one without (2x on the
+narrow floors at 20 robots), mostly the extra re-plans. Each peer's reservations are worked out
+once per intent message and shared by every robot that hears it; worked out
+per receiver, that was a fifth of a 20-robot run.
+
+The replay marks a planned wait (and a hold, and a passage hold) with a
+pause glyph where the robot stood, and keeps them off the timeline's
+trouble row: an X is always trouble. The `nav` metric v4 counts `waits`,
+`wait_s` and `replans_intent`; `utilisation` v3 books the waits as
+`lost_wait_s`.
+
+### The intent map check (`intent.map_check`)
+
+The space-time planner trusts each peer's intent, and an intent is only as
+good as the map it was planned on. A full map comparison between two robots
+would cost a map exchange. The check costs nothing while the maps agree:
+each robot looks at every intent it hears against its own map, and a path
+through a cell it knows is occupied means the two maps differ there (the
+peer hasn't seen a pallet this robot has, or this robot's map is the stale
+one). It then sends the peer what it knows within 0.6 m of those cells
+(`mapfix`, priced as a map patch, no sequence number); the peer merges them
+newest-wins, as any patch, and sends back the ones it knows newer, once. So
+whichever map is stale is the one fixed. One fix per peer and tile per 5 s.
+Intents are then thinned by what dropping a point moves them (`intent.thin`,
+0.15 m in space and time), so a thinned corner can't cut through a rack and
+look like a disagreement.
+
+On `map_sharing` with map sharing off (only the robot that finds the pallet
+knows of it), seed 1: 12 fixes, 510 cells, about 2 kB in all; the robots it
+told replanned before reaching the pallet (replans for their own sensing 7
+-> 2) and mean delivery fell 107.0 -> 103.3 s, against 97.8 s with full map
+sharing. The `nav` metric counts `map_fixes`, `map_fix_cells` and
+`map_fixed_cells`.
+
+### Measured
+
+`fleetsim bench spacetime` (`fleetsim/suites/spacetime.yaml`), 228 runs, no
+crashes; `data/fleetsim/bench/20261130T024546Z_spacetime/` (local). At 20
+robots, mean over seeds 1-3, off / hold / spacetime:
+
+| Scenario | Deliveries per hour | Mean delivery (s) | Stopped for peers (s) | Planned waits (s) |
+|---|---|---|---|---|
+| `bench_steady` | 172 / 186 / 185 | 161 / 160 / 153 | 955 / 839 / 427 | 14 |
+| `bench_rush` | 392 / 373 / 406 | 377 / 379 / 353 | 2032 / 2024 / 868 | 112 |
+| `bench_burst` | 285 / 236 / 280 | 321 / 326 / 308 | 871 / 959 / 462 | 43 |
+| `bench_narrow` | 233 / 234 / 237 | 186 / 179 / 172 | 1558 / 1252 / 729 | 66 |
+| `bench_dead_end` | 195 / 203 / 203 | 239 / 217 / 203 | 2553 / 2142 / 2202 | 152 |
+| `bench_walkers` | 187 / 189 / 184 | 162 / 163 / 155 | 858 / 917 / 357 | 77 |
+| `bench_moved` (10) | 116 / 111 / 107 | 198 / 210 / 182 | 307 / 285 / 129 | 7 |
+
+- **Stops for peers fall by a third to two thirds** at every size from 5
+  robots up (-47 to -58 % at 20), bench_dead_end at 20 apart (one seed's
+  jam; ±1206 s). The planned waits that replace them are a tenth of the
+  time.
+- **Mean delivery falls 4-15 % at 20 robots** (8 % on bench_moved at 10),
+  ~1 % at 5. Throughput moves within its seed-to-seed spread everywhere:
+  the benchmarks are mostly not saturated, so faster deliveries don't add
+  deliveries, and bench_rush at 20 (+4 %) is the one saturated case.
+- **Robot-robot contacts stay 0.** bench_walkers' contacts with walkers
+  rise (25 -> 31 at 20 robots): walkers walk into robots that now stand
+  in planned waits.
+- **The map check found nothing to fix** in any of these: bench_moved
+  shares map patches over the radio, which keeps the maps in step, and
+  every other scenario starts from the true map. It scores as spacetime
+  does to the decimal. Where it does work is above (map sharing off).
+- Mean wall time per run: off 55 s, hold 67 s, spacetime 80 s, with the
+  check 88 s.
+
+These measure the scheme as it is now; the task-side rules (auction,
+dispatch) are still being revised, so read the deltas, not the levels.
 
 ## Benchmarks and crash logs
 

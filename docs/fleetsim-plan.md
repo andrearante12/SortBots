@@ -48,6 +48,9 @@ its map — checked against Isaac with a 2-robot task list after this groundwork
 | C13 | Comms traffic monitor in the replay | done (replay's Traffic panel, Load on the floor, `record.net_nodes`; bench runs listed in the replay; docs/fleetsim.md "Comms traffic monitor") |
 | A6 | Per-robot service times and capabilities | done (`robots.types`, tasks' `requires`; `fleetsim/scenarios/bench_mixed.yaml`, `fleetsim/suites/mixed.yaml`; docs/fleetsim.md "Robot types and capabilities") |
 | A7 | Swappable local-avoidance layer (for ORCA) | done (`nav.local`, `fleetsim/local/`: `stop_replan` default, `orca` in pure python; `fleetsim/suites/local.yaml`; docs/fleetsim.md "Local avoidance") |
+| D14 | Space-time planning against path intents | done (`intent.plan: spacetime`, off by default; `fleetsim/spacetime.py`, `fleetsim/suites/spacetime.yaml`; stops for peers -47 to -58 % at 20 robots, docs/fleetsim.md "Space-time planning") |
+| D15 | Intent map check (a heard path through a known obstacle sends the peer its cells) | done (`intent.map_check`, off by default; docs/fleetsim.md "The intent map check") |
+| D16 | Zones and idle behaviour: idle spots that keep the radio connected, soft (cost) or hard (claimed) zones | next (#51) |
 
 
 Later, separate tracks: Isaac calibration (2-robot task list), grid export for

@@ -57,6 +57,11 @@ NODE_FIELDS = ("sent", "bytes", "lost", "rx", "rx_bytes")
 # Local-layer events worth a marker on the timeline; replans are far too
 # frequent to mark one by one (hundreds a minute at 50 robots).
 NAV_MARKS = {"blocked", "gave_up", "plan_failed", "empty_shelf", "recovery"}
+# Stops a robot planned, not trouble: a space-time plan's wait, an intent
+# hold, a hold short of a passage. Marked on the floor with their own glyph,
+# kept off the timeline's trouble row (operator_replay.js PLANNED): an X for
+# each of them read as the local layer having stopped the robot.
+PLANNED_MARKS = {"wait": "planned wait", "yield": "yield", "pass_hold": "passage hold"}
 TERMINAL = {"DONE", "FAILED", "CANCELLED", "REJECTED"}
 
 _cache: dict = {}  # run reference -> (mtime, packed); a handful of runs at most
@@ -400,6 +405,14 @@ def _pack(d: Path, ev_path: Path, root: Path) -> dict:
                 xy = last_pose.get(rid, (None, None))
                 extra = ev.get("cause") or ev.get("by") or ev.get("task_id") or ""
                 marks.append([round(t, 2), e, rid, f"{e.replace('_', ' ')}"
+                              + (f" ({extra})" if extra else ""), _r(xy[0]), _r(xy[1])])
+            elif e in PLANNED_MARKS:
+                rid = ev.get("rid")
+                xy = last_pose.get(rid, (None, None))
+                extra = ev.get("to") or ev.get("peer") or ""
+                if ev.get("for_s") is not None:
+                    extra = f"{ev['for_s']:g} s"
+                marks.append([round(t, 2), e, rid, PLANNED_MARKS[e]
                               + (f" ({extra})" if extra else ""), _r(xy[0]), _r(xy[1])])
         elif s == "disturb":
             body = {k: v for k, v in ev.items() if k not in ("s", "t")}

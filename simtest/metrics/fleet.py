@@ -441,7 +441,10 @@ class Nav(Metric):
     name = "nav"
     # 2: robot-caused stops apart, and path-intent yields (2026-11-17).
     # 3: holds short of a single-lane passage (fleetsim/traffic.py, 2026-11-26).
-    version = 3
+    # 4: planned waits and re-plans for intents (intent.plan: spacetime), and
+    #    the intent map check's fixes (2026-11-28). A run without them scores
+    #    as in v3, the new values 0.
+    version = 4
     streams = {"nav"}
     summary = "Replans by cause, blocking and give-ups of the local layer."
     params = {}
@@ -466,8 +469,17 @@ class Nav(Metric):
                       "(traffic.passages), a new claim's settle_s wait included",
         "pass_hold_s": "total sim seconds held short of a passage",
         "pass_hold_timeouts": "passage holds given up after traffic.passages.hold_max_s",
+        "replans_intent": "re-plans because a peer's intent changed and the path met it "
+                          "(intent.plan: spacetime)",
+        "waits": "waits a space-time plan put on the path (fleetsim/spacetime.py)",
+        "wait_s": "total sim seconds in planned waits",
+        "wait_timeouts": "planned waits given up after intent.yield_max_s",
+        "map_fixes": "intents heard that crossed a cell the hearer's map holds occupied, "
+                     "answered with its cells (intent.map_check)",
+        "map_fix_cells": "cells those fixes carried",
+        "map_fixed_cells": "cells a fix (or its answer) changed in the receiver's map",
     }
-    ROUNDED = ("blocked_s", "blocked_robot_s", "yield_s", "pass_hold_s")
+    ROUNDED = ("blocked_s", "blocked_robot_s", "yield_s", "pass_hold_s", "wait_s")
 
     def __init__(self, ctx, **params):
         super().__init__(ctx, **params)
@@ -506,6 +518,17 @@ class Nav(Metric):
             self.c["pass_hold_s"] += ev.get("after_s", 0.0)
         elif e == "pass_hold_timeout":
             self.c["pass_hold_timeouts"] += 1
+        elif e == "wait":
+            self.c["waits"] += 1
+        elif e == "wait_end":
+            self.c["wait_s"] += ev.get("after_s", 0.0)
+        elif e == "wait_timeout":
+            self.c["wait_timeouts"] += 1
+        elif e == "map_fix":
+            self.c["map_fixes"] += 1
+            self.c["map_fix_cells"] += ev.get("cells", 0)
+        elif e == "map_fixed":
+            self.c["map_fixed_cells"] += ev.get("cells", 0)
         elif e == "gave_up":
             self.c["gave_up"] += 1
         elif e == "recovery":
@@ -525,14 +548,15 @@ PHASE = {"NAV_TO_PICKUP": "to_pickup", "AWAIT_PICK": "at_pickup", "PICKING": "at
          "NAV_TO_DROPOFF": "carrying", "PLACING": "placing"}
 BUSY = ("to_pickup", "at_pickup", "carrying", "placing")
 DRIVING = {"to_pickup", "carrying"}
-CAUSES = ("robot", "actor", "notice", "bump", "yield", "passage", "await_pick", "no_path")
+CAUSES = ("robot", "actor", "notice", "bump", "yield", "wait", "passage", "await_pick",
+          "no_path")
 
 
 class _Bot:
     """One robot's state as the event stream tells it."""
 
     __slots__ = ("last", "phase", "task", "state", "home", "off", "block", "yielding",
-                 "passage", "no_path")
+                 "waiting", "passage", "no_path")
 
     def __init__(self):
         self.last = 0.0
@@ -542,6 +566,7 @@ class _Bot:
         self.off = False       # killed by a disturbance
         self.block = None      # what the open local-layer stop is for
         self.yielding = False  # holding for a peer's path intent
+        self.waiting = False   # in a planned wait (intent.plan: spacetime)
         self.passage = False   # holding short of a single-lane passage
         self.no_path = False   # plan_failed, no plan since
 
@@ -556,7 +581,8 @@ class _Bot:
 class Utilisation(Metric):
     name = "utilisation"
     # 2: holds short of a single-lane passage, lost_passage_* (2026-11-26).
-    version = 2
+    # 3: planned waits of a space-time plan, lost_wait_* (2026-11-28).
+    version = 3
     streams = {"task", "nav", "path", "disturb", "end"}
     summary = "Where the fleet's robot-time goes: task phases, and time lost by cause."
     params = {}
@@ -588,6 +614,9 @@ class Utilisation(Metric):
         "lost_bump_frac": "lost_bump_s as a share of robot-time",
         "lost_yield_s": "robot-seconds holding for a peer's path intent (fleetsim/intent.py)",
         "lost_yield_frac": "lost_yield_s as a share of robot-time",
+        "lost_wait_s": "robot-seconds in a wait a space-time plan put on the path "
+                       "(fleetsim/spacetime.py)",
+        "lost_wait_frac": "lost_wait_s as a share of robot-time",
         "lost_passage_s": "robot-seconds held short of a single-lane passage another robot "
                           "claimed first (traffic.passages)",
         "lost_passage_frac": "lost_passage_s as a share of robot-time",
@@ -632,6 +661,8 @@ class Utilisation(Metric):
             return
         elif b.yielding:
             cause = "yield"
+        elif b.waiting:
+            cause = "wait"
         elif b.passage:
             cause = "passage"
         elif b.block is not None:
@@ -691,6 +722,10 @@ class Utilisation(Metric):
                 b.yielding = True
             elif e == "yield_end":
                 b.yielding = False
+            elif e == "wait":
+                b.waiting = True
+            elif e in ("wait_end", "wait_timeout"):
+                b.waiting = False
             elif e == "pass_hold":
                 b.passage = True
             elif e == "pass_hold_end":

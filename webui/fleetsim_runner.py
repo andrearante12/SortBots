@@ -46,6 +46,9 @@ SETTABLE = {
     "traffic.passages.enabled": {"label": "Single-lane passages", "options": ["false", "true"]},
     "nav.local": {"label": "Local avoidance", "options": ["stop_replan", "orca"]},
     "intent.enabled": {"label": "Path intents", "options": ["false", "true"]},
+    # With path intents on: what a conflict changes, and the intent map check.
+    "intent.plan": {"label": "Intent conflicts", "options": ["hold", "spacetime"]},
+    "intent.map_check.enabled": {"label": "Intent map check", "options": ["false", "true"]},
 }
 
 

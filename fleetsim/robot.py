@@ -21,8 +21,12 @@ What is real and what stands in:
 
 With `intent.enabled`, each robot also announces where its path takes it
 and when, and the lower-priority robot of a predicted conflict holds at a
-safe point until it clears (fleetsim/intent.py). The robots don't do this
-yet: /fleet/intent today carries a goal and a straight corridor.
+safe point until it clears (fleetsim/intent.py), or with `intent.plan:
+spacetime` plans its path in space and time around the robots that outrank
+it (fleetsim/spacetime.py). With `intent.map_check` it also checks each
+intent it hears against its own map and sends the peer what it knows where
+the two differ. The robots don't do any of this yet: /fleet/intent today
+carries a goal and a straight corridor.
 
 With `traffic.keep_right` its A* keeps to the right lane of two-way
 corridors, and with `traffic.passages` it claims single-lane passages
@@ -45,12 +49,19 @@ import numpy as np
 
 from . import intent as I
 from . import local as LOCAL
+from . import spacetime as ST
 from . import traffic as TR
 from .belief import Belief
-from .planner import INF, Costmap, path_length
+from .planner import INF, OCC, UNKNOWN, Costmap, path_length
 from .sensing import Sensor
 
 ACTIVE = {"NAV_TO_PICKUP", "AWAIT_PICK", "PICKING", "NAV_TO_DROPOFF", "PLACING"}
+# Space-time planning (fleetsim/spacetime.py): conflicts are checked this far
+# into intent.spacetime.window_s (Robot._meets), and a robot more than SYNC_S
+# ahead of its plan's schedule at a vertex waits there (Robot._smooth_timed).
+CHECK_FRAC = 0.75
+SYNC_S = 0.75
+CHECK_SLACK_M = 0.2  # ...and counts a peer this much closer than sep_m (Robot._check_m)
 
 
 def wrap(a: float) -> float:
@@ -160,6 +171,22 @@ class Robot:
         self.hold = None                    # {"peer", "since"} while yielding
         self.yield_leg_s = 0.0              # spent yielding on this leg (aging)
         self.yield_cool: dict[int, float] = {}  # peer k -> until when we don't yield to it
+        # space-time planning (intent.plan: spacetime; fleetsim/spacetime.py)
+        ic = self.icfg
+        self.stc = ic["spacetime"] if ic["enabled"] and ic["plan"] == "spacetime" else None
+        self.st_waits: dict[int, float] = {}  # path vertex -> when to leave it (a planned wait)
+        self.st_key = None                    # the reservations the path was planned against
+        self.st_wait_since = None             # in a planned wait since
+        self.next_st_replan = 0.0
+        self._res = (None, None)              # (key, Reservations): rebuilt when an intent changes
+        self._shape = None                    # spacetime.Shape, made on first use
+        self._ctg = None                      # spacetime.CostToGo for this goal and costmap
+        # intent map check (intent.map_check)
+        self.mcfg = ic["map_check"] if ic["enabled"] and ic["map_check"]["enabled"] else None
+        self.fix_wait: dict = {}              # (peer k, tile) -> when a fix may go again
+        # the announced shape: thinned by what it moves when either is on
+        self._max_dev = float(ic["spacetime"]["max_dev_m"]) \
+            if self.stc is not None or self.mcfg is not None else None
         # schedules, phase-shifted per robot so the fleet doesn't tick in lockstep
         ph = self.rng.random()
         self.next_sense = ph / float(cfg["sensing"]["hz"])
@@ -181,6 +208,12 @@ class Robot:
         if tc["passages"]["enabled"]:
             self.traffic = TR.PassageAgent(self, tc["passages"], float(tc["single_lane_m"]))
             self.counters.update(pass_holds=0, pass_hold_s=0.0)
+        if self.stc is not None:
+            self.counters.update(st_plans=0, st_fallbacks=0, st_waits=0, st_wait_s=0.0,
+                                 replan_intent=0)
+        if self.mcfg is not None:
+            self.counters.update(fix_sent=0, fix_cells=0, fix_changed=0, fix_replies=0,
+                                 replan_fix=0)
 
     def _new_core(self) -> None:
         """A fresh task side (start, or a reboot): fleetsim/dispatch picks it."""
@@ -326,10 +359,23 @@ class Robot:
         for the next Status to carry (transport: status)."""
         c = self.icfg
         moving = self.goal is not None and self.path and self.hold is None and self.pass_hold is None
-        pts = I.announce(self._own_pts(), self._v_nom(), float(c["horizon_s"]),
-                         int(c["max_pts"])) if moving else \
-            [[round(self.x, 2), round(self.y, 2), 0.0]]
+        ended = False
+        if moving and self.stc is not None:
+            # As it will be driven: planned waits, and the follower's own
+            # stops at corners (intent.timed), which a peer plans around.
+            hz = float(c["horizon_s"])
+            full = self._timed(now, hz)
+            pts = I.thin(full, int(c["max_pts"]), self._max_dev)
+            ended = full[-1][2] < hz - 1e-6 and pts[-1][:2] == [round(full[-1][0], 2),
+                                                               round(full[-1][1], 2)]
+        elif moving:
+            pts = I.announce(self._own_pts(), self._v_nom(), float(c["horizon_s"]),
+                             int(c["max_pts"]), self._max_dev)
+        else:
+            pts = [[round(self.x, 2), round(self.y, 2), 0.0]]
         self.intent_msg = {"k": self.k, "prio": list(self.prio()), "pts": pts, "built": now}
+        if self.stc is not None:
+            self.intent_msg["end"] = ended  # its path ends inside: it stops there (its goal)
         if c["transport"] == "message":
             self.sim.share_intent(self, self.intent_msg)
         self.next_intent = now + 1.0 / float(c["hz"])
@@ -353,7 +399,10 @@ class Robot:
             return  # info.peers: truth delivers every intent itself; the radio's copy is late
         p = np.array(m["pts"], dtype=float).reshape(-1, 3)
         p[:, 2] += now  # offsets from the send: re-based on OUR clock at arrival
-        self.intents[int(m["k"])] = {"prio": tuple(m["prio"]), "pts": p, "at": now}
+        self.intents[int(m["k"])] = {"prio": tuple(m["prio"]), "pts": p, "at": now,
+                                     "end": bool(m.get("end")), "msg": m}
+        if self.mcfg is not None:
+            self._map_check(int(m["k"]), p, now)
 
     def _check_intents(self, now: float) -> None:
         """Hold if a peer that outranks us will be where we are about to be,
@@ -364,6 +413,9 @@ class Robot:
         self.intents = {k: v for k, v in self.intents.items() if now - v["at"] <= ttl}
         if self.goal is None or not self.path:
             self._end_hold(now)
+            return
+        if self.stc is not None:
+            self._check_st(now)
             return
         ds = float(c["sample_s"])
         taus, own = I.along(self._own_pts(), self._v_nom(), float(c["horizon_s"]), ds)
@@ -386,6 +438,9 @@ class Robot:
             if i <= 1:  # at (or a sample from) the last safe spot
                 want = j
                 break
+        self._set_hold(want, now)
+
+    def _set_hold(self, want: int | None, now: float) -> None:
         if want is None:
             self._end_hold(now)
         elif self.hold is None or self.hold["peer"] != want:
@@ -402,6 +457,387 @@ class Robot:
                          "after_s": round(now - self.hold["since"], 2)})
         self.hold = None
         self._intent_dirty = True
+
+    # ---- space-time planning (intent.plan: spacetime; fleetsim/spacetime.py) ----
+
+    def _st_speed(self) -> float:
+        return self.vmax * float(self.stc["speed_factor"])
+
+    def _timed(self, now: float, horizon_s: float) -> list:
+        """Where this robot will be, and when, for horizon_s: the rest of its
+        path with its planned waits, driven as the follower drives it."""
+        waits = {}
+        for vtx, leave in self.st_waits.items():
+            if vtx > self.seg:
+                waits[vtx - self.seg] = leave - now
+            elif vtx == self.seg and math.dist((self.x, self.y), self.path[vtx]) <= 0.15:
+                waits[0] = leave - now
+        return I.timed(self._own_pts(), self._st_speed(), horizon_s, waits, yaw0=self.yaw,
+                       v0=self.v, yaw_rate=self.yaw_rate, accel=self.accel)
+
+    def _reservations(self, now: float) -> tuple:
+        """(Reservations, key) of the fresh intents of the peers this robot
+        plans around, or (None, None) when there are none: those that
+        outrank it, and any standing still whatever its rank (it plans
+        around no one, so if this robot doesn't go round it, no one does,
+        and the local layer stops it there: bench_narrow, robots going home
+        stopped for parked ones). The key names the intents (peer, when
+        heard), so a new one rebuilds them; each peer's part is worked out
+        once per intent."""
+        me, ttl = self.prio(), float(self.icfg["ttl_s"])
+        peers = [(j, it) for j, it in sorted(self.intents.items())
+                 if (len(it["pts"]) < 2 or I.outranks(it["prio"], me))
+                 and now - it["at"] <= ttl and now >= self.yield_cool.get(j, -math.inf)]
+        if not peers:
+            return None, None
+        key = tuple((j, it["at"]) for j, it in peers)
+        if self._res[0] == key:
+            return self._res[1], key
+        if self._shape is None:
+            sc = self.stc
+            self._shape = ST.Shape(self.sim.grid, float(sc["sep_m"]), float(sc["pad_s"]),
+                                   float(sc["pad_per_s"]), float(sc["stand_s"]),
+                                   float(sc["end_s"]), float(sc["lead_s"]), float(sc["trail_s"]))
+        parts = []
+        for j, it in peers:
+            # One message reaches every robot that hears it as one object:
+            # its part is worked out once, in its own offsets, for all of
+            # them (each of 20 robots working out each of 19 peers' parts
+            # was a fifth of a 20-robot run, 2026-11-28).
+            m = it["msg"]
+            if "_part" not in m:
+                m["_part"] = self._shape.part(np.asarray(m["pts"], dtype=float).reshape(-1, 3),
+                                              it["end"])
+            parts.append((j, m["_part"], it["at"]))
+        res = ST.Reservations(self.sim.grid, parts)
+        self._res = (key, res)
+        return res, key
+
+    def _plan_path(self, now: float) -> tuple | None:
+        """(the planner's cell path, the path to drive, planned waits
+        {vertex: when to leave it}), or None (no path).
+
+        Static A* first, as always. With space-time planning, that path is
+        timed as it will be driven and checked against what the robots that
+        outrank this one have announced; only if it meets one of them within
+        the window does the space-time search run. Most plans meet none, and
+        cost what they did."""
+        nav = self.nav
+        raw = self.cost.plan((self.x, self.y), self.goal,
+                             goal_tol_m=float(nav["goal_tolerance_m"]),
+                             max_expansions=int(nav["max_expansions"]))
+        if raw is None:
+            return None
+        path = [(self.x, self.y)] + self._smooth(raw)[1:]
+        if self.stc is None:
+            return raw, path, {}
+        res, key = self._reservations(now)
+        self.st_key = key
+        if res is None:
+            return raw, path, {}
+        v = self._st_speed()
+        if self._meets(res, path, {}, now) is None:
+            return raw, path, {}
+        st = self._st_search(now, res, v)
+        if st is None:
+            self.counters["st_fallbacks"] += 1  # the static path, and the hold if it comes to it
+            return raw, path, {}
+        cells, leave, waits = st
+        g = self.sim.grid
+        raw = [g.centre_of(c) for c in cells]
+        path, waits = self._smooth_timed(raw, leave, waits, res, now)
+        return raw, path, waits
+
+    def _meets(self, res, path: list, waits: dict, now: float, leaves: list | None = None):
+        """(dt, peer) of the first reservation a path (from where the robot
+        stands, its waits {vertex: leave at}) meets as it will be driven, in
+        the first CHECK_FRAC of the window, or None. The rest of the window
+        the search planned past and the next re-plan sees nearer: checking
+        it re-planned for a conflict at the window's far edge every second
+        as the window slid on (2026-11-28)."""
+        span = float(self.stc["window_s"]) * CHECK_FRAC
+        tl = I.timed(path, self._st_speed(), span, {k: t - now for k, t in waits.items()},
+                     yaw0=self.yaw, v0=self.v, yaw_rate=self.yaw_rate, accel=self.accel,
+                     leaves=leaves)
+        taus, xy = I.along_timed(tl, span, float(self.icfg["sample_s"]))
+        taus, xy = self._to_end(tl, taus, xy)
+        hit = res.first_busy(xy, now + taus, self._check_m())
+        return None if hit is None else (float(taus[hit[0]]), hit[1])
+
+    @staticmethod
+    def _to_end(tl: list, taus, xy):
+        """Samples up to where the path ends. Standing at its goal after
+        that is the peers' to plan round (it counts as standing still for
+        them): checked, a peer passing the shelf a robot will pick at was a
+        conflict no plan could get out of, re-planned for every second."""
+        n = int(np.searchsorted(taus, tl[-1][2], side="right")) if len(tl) > 1 else 1
+        return taus[:max(1, n)], xy[:max(1, n)]
+
+    def _check_m(self) -> float:
+        """How close a peer must come for the conflict check to count it: the
+        planner and the timed smoother keep sep_m, the path as driven strays
+        a cell or so from the planner's, and a graze of the margin re-planned
+        for nothing: three quarters of the plans that met a peer as soon as
+        made met it within a cell of the plan's place (2026-11-28)."""
+        return float(self.stc["sep_m"]) - CHECK_SLACK_M
+
+    def _smooth_timed(self, raw: list, leave: list, waits: dict, res,
+                      now: float) -> tuple[list, dict]:
+        """`_smooth` for a space-time plan, in time as well as space: the
+        path as the robot will drive it, and the waits that keep it there.
+
+        Greedy line of sight as `_smooth`, timing each run as intent.timed
+        does (its turn in place, its start again after a stop), and inside
+        the window a shortcut must also keep off the peers at the times the
+        robot will drive it, and so must where it stands waiting. Where it
+        would leave a vertex more than SYNC_S ahead of the plan, it waits
+        there until the plan's time: a shortcut gets there sooner than the
+        search's cell-by-cell steps (up to ~1.7 s over 10 m on a diagonal),
+        and an optimal plan passes a peer with nothing to spare. Smoothed
+        for walls alone, then timed, 535 of 620 space-time plans of
+        bench_narrow at 20 robots met a peer as driven the moment they were
+        made: the smoother straightened the sidesteps away, the shortcuts
+        ran ahead of the plan, and a corner's turn made them late
+        (2026-11-28). A planned wait's cell is kept as a vertex: the robot
+        must stop THERE. Where nothing passes, the search's own next step.
+        -> (path, {vertex: when to leave it})."""
+        g, n = self.sim.grid, len(raw)
+        pts = [(self.x, self.y)] + list(raw[1:])
+        clear = self._shortcut_test(pts)
+        v = self._st_speed()
+        lim = math.radians(30.0)
+        restart = v / (2.0 * self.accel)
+        win_end = now + float(self.stc["window_s"])
+        step = 0.5 * g.res
+        half = step / v
+        anchors = sorted(i for i in waits if 0 < i < n - 1)
+        # The full margin, as the search keeps it; the check's slack is for
+        # what the robot drives off this. Held to the check's slack instead,
+        # shortcuts cut into the margin, robots passed closer, and the local
+        # layer stopped them twice as long (bench_narrow, 20 robots,
+        # 2026-11-28). Sampled at the check's moments rather than every half
+        # cell, it was worse again: 162 s stopped for peers against 111 s.
+        busy = res.busy
+
+        def depart(i, j, t_arr, head):
+            """(time it leaves pts[i] for pts[j], heading, the wait there or
+            None), as intent.timed drives it: wait, turn, start."""
+            a, b = pts[i], pts[j]
+            h = math.atan2(b[1] - a[1], b[0] - a[0])
+            sync = waits.get(i)
+            if sync is None and leave[i] < win_end and leave[i] - t_arr > SYNC_S:
+                sync = leave[i]
+            t, stall, wait = t_arr, 0.0, None
+            if sync is not None and sync > t:
+                t, wait, stall = sync, sync, restart
+            turn = abs((h - head + math.pi) % (2 * math.pi) - math.pi)
+            if turn > lim:
+                stall += (turn - lim) / self.yaw_rate + (0.0 if stall else restart)
+            if i == 0 and not stall:
+                stall += (v - min(self.v, v)) ** 2 / (2.0 * self.accel * v)
+            return t + stall, h, wait
+
+        def free(i, j, t_arr, dep):
+            if t_arr >= win_end:
+                return True  # past the window: no peers planned for
+            if dep - t_arr > 1e-6 and busy(g.index(*pts[i]), t_arr, dep) is not None:
+                return False  # where it stands waiting
+            a, b = pts[i], pts[j]
+            d = math.dist(a, b)
+            k = max(1, int(d / step))
+            for s_ in range(1, k + 1):
+                f = s_ / k
+                t = dep + f * d / v
+                if t > win_end:
+                    return True
+                c = g.index(a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+                if c is not None and busy(c, t - half, t + half) is not None:
+                    return False
+            return True
+
+        out, vwaits = [0], {}
+        i, t, head = 0, now, self.yaw
+        while i < n - 1:
+            stop = next((a for a in anchors if a > i), n - 1)
+            for j in range(stop, i, -1):
+                if j > i + 1 and not clear(i, j):
+                    continue
+                dep, h, wait = depart(i, j, t, head)
+                if j == i + 1 or free(i, j, t, dep):
+                    break
+            if wait is not None:
+                vwaits[len(out) - 1] = wait
+            t = dep + math.dist(pts[i], pts[j]) / v
+            head = h
+            out.append(j)
+            i = j
+        return [pts[k] for k in out], vwaits
+
+    def _st_search(self, now: float, res, v: float) -> tuple | None:
+        cm, nav, sc = self.cost, self.nav, self.stc
+        e = cm.ends((self.x, self.y), self.goal, float(nav["goal_tolerance_m"]))
+        if e is None or e[2] or e[0] == e[1]:
+            return None  # a start in lethal space escapes on the static path first
+        si, gi, _ = e
+        ctg = self._ctg
+        if ctg is None or ctg.goal != gi or ctg.version != cm.version:
+            ctg = self._ctg = ST.CostToGo(cm, gi, si, int(nav["max_expansions"]))
+        self.counters["st_plans"] += 1
+        # The follower's stops (robot.py _follow): it starts again from rest
+        # in v / 2a more than it would take at speed, and at a corner it also
+        # turns in place until within 30 degrees of the new heading.
+        states = ST.search(cm, si, gi, res, ctg, t0=now, v=v, window_s=float(sc["window_s"]),
+                           wait_s=float(sc["wait_s"]), max_expansions=int(sc["max_expansions"]),
+                           yaw_rate=self.yaw_rate, restart_s=v / (2.0 * self.accel))
+        return None if states is None else ST.schedule(states)
+
+    def _check_st(self, now: float) -> None:
+        """Re-plan when what the path was planned against has changed and
+        the path now meets an outranking peer, or waits for one that may
+        have passed; if it still meets one, the hold."""
+        c, sc = self.icfg, self.stc
+        ds, win = float(c["sample_s"]), float(sc["window_s"])
+        res, key = self._reservations(now)
+
+        span = win * CHECK_FRAC
+
+        def meets():
+            if res is None:
+                return None, None, None
+            tl = self._timed(now, span)
+            taus, own = self._to_end(tl, *I.along_timed(tl, span, ds))
+            return taus, own, res.first_busy(own, now + taus, self._check_m())
+
+        taus, own, hit = meets()
+        # Re-plan for news only: a conflict with an intent the path was
+        # already planned against comes out the same plan again (a third
+        # of the re-plans for intents did, bench_narrow at 20 robots,
+        # 2026-11-28); the hold below has it. A planned wait re-plans on
+        # any change: the peer it waits for may have gone by.
+        news = hit is not None and (hit[1], self.intents[hit[1]]["at"]) not in (self.st_key or ())
+        if key != self.st_key and (news or self.st_waits) \
+                and now >= self.next_replan_ok and now >= self.next_st_replan:
+            self.next_st_replan = now + float(sc["replan_s"])
+            self._replan("intent")
+            if not self.path:
+                self._end_hold(now)
+                return
+            taus, own, hit = meets()
+        want = None
+        if hit is not None:
+            # Still in a peer's way: the search found nothing, or the path is
+            # older than the intent and may not be re-planned yet.
+            i_c, j = hit
+            pts = self.intents[j]["pts"]
+            i = I.safe_hold(own, i_c, pts, now, float(c["clear_m"]), ds)
+            if i is not None and i <= 1 and \
+                    I.clears_at(own, now + taus, pts, float(sc["sep_m"]), i_c) - taus[i] \
+                    <= float(c["max_wait_s"]):
+                want = j
+        self._set_hold(want, now)
+
+    def _planned_wait(self, dt: float, now: float) -> bool:
+        """At a vertex the plan waits at, before its time: stand. Booked as a
+        wait (nav `wait` / `wait_end`), and it ages the robot's priority as a
+        hold does."""
+        leave = self.st_waits.get(self.seg)
+        if leave is not None and now < leave and \
+                math.dist((self.x, self.y), self.path[self.seg]) <= 0.15:
+            if self.st_wait_since is None:
+                self.st_wait_since = now
+                self.counters["st_waits"] += 1
+                self.sim.record({"s": "nav", "rid": self.rid, "event": "wait",
+                                 "for_s": round(leave - now, 2)})
+            self.v = 0.0
+            self.counters["st_wait_s"] += dt
+            self.yield_leg_s += dt
+            if now - self.st_wait_since >= float(self.icfg["yield_max_s"]):
+                self._wait_timeout(now)
+            return True
+        if leave is not None and now >= leave:
+            del self.st_waits[self.seg]
+        self._end_wait(now)
+        return False
+
+    def _end_wait(self, now: float) -> None:
+        if self.st_wait_since is None:
+            return
+        self.sim.record({"s": "nav", "rid": self.rid, "event": "wait_end",
+                         "after_s": round(now - self.st_wait_since, 2)})
+        self.st_wait_since = None
+
+    def _wait_timeout(self, now: float) -> None:
+        """Waiting yield_max_s in one go: something in the predictions is
+        wrong (a peer that keeps announcing it is about to come, and
+        doesn't). Stop planning around the peers it planned around for as
+        long, as the hold does, and plan again."""
+        for j, _at in self._res[0] or ():
+            self.yield_cool[j] = now + float(self.icfg["yield_max_s"])
+        self.sim.record({"s": "nav", "rid": self.rid, "event": "wait_timeout"})
+        self.st_waits = {}
+        self._end_wait(now)
+        if self.replan_due is None:
+            self.replan_due = "intent"
+
+    # ---- intent map check (intent.map_check) -----------------------------------
+
+    def _map_check(self, k: int, p: np.ndarray, now: float) -> None:
+        """A peer's announced path through a cell this robot's map holds
+        occupied: their maps differ there (it hasn't seen a pallet this robot
+        has, or this robot's map is the stale one). Send it what this robot
+        knows around those cells; it answers with what it knows newer.
+        Nothing is sent while the maps agree."""
+        if len(p) < 2:
+            return
+        g, b = self.sim.grid, self.belief
+        seg = np.hypot(*np.diff(p[:, :2], axis=0).T)
+        cum = np.r_[0.0, np.cumsum(seg)]
+        if cum[-1] < 1e-6:
+            return
+        s = np.arange(0.0, cum[-1], 0.5 * g.res)
+        xy = np.c_[np.interp(s, cum, p[:, 0]), np.interp(s, cum, p[:, 1])]
+        cx = np.floor((xy[:, 0] - g.ox) / g.res).astype(np.int64)
+        cy = np.floor((xy[:, 1] - g.oy) / g.res).astype(np.int64)
+        inside = (cx >= 0) & (cy >= 0) & (cx < g.width) & (cy < g.height)
+        idx = (cy * g.width + cx)[inside]
+        hit = idx[b.s[idx] == OCC]
+        if not len(hit):
+            return
+        tile = int(b.tile_of(hit[:1])[0])
+        if now < self.fix_wait.get((k, tile), -math.inf):
+            return
+        mc = self.mcfg
+        self.fix_wait[(k, tile)] = now + float(mc["backoff_s"])
+        off = np.array([(dx, dy) for dx, dy, _ in g.disc_offsets(float(mc["radius_m"]))])
+        hx, hy = np.unique(hit) % g.width, np.unique(hit) // g.width
+        ax = (hx[:, None] + off[None, :, 0]).ravel()
+        ay = (hy[:, None] + off[None, :, 1]).ravel()
+        ok = (ax >= 0) & (ay >= 0) & (ax < g.width) & (ay < g.height)
+        cells = np.unique(ay[ok] * g.width + ax[ok])
+        cells = cells[b.s[cells] != UNKNOWN]
+        self.counters["fix_sent"] += 1
+        self.counters["fix_cells"] += len(cells)
+        self.sim.record({"s": "nav", "rid": self.rid, "event": "map_fix", "to": f"robot_{k}",
+                         "cells": int(len(cells))})
+        self.sim.send_mapfix(self, k, cells, reply=False)
+
+    def on_mapfix(self, src: int, reply: bool, idx: np.ndarray, st: np.ndarray,
+                  ts: np.ndarray, now: float) -> None:
+        """A peer's cells where its map and this robot's path differ: merge
+        them (newest wins, as for any patch), and send back those this robot
+        knows newer, once."""
+        b = self.belief
+        mine = b.s[idx]
+        back = idx[(b.ts[idx] > ts) & (mine != st) & (mine != UNKNOWN)]
+        changed = b.merge(idx, st, ts)
+        if len(changed):
+            self.counters["fix_changed"] += len(changed)
+            self.sim.record({"s": "nav", "rid": self.rid, "event": "map_fixed",
+                             "by": f"robot_{src}", "cells": int(len(changed))})
+            self.on_belief_change(changed, "fix")
+        if not reply and len(back):
+            self.counters["fix_replies"] += 1
+            self.sim.send_mapfix(self, src, back, reply=True)
 
     def _intent_tick(self, now: float) -> None:
         if self.hold is not None and now - self.hold["since"] >= float(self.icfg["yield_max_s"]):
@@ -433,6 +869,8 @@ class Robot:
             self._record_path()
         self.goal = self.purpose = None
         self.path, self.path_idx, self.seg = [], [], 0
+        self.st_waits = {}
+        self._end_wait(self.sim.now)
         self.plan_failed_since = self.blocked_since = self.blocked_by = None
         self.local.reset()
         self.replan_due = None
@@ -451,20 +889,19 @@ class Robot:
         self.replan_due = None
         if self.cost.lanes is not None:
             self.cost.lanes.refresh(now)  # walls changed since: re-cut the lanes (rate-limited)
-        path = self.cost.plan((self.x, self.y), self.goal,
-                              goal_tol_m=float(self.nav["goal_tolerance_m"]),
-                              max_expansions=int(self.nav["max_expansions"]))
+        plan = self._plan_path(now)
         if cause != "goal":
             self.counters["replans"] += 1
             key = f"replan_{cause}"
             if key in self.counters:
                 self.counters[key] += 1
             self.sim.record({"s": "nav", "rid": self.rid, "event": "replan", "cause": cause})
-        if path is None:
+        if plan is None:
             if self.path:
                 self.path = []
                 self._record_path()
             self.path, self.path_idx = [], []
+            self.st_waits = {}
             if self.plan_failed_since is None:
                 self.plan_failed_since = now
                 self.counters["plan_fail"] += 1
@@ -473,7 +910,7 @@ class Robot:
             return False
         self.plan_failed_since = None
         self._retry_n = 0
-        self.path = [(self.x, self.y)] + self._smooth(path)[1:]
+        path, self.path, self.st_waits = plan
         g = self.sim.grid
         self.path_idx = [i for i in (g.index(*p) for p in path) if i is not None]
         self.seg = 0
@@ -490,6 +927,24 @@ class Robot:
         put two robots going opposite ways back on one line."""
         if len(pts) <= 2:
             return list(pts)
+        ln = self.cost.lanes
+        clear = Robot._shortcut_test(self, pts)  # through the class: tests smooth on a stand-in
+        if ln is not None:  # lanes: traffic.Lanes.prune
+            return [pts[k] for k in ln.prune(pts, clear, self.vmax, self.yaw_rate, self.accel)]
+        out = [pts[0]]
+        i = 0
+        while i < len(pts) - 1:
+            j = len(pts) - 1
+            while j > i + 1 and not clear(i, j):
+                j -= 1
+            out.append(pts[j])
+            i = j
+        return out
+
+    def _shortcut_test(self, pts: list):
+        """`_smooth`'s test: clear(i0, i1), the straight line pts[i0] ->
+        pts[i1] stays out of lethal space, the expensive half of the
+        inflation and, with keep-right, the far side of the lane."""
         cm, g = self.cost, self.sim.grid
         cap = 1.0 + 0.5 * cm.weight
         step = 0.5 * g.res
@@ -510,17 +965,7 @@ class Robot:
                     return False
             return True
 
-        if ln is not None:  # lanes: traffic.Lanes.prune
-            return [pts[k] for k in ln.prune(pts, clear, self.vmax, self.yaw_rate, self.accel)]
-        out = [pts[0]]
-        i = 0
-        while i < len(pts) - 1:
-            j = len(pts) - 1
-            while j > i + 1 and not clear(i, j):
-                j -= 1
-            out.append(pts[j])
-            i = j
-        return out
+        return clear
 
     def path_blocked_in_belief(self) -> bool:
         mult = self.cost.mult
@@ -586,6 +1031,8 @@ class Robot:
         if now < self.pause_until:
             self.v = 0.0
             return
+        if (self.st_waits or self.st_wait_since is not None) and self._planned_wait(dt, now):
+            return  # a wait the space-time plan has here (fleetsim/spacetime.py)
         if self.hold is not None:  # yielding to a peer's intent (fleetsim/intent.py)
             self.v = 0.0
             self.yield_leg_s += dt
