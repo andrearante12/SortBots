@@ -296,6 +296,8 @@ class Robot:
                                      "task_id": self.task["task_id"]})
                     self._end_task("FAILED")
                     return
+                if self.sim.zones is not None:
+                    self.sim.zones.on_pickup(self, self.sim.waypoint_xy(self.task["pickup"]))
                 self._set_state("NAV_TO_DROPOFF")
                 self.set_goal(self.sim.waypoint_xy(self.task["dropoff"]), "task")
             else:
@@ -314,10 +316,13 @@ class Robot:
                 self.set_goal(self.sim.waypoint_xy(self.task["pickup"]), "task")
             return
         home_s = self.nav["return_home_s"]
-        if (self.state == "IDLE" and self.goal is None and home_s is not None
-                and now - self.idle_since >= float(home_s)
-                and math.dist((self.x, self.y), self.home) > 0.5):
-            self.set_goal(self.home, "home")
+        if self.state == "IDLE" and self.goal is None and home_s is not None \
+                and now - self.idle_since >= float(home_s):
+            # zones.mode: its zone's idle spot, as this robot works the zones
+            # out from who it hears (fleetsim/zones.py); else its home spot.
+            spot = self.home if self.sim.zones is None else self.sim.zones.idle_spot(self)
+            if math.dist((self.x, self.y), spot) > 0.5:
+                self.set_goal(spot, "home")
 
     def _nav_done(self, ok: bool) -> None:
         purpose = self.purpose

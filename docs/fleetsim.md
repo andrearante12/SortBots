@@ -420,6 +420,104 @@ robots, mean over seeds 1-3, off / hold / spacetime:
 These measure the scheme as it is now; the task-side rules (auction,
 dispatch) are still being revised, so read the deltas, not the levels.
 
+## Zones and idle spots (2026-11-29): built, off by default
+
+`zones.mode` (`fleetsim/zones.py`; #51). Without it an idle robot drives
+back to its home spot on the apron after `nav.return_home_s` (10 s), as far
+from the shelves as the floor allows. With it each robot has a zone and an
+idle spot in it, and by mode a preference for, or a claim on, the tasks
+that start there:
+
+| Mode | Idle robot | Auction bid |
+|---|---|---|
+| `idle` | waits at its zone's spot | unchanged |
+| `soft`, `affinity: zone` | as `idle` | + `weight` x the extra drive time from its spot over the owner's |
+| `soft`, `affinity: history` | as `idle` | - up to `history_s` (20 s) for a tile it picked in lately (half-life 600 s) |
+| `hard` | as `idle` | only in its own zone; a widened rebid round, or (`help`) when idle and the owner is busy, apart |
+
+**No claims are sent.** Every robot works out the same zones from what it
+already has: the static layout, a spot order fixed per run, and the robots
+it hears on Status (live within `live_ttl_s`). With m robots live the first
+m spots are used, matched to robots by distance from each one's home; a
+waypoint's zone is its nearest spot by drive distance. A robot that hears no
+one takes the first spot. When a robot dies, its peers stop hearing it and
+re-zone. Robots that hear different peers can disagree for a while, which
+costs nothing worse than a task priced by two zones' rules.
+
+**Idle spots** are chosen once per run, greedily and nested, from free cells
+on a 1 m lattice, at least 1 m from every waypoint and 3 m from each other.
+Each next spot is the one that most cuts the demand-weighted drive distance
+from the pickups to the nearest spot (a k-median), less 20 m x the share of
+dock <-> pickup shortest paths through it (a robot parked on a main route is
+in everyone's way). The demand is the scenario's pickup pattern and its
+`task_arrival.pickup_weights`: the operator knows where its stock is. With
+`coverage: radio`, each next spot must also have a usable radio link to the
+gateway or to a spot chosen before it (`network.LinkModel`, the radio
+model's own link test on any two points), so the first k spots are always a
+relay chain: an idle robot at any of them hears the gateway even with no
+one moving. On the default floor a robot deep in the racks (y > 25) can't
+reach the gateway directly, and links fail across about three rack rows.
+
+New scenarios: `bench_hot` (60 % of the tasks from 12 shelves in the far top
+right, where zones are known to lose: the busy zone's owner falls behind)
+and `bench_radio` (bench_steady on the radio, with the new `reach` metric:
+the share of idle time each robot has a radio route to the gateway, from
+the recorded links).
+
+### Measured (2026-11-30)
+
+`fleetsim bench zones` (`fleetsim/suites/zones.yaml`), 336 runs, no crashes;
+`data/fleetsim/bench/20261130T032908Z_zones/` (local). Mean delivery (s),
+mean over seeds 1-3:
+
+| Scenario | Robots | off | idle | idle, no coverage | soft, zone | soft, history | hard | hard, no help |
+|---|---|---|---|---|---|---|---|---|
+| `bench_steady` | 10 | 172 | 114 | 113 | 115 | 114 | 118 | 119 |
+| `bench_steady` | 20 | 161 | 117 | 118 | 119 | 118 | 125 | 125 |
+| `bench_rush` | 20 | 377 | 350 | 349 | 350 | 355 | 362 | 358 |
+| `bench_hot` | 20 | 220 | 162 | 155 | 168 | 160 | 175 | 179 |
+| `bench_radio` | 5 | 280 | 183 | 155 | 165 | 183 | 161 | 165 |
+| `bench_radio` | 20 | 170 | 121 | 118 | 121 | 120 | 124 | 129 |
+| `bench_narrow` | 20 | 186 | 149 | 149 | 148 | 149 | 168 | 160 |
+| `bench_dead_robot` | 20 | 158 | 121 | 119 | 122 | 121 | 128 | 130 |
+
+- **Where an idle robot waits is the large effect.** Idle spots alone cut
+  mean delivery 20-39 % on every underloaded floor at every size, and the
+  wait from announce to pickup by half (bench_steady at 20: 69 -> 32 s);
+  deliveries per hour rise 5-11 % (14 and 31 % on bench_radio at 10 and
+  5). On the overloaded bench_rush, where robots are rarely idle, 7-9 %.
+  Stops for peers fall about a quarter at 20 robots on the open floors
+  (13 % on the narrow one): idle robots no longer all converge on the
+  apron. The cost is idle driving: from ~5 % to
+  ~20 % of robot-time (`utilisation.home_frac`), time the robots had
+  nothing else to do with, but energy the sim doesn't price.
+- **Soft rules add nothing measurable** on top of the idle spots: zone and
+  history affinity score within each other's and idle's seed spread
+  everywhere. Once idle robots wait near the work, the bid's own drive
+  time already prefers the nearest robot.
+- **Hard rules cost 3-13 %**, most on the narrow floor at 20 robots (168
+  against 149 s) and on the skewed floor (175 against 162 s), where the
+  busy corner's owners fall behind while others wait. Letting an idle
+  robot help a busy zone's owner recovers a little.
+- **Radio coverage didn't pay on this floor.** At 10 and 20 robots the
+  fleet relays for itself: idle robots reach the gateway 93-99 % of their
+  idle time whatever the spots. At 5 robots coverage raised it a little
+  (0.87 against 0.84) and cost delivery time (183 against 155 s): it pulls
+  the spots toward the gateway, away from the work. It is the case for the
+  real fleet's 2 robots, with no one to relay, that it is built for; it
+  stays the default.
+- **Legs given up rise on the radio** with zones (0 -> 2-5 per run at 5 and
+  10 robots), not on the ideal floors: not yet diagnosed. A guess to check:
+  idle robots parked out of reach of their peers' Status are then unknown
+  to the local layer until the camera sees them.
+
+So, on rules: leave the zones in where robots wait and out of the bids.
+Hard claims are worth their cost only if the protocol is to lean on them
+(for example, announcing a task only to its zone's owner and neighbours,
+not fleet-wide), and then with `help`. Idle spots in aisles are still
+allowed (the traffic term keeps them off the main routes, not out of every
+aisle); keeping them out of single-lane aisles is a next step to measure.
+
 ## Benchmarks and crash logs
 
 `fleetsim bench` runs a suite: scenarios x robot counts x seeds x variants,
@@ -1019,6 +1117,11 @@ what differs). The underloaded drafts stop arrivals at 1200 s and run to
 
 An eleventh draft, `bench_mixed` (a fleet of standard, fast and heavy robots;
 A6), is measured in [Robot types and capabilities](#robot-types-and-capabilities).
+Two more came with zones (2026-11-29), measured in [Zones and idle
+spots](#zones-and-idle-spots-2026-11-29-built-off-by-default): `bench_hot`,
+bench_steady with 60 % of the tasks from 12 shelves in the far top right
+(`task_arrival.pickup_weights`), and `bench_radio`, bench_steady on the radio
+with the `reach` metric.
 
 Read `bench_rush`'s cells as deliveries per hour, not done/announced: the
 undone tasks are the point. Up to 16 runs went in parallel. Even so, a

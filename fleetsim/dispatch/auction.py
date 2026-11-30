@@ -66,6 +66,10 @@ class Auction(Method):
         core.grid = PathOracle(robot, float(sim.params.bid_radius_m),
                                sim.cfg["tasks"]["bid_cost"] == "path")
         core.set_pose((robot.x, robot.y), sim.now)
+        if sim.zones is not None and sim.zones.mode in ("soft", "hard"):
+            # zones.mode: the zone rule on top of FleetTasks' own pricing
+            # (fleetsim/zones.py); on the robots, a term in _cost.
+            core.alloc.cost_fn = sim.zones.wrap_cost(robot, core, core.alloc.cost_fn)
         bat = sim.ft_cfg["battery"].get("sim_start_pct")
         if bat is not None:
             core.battery_pct = float(bat)

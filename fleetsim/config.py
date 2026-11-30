@@ -56,6 +56,7 @@ from simtest import metrics as metrics_lib
 from simtest import world as world_lib
 
 from .local import METHODS as LOCAL_METHODS
+ZONE_MODES = ("off", "idle", "soft", "hard")  # fleetsim/zones.py
 
 FLEETSIM_DIR = Path(__file__).resolve().parent
 BASE = FLEETSIM_DIR / "configs" / "base.yaml"
@@ -206,6 +207,26 @@ def _validate(s: dict) -> None:
     for key in ("pad_s", "pad_per_s", "lead_s", "trail_s", "stand_s", "end_s", "replan_s"):
         if not _num(stc[key]) or stc[key] < 0:
             raise ScenarioError(f"config.intent.spacetime.{key}: a number >= 0")
+    zc = cfg["zones"]
+    if zc["mode"] is False:
+        zc["mode"] = "off"  # --set zones.mode=off arrives as YAML's false
+    if zc["mode"] not in ZONE_MODES:
+        raise ScenarioError(f"config.zones.mode: {' | '.join(ZONE_MODES)}")
+    if zc["mode"] in ("soft", "hard") and cfg["dispatch"]["method"] != "auction":
+        raise ScenarioError("config.zones.mode: soft and hard price the auction's bids; "
+                            "they need dispatch.method: auction")
+    if zc["affinity"] not in ("zone", "history"):
+        raise ScenarioError("config.zones.affinity: zone | history")
+    if zc["coverage"] not in ("radio", "none"):
+        raise ScenarioError("config.zones.coverage: radio | none")
+    if not isinstance(zc["help"], bool):
+        raise ScenarioError("config.zones.help: true | false")
+    for key in ("weight", "live_ttl_s", "spacing_m", "traffic_m", "history_s"):
+        if not _num(zc[key]) or zc[key] < 0:
+            raise ScenarioError(f"config.zones.{key}: a number >= 0")
+    for key in ("candidate_m", "cap_m", "history_half_s", "history_tile_m"):
+        if not _num(zc[key]) or zc[key] <= 0:
+            raise ScenarioError(f"config.zones.{key}: a number > 0")
     mc = ic["map_check"]
     if not isinstance(mc["enabled"], bool):
         raise ScenarioError("config.intent.map_check.enabled: true | false")

@@ -39,6 +39,7 @@ from . import maplearn as ML
 from . import mapshare as MS
 from . import network as N
 from . import traffic as TR
+from . import zones as Z
 from .planner import FREE, OCC, Costmap, path_length
 from .robot import Robot
 
@@ -117,6 +118,8 @@ class Sim:
                                                and ms["sub_flips_to"] == "all")
         self.map_event_n = 0
 
+        # zones.mode (fleetsim/zones.py): before the robots, whose bids it prices
+        self.zones = Z.build(self)
         homes = self._homes(n)
         prior = self.static.copy() if cfg["map_share"]["prior"] == "truth" \
             or cfg["info"]["map"] == "truth" else None
@@ -139,6 +142,9 @@ class Sim:
         # the heading), as a world-frame velocity. Only a velocity method of
         # the local layer reads it (nav.local: orca, fleetsim/local/).
         self.seen_v = np.zeros((n, n, 2))
+        # What each Status said the sender is doing (Z.MODE_TASK: a task):
+        # zones.mode hard lets an idle robot help a busy zone's owner.
+        self.seen_mode = np.zeros((n, n), dtype=np.int8)
         self.live_t = np.full((n + 1, n), -np.inf)
         self._pending_status: list = []
         self.contacts_active: set = set()
@@ -343,6 +349,12 @@ class Sim:
                 raise ValueError(f"task_arrival: no waypoints match {arr.get('pickups')!r} / "
                                  f"{arr.get('dropoffs')!r}")
             t, k = float(arr.get("start_s", 0.0)), 0
+            # pickup_weights {glob: weight}: some shelves busier than others
+            # (fleetsim/zones.py reads the same weights as its demand).
+            pw = None
+            if arr.get("pickup_weights"):
+                pw = np.array([Z.pickup_weight(arr, n) for n in picks], dtype=float)
+                pw = pw / pw.sum()
             until = float(arr.get("until_s", self.duration))
             count = arr.get("count")
             if arr.get("count_per_robot") is not None:
@@ -359,7 +371,10 @@ class Sim:
                 t += float(rng.exponential(1.0 / rate))
                 if t >= until or (count is not None and k >= int(count)):
                     break
-                p = picks[int(rng.integers(len(picks)))]
+                if pw is None:
+                    p = picks[int(rng.integers(len(picks)))]
+                else:
+                    p = picks[int(rng.choice(len(picks), p=pw))]
                 d = drops[int(rng.integers(len(drops)))]
                 req = ()
                 if shares:
@@ -803,6 +818,7 @@ class Sim:
             self.seen_t[rob, src] = now
             self.seen_xy[rob, src] = (x, y)
             self.seen_v[rob, src] = vel
+            self.seen_mode[rob, src] = Z.MODE_TASK if mode == "task" else 0
             if it is not None:
                 for k in rob.tolist():
                     if self.robots[k].alive:
@@ -1203,6 +1219,8 @@ class Sim:
         extra = self.dispatch.summary()
         if extra is not None:
             summary["dispatch"] = extra
+        if self.zones is not None:
+            summary["zones"] = self.zones.summary()
         if self.subs is not None or self.map_events:
             summary["map_share"] = {**(self.subs.summary() if self.subs is not None else {}),
                                     **({"event_pubs": self.map_event_n} if self.map_events else {})}

@@ -1,0 +1,33 @@
+# DRAFT for review (2026-11-29). Benchmark: bench_steady on the radio, the
+# floor where it matters where an idle robot waits. Deep in the racks (y >
+# 25) a robot can't reach the gateway directly, and links fail across about
+# three rack rows (network.LinkModel), so an idle robot parked there hears
+# the gateway's task announcements only through peers that relay them.
+# zones.coverage radio picks idle spots that form a relay chain to the
+# gateway; zones.coverage none doesn't (fleetsim/zones.py). The `reach`
+# metric books how much of the idle time each robot could reach the
+# gateway, from the recorded radio links.
+#
+# Regime: as bench_steady (0.003 tasks per robot per second, until 1200 s,
+# run to 1500 s). Network: radio, spatial contention, as bench_moved.
+name: bench_radio
+title: "DRAFT bench: open floor on the radio (where idle robots wait)"
+description: >
+  The default synthetic warehouse on the radio model, true map, a Poisson
+  stream of 0.003 tasks per robot per second until 1200 s, any shelf to any
+  dock. Fixed 1500 s.
+seed: 1
+duration_s: 1500
+robots: 10
+config:
+  map_share: {prior: truth}
+  network: {model: radio, radio: {contention: spatial}}
+task_arrival: {rate_per_robot_hz: 0.003, pickups: "shelf_*", dropoffs: "dock_*", until_s: 1200}
+metrics:
+  - metric: fleet_tasks
+  - metric: contacts
+  - metric: nav
+    pass: {empty_shelf: {eq: 0}}
+  - metric: utilisation
+  - metric: bounds
+  - metric: reach

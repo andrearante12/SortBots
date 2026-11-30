@@ -861,3 +861,79 @@ class Bounds(Metric):
             "offered_load": round(arr / ub, 3) if arr is not None and ub else None,
             "unservable": len(self.unservable & set(self.announced)),
         }
+
+
+@register
+class Reach(Metric):
+    name = "reach"
+    version = 1
+    streams = {"links", "task", "disturb", "end"}
+    summary = ("How much of their time robots could reach the gateway over the radio, idle "
+               "and busy (from the recorded one-hop links).")
+    params = {}
+    values = {
+        "reach_frac": "share of live robot-time with a radio route to the gateway",
+        "idle_reach_frac": "the same, over robot-time with no task: an idle robot out of reach "
+                           "hears no task announcement (fleetsim/zones.py places idle spots "
+                           "on a relay chain for this)",
+        "busy_reach_frac": "the same, over robot-time working a task",
+        "idle_s": "live robot-seconds with no task",
+        "cut_idle_s": "of those, robot-seconds out of the gateway's reach",
+    }
+
+    def __init__(self, ctx, **params):
+        super().__init__(ctx, **params)
+        self.rids = list(ctx.robots)
+        self.busy = dict.fromkeys(self.rids, False)
+        self.off = dict.fromkeys(self.rids, False)
+        self.reach: set | None = None  # rids reachable at the last links sample
+        self.last = None
+        self.acc = {"idle": 0.0, "idle_ok": 0.0, "busy": 0.0, "busy_ok": 0.0}
+
+    def _advance(self, t: float) -> None:
+        if self.last is not None and self.reach is not None and t > self.last:
+            dt = t - self.last
+            for rid in self.rids:
+                if self.off[rid]:
+                    continue
+                k = "busy" if self.busy[rid] else "idle"
+                self.acc[k] += dt
+                if rid in self.reach:
+                    self.acc[k + "_ok"] += dt
+        self.last = t if self.last is None or t > self.last else self.last
+
+    def on_event(self, ev):
+        s, t = ev["s"], ev["t"]
+        self._advance(t)
+        if s == "links":
+            adj: dict = {}
+            for a, b, *_ in ev.get("links") or []:
+                adj.setdefault(a, []).append(b)
+                adj.setdefault(b, []).append(a)
+            seen, todo = {0}, [0]  # node 0 is the gateway, robot_k is node k + 1
+            while todo:
+                for m in adj.get(todo.pop(), []):
+                    if m not in seen:
+                        seen.add(m)
+                        todo.append(m)
+            self.reach = {f"robot_{m - 1}" for m in seen if m > 0}
+        elif s == "task" and ev.get("rid") in self.busy:
+            self.busy[ev["rid"]] = ev["state"] not in FINAL
+        elif s == "disturb":
+            rid = ev.get("kill")
+            if isinstance(rid, str) and rid in self.off:
+                self.off[rid] = bool(ev.get("on"))
+            rid = ev.get("revive")
+            if isinstance(rid, str) and rid in self.off and ev.get("on"):
+                self.off[rid] = False
+
+    def result(self):
+        a = self.acc
+        if self.reach is None:
+            return {k: None for k in self.values}
+        frac = lambda ok, tot: round(ok / tot, 4) if tot > 0 else None  # noqa: E731
+        return {"reach_frac": frac(a["idle_ok"] + a["busy_ok"], a["idle"] + a["busy"]),
+                "idle_reach_frac": frac(a["idle_ok"], a["idle"]),
+                "busy_reach_frac": frac(a["busy_ok"], a["busy"]),
+                "idle_s": round(a["idle"], 1),
+                "cut_idle_s": round(a["idle"] - a["idle_ok"], 1)}

@@ -339,6 +339,37 @@ traffic:
     hold_max_s: 120.0
     refresh_s: 1.0            # re-cut the passage map after a wall changes at most this often
 
+# Zones and idle spots (fleetsim/zones.py; docs/fleetsim.md "Zones and idle
+# spots"; #51). Each robot works out the same zones from the layout and the
+# robots it hears; no claims are sent.
+#   off   an idle robot drives back to its home spot (nav.return_home_s)
+#   idle  ...to its zone's idle spot instead: near the demand, and on a
+#         radio chain to the gateway
+#   soft  and a bid outside its own zone costs weight x the extra drive
+#   hard  and it bids only in its own zone (a widened rebid, or `help`, apart)
+zones:
+  mode: "off"                 # quoted: bare off is YAML for false
+  # soft: what a bid is priced by.
+  #   zone     + weight x the extra drive time from this robot's spot to the
+  #            pickup over the owner's from theirs
+  #   history  - up to history_s for a pickup in a tile this robot has picked
+  #            in lately (half-life history_half_s), no zones in the bid: a
+  #            robot grows its own area from where its tasks were
+  affinity: zone
+  weight: 1.0
+  history_s: 20.0
+  history_half_s: 600.0
+  history_tile_m: 6.0
+  help: true                  # hard: an idle robot bids in a zone whose owner is busy
+  live_ttl_s: 10.0            # a peer heard on Status this recently counts as live
+  coverage: radio             # radio: each next spot links to the gateway or an earlier one
+                              # (network.LinkModel, whatever network.model is) | none
+  candidate_m: 1.0            # idle spots are chosen from free cells on this lattice
+  spacing_m: 3.0              # ...at least this far apart
+  traffic_m: 20.0             # ...a spot on every dock <-> pickup route costs as much as this
+                              # much more distance from the pickups (a parked robot is in the way)
+  cap_m: 60.0                 # a pickup with no spot yet counts as this far from one
+
 network:
   model: ideal                # ideal | radio (fleetsim/network.py)
   # enforced: the channel carries at most 95 % airtime; the excess is lost

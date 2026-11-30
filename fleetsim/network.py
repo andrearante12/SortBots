@@ -588,3 +588,38 @@ def build(cfg: dict, n_nodes: int, rng, static_occ, grid, gateway: int = 0) -> N
     if model == "radio":
         return RadioNetwork(n_nodes, cfg, rng, static_occ, grid, gateway)
     raise ValueError(f"network.model: expected ideal | radio, got {model!r}")
+
+
+class LinkModel:
+    """Would a radio link between two points work, as RadioNetwork's
+    routing would use it: the same layout, path loss, rate table and the
+    usable test (a rate, and broadcast transmit quality above 0.1), for
+    arbitrary points rather than the run's nodes. For planning where idle
+    robots wait (fleetsim/zones.py), whatever `network.model` the run uses:
+    it is the radio the robots have."""
+
+    def __init__(self, cfg: dict, static_occ: np.ndarray, grid):
+        c = cfg.get("radio", {})
+        self.band = str(c.get("band", "g24"))
+        self.ref_bytes = int(c.get("ref_frame_bytes", 300))
+        self.rp = R.RadioParams(**{k: v for k, v in (c.get("radio_model") or {}).items()
+                                   if k in R.RadioParams.__dataclass_fields__})
+        self._rects = _rect_arrays(_radio_layout(static_occ, grid, float(c.get("radio_cell_m", 0.5))))
+
+    def usable(self, a: np.ndarray, b: np.ndarray, gateway: np.ndarray | bool = False) -> np.ndarray:
+        """(pairs,) bool for points a[i] <-> b[i]; `gateway`: the pair
+        includes the gateway (its antenna is less shadowed by racks)."""
+        rp, band = self.rp, self.band
+        a = np.asarray(a, dtype=float).reshape(-1, 2)
+        b = np.asarray(b, dtype=float).reshape(-1, 2)
+        dist = np.hypot(*(a - b).T)
+        racks, shelves = _crossings(self._rects, a, b)
+        rack_db = rp.rack_db_g24 if band == "g24" else rp.rack_db_g5
+        rack_loss = racks * rack_db * np.where(gateway, rp.gateway_rack_factor, 1.0)
+        pl = (R.fspl_1m_db(band) + 10 * rp.pl_exponent * np.log10(np.maximum(dist, 1.0))
+              + rack_loss + shelves * rp.shelf_db)
+        snr = rp.tx_dbm - pl - rp.noise_dbm
+        table = [rt for rt in (R.HT_RATES if rp.ht else R.LEGACY_RATES) if rt[0] <= rp.max_rate_mbps]
+        has_rate = snr >= table[0][1]
+        tq = (1.0 - _per(snr, R.bcast_threshold(rp.multicast_rate_mbps), 100)) ** 2
+        return has_rate & (tq > 0.1)

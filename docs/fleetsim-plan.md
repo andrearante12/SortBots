@@ -50,13 +50,13 @@ its map — checked against Isaac with a 2-robot task list after this groundwork
 | A7 | Swappable local-avoidance layer (for ORCA) | done (`nav.local`, `fleetsim/local/`: `stop_replan` default, `orca` in pure python; `fleetsim/suites/local.yaml`; docs/fleetsim.md "Local avoidance") |
 | D14 | Space-time planning against path intents | done (`intent.plan: spacetime`, off by default; `fleetsim/spacetime.py`, `fleetsim/suites/spacetime.yaml`; stops for peers -47 to -58 % at 20 robots, docs/fleetsim.md "Space-time planning") |
 | D15 | Intent map check (a heard path through a known obstacle sends the peer its cells) | done (`intent.map_check`, off by default; docs/fleetsim.md "The intent map check") |
-| D16 | Zones and idle behaviour: idle spots that keep the radio connected, soft (cost) or hard (claimed) zones | next (#51) |
+| D16 | Zones and idle behaviour: idle spots that keep the radio connected, soft (cost) or hard (claimed) zones | done (`zones.mode`, off by default; `fleetsim/zones.py`, `fleetsim/suites/zones.yaml`, scenarios `bench_hot`, `bench_radio`, metric `reach`; idle spots alone -20 to -39 % mean delivery, soft rules add nothing, hard rules cost 3-13 %: docs/fleetsim.md "Zones and idle spots"; #51) |
 
 
 Later, separate tracks: Isaac calibration (2-robot task list), grid export for
 PIBT/RHCR anchor runs, Ack/TaskQuery in the DES and emulation stubs, map
 sharing on the real robots (Isaac side of #30), the comparison methods
-themselves (#50) and idle behaviour (#51).
+themselves (#50).
 
 ## Open decisions for the owner (from building the groundwork, 2026-11-27)
 

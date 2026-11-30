@@ -49,6 +49,7 @@ SETTABLE = {
     # With path intents on: what a conflict changes, and the intent map check.
     "intent.plan": {"label": "Intent conflicts", "options": ["hold", "spacetime"]},
     "intent.map_check.enabled": {"label": "Intent map check", "options": ["false", "true"]},
+    "zones.mode": {"label": "Zones and idle spots", "options": ["off", "idle", "soft", "hard"]},
 }
 
 

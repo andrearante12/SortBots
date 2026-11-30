@@ -115,11 +115,18 @@ class DriveTimes:
 
     # ---- the field ------------------------------------------------------------
 
+    def field_from(self, cell: int) -> np.ndarray:
+        """`field` from a cell rather than a waypoint (not cached here)."""
+        self._check()
+        return self._dijkstra_from(cell)
+
     def _dijkstra(self, name: str) -> np.ndarray:
+        return self._dijkstra_from(self.grid.index(*self.sim.waypoint_xy(name)))
+
+    def _dijkstra_from(self, src: int | None) -> np.ndarray:
         g = self.grid
         w, h = g.width, g.height
         out = np.full(g.size, UNREACHED, dtype=np.int64)
-        src = g.index(*self.sim.waypoint_xy(name))
         if src is None:
             return out
         if not self.free[src]:
