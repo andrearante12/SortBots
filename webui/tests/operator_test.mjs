@@ -386,6 +386,29 @@ async function main() {
     await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
     const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
     check(`${vp.label}: Unload and Save table send their pick requests`, JSON.stringify(pickReqs) === '["unload","save_table"]', JSON.stringify(pickReqs));
+    // Hand-eye samples (2026-11-29): Look, then Touch only once a look worked; the node's words
+    // (the touch's error in mm) show in the menu.
+    const he = (q) => page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; ${q} })()`);
+    const heReqs = async () => JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
+    check(`${vp.label}: the ⋯ menu has Look and Touch, Touch off until a look`, await he(`return !!el.querySelector('.armmore [data-arm-act="sample_look"]') && el.querySelector('.armmore [data-arm-act="sample_touch"]').disabled;`));
+    await page.eval(`window.__published.length = 0`);
+    await he(`el.querySelector('[data-arm-act="sample_look"]').click();`);
+    check(`${vp.label}: Look sends sample_look`, JSON.stringify(await heReqs()) === '["sample_look"]', JSON.stringify(await heReqs()));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'STARTING', busy: true, note: 'pick and place' }) });
+    check(`${vp.label}: Touch stays off while the look runs`, await he(`return el.querySelector('[data-arm-act="sample_touch"]').disabled;`));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'FAILED', busy: false, result: 'failed', note: 'marker 3 seen in 4/10 frames: move the arm out of the way' }) });
+    check(`${vp.label}: a failed look keeps Touch off and says why`, await he(`const o = el.querySelector('.heout'); return el.querySelector('[data-arm-act="sample_touch"]').disabled && !o.hidden && o.textContent.includes('4/10 frames') && o.dataset.tone === 'bad';`));
+    await he(`el.querySelector('[data-arm-act="sample_look"]').click();`);
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'SAVED', busy: false, result: 'saved', note: 'LOOKED at marker 3. Put the magnet flat on the circle, then touch' }) });
+    check(`${vp.label}: a good look enables Touch`, await he(`return !el.querySelector('[data-arm-act="sample_touch"]').disabled && /LOOKED at marker 3/.test(el.querySelector('.heout').textContent);`));
+    await page.eval(`window.__published.length = 0`);
+    await he(`el.querySelector('[data-arm-act="sample_touch"]').click();`);
+    check(`${vp.label}: Touch sends sample_touch`, JSON.stringify(await heReqs()) === '["sample_touch"]', JSON.stringify(await heReqs()));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'FAILED', busy: false, result: 'failed', note: 'the head moved 2.3 deg since the look: look again' }) });
+    check(`${vp.label}: a refused touch keeps the look (Touch stays on)`, await he(`return !el.querySelector('[data-arm-act="sample_touch"]').disabled && /head moved/.test(el.querySelector('.heout').textContent);`));
+    await he(`el.querySelector('[data-arm-act="sample_touch"]').click();`);
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'SAVED', busy: false, result: 'saved', note: 'sample 4 taken (marker 3): the current model puts the magnet 6.2 mm from where the camera puts the circle' }) });
+    check(`${vp.label}: a taken sample shows its error and turns Touch off`, await he(`const o = el.querySelector('.heout'); return el.querySelector('[data-arm-act="sample_touch"]').disabled && o.textContent.includes('6.2 mm') && o.dataset.tone === 'ok';`));
     await click(`#fleet .robot[data-id="${r0}"] [data-cam-mode="depth"]`);
     await sleep(100);
     check(`${vp.label}: leaving split shows one picture again`, (await page.eval(`[...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].filter((p) => p.offsetWidth).length`)) === 1);

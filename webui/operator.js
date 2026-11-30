@@ -990,7 +990,7 @@
     sub(`/${id}/pick_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
       try { r.pick = JSON.parse(msg.data); } catch (e) { /* keep the last one */ }
       const c = cams.get(id);
-      if (c) syncPickLine(c);
+      if (c) { syncPickLine(c); syncSample(c, r.pick); }
     });
     // The real base (nodes/base_driver.py): say why the pad doesn't move it. Without this
     // a held arrow on a board the Robot view holds, or one unplugged, did nothing silently.
@@ -1442,7 +1442,7 @@
         <div class="side">
           <button type="button" data-wf="1" title="Wrist up (hold, or the Z key)">wrist &#8593;</button><button type="button" data-wf="-1" title="Wrist down (hold, or the X key)">wrist &#8595;</button>
           <div class="lv" role="group" aria-label="Arm speed" title="Arm speed (keys 1-4); Space stops the arm"><button type="button" data-lv="0">L1</button><button type="button" data-lv="1">L2</button><button type="button" data-lv="2">L3</button><button type="button" data-lv="3">L4</button></div>
-          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><button type="button" data-arm-act="unload" title="Look down into the body, pick the package there and put it on the taught table pose (the base stays put: drive up to the table first)">Unload</button><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button></div></details></div>
+          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><button type="button" data-arm-act="unload" title="Look down into the body, pick the package there and put it on the taught table pose (the base stays put: drive up to the table first)">Unload</button><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button><div class="hesec"><small>Calibration samples</small><div class="herow"><button type="button" data-arm-act="sample_look" title="Hand-eye sample, step 1: the camera finds the package marker's circle">Look</button><button type="button" data-arm-act="sample_touch" disabled title="Hand-eye sample, step 2: the arm's pose with the magnet on the circle">Touch</button></div><p class="hehint">Look: arm clear of the marker, base, box and head still. Touch: magnet flat and centred on the disc, nothing else moved. Moving the base in between spoils the sample.</p><p class="heout" hidden></p></div></div></details></div>
         </div>
       </div>`;
     const perc = document.createElement("div");
@@ -1780,9 +1780,47 @@
         toast(`${nameOf(id)}: ${msg}`);
       });
     }
+    // Hand-eye touch samples (arm_driver sample_look / sample_touch, 2026-11-29): the same
+    // pick_request, but the answer lands next to the buttons (and in a toast, should the menu
+    // have shut). Touch is offered only after a look that worked: the node refuses a touch
+    // without one, and a failed touch (head moved) keeps the look, so Touch stays up to retry.
+    c.sample = { pending: null, look: false };
+    c.sampleOut = pad.querySelector(".heout");
+    c.sampleTouch = pad.querySelector('[data-arm-act="sample_touch"]');
+    for (const [act, msg] of [["sample_look", "looking for the marker…"], ["sample_touch", "taking the sample…"]]) {
+      pad.querySelector(`[data-arm-act="${act}"]`).addEventListener("click", (e) => {
+        e.stopPropagation();
+        const r = robots.get(id);
+        if (!r || !r.pick) return toast(`${nameOf(id)}: pick and place isn't running on this robot yet`);
+        if (act === "sample_look") c.sample.look = false;
+        c.sample.pending = act;
+        publishString(`/${id}/pick_request`, JSON.stringify({ cmd: act }));
+        showSample(c, msg, "busy");
+      });
+    }
     let fade = null;
     pad.addEventListener("pointerdown", () => { pad.classList.add("on"); clearTimeout(fade); });
     pad.addEventListener("pointerup", () => { clearTimeout(fade); fade = setTimeout(() => pad.classList.remove("on"), 3000); });
+  }
+  function showSample(c, text, tone) {
+    c.sampleOut.hidden = !text;
+    c.sampleOut.textContent = text || "";
+    c.sampleOut.dataset.tone = tone || "";
+    c.sampleTouch.disabled = !c.sample.look || !!c.sample.pending;
+  }
+  // The pick thread's last status carries `result`; a request refused before the thread starts
+  // (a pick running, no arm board) ends in BUSY or an idle FAILED instead. Statuses in between
+  // (STARTING, the core's own says) are the sample still running.
+  function syncSample(c, p) {
+    if (!c.sample || !c.sample.pending || !p) return;
+    const final = p.result !== undefined || p.phase === "BUSY" || (p.phase === "FAILED" && !p.busy);
+    if (!final) return;
+    const act = c.sample.pending, ok = p.result === "saved";
+    c.sample.pending = null;
+    if (act === "sample_look") c.sample.look = ok;
+    else if (ok || /^no look to finish/.test(p.note || "")) c.sample.look = false;
+    showSample(c, p.note || p.phase, ok ? "ok" : "bad");
+    toast(`${nameOf(c.robotId)}: ${p.note || p.phase}`);
   }
   function syncArmPads() {
     for (const [id, c] of cams) {
