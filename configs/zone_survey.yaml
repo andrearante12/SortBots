@@ -1,0 +1,69 @@
+# nodes/zone_survey.py: the look round a pick or drop zone before the arm works there
+# (docs/real-robot.md, "A package task"). The grid keys below override nodes/zone_grid.py's
+# DEFAULTS, the rest the node's SURVEY_DEFAULTS.
+
+# Head poses in /head_cmd's convention (degrees; pan > 0 turns LEFT, tilt > 0 looks down).
+# On this robot the camera's real pitch is ~17 deg less than the head's tilt (arm_board.yaml
+# nav_pose, fitted on the floor 2026-11-19): tilt 67 is the camera ~50 deg down, where a
+# 42 deg tall view (depth aligned to colour) meets the floor from ~0.4 m to ~2.2 m in front
+# of the lens; tilt 52 is ~35 deg down, a 0.7 m table top from ~0.4 to ~2.1 m.
+# Pan -90 is the arm's side (right): top faces are lined up at pan -75 (arm_board.yaml
+# align_top_pan_deg), so that side is where the arm reaches and the base strafes.
+# The head can't see behind the mast; the verdict reports the rear but doesn't gate on it.
+poses:
+  pick:
+    - {pan_deg: 0.0, tilt_deg: 67.0}
+    - {pan_deg: -45.0, tilt_deg: 67.0}
+    - {pan_deg: -90.0, tilt_deg: 67.0}
+    - {pan_deg: 45.0, tilt_deg: 67.0}
+    - {pan_deg: 90.0, tilt_deg: 67.0}
+    - {pan_deg: 0.0, tilt_deg: 52.0}
+  drop:
+    - {pan_deg: 0.0, tilt_deg: 52.0}
+    - {pan_deg: -45.0, tilt_deg: 52.0}
+    - {pan_deg: 0.0, tilt_deg: 67.0}
+    - {pan_deg: -45.0, tilt_deg: 67.0}
+    - {pan_deg: -90.0, tilt_deg: 67.0}
+    - {pan_deg: 45.0, tilt_deg: 67.0}
+
+frames: 5                # depth frames per head pose
+settle_s: 0.5            # after the head reads there: the live head TF lags it by one read
+head_tol_deg: 2.5
+head_timeout_s: 6.0      # a pose the head doesn't reach (a limit, a busy board) is skipped
+no_head_state_wait_s: 3.0   # nothing publishes /head_state (the sim): wait this long instead
+capture_timeout_s: 3.0
+max_base_move_m: 0.05    # the base moved more during the survey: it fails
+max_base_turn_deg: 3.0
+cloud_voxel_m: 0.01      # /zone_cloud and data/zones/<zone>.npy
+cloud_max_points: 200000
+# false: the verdict is reported, and the task goes on whatever it says (first runs, while the
+# self box and the thresholds are tuned on the robot)
+gate: true
+
+# -- nodes/zone_grid.py --------------------------------------------------------------------------
+stride: 4
+min_range_m: 0.25
+max_range_m: 3.0
+max_height_m: 1.5
+# obstacle if this far above the fitted floor at slant range r (m from the camera):
+# clip(near_m + k max(0, r - r0_m)^2, near_m, far_m). The camera is 1.23 m up, so no floor point
+# is nearer than ~1.3 m of slant: 3 cm from there, the nav band's 12 cm by ~3 m. UNTUNED: a bag
+# of bare floor at the survey poses sets it (the far floor read 5-10 cm high at the nav tilt,
+# nav2_real.yaml).
+height: {near_m: 0.03, far_m: 0.12, r0_m: 1.3, k: 0.031}
+floor_tol_m: 0.02
+cliff_m: 0.06
+floor: {band_m: 0.08, iters: 60, inlier_m: 0.015, max_tilt_deg: 8.0, min_inliers: 300,
+        sample: 6000, max_fit_range_m: 2.5}
+# base_link box the robot's own body, basket and folded arm are in. UNMEASURED: the body is
+# nav2_real.yaml's 0.45 x 0.4 m footprint, and the arm's base sits 14.6 cm right of centre
+# (arm_board.yaml arm_xy_m), so the box reaches further right. A survey of bare floor that
+# marks cells next to the body says it is too small.
+self_box: {x: [-0.28, 0.25], y: [-0.42, 0.25], z: [-0.5, 1.7]}
+grid: {size_m: 4.0, cell_m: 0.05, min_hits: 2}
+footprint: {x: [-0.225, 0.225], y: [-0.20, 0.20]}
+# The ring the verdict covers is where the pick's line-up moves go (up to 60 cm, arm_board.yaml
+# align_max_move_m): seen at least min_seen per gated sector, and nothing within contact_m of
+# the footprint. Inside inner_m is the body and the strip at its feet no tilt reaches.
+verdict: {inner_m: 0.40, outer_m: 1.20, min_seen: 0.85, contact_m: 0.10,
+          gate_sectors: [front, left, right]}
