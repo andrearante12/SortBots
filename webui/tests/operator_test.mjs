@@ -68,6 +68,27 @@ window.fetch = (url, opts) => {
   if (u.startsWith('/api/version') && window.__fakeVersion) return json(window.__fakeVersion);
   if (u.startsWith('/api/consoles') && window.__fakeConsoles) return json(window.__fakeConsoles);
   if (u.startsWith('/api/robots') && window.__fakeRobots) return json({ default: window.__fakeRobots[0], robots: window.__fakeRobots });
+  // The Boxes popover: an in-memory registry, never the real serve.py (it would rewrite the
+  // committed configs/packages.yaml). Refuses a marker used twice the way box_registry does.
+  if (u.startsWith('/api/packages')) {
+    if (!window.__pkgs) window.__pkgs = [{ id: 10, label: 'white', right_mm: 35.68, above_mm: 47.93, locators: [0] },
+      { id: 4, label: 'brown', right_mm: 30.95, above_mm: 44.04, locators: [7, 5] }, { id: 6, label: '', right_mm: 35.68, above_mm: 47.93, locators: [] }];
+    if (opts && opts.method === 'POST') {
+      const b = JSON.parse(opts.body); (window.__pkgPosts = window.__pkgPosts || []).push(b);
+      if (b.op === 'delete') window.__pkgs = window.__pkgs.filter((x) => x.id !== b.id);
+      else {
+        const old = b.was === undefined ? b.box.id : b.was;
+        const used = window.__pkgs.filter((x) => x.id !== old).flatMap((x) => [x.id, ...x.locators]);
+        const clash = [b.box.id, ...b.box.locators].find((i) => used.includes(i));
+        if (clash !== undefined) return Promise.resolve(new Response(JSON.stringify({ error: 'marker ' + clash + ' is used twice' }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
+        const k = window.__pkgs.findIndex((x) => x.id === old);
+        if (k >= 0) window.__pkgs[k] = b.box; else window.__pkgs.push(b.box);
+      }
+    }
+    return json({ boxes: window.__pkgs, problem: null });
+  }
+  // Power off: record, never touch the real serve.py (it would write data/poweroff.request).
+  if (u.startsWith('/api/robot/poweroff')) { (window.__powerPosts = window.__powerPosts || []).push(u); return json({ ok: true }); }
   // Stop all's dialog: record, never stop anything real.
   if ((u.startsWith('/api/session/stop') || u.startsWith('/api/session/finish')) && opts && opts.method === 'POST') {
     window.__sessionPosts.push({ url: u, body: JSON.parse(opts.body || '{}') });
@@ -380,10 +401,95 @@ async function main() {
     await page.eval(`(() => { const s = document.querySelector('${headSel} [data-head="tilt"]'); s.value = '0.8'; s.dispatchEvent(new Event('input', { bubbles: true })); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     const headCmd = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/head_cmd').at(-1) || null)`));
     check(`${vp.label}: moving a slider commands the head`, !!headCmd && headCmd.msg.name[1] === 'head_tilt_joint' && headCmd.msg.position[1] === 0.8 && headCmd.msg.position[0] === 0.1, JSON.stringify(headCmd));
-    // Unload / Save table (2026-11-20): the arm pad's reverse of Pick, one pick_request each.
-    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
-    const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
-    check(`${vp.label}: Unload and Save table send their pick requests`, JSON.stringify(pickReqs) === '["unload","save_table"]', JSON.stringify(pickReqs));
+    // Unload / Save table (2026-11-20): the arm pad's reverse of Pick. Unload opens a menu
+    // (2026-11-29); with no cargo listed it offers "any box", the old one-shot Unload.
+    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); [...el.querySelectorAll('.umenu button')].find((b) => /Any box/.test(b.textContent)).click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
+    const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: Unload (any box) and Save table send their pick requests`, JSON.stringify(pickReqs) === '[{"cmd":"unload"},{"cmd":"save_table"}]', JSON.stringify(pickReqs));
+    // The cargo (2026-11-29): what the magnet holds and what's in the basket, on the robot's row
+    // and over the picture; Unload lists every box, all of them, or forgets the basket.
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'HOLDING', note: 'holding', held: 6,
+      cargo: [{ id: 4, spot: 0, where: 'right' }, { id: 10, spot: 1, where: 'left' }] }) });
+    await sleep(150);
+    check(`${vp.label}: the robot's row says what it carries`,
+          /holding box 6 · basket: box 4 \(right\), box 10 \(left\)/.test(await $text(`#fleet .robot[data-id="${r0}"] .l3`)), await $text(`#fleet .robot[data-id="${r0}"] .l3`));
+    const umenu = async () => JSON.parse(await page.eval(`JSON.stringify((() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); const m = el.querySelector('.umenu'); return { open: !m.hidden, items: [...m.querySelectorAll('button')].map((b) => b.textContent) }; })())`));
+    const um = await umenu();
+    check(`${vp.label}: Unload lists all, each box (last in first), any box and forget`,
+          um.open && JSON.stringify(um.items) === '["All 2","Box 10 · left","Box 4 · right","Any box","Forget basket"]', JSON.stringify(um));
+    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'Box 4 · right').click(); })()`);
+    await umenu();
+    await page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'All 2').click(); })()`);
+    await umenu();
+    await page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'Forget basket').click(); })()`);
+    const unl = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: one box, all, and forget send their requests`,
+          JSON.stringify(unl) === '[{"cmd":"unload","id":4},{"cmd":"unload","all":true},{"cmd":"cargo_clear"}]', JSON.stringify(unl));
+    check(`${vp.label}: the menu closes after a choice`, await page.eval(`window.__operator.cams.get(${JSON.stringify(r0)}).el.querySelector('.umenu').hidden`));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'IDLE', note: 'ready', held: null, cargo: [] }) });
+    await sleep(150);
+    check(`${vp.label}: an empty robot shows no cargo line`, !(await page.eval(`!!document.querySelector('#fleet .robot[data-id="${r0}"] .l3')`)));
+    // Hand-eye samples (2026-11-29): Look, then Touch only once a look worked; the node's words
+    // (the touch's error in mm) show in the menu.
+    const he = (q) => page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; ${q} })()`);
+    const heReqs = async () => JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
+    check(`${vp.label}: the ⋯ menu has Look and Touch, Touch off until a look`, await he(`return !!el.querySelector('.armmore [data-arm-act="sample_look"]') && el.querySelector('.armmore [data-arm-act="sample_touch"]').disabled;`));
+    await page.eval(`window.__published.length = 0`);
+    await he(`el.querySelector('[data-arm-act="sample_look"]').click();`);
+    check(`${vp.label}: Look sends sample_look`, JSON.stringify(await heReqs()) === '["sample_look"]', JSON.stringify(await heReqs()));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'STARTING', busy: true, note: 'pick and place' }) });
+    check(`${vp.label}: Touch stays off while the look runs`, await he(`return el.querySelector('[data-arm-act="sample_touch"]').disabled;`));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'FAILED', busy: false, result: 'failed', note: 'marker 3 seen in 4/10 frames: move the arm out of the way' }) });
+    check(`${vp.label}: a failed look keeps Touch off and says why`, await he(`const o = el.querySelector('.heout'); return el.querySelector('[data-arm-act="sample_touch"]').disabled && !o.hidden && o.textContent.includes('4/10 frames') && o.dataset.tone === 'bad';`));
+    await he(`el.querySelector('[data-arm-act="sample_look"]').click();`);
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'SAVED', busy: false, result: 'saved', note: 'LOOKED at marker 3. Put the magnet flat on the circle, then touch' }) });
+    check(`${vp.label}: a good look enables Touch`, await he(`return !el.querySelector('[data-arm-act="sample_touch"]').disabled && /LOOKED at marker 3/.test(el.querySelector('.heout').textContent);`));
+    await page.eval(`window.__published.length = 0`);
+    await he(`el.querySelector('[data-arm-act="sample_touch"]').click();`);
+    check(`${vp.label}: Touch sends sample_touch`, JSON.stringify(await heReqs()) === '["sample_touch"]', JSON.stringify(await heReqs()));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'FAILED', busy: false, result: 'failed', note: 'the head moved 2.3 deg since the look: look again' }) });
+    check(`${vp.label}: a refused touch keeps the look (Touch stays on)`, await he(`return !el.querySelector('[data-arm-act="sample_touch"]').disabled && /head moved/.test(el.querySelector('.heout').textContent);`));
+    await he(`el.querySelector('[data-arm-act="sample_touch"]').click();`);
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'SAVED', busy: false, result: 'saved', note: 'sample 4 taken (marker 3): the current model puts the magnet 6.2 mm from where the camera puts the circle' }) });
+    check(`${vp.label}: a taken sample shows its error and turns Touch off`, await he(`const o = el.querySelector('.heout'); return el.querySelector('[data-arm-act="sample_touch"]').disabled && o.textContent.includes('6.2 mm') && o.dataset.tone === 'ok';`));
+    // Boxes (2026-11-29): the ⋯ menu's registry editor, on the faked /api/packages. A box is
+    // entered as the operator measures it, mm right / above of the magnet centre.
+    await page.eval(`window.__pkgs = undefined; window.__pkgPosts = []`);
+    await he(`el.querySelector('[data-arm-act="boxes"]').click();`);
+    await sleep(150);
+    const boxRows = () => page.eval(`[...document.querySelectorAll('#boxes-list li[data-box]')].map((l) => l.textContent.replace(/EditDelete(\\?)?$/, '')).join(' | ')`);
+    const boxesText = () => page.eval(`document.querySelector('#boxes-msg').textContent`);
+    const pkgPosts = async () => JSON.parse(await page.eval(`JSON.stringify(window.__pkgPosts)`));
+    check(`${vp.label}: Boxes in the ⋯ menu opens the list from /api/packages`, await visible('#boxes-pop') && /box 10white35\.68 R · 47\.93 up · loc 0 \| box 4brown30\.95 R · 44\.04 up · loc 7, 5 \| box 6/.test(await boxRows()), await boxRows());
+    const fill = (v) => page.eval(`(() => { const f = document.querySelector('#boxes-form').elements; for (const [k, x] of Object.entries(${JSON.stringify(v)})) f[k].value = x; document.querySelector('#boxes-form').requestSubmit(); })()`);
+    await fill({ id: '60', label: '', right_mm: '1', above_mm: '1', locators: '' });
+    await sleep(50);
+    check(`${vp.label}: a bad marker id is refused inline, nothing posted`, /0-49/.test(await boxesText()) && (await pkgPosts()).length === 0 && await page.eval(`document.querySelector('#boxes-form [name="id"]').getAttribute('aria-invalid') === 'true'`), await boxesText());
+    await fill({ id: '12', label: 'red', right_mm: '30.5', above_mm: '-2', locators: '13, 14' });
+    await sleep(150);
+    const added = (await pkgPosts()).at(-1);
+    check(`${vp.label}: Add box posts the box in mm`, JSON.stringify(added) === JSON.stringify({ op: 'upsert', box: { id: 12, label: 'red', right_mm: 30.5, above_mm: -2, locators: [13, 14] } }), JSON.stringify(added));
+    check(`${vp.label}: the new box is listed and the form cleared`, /box 12red30\.5 R · -2 up · loc 13, 14/.test(await boxRows()) && /added/.test(await boxesText()) && await page.eval(`document.querySelector('#boxes-form [name="id"]').value === ''`), await boxRows());
+    await fill({ id: '15', label: '', right_mm: '1', above_mm: '1', locators: '0' });
+    await sleep(150);
+    check(`${vp.label}: serve.py's refusal (a marker used twice) shows inline`, /marker 0 is used twice/.test(await boxesText()) && await page.eval(`document.querySelector('#boxes-msg').classList.contains('bad')`), await boxesText());
+    await page.eval(`document.querySelector('#boxes-list li[data-box="12"] [data-box-edit]').click()`);
+    await sleep(50);
+    check(`${vp.label}: Edit fills the form and keeps the popover open`, await visible('#boxes-pop') && await page.eval(`(() => { const f = document.querySelector('#boxes-form').elements; return f.id.value === '12' && f.right_mm.value === '30.5' && f.locators.value === '13, 14' && document.querySelector('#boxes-save').textContent === 'Save box 12'; })()`));
+    await fill({ id: '20', right_mm: '31' });
+    await sleep(150);
+    const edited = (await pkgPosts()).at(-1);
+    check(`${vp.label}: saving an edit names the box it was`, edited.was === 12 && edited.box.id === 20 && edited.box.right_mm === 31 && /box 20red31 R/.test(await boxRows()), JSON.stringify(edited));
+    const nPosts = (await pkgPosts()).length;
+    await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').click()`);
+    await sleep(50);
+    check(`${vp.label}: Delete asks for a second click first`, (await pkgPosts()).length === nPosts && await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').textContent === 'Delete?'`));
+    await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').click()`);
+    await sleep(150);
+    check(`${vp.label}: the second click deletes it`, JSON.stringify((await pkgPosts()).at(-1)) === '{"op":"delete","id":20}' && !/box 20/.test(await boxRows()), await boxRows());
+    await shot(`${vp.label}-boxes`);
+    await page.eval(`document.body.click()`);
+    check(`${vp.label}: a click outside closes Boxes`, !(await visible('#boxes-pop')));
     await click(`#fleet .robot[data-id="${r0}"] [data-cam-mode="depth"]`);
     await sleep(100);
     check(`${vp.label}: leaving split shows one picture again`, (await page.eval(`[...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].filter((p) => p.offsetWidth).length`)) === 1);
@@ -1278,6 +1384,14 @@ async function main() {
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keyup', { key: 'PageDown' }))`); await sleep(150);
   const armLast = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)).at(-1) || null)`));
   check('arm keys: letting go stops the arm', !!armLast && armLast.stop === true, JSON.stringify(armLast));
+  // The packages a pick sees, one chip each with what it's doing with it (2026-11-28).
+  await emit(`/${r1}/pick_status`, { data: JSON.stringify({ phase: 'HELD', busy: true, note: 'marker 4 in view',
+    boxes: [{ id: 4, state: 'picking' }, { id: 10, state: 'next' }] }) }); await sleep(150);
+  const chips = JSON.parse(await page.eval(`JSON.stringify([...window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelectorAll('.pickline .pboxes em')].map((e) => [e.textContent, e.dataset.st]))`));
+  check('pick: the boxes it sees are listed with what it is doing with each',
+    JSON.stringify(chips) === JSON.stringify([['box 4 · picking', 'picking'], ['box 10 · next', 'next']]), JSON.stringify(chips));
+  await emit(`/${r1}/pick_status`, { data: JSON.stringify({ phase: 'IDLE', note: 'ready' }) }); await sleep(150);
+  check('pick: no boxes, no chips', await page.eval(`window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('.pickline .pboxes').hidden`));
   await page.eval(`window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('[data-padmode="drive"]').click()`);
   await shot('drive-pad');
   await page.eval(`window.__operator.select(null)`);
@@ -1298,6 +1412,7 @@ async function main() {
   console.log('\n--- platform chip ---');
   await waitFor(async () => /\S/.test(await $text('#platform-label')), { what: 'the platform chip', tries: 20 });
   check('platform: the header says SIM on a sim console', (await visible('#platform-chip')) && (await $text('#platform-label')) === 'SIM');
+  check('power: no Power off on a sim console', await page.eval(`document.getElementById('power-box').hidden`));
   await page.eval(`window.__fakeConsoles = { platform: 'real', consoles: [
     { name: 'Jetson', url: location.origin + '/', platform: 'real' },
     { name: 'Workstation', url: 'http://workstation.example:8081/', platform: 'sim' }] }; window.__operator.loadConsoles()`);
@@ -1310,6 +1425,12 @@ async function main() {
           const here = document.querySelector('#platform-list .console.here'), links = [...document.querySelectorAll('#platform-list a.console')];
           return here && /this page/.test(here.textContent) && links.length === 1 && links[0].href === 'http://workstation.example:8081/' && document.getElementById('platform-none').hidden;
         })()`));
+  check('power: the robot\'s console offers Power off', await visible('#power-off'));
+  await page.eval(`document.getElementById('power-off').click()`); await sleep(100);
+  check('power: the first click only asks', await page.eval(`!window.__powerPosts && /Click again/.test(document.getElementById('power-off').textContent) && !document.getElementById('platform-pop').hidden`));
+  await page.eval(`document.getElementById('power-off').click()`); await sleep(200);
+  check('power: the second click asks the host to power off, and says when to cut the battery',
+        await page.eval(`(window.__powerPosts || []).length === 1 && /fan stops/.test(document.getElementById('power-msg').textContent) && document.getElementById('power-off').disabled`));
   await page.eval(`document.body.click()`); await sleep(100);
   check('platform: a click elsewhere closes the menu', !(await visible('#platform-pop')));
   await page.eval(`window.__fakeConsoles = null; window.__operator.loadConsoles()`); await sleep(200);

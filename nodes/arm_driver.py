@@ -27,6 +27,8 @@ and a servo board takes one owner: anything that moves either goes through here.
                                               {"cmd": "unload"} the package in the body out
                                               onto the table pose (pick_core.unload), and
                                               {"cmd": "save_table"} saves that pose;
+                                              {"cmd": "finish"} takes the package the arm was
+                                              driven onto by hand: magnet on, lift, place;
                                               {"cmd": "rest"} back to the taught rest pose,
                                               releasing the magnet first if it's on;
                                               {"cmd": "cancel"} holds the arm where it is
@@ -945,22 +947,66 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     pick_pub = node.create_publisher(String, f"/{robot_id}/pick_status", latched)
     vel_pub = node.create_publisher(Twist, f"/{robot_id}/cmd_vel", 10)
     base_state = {"st": None}
+    # The visual odometry's base pose, for the pick's line-up moves (pick_ros.CmdVelBase odom):
+    # (x, y, yaw, when it arrived), or None while RTAB-Map has lost tracking (it then publishes a
+    # zero pose with a 9999 covariance).
+    from nav_msgs.msg import Odometry
+    odom_state = {"o": None}
+
+    def on_odom(m):
+        if m.pose.covariance[0] >= 1.0:
+            odom_state["o"] = None
+            return
+        q, p_ = m.pose.pose.orientation, m.pose.pose.position
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        odom_state["o"] = (float(p_.x), float(p_.y), yaw, time.monotonic())
+    node.create_subscription(Odometry, f"/{robot_id}/odom", on_odom, 10)
     node.create_subscription(String, f"/{robot_id}/base_status",
                              lambda m: base_state.__setitem__("st", _json(m.data)), 10)
-    pick = {"thread": None, "abort": threading.Event(), "subs": [], "done": False, "robot": None, "last": None}
+    pick = {"thread": None, "abort": threading.Event(), "subs": [], "done": False, "robot": None, "last": None,
+            "args": {}, "held": None}
+    # What the robot carries (pick_core's cargo, kept on disk so a restart remembers the basket)
+    # and which box the magnet holds: on every pick_status, for the page's robot list and the
+    # Unload menu (asked for 2026-11-29).
+    cargo_path = REPO / "data" / f"cargo_{robot_id}.json"
+    spots_cm = list((cfg.get("pick") or {}).get("place_spots_cm") or [])
+
+    def spot_name(k):
+        if k is None or k >= len(spots_cm):
+            return None
+        if len(spots_cm) == 2:   # the basket's two halves: the one further +y (left) is "left"
+            return "left" if spots_cm[k][1] >= spots_cm[1 - k][1] else "right"
+        return f"spot {k + 1}"
+
+    def cargo_now():
+        if "pick_core" in sys.modules:
+            items = sys.modules["pick_core"].cargo()
+        else:   # no pick yet in this process: the file as the last one left it
+            try:
+                items = json.loads(cargo_path.read_text()).get("cargo", [])
+            except (OSError, ValueError, AttributeError):
+                items = []
+        return [{"id": e.get("id"), "spot": e.get("spot"), "where": spot_name(e.get("spot"))} for e in items]
+
+    def held_now():
+        if magnet is None or magnet.board != "ON":
+            pick["held"] = None if magnet is not None and magnet.board == "OFF" else pick["held"]
+            return None
+        return pick["held"]
 
     def pick_status(phase, note="", busy=False, **extra):
         mag = magnet.board if magnet else None
         msg = {"phase": phase, "busy": busy, "mode": "manipulation" if busy else "idle", "marker": 10,
-               "note": note, "cmd": "auto", "target": None, "magnet": extra.pop("magnet", mag), **extra}
+               "note": note, "cmd": "auto", "target": None, "magnet": extra.pop("magnet", mag), **extra,
+               "cargo": cargo_now(), "held": held_now()}
         pick["last"] = String(data=json.dumps(msg, default=str))
         pick_pub.publish(pick["last"])
 
     pick_status("IDLE", "ready" if (arm and magnet) else "no arm or magnet configured")
 
-    def publish_vel(x):
+    def publish_vel(x, y=0.0, w=0.0):
         t = Twist()
-        t.linear.x = float(x)
+        t.linear.x, t.linear.y, t.angular.z = float(x), float(y), float(w)
         vel_pub.publish(t)
 
     def start_pick(action="auto"):
@@ -968,6 +1014,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         page's reset button), the same thread and pausing, so a pad touch interrupts it too."""
         import pick_core
         import pick_ros
+        pick_core.cargo_attach(cargo_path)
         if pick["thread"] is not None:
             return pick_status("BUSY", "a pick is already running", busy=True)
         if arm is None or magnet is None:
@@ -992,22 +1039,31 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
         ]
         abort = pick["abort"]
-        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort)
+        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"])
 
-        said = {"text": ""}
+        said = {"text": "", "boxes": None, "marker": None}
 
         def report(phase, text, **extra):
             if text:
                 said["text"] = text
                 log.info(f"pick {phase}: {text}")
             busy = phase in pick_core.PickCore.MOVING_FLAGS or phase in ("HELD", "LOCKED", "PLANNED", "HOVERING", "HOLDING")
-            pick_status(phase, text, busy=True if pick["thread"] else busy, **{k: v for k, v in extra.items() if k in ("state", "magnet")})
+            # the packages it has seen and their states, and which marker it is on: the page
+            # lists them (operator.js syncPickLine); kept for the final status after the run
+            said.update({k: extra[k] for k in ("boxes", "marker") if k in extra})
+            if extra.get("state") == "holding" or core_ref and core_ref[0].st["state"] == "holding":
+                pick["held"] = core_ref[0].marker_id if core_ref else extra.get("marker")
+            pick_status(phase, text, busy=True if pick["thread"] else busy,
+                        **{k: v for k, v in extra.items() if k in ("state", "magnet", "boxes", "marker")})
 
         # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only).
         fields = {f.name for f in dataclasses.fields(pick_core.PickConfig)}
         over = {k: v for k, v in (cfg.get("pick") or {}).items() if k in fields}
+        core_ref = []
         core = pick_core.PickCore(io, cam, pick_ros.MagnetIO(magnet), base, kin, hc, poses,
                                   cfg=pick_core.PickConfig(**over), abort=abort, report=report)
+        core_ref.append(core)
+        args = dict(pick["args"])
 
         def run():
             result, note = "failed", ""
@@ -1029,8 +1085,33 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                         raise_result = None
                     result = raise_result or ("rest" if core.go_rest() else ("aborted" if abort.is_set() else "failed"))
                 elif action == "unload":
+                    # {"all": true}: every box in the cargo; {"id": N}: that box; neither: any box
                     core.start()
-                    result = core.unload()
+                    if args.get("all"):
+                        result = core.unload_all()
+                    else:
+                        result = core.unload(None if args.get("id") is None else int(args["id"]))
+                elif action in ("sample_look", "sample_touch"):
+                    # hand-eye touch samples without handeye's page (it needs the console down,
+                    # and the arm let go): LOOK with the arm clear, TOUCH with the magnet flat on
+                    # the circle; nothing moves (2026-11-28)
+                    core.hold(True)
+                    if action == "sample_look":
+                        msg, pick["look"] = core.sample_look()
+                        result = "saved" if pick["look"] else "failed"
+                    elif not pick.get("look"):
+                        msg, result = "no look to finish: sample_look first", "failed"
+                    else:
+                        msg = core.sample_touch(pick["look"], pick_core.CALIBRATION_DIR / "robots" / "sortbots_head"
+                                                / "handeye_samples.json")
+                        result = "saved" if msg.startswith("sample") else "failed"
+                        pick["look"] = None if result == "saved" else pick["look"]
+                    core.say(msg, 1e9)
+                elif action == "finish":
+                    # the arm was driven onto the package by hand: the head stays where it is
+                    # (core.start() would turn it), the pick takes it from the arm's pose
+                    core.head_goal = core.head_now()
+                    result = core.pick_from_here()
                 else:
                     core.start()
                     result = core.auto_pick(place=action != "pick_hold")
@@ -1041,14 +1122,18 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                 log.error(f"pick crashed: {note}")
             # The pick's own last words say WHY ("magnet is ON: release before going to rest");
             # a bare "failed" in their place told the operator nothing (2026-11-16).
-            pick_status(result.upper(), note or said["text"] or result, busy=False, result=result)
+            pick["held"] = core.marker_id if core.st["state"] == "holding" else None
+            pick_status(result.upper(), note or said["text"] or result, busy=False, result=result,
+                        **({"boxes": said["boxes"]} if said["boxes"] else {}),
+                        **({"marker": said["marker"]} if said["marker"] is not None else {}))
             pick["done"] = True
 
         pick["done"] = False
         abort.clear()
         pick["thread"] = threading.Thread(target=run, daemon=True)
         log.info(f"pick: starting {action}")
-        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table"}.get(action, "pick and place"),
+        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table",
+                                 "finish": "taking the package from here"}.get(action, "pick and place"),
                     busy=True)
         pick["thread"].start()
 
@@ -1114,11 +1199,19 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
 
     def on_pick_request(msg):
         cmd = _json(msg.data) or {}
-        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload") and estop["on"]:
+        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish") and estop["on"]:
             return pick_status("FAILED", "e-stop is latched: release it first")
-        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload"):
+        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish", "sample_look", "sample_touch"):
             set_mode("manip")
+            if pick["thread"] is None:
+                pick["args"] = cmd
             start_pick(cmd["cmd"])
+        elif cmd.get("cmd") == "cargo_clear":
+            # the basket was emptied (or filled) by hand: forget what the robot thinks it carries
+            import pick_core
+            pick_core.cargo_attach(cargo_path)
+            pick_core.cargo_clear()
+            pick_status("IDLE", "forgot what's in the basket: the next pick feels both halves again")
         elif cmd.get("cmd") == "save_place":
             save_pose("pick_place_pose.json", "place")
         elif cmd.get("cmd") == "save_table":
@@ -1311,6 +1404,11 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         # that subscribes later, so without this the operator view never saw the pick (2026-11-16).
         if now - last.get("pick_pub", 0.0) >= 1.0:
             if pick["last"] is not None:
+                last_msg = _json(pick["last"].data) or {}
+                # the magnet let go, or a box was forgotten, since: the page shouldn't keep it
+                if last_msg.get("cargo") != cargo_now() or last_msg.get("held") != held_now():
+                    last_msg.update(cargo=cargo_now(), held=held_now())
+                    pick["last"] = String(data=json.dumps(last_msg, default=str))
                 pick_pub.publish(pick["last"])
             apply_mode()
             publish_mode()       # latched too, but rosbridge doesn't replay it to a late page

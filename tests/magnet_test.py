@@ -194,3 +194,12 @@ def test_magnetsim_release_over_the_deck_lands_on_top():
     tcp, ap = _aim_at(sim, "b")
     sim.step(tcp, ap, False)
     assert sim.pose("b")["z"] == pytest.approx(0.8)
+
+
+def test_real_arm_magnet_length_matches_the_sim():
+    """head_cam.MAGNET_FACE_M (the real arm's fits, IK and touch checks) sat at the old 47.1 mm for
+    three days after the sim moved to 38.1 (2026-11-26..29): keep the two on the same number."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import head_cam
+
+    assert head_cam.MAGNET_FACE_M == pytest.approx(-magnet.TCP_OFFSET_M[1], abs=5e-5)

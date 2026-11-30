@@ -1,6 +1,7 @@
 """nodes/pick_ros.py: the adapters that put scripts/pick_core.py on arm_driver's board, the ROS
 camera, the magnet and the base. Fakes only: no ROS, no hardware."""
 import sys
+import math
 import threading
 import types
 from pathlib import Path
@@ -46,30 +47,157 @@ class FakeClock:
         self.t += s
 
 
+def _sent(turns=None):
+    out = []
+
+    def publish(x, y=0.0, w=0.0):
+        out.append((x, y))
+        if turns is not None:
+            turns.append(w)
+    return out, publish
+
+
 def test_base_moves_for_dist_over_speed_and_stops():
-    sent, clock = [], FakeClock()
-    base = pr.CmdVelBase(sent.append, lambda: {"state": "driving"}, threading.Event(), clock=clock)
+    clock = FakeClock()
+    sent, publish = _sent()
+    base = pr.CmdVelBase(publish, lambda: {"state": "driving"}, threading.Event(), clock=clock)
     assert base.move(-0.15, 0.05)
     assert abs(clock.t - 3.0) < 0.1
-    assert all(x == -0.05 for x in sent[:-3]) and sent[-3:] == [0.0] * 3
+    assert all(v == (-0.05, 0.0) for v in sent[:-3]) and sent[-3:] == [(0.0, 0.0)] * 3
+
+
+def test_base_strafes_in_one_straight_line():
+    clock = FakeClock()
+    sent, publish = _sent()
+    base = pr.CmdVelBase(publish, lambda: {"state": "driving"}, threading.Event(), clock=clock)
+    assert base.move_xy(0.03, 0.04, 0.05)               # 5 cm at 5 cm/s: 1 s, 3:4 forward:left
+    assert abs(clock.t - 1.0) < 0.1
+    assert all(abs(x - 0.03) < 1e-9 and abs(y - 0.04) < 1e-9 for x, y in sent[:-3])
+    assert sent[-3:] == [(0.0, 0.0)] * 3
+
+
+def test_base_turns_in_place():
+    clock, turns = FakeClock(), []
+    sent, publish = _sent(turns)
+    base = pr.CmdVelBase(publish, lambda: {"state": "driving"}, threading.Event(), clock=clock)
+    assert base.turn(-40.0, 20.0)                       # 40 deg clockwise at 20 deg/s: 2 s
+    assert abs(clock.t - 2.0) < 0.1
+    assert all(abs(w - math.radians(-20.0)) < 1e-9 for w in turns[:-3]) and turns[-3:] == [0.0] * 3
+    assert all(v == (0.0, 0.0) for v in sent)
+
+
+class SlipFloor:
+    """A base on odometry whose wheels only deliver `eff` of what is commanded (the real floor:
+    40-60% short on the line-up's moves, 2026-11-29). Integrates each command over the clock."""
+
+    def __init__(self, clock, eff=0.6, yaw=0.3, slide=0.0, swing=0.0):
+        self.clock, self.eff, self.slide, self.swing = clock, eff, slide, swing
+        self.x, self.y, self.yaw, self.cmd, self.t = 1.0, -2.0, yaw, (0.0, 0.0, 0.0), 0.0
+        self.lost_after = None
+
+    def publish(self, x, y=0.0, w=0.0):
+        self._step()
+        self.cmd = (x, y, w)
+
+    def _step(self):
+        dt, self.t = self.clock.t - self.t, self.clock.t
+        vx, vy, w = (self.eff * v for v in self.cmd)
+        c, s_ = math.cos(self.yaw), math.sin(self.yaw)
+        self.x += (c * vx - s_ * vy) * dt + self.slide * abs(w) * dt   # a turn drags it sideways
+        self.y += (s_ * vx + c * vy) * dt
+        self.yaw += w * dt + self.swing * math.hypot(vx, vy) * dt        # a strafe turns it a little
+
+    def odom(self):
+        self._step()
+        if self.lost_after is not None and self.clock.t > self.lost_after:
+            return None
+        return (self.x, self.y, self.yaw, self.clock.t)
+
+
+def test_base_on_odometry_strafes_the_whole_way_on_a_slipping_floor():
+    clock = FakeClock()
+    f = SlipFloor(clock)
+    base = pr.CmdVelBase(f.publish, lambda: {"state": "driving"}, threading.Event(), clock=clock, odom=f.odom)
+    x0, y0, yaw0 = f.x, f.y, f.yaw
+    assert base.move_xy(0.05, 0.16, 0.05)
+    gx, gy = f.x - x0, f.y - y0   # back into the start frame
+    done = (math.cos(yaw0) * gx + math.sin(yaw0) * gy, -math.sin(yaw0) * gx + math.cos(yaw0) * gy)
+    assert abs(done[0] - 0.05) < 0.01 and abs(done[1] - 0.16) < 0.01, done
+    assert f.cmd == (0.0, 0.0, 0.0)
+
+
+def test_base_on_odometry_turns_the_whole_way():
+    clock = FakeClock()
+    f = SlipFloor(clock, eff=0.5)
+    base = pr.CmdVelBase(f.publish, lambda: {"state": "driving"}, threading.Event(), clock=clock, odom=f.odom)
+    yaw0 = f.yaw
+    assert base.turn(-23.0, 20.0)
+    assert abs(math.degrees(f.yaw - yaw0) + 23.0) < 1.5, math.degrees(f.yaw - yaw0)
+
+
+def test_a_turn_that_shifts_the_base_still_finishes():
+    # 2026-11-29: a 75 deg turn that slid the base 3 cm never counted as done (it wanted the
+    # position too), sent zeros until base_driver idled, and the pick aborted "base stopped"
+    clock = FakeClock()
+    f = SlipFloor(clock, slide=0.05)
+    idle_after = {"t": None}
+
+    def state():   # base_driver: idle once only zeros have come for 3 s
+        if f.cmd != (0.0, 0.0, 0.0):
+            idle_after["t"] = None
+        elif idle_after["t"] is None:
+            idle_after["t"] = clock.t
+        return {"state": "idle" if idle_after["t"] is not None and clock.t - idle_after["t"] > 3.0 else "driving"}
+    base = pr.CmdVelBase(f.publish, state, threading.Event(), clock=clock, odom=f.odom)
+    yaw0 = f.yaw
+    assert base.turn(75.0, 20.0)
+    assert abs(math.degrees(f.yaw - yaw0) - 75.0) < 1.5
+    assert clock.t < 9.0, clock.t
+
+
+def test_a_strafe_that_turns_the_base_still_finishes():
+    clock = FakeClock()
+    f = SlipFloor(clock, swing=0.5)    # ~5 deg over 35 cm
+    base = pr.CmdVelBase(f.publish, lambda: {"state": "driving"}, threading.Event(), clock=clock, odom=f.odom)
+    assert base.move_xy(-0.06, -0.35, 0.05)
+    assert clock.t < 15.0, clock.t      # finished on the distance, not at the cap
+
+
+def test_base_with_odometry_lost_stops_on_the_clock():
+    clock = FakeClock()
+    f = SlipFloor(clock)
+    f.lost_after = 0.5
+    base = pr.CmdVelBase(f.publish, lambda: {"state": "driving"}, threading.Event(), clock=clock, odom=f.odom)
+    assert base.move_xy(0.10, 0.0, 0.05)    # 2 s timed: no further blind than that
+    assert clock.t < 2.3, clock.t
+
+
+def test_base_on_odometry_gives_up_at_its_cap():
+    clock = FakeClock()
+    f = SlipFloor(clock, eff=0.0)           # wheels spinning, going nowhere
+    base = pr.CmdVelBase(f.publish, lambda: {"state": "driving"}, threading.Event(), clock=clock, odom=f.odom)
+    assert base.move_xy(0.10, 0.0, 0.05)
+    assert 5.9 < clock.t < 6.3, clock.t     # 2 x 2 s + 2 s
 
 
 def test_base_gives_up_without_wheels():
-    sent, clock = [], FakeClock()
-    base = pr.CmdVelBase(sent.append, lambda: {"state": "error"}, threading.Event(), clock=clock)
+    clock = FakeClock()
+    sent, publish = _sent()
+    base = pr.CmdVelBase(publish, lambda: {"state": "error"}, threading.Event(), clock=clock)
     assert not base.move(0.15, 0.05)
-    assert clock.t < 1.5 and sent[-1] == 0.0      # stopped soon after START_S, wheels zeroed
+    assert clock.t < 1.5 and sent[-1] == (0.0, 0.0)      # stopped soon after START_S, wheels zeroed
 
 
 def test_base_stops_on_abort():
-    sent, clock, abort = [], FakeClock(), threading.Event()
+    clock, abort = FakeClock(), threading.Event()
+    sent, publish = _sent()
     def state():
         if clock.t > 1.0:
             abort.set()
         return {"state": "driving"}
-    base = pr.CmdVelBase(sent.append, state, abort, clock=clock)
+    base = pr.CmdVelBase(publish, state, abort, clock=clock)
     assert not base.move(0.15, 0.05)
-    assert clock.t < 1.5 and sent[-1] == 0.0
+    assert clock.t < 1.5 and sent[-1] == (0.0, 0.0)
 
 
 def _img(h, w, enc, data, sec=1, ns=0, step=None):

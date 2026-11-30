@@ -133,6 +133,9 @@
   #platform-pop { position: fixed; top: 54px; left: 150px; z-index: 6; width: 360px; max-width: calc(100vw - 24px);
                   background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px var(--shadow); padding: 12px; }
   #platform-pop h3 { margin: 0 0 8px; font-size: .9rem; }
+  #power-box { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+  #platform-pop #power-box .hint { margin: 0 0 8px; }
+  #platform-pop #power-msg.bad { color: var(--stop); }
   #platform-pop ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
   #platform-pop .console { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: baseline;
                            padding: 8px 10px; border-radius: 8px; color: var(--ink); text-decoration: none; }
@@ -160,6 +163,26 @@
   #maps-pop li .sub { font-size: .76rem; color: var(--muted); white-space: nowrap; }
   #maps-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
   #maps-pop .hint.bad { color: var(--stop); }
+  /* The pick's boxes (serve.py /api/packages -> configs/packages.yaml), from the arm pad's ⋯ menu */
+  #boxes-pop { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 7; width: 400px; max-width: calc(100vw - 24px);
+               max-height: calc(100vh - 70px); overflow: auto;
+               background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px var(--shadow); padding: 12px; }
+  #boxes-pop h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: .9rem; }
+  #boxes-pop h3 .muted { flex: 1; font-weight: 400; color: var(--muted); font-size: .76rem; }
+  #boxes-pop ul { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 2px; max-height: 32vh; overflow: auto; }
+  #boxes-pop li { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; }
+  #boxes-pop li:hover, #boxes-pop li.editing { background: var(--hover2); }
+  #boxes-pop li .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #boxes-pop li .nm b { font: 600 .8rem ui-monospace, monospace; margin-right: 6px; }
+  #boxes-pop li .sub { font: .74rem ui-monospace, monospace; color: var(--muted); white-space: nowrap; }
+  #boxes-pop .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; }
+  #boxes-pop label { display: flex; flex-direction: column; gap: 2px; font-size: .74rem; color: var(--muted); }
+  #boxes-pop input { min-width: 0; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; font-size: .84rem; }
+  #boxes-pop input[aria-invalid="true"] { border-color: var(--stop); }
+  #boxes-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+  #boxes-pop .hint { margin: 6px 0 0; font-size: .76rem; color: var(--muted); }
+  #boxes-pop .hint.bad { color: var(--stop); }
+  #boxes-pop .hint.warn { color: var(--warnink); }
   #alarms { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
   #alarms .dot { background: var(--faint); }
   #alarms.on { color: var(--stop); border-color: var(--stopb); font-weight: 600; }
@@ -239,6 +262,7 @@
   .robot .sw { width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
   .robot .name { font-weight: 600; }
   .robot .tag { margin-left: auto; font-size: .8rem; color: var(--muted); }
+  .robot .l3 { margin: 2px 0 0 18px; font-size: .8rem; color: var(--go); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .robot .l2 { margin: 2px 0 0 18px; font-size: .84rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .more { margin: 10px 0 2px 18px; display: grid; gap: 10px; }
   .more { cursor: default; }
@@ -291,6 +315,17 @@
   .cam .pickline[data-tone="ok"] b { color: #34c47c; }
   .cam .pickline[data-tone="bad"] b { color: #ff7a6e; }
   .cam .pickline[data-tone="warn"] b { color: #f0c36a; }
+  .cam .pickline { flex-wrap: wrap; }
+  .cam .pickline .pcargo { flex-basis: 100%; font-size: .7rem; color: #9fd8b8; }
+  .cam .pickline .pcargo[hidden] { display: none; }
+  .cam .pickline .pboxes { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px; }
+  .cam .pickline .pboxes[hidden] { display: none; }
+  .cam .pickline .pboxes em { font: 600 .64rem ui-monospace, monospace; font-style: normal; padding: 1px 6px; border-radius: 4px;
+                              background: rgba(255,255,255,.12); white-space: nowrap; }
+  .cam .pickline .pboxes em[data-st="picking"] { background: rgba(242,183,5,.28); color: #f8d35a; }
+  .cam .pickline .pboxes em[data-st="next"] { background: rgba(120,170,255,.22); color: #b8d0ff; }
+  .cam .pickline .pboxes em[data-st="placed"], .cam .pickline .pboxes em[data-st="picked"] { background: rgba(52,196,124,.22); color: #8fe3b8; }
+  .cam .pickline .pboxes em[data-st="failed"] { background: rgba(255,122,110,.22); color: #ffb0a8; }
   /* Drive / Head / Arm: which pad is over the picture (operator.js applyPadMode). */
   .cam .padmode { position: absolute; top: 6px; left: 50%; transform: translateX(-50%); display: flex; padding: 2px; gap: 2px;
                   border-radius: 7px; background: rgba(10,12,16,.6); border: 1px solid rgba(255,255,255,.18); }
@@ -316,6 +351,12 @@
   .cam .armpad .ax.t { top: 3px; left: 50%; transform: translateX(-50%); } .cam .armpad .ax.b { bottom: 3px; left: 50%; transform: translateX(-50%); }
   .cam .armpad .ax.l { left: 3px; top: 50%; transform: translateY(-50%); } .cam .armpad .ax.r { right: 3px; top: 50%; transform: translateY(-50%); }
   .cam .armpad .side { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+  .cam .armpad .unl { position: relative; display: flex; }
+  .cam .armpad .unl > button { flex: 1; }
+  .cam .armpad .umenu { position: absolute; left: 0; bottom: calc(100% + 3px); z-index: 2; display: flex; flex-direction: column; gap: 3px;
+    padding: 3px; min-width: 110px; border: 1px solid rgba(255,255,255,.28); border-radius: 6px; background: rgba(10,12,16,.9); }
+  .cam .armpad .umenu[hidden] { display: none; }
+  .cam .armpad .umenu button { text-align: left; }
   .cam .armpad .restrow { display: flex; gap: 3px; align-items: stretch; min-width: 0; }
   .cam .armpad .restrow [data-arm-act="rest"] { flex: 1 1 auto; min-width: 0; }
   .cam .armpad .armmore { position: relative; display: flex; flex: 0 0 auto; }
@@ -326,6 +367,17 @@
   .cam .armpad .armmore .menu { position: absolute; right: 0; bottom: calc(100% + 3px); z-index: 2; display: flex; flex-direction: column; gap: 3px;
     padding: 3px; min-width: 92px; border: 1px solid rgba(255,255,255,.28); border-radius: 6px; background: rgba(10,12,16,.9); }
   .cam .armpad .armmore .menu button { white-space: nowrap; text-align: left; }
+  .cam .armpad .armmore .hesec { display: flex; flex-direction: column; gap: 3px; margin-top: 2px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.18); width: 200px; }
+  .cam .armpad .armmore .hesec small { font: 600 .58rem system-ui, sans-serif; color: rgba(170,190,210,.85); text-transform: uppercase; letter-spacing: .04em; }
+  .cam .armpad .armmore .herow { display: flex; gap: 3px; }
+  .cam .armpad .armmore .herow button { flex: 1; text-align: center; }
+  .cam .armpad .armmore .herow button:disabled { opacity: .4; cursor: default; }
+  .cam .armpad .armmore .hehint, .cam .armpad .armmore .heout { margin: 0; font: .6rem/1.3 system-ui, sans-serif; color: rgba(200,212,224,.8); }
+  .cam .armpad .armmore .heout { color: #e6ebf0; }
+  .cam .armpad .armmore .heout[hidden] { display: none; }
+  .cam .armpad .armmore .heout[data-tone="ok"] { color: #34c47c; }
+  .cam .armpad .armmore .heout[data-tone="bad"] { color: #ff7a6e; }
+  .cam .armpad .armmore .heout[data-tone="busy"] { color: #f2b705; }
   .cam .armpad .lv { grid-column: 1 / -1; display: flex; gap: 2px; }
   .cam .armpad button { height: 22px; padding: 0 7px; border: 1px solid rgba(255,255,255,.28); border-radius: 5px; background: rgba(10,12,16,.65);
                         color: #e6ebf0; font: 600 .64rem system-ui, sans-serif; line-height: 1; touch-action: none; white-space: nowrap; }
@@ -796,6 +848,15 @@
     <h3>Consoles</h3>
     <ul id="platform-list"></ul>
     <p id="platform-none" class="hint">No other console is configured. Add one to <code>configs/consoles.yaml</code>.</p>
+    <!-- REAL only: a clean shutdown, so nobody pulls the battery on a running Jetson. Doing that
+         to one still booting counts as a failed boot, and a few in a row locked the SD system
+         out (2026-11-29, docs/real-robot.md). The host side is jetson_host_setup.sh step 10. -->
+    <div id="power-box" hidden>
+      <h3>Robot power</h3>
+      <p class="hint">Stops the robot stack and shuts the Jetson down. Switch the battery off once the fan stops.</p>
+      <button id="power-off" class="btn stop" type="button">Power off the Jetson</button>
+      <p id="power-msg" class="hint" hidden></p>
+    </div>
   </div>
   <!-- Map / 3D cloud / Sim picks what the stage shows. How the session was started
        (mapping vs. a premapped, read-only map) is the session chip's tooltip: it was a
@@ -835,6 +896,23 @@
     <p id="maps-empty" class="hint" hidden>No saved maps yet.</p>
     <div class="row end"><button class="btn small stop" id="maps-clear" type="button" title="Wipe the live map and restart odometry at the origin. What isn't saved is lost">Clear map</button></div>
     <p id="maps-msg" class="hint" hidden></p>
+  </div>
+  <div id="boxes-pop" hidden role="dialog" aria-label="Boxes">
+    <h3>Boxes <span class="muted">what Pick looks for, by ArUco id</span><button class="btn small" id="boxes-close" type="button" aria-label="Close">&times;</button></h3>
+    <p id="boxes-problem" class="hint warn" hidden></p>
+    <ul id="boxes-list"></ul>
+    <form id="boxes-form" novalidate>
+      <div class="grid">
+        <label>Marker id<input name="id" type="number" min="0" max="49" step="1" inputmode="numeric" title="The ArUco id of the marker on the box's top face (DICT_4X4_50: 0-49)"></label>
+        <label>Label<input name="label" type="text" maxlength="32" autocomplete="off" placeholder="optional, e.g. white"></label>
+        <label>mm right<input name="right_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is right of the magnet disc's centre (negative: left)"></label>
+        <label>mm above<input name="above_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is above the magnet disc's centre (negative: below)"></label>
+        <label>Locator ids<input name="locators" type="text" autocomplete="off" placeholder="optional, e.g. 0, 7" title="Markers on the box's other faces: seen alone they bring the robot over to read the top marker"></label>
+      </div>
+      <p class="hint">Measure from the magnet disc's centre to the midpoint of the marker's top black edge, in the marker's axes as printed. Changes count from the next Pick.</p>
+      <div class="row"><button class="btn small" id="boxes-cancel" type="button" hidden>Cancel</button><button class="btn small primary" id="boxes-save" type="submit">Add box</button></div>
+    </form>
+    <p id="boxes-msg" class="hint" hidden></p>
   </div>
   <span class="spacer"></span>
 <div id="test-chip" hidden title="A scored test is driving the sim"><span class="tp-dot"></span><span class="k">Test</span>
