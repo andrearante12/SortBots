@@ -39,7 +39,7 @@ camera fit and the joint offsets are relative to those zeros.
   base sits slightly above the table.
 - **The camera's optical frame** (x right, y down, z out of the lens). The head's two servos move
   it; `scripts/head_cam.py` models `base_link <- camera` as a function of pan and tilt.
-- **The magnet face** is 47.1 mm out from the wrist-roll flange along the roll axis
+- **The magnet face** is 38.1 mm out from the wrist-roll flange along the roll axis
   (`head_cam.MAGNET_FACE_M`, from the CAD in `hardware/magnet_effector/params.py`).
 - **The package target**: the magnet circle's centre is 35.68 mm left of and 47.93 mm below the
   midpoint of marker 10's top black edge, in the marker's own axes as printed
@@ -168,7 +168,7 @@ scripts/arm.sh head handeye solve --touch-z 0.046      # touched surface's heigh
 ```
 
 It fits **18 numbers**: the camera model (pan frame 6, tilt axis offset and roll 2, camera on
-the tilt frame 6, magnet length 1, held at 47.1 mm for touch-only sets) and, with 15+ samples,
+the tilt frame 6, magnet length 1, held at 38.1 mm for touch-only sets) and, with 15+ samples,
 **joint offsets for shoulder_lift, elbow_flex and wrist_flex**. It prints:
 
 - every sample's error, flagging outliers (more than 3x the median, or over 8 mm),

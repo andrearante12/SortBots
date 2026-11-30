@@ -28,7 +28,8 @@ import math
 import numpy as np
 
 PAN_AXIS_X_M = 0.0388   # shoulder_pan axis in base_link (configs/so101_new_calib.urdf)
-MAGNET_FACE_M = 0.0471  # flange to magnet face along the roll axis (hardware params.py)
+MAGNET_FACE_M = 0.0381  # flange to magnet face along the roll axis (hardware params.py; was 47.1
+# until 2026-11-29, three days after simtest/magnet.py moved to the uxcell 38.1 mm)
 
 
 def _rx(a):
