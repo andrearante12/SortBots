@@ -826,6 +826,50 @@ def test_a_half_with_a_box_seen_in_it_is_tried_last():
     pc._FILLED_SPOTS.clear()
 
 
+def test_a_box_with_no_marker_in_view_is_seen_by_depth():
+    # 2026-11-29: a box set down by its side face showed no marker, the look said "none taken"
+    # and the next box was dropped on it. The depth camera sees it standing in the right half.
+    pc._FILLED_SPOTS.clear()
+    place = KIN.tool_point(POSES.place_q, HC.magnet_m)
+    core, bus, mag, reports = make_core(place_hover=True, place_look=True,
+                                        place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+    core.go_rest()
+    K = np.array([[600.0, 0, 320.0], [0, 600.0, 240.0], [0, 0, 1]])
+    floor, top = place[2] - 0.06, place[2] + 0.03   # box 1 in spot 1: 10 cm square, 9 cm tall
+
+    class Cam:   # ray-cast the basket from wherever the head is now
+        n = 0
+
+        def latest(self):
+            Cam.n += 1
+            hd = core.head_now()
+            T = HC.matrix(hd["head_pan"], hd["head_tilt"])
+            vs, us = np.mgrid[0:480, 0:640]
+            rays = np.stack([(us - 320) / 600.0, (vs - 240) / 600.0, np.ones_like(us, float)], -1)
+            dirs, o = rays @ T[:3, :3].T, T[:3, 3]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t_top = (top - o[2]) / dirs[..., 2]
+                hit = o[:2] + t_top[..., None] * dirs[..., :2]
+                on_box = (np.abs(hit - place[:2]).max(-1) < 0.05) & (t_top > 0)
+                depth = np.where(on_box, t_top, (floor - o[2]) / dirs[..., 2])
+            return {"color": None, "depth": np.where(depth > 0, depth, 0.0), "K": K, "stamp": Cam.n,
+                    "head_deg": (hd["head_pan"], hd["head_tilt"])}
+    core.cam = Cam()
+
+    def entries(marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        return [marker_entry(bus, TARGET, k=k, marker_id=10) for k in range(n)] if 10 in ids else []
+    core.entries = entries
+    released = []
+    magnet_set = core.magnet_set
+    core.magnet_set = lambda on: (released.append(KIN.tool_point(core.arm_q(), HC.magnet_m)) if not on else None,
+                                  magnet_set(on))[1]
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    assert core.st["spots_seen_taken"] == {0}
+    assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
+    pc._FILLED_SPOTS.clear()
+
+
 def test_place_release_cm_lets_go_lower():
     # asked for 2026-11-29: the 6 cm hover dropped boxes too far
     pc._FILLED_SPOTS.clear()

@@ -131,6 +131,14 @@ PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # clears it.
 _FILLED_SPOTS = set()
 PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means a box is there
+# place_look by depth, not only markers: a box set down by its side face lies with its marker
+# sideways or under it, and the look saw "0 marker sightings" over a full half (2026-11-29). The
+# depth points within PLACE_DEPTH_R_M of a spot: over PLACE_DEPTH_FRAC of them higher than the
+# place pose's magnet less PLACE_DEPTH_BELOW_M is a box (the place pose holds a box's side face
+# at about its middle, so the floor is half a box below it and a box's top well above).
+PLACE_DEPTH_R_M = 0.035
+PLACE_DEPTH_BELOW_M = 0.01
+PLACE_DEPTH_FRAC = 0.4
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
@@ -1729,6 +1737,7 @@ class PickCore:
             hp = self.head_now()
             T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
             pts = [(T @ np.append(e["centre"], 1.0))[:3] for e in ents if e.get("centre") is not None]
+            fr = self.cam.latest() if self.cam is not None else None
         finally:
             self.move_head(*back)
         taken = set()
@@ -1736,9 +1745,38 @@ class PickCore:
             c = tool + [dx / 100.0, dy / 100.0, 0.0]
             if any(np.linalg.norm(p[:2] - c[:2]) < PLACE_TAKEN_R_M and -0.08 < p[2] - c[2] < 0.25 for p in pts):
                 taken.add(k)
-        log.info("place: looked in the basket: %d marker sightings; spot(s) %s taken", len(pts),
+        deep = self.basket_depth(fr, tool)
+        for k, (frac, top) in enumerate(deep or ()):
+            if frac is not None and frac > PLACE_DEPTH_FRAC:
+                taken.add(k)
+        log.info("place: looked in the basket: %d marker sightings; depth %s; spot(s) %s taken", len(pts),
+                 "none" if deep is None else ", ".join(
+                     f"spot {k + 1} {'no points' if f is None else f'{f:.0%} up, top {t * 100:+.1f} cm'}"
+                     for k, (f, t) in enumerate(deep)),
                  ", ".join(str(k + 1) for k in sorted(taken)) or "none")
         return taken
+
+    def basket_depth(self, fr, tool):
+        """look_in_basket's depth half: per place spot, (the share of depth points within
+        PLACE_DEPTH_R_M of it that stand above the place pose's magnet less PLACE_DEPTH_BELOW_M,
+        their top relative to that magnet height in m), or (None, None) with under 30 points.
+        None without a depth frame."""
+        if fr is None or fr.get("depth") is None or fr.get("head_deg") is None:
+            return None
+        d, K = np.asarray(fr["depth"], float), np.asarray(fr["K"], float)
+        vs, us = np.mgrid[0:d.shape[0]:4, 0:d.shape[1]:4]
+        z = d[vs, us]
+        ok = (z > 0.1) & (z < 1.5)
+        u, v, z = us[ok], vs[ok], z[ok]
+        T = self.hc.matrix(*fr["head_deg"])
+        P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
+        out = []
+        for dx, dy in self.cfg.place_spots_cm:
+            c = tool[:2] + [dx / 100.0, dy / 100.0]
+            h = P[np.linalg.norm(P[:, :2] - c, axis=1) < PLACE_DEPTH_R_M, 2] - tool[2]
+            out.append((None, None) if len(h) < 30 else
+                       (float(np.mean(h > -PLACE_DEPTH_BELOW_M)), float(np.percentile(h, 90))))
+        return out
 
     def _above_path(self, spot, q_seed, h_rel, q_pl, axis, lo_f, hi_f):
         """do_place's way down onto a spot: (height, q) from the first of PLACE_ABOVE_CANDS_M that
