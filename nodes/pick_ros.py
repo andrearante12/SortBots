@@ -227,7 +227,11 @@ class CmdVelBase:
                     turned = (o[2] - yaw0 + math.pi) % (2 * math.pi) - math.pi
                     ex, ey, eyaw = dx - done_x, dy - done_y, dyaw - turned
                     e = math.hypot(ex, ey)
-                    if e < self.DONE_M and abs(math.degrees(eyaw)) < self.DONE_DEG:
+                    # done on what was asked for only: a turn in place shifts the base a few cm
+                    # (it doesn't pivot on base_link), and a strafe turns it a degree or so. Judged on
+                    # both, a finished turn sent zeros until base_driver idled and the pick read
+                    # "base stopped" (2026-11-29).
+                    if (not vmax or e < self.DONE_M) and (not wmax or abs(math.degrees(eyaw)) < self.DONE_DEG):
                         break
                     v = 0.0 if e < self.DONE_M else min(vmax, max(self.MIN_MPS, self.GAIN_MPS * e)) if vmax else 0.0
                     # the error is in the start frame; the wheels go by the frame it has turned to

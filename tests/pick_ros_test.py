@@ -90,8 +90,8 @@ class SlipFloor:
     """A base on odometry whose wheels only deliver `eff` of what is commanded (the real floor:
     40-60% short on the line-up's moves, 2026-11-29). Integrates each command over the clock."""
 
-    def __init__(self, clock, eff=0.6, yaw=0.3):
-        self.clock, self.eff = clock, eff
+    def __init__(self, clock, eff=0.6, yaw=0.3, slide=0.0, swing=0.0):
+        self.clock, self.eff, self.slide, self.swing = clock, eff, slide, swing
         self.x, self.y, self.yaw, self.cmd, self.t = 1.0, -2.0, yaw, (0.0, 0.0, 0.0), 0.0
         self.lost_after = None
 
@@ -103,9 +103,9 @@ class SlipFloor:
         dt, self.t = self.clock.t - self.t, self.clock.t
         vx, vy, w = (self.eff * v for v in self.cmd)
         c, s_ = math.cos(self.yaw), math.sin(self.yaw)
-        self.x += (c * vx - s_ * vy) * dt
+        self.x += (c * vx - s_ * vy) * dt + self.slide * abs(w) * dt   # a turn drags it sideways
         self.y += (s_ * vx + c * vy) * dt
-        self.yaw += w * dt
+        self.yaw += w * dt + self.swing * math.hypot(vx, vy) * dt        # a strafe turns it a little
 
     def odom(self):
         self._step()
@@ -133,6 +133,34 @@ def test_base_on_odometry_turns_the_whole_way():
     yaw0 = f.yaw
     assert base.turn(-23.0, 20.0)
     assert abs(math.degrees(f.yaw - yaw0) + 23.0) < 1.5, math.degrees(f.yaw - yaw0)
+
+
+def test_a_turn_that_shifts_the_base_still_finishes():
+    # 2026-11-29: a 75 deg turn that slid the base 3 cm never counted as done (it wanted the
+    # position too), sent zeros until base_driver idled, and the pick aborted "base stopped"
+    clock = FakeClock()
+    f = SlipFloor(clock, slide=0.05)
+    idle_after = {"t": None}
+
+    def state():   # base_driver: idle once only zeros have come for 3 s
+        if f.cmd != (0.0, 0.0, 0.0):
+            idle_after["t"] = None
+        elif idle_after["t"] is None:
+            idle_after["t"] = clock.t
+        return {"state": "idle" if idle_after["t"] is not None and clock.t - idle_after["t"] > 3.0 else "driving"}
+    base = pr.CmdVelBase(f.publish, state, threading.Event(), clock=clock, odom=f.odom)
+    yaw0 = f.yaw
+    assert base.turn(75.0, 20.0)
+    assert abs(math.degrees(f.yaw - yaw0) - 75.0) < 1.5
+    assert clock.t < 9.0, clock.t
+
+
+def test_a_strafe_that_turns_the_base_still_finishes():
+    clock = FakeClock()
+    f = SlipFloor(clock, swing=0.5)    # ~5 deg over 35 cm
+    base = pr.CmdVelBase(f.publish, lambda: {"state": "driving"}, threading.Event(), clock=clock, odom=f.odom)
+    assert base.move_xy(-0.06, -0.35, 0.05)
+    assert clock.t < 15.0, clock.t      # finished on the distance, not at the cap
 
 
 def test_base_with_odometry_lost_stops_on_the_clock():
