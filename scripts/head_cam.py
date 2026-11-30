@@ -228,7 +228,8 @@ def fit(samples, kin, pan_axis=None, tilt_fwd=0.02, magnet_m=MAGNET_FACE_M, fit_
 TARGET_FROM_TOP_EDGE_M = (-0.03568, -0.04793)
 # Packages whose layout differs, by ArUco id, measured the same way. Box 4 (2026-11-28): the
 # marker's top-edge midpoint is 30.95 mm right of and 44.04 mm above the magnet circle's centre.
-PACKAGE_TARGETS_M = {10: TARGET_FROM_TOP_EDGE_M, 4: (-0.03095, -0.04404)}
+# Box 6 (added 2026-11-29): its marker sits where box 10's does over the magnet.
+PACKAGE_TARGETS_M = {10: TARGET_FROM_TOP_EDGE_M, 4: (-0.03095, -0.04404), 6: TARGET_FROM_TOP_EDGE_M}
 
 
 # Markers on a package's other faces, by ArUco id -> the package (its top marker's id). They carry

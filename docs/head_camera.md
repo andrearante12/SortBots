@@ -268,7 +268,8 @@ Then run `scripts/arm.sh head handeye solve` and restart `pick` to load the new 
 
 Each package's layout (where the magnet circle sits from the midpoint of its marker's top black
 edge) is in `head_cam.PACKAGE_TARGETS_M`, by ArUco id: box 10 (35.68 mm left, 47.93 mm below)
-and box 4 (30.95 mm left, 44.04 mm below, measured 2026-11-28). Add a box there.
+box 4 (30.95 mm left, 44.04 mm below, measured 2026-11-28) and box 6 (placed like box 10's,
+2026-11-29). Add a box there.
 
 Pick looks for every package listed. If it sees more than one, it takes the one nearest the arm,
 then the others one after another, each set down on the last at the place pose. With
