@@ -162,6 +162,14 @@ def _read_comms_gateways() -> dict:
 
 CONSOLES_FILE = Path(__file__).resolve().parent.parent / "configs" / "consoles.yaml"
 
+# The robot's Power off button (operator view, REAL only). The console runs in a container
+# with no say over the host, so it only drops this file; the host's sortbots-poweroff.path
+# (scripts/jetson_host_setup.sh step 10) shuts the Jetson down when it appears. Pulling the
+# battery on a running Jetson risks whatever it is writing (maps, bags, docker); on one that is
+# still booting it counts as a failed boot, and after a few in a row the firmware marked the SD
+# card's system unbootable and fell back to a recovery kernel that hung (2026-11-29).
+POWEROFF_REQUEST = Path(__file__).resolve().parent.parent / "data" / "poweroff.request"
+
 
 def _load_consoles(path: Path | None = None) -> list[dict]:
     """configs/consoles.yaml: one entry per backend machine, for the header's SIM/REAL menu.
@@ -298,6 +306,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._with_control(lambda: self._serve_json(SESSIONS.stop()))
         elif route == "/api/session/finish":
             self._with_control(self._finish_session)
+        elif route == "/api/robot/poweroff":
+            self._robot_poweroff()
         elif route == "/api/nav_waypoints":
             self._save_nav_waypoints()
         elif route == "/api/comms_gateway":
@@ -769,6 +779,23 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_error(400, str(exc))
         except session_mod.SessionConflict as exc:
             self._serve_error(409, str(exc))
+
+    def _robot_poweroff(self):
+        """Stop the robot stack, then ask the host to shut the Jetson down."""
+        if PLATFORM != "real":
+            self._serve_error(409, "power off is only for the robot's own console (REAL)")
+            return
+        # Asked to stop first so the bag and maps close while the stack still runs; the
+        # shutdown's own `jetson.sh stop` (sortbots-console.service) finishes the job.
+        if SESSIONS is not None:
+            SESSIONS.stop()
+        try:
+            POWEROFF_REQUEST.parent.mkdir(parents=True, exist_ok=True)
+            POWEROFF_REQUEST.write_text("operator view\n")
+        except OSError as exc:
+            self._serve_error(500, f"couldn't ask the host to power off: {exc}")
+            return
+        self._serve_json({"ok": True})
 
     def _clear_map(self):
         """Wipe the live map (RTAB-Map reset + odometry reset)."""

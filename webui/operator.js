@@ -2243,6 +2243,7 @@
     chip.hidden = false;
     chip.dataset.platform = plat;
     $("#estop-latch").hidden = plat !== "real";
+    $("#power-box").hidden = plat !== "real";
     $("#platform-label").textContent = plat === "real" ? "REAL" : "SIM";
     chip.title = plat === "real" ? "Driving the real robot (this console runs on the robot)" : "Driving the Isaac simulation";
     const here = location.host;
@@ -2265,6 +2266,24 @@
     }
     $("#platform-none").hidden = consoles.some((c) => { try { return new URL(c.url, location.href).host !== here; } catch (e) { return false; } });
   }
+  // Power off (REAL): serve.py drops a request the host acts on (jetson_host_setup.sh step 10).
+  function powerMsg(text, bad) { const m = $("#power-msg"); m.textContent = text; m.hidden = !text; m.classList.toggle("bad", !!bad); }
+  $("#power-off").addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const b = e.currentTarget;
+    if (!armConfirm(b, "Power off the Jetson", "Power off? Click again")) return powerMsg("The robot stack stops and the Jetson shuts down. Click again to power off.");
+    b.disabled = true;
+    try {
+      const res = await fetch("/api/robot/poweroff", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out.error || res.statusText);
+      powerMsg("Shutting down. Switch the battery off once the fan stops (about 20 s).");
+      pollSession();
+    } catch (err) {
+      b.disabled = false;
+      powerMsg(`Couldn't power off: ${err.message}`, true);
+    }
+  });
   $("#platform-chip").addEventListener("click", (e) => {
     e.stopPropagation();
     const pop = $("#platform-pop");

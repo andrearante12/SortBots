@@ -133,6 +133,9 @@
   #platform-pop { position: fixed; top: 54px; left: 150px; z-index: 6; width: 360px; max-width: calc(100vw - 24px);
                   background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px var(--shadow); padding: 12px; }
   #platform-pop h3 { margin: 0 0 8px; font-size: .9rem; }
+  #power-box { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+  #platform-pop #power-box .hint { margin: 0 0 8px; }
+  #platform-pop #power-msg.bad { color: var(--stop); }
   #platform-pop ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
   #platform-pop .console { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: baseline;
                            padding: 8px 10px; border-radius: 8px; color: var(--ink); text-decoration: none; }
@@ -805,6 +808,15 @@
     <h3>Consoles</h3>
     <ul id="platform-list"></ul>
     <p id="platform-none" class="hint">No other console is configured. Add one to <code>configs/consoles.yaml</code>.</p>
+    <!-- REAL only: a clean shutdown, so nobody pulls the battery on a running Jetson. Doing that
+         to one still booting counts as a failed boot, and a few in a row locked the SD system
+         out (2026-11-29, docs/real-robot.md). The host side is jetson_host_setup.sh step 10. -->
+    <div id="power-box" hidden>
+      <h3>Robot power</h3>
+      <p class="hint">Stops the robot stack and shuts the Jetson down. Switch the battery off once the fan stops.</p>
+      <button id="power-off" class="btn stop" type="button">Power off the Jetson</button>
+      <p id="power-msg" class="hint" hidden></p>
+    </div>
   </div>
   <!-- Map / 3D cloud / Sim picks what the stage shows. How the session was started
        (mapping vs. a premapped, read-only map) is the session chip's tooltip: it was a

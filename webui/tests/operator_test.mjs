@@ -68,6 +68,8 @@ window.fetch = (url, opts) => {
   if (u.startsWith('/api/version') && window.__fakeVersion) return json(window.__fakeVersion);
   if (u.startsWith('/api/consoles') && window.__fakeConsoles) return json(window.__fakeConsoles);
   if (u.startsWith('/api/robots') && window.__fakeRobots) return json({ default: window.__fakeRobots[0], robots: window.__fakeRobots });
+  // Power off: record, never touch the real serve.py (it would write data/poweroff.request).
+  if (u.startsWith('/api/robot/poweroff')) { (window.__powerPosts = window.__powerPosts || []).push(u); return json({ ok: true }); }
   // Stop all's dialog: record, never stop anything real.
   if ((u.startsWith('/api/session/stop') || u.startsWith('/api/session/finish')) && opts && opts.method === 'POST') {
     window.__sessionPosts.push({ url: u, body: JSON.parse(opts.body || '{}') });
@@ -1306,6 +1308,7 @@ async function main() {
   console.log('\n--- platform chip ---');
   await waitFor(async () => /\S/.test(await $text('#platform-label')), { what: 'the platform chip', tries: 20 });
   check('platform: the header says SIM on a sim console', (await visible('#platform-chip')) && (await $text('#platform-label')) === 'SIM');
+  check('power: no Power off on a sim console', await page.eval(`document.getElementById('power-box').hidden`));
   await page.eval(`window.__fakeConsoles = { platform: 'real', consoles: [
     { name: 'Jetson', url: location.origin + '/', platform: 'real' },
     { name: 'Workstation', url: 'http://workstation.example:8081/', platform: 'sim' }] }; window.__operator.loadConsoles()`);
@@ -1318,6 +1321,12 @@ async function main() {
           const here = document.querySelector('#platform-list .console.here'), links = [...document.querySelectorAll('#platform-list a.console')];
           return here && /this page/.test(here.textContent) && links.length === 1 && links[0].href === 'http://workstation.example:8081/' && document.getElementById('platform-none').hidden;
         })()`));
+  check('power: the robot\'s console offers Power off', await visible('#power-off'));
+  await page.eval(`document.getElementById('power-off').click()`); await sleep(100);
+  check('power: the first click only asks', await page.eval(`!window.__powerPosts && /Click again/.test(document.getElementById('power-off').textContent) && !document.getElementById('platform-pop').hidden`));
+  await page.eval(`document.getElementById('power-off').click()`); await sleep(200);
+  check('power: the second click asks the host to power off, and says when to cut the battery',
+        await page.eval(`(window.__powerPosts || []).length === 1 && /fan stops/.test(document.getElementById('power-msg').textContent) && document.getElementById('power-off').disabled`));
   await page.eval(`document.body.click()`); await sleep(100);
   check('platform: a click elsewhere closes the menu', !(await visible('#platform-pop')));
   await page.eval(`window.__fakeConsoles = null; window.__operator.loadConsoles()`); await sleep(200);

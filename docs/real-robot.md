@@ -45,6 +45,27 @@ returns (`Workqueue: efi_rts_wq` in the kernel log), Tailscale stuck behind it, 
 but unreachable (seen 2026-11-16). Shutting down: Rest, then the Jetson, then the servo boards.
 A separate regulator or a delay relay for the Jetson would remove the ordering rule.
 
+**Powering off:** the REAL chip in the operator view → **Power off the Jetson** (two clicks).
+It stops the robot stack and shuts the Jetson down. Switch the battery off once the fan
+stops. From a terminal, `ssh andre@jetson-orin sudo poweroff` does the same. The button needs
+`jetson_host_setup.sh` (step 10) on the Jetson: the console's container can't power the host
+off itself, so it leaves a request the host acts on. Pulling the battery on a running Jetson
+risks whatever it is writing (maps, bags, docker). On one that is still booting it is worse,
+see the next paragraph.
+
+**A Jetson that never comes back (no USB, no Tailscale, fan at one speed):** a boot counts
+as good only once `nv-l4t-bootloader-config.service` runs `nvbootctrl verify`, about 10 s
+into Linux. Every boot that stops before that is a failed boot, and after
+`RootfsRetryCountMax` of them in a row (3 on this board: a hang, then power-cycling it again
+and again) the firmware marks the SD card's system **unbootable** and boots a recovery
+kernel instead. This board has none that works, so it sits at a blank screen with a blinking
+cursor. On a DisplayPort monitor the boot shows `L4TLauncher: Attempting Recovery Boot`. Fix
+(2026-11-29): USB keyboard in, power on, **Esc** at the NVIDIA logo → Device Manager → NVIDIA
+Configuration → L4T Configuration → **OS chain A status: Normal** (L4T Boot Mode stays
+ExtLinux), F10 to save, then reset. Nothing on the card is lost. So when it doesn't come up,
+wait 3 minutes and look before cycling it again. The SD card itself can be checked without a
+card reader: FC REC jumper, `l4t_initrd_flash.sh --initrd`, then SSH into the small recovery Linux.
+
 **Unattended (survives reboots and power cuts):** once the Wi-Fi profile works,
 
 ```bash
