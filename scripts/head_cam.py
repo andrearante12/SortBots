@@ -480,8 +480,15 @@ def _flange_many_exact(kin):
 
 
 def ik_down_batch(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=0.0,
-                  pos_tol_m=0.002, tilt_tol_deg=2.0, pitch_deg=0.0, axis=None):
-    """ik_down, every seed's solve at once: the same arguments, the same result bit for bit."""
+                  pos_tol_m=0.002, tilt_tol_deg=2.0, pitch_deg=0.0, axis=None, chunk=None):
+    """ik_down, every seed's solve at once: the same arguments, the same result bit for bit.
+
+    chunk (not ik_down's): the seeds whose magnet lands nearest the target first, `chunk` at a
+    time, stopping at the first group with an answer in tolerance. For "does this pose solve at
+    all": pick_core's line-up asks it of 33 poses x ~90 seeds, 7-9 s on the Jetson per look
+    (2026-11-29). A reachable pose is nearly always solved by its nearest seeds; an unreachable
+    one still tries them all, so the yes/no is the full search's. Which solution comes back can
+    differ from the full search's: never use it for a move."""
     face_target = np.asarray(face_target, float)
     up = face_normal_trimmed(arm_radial(face_target), axis, pitch_deg)
     tool = np.array([0.0, 0.0, -magnet_m, 1.0])
@@ -493,19 +500,27 @@ def ik_down_batch(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=
         face = (F @ tool)[:, :3]
         return np.concatenate([face - face_target, DOWN_W * (F[:, :3, 2] - up)], axis=1)
 
-    best = None
-    for x, r in lm_many(res_many, [s[:4] for s in seeds], iters=120):
-        x = np.array(x, float)
-        F = kin.flange(np.array([*x, roll]))
-        pos_err = float(np.linalg.norm(r[:3]))
-        tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(F[:3, 2] @ up)))))
-        inside = bool(np.all(x >= lo[:4]) and np.all(x <= hi[:4]))
-        score = (not inside, pos_err + DOWN_W * math.radians(tilt))
-        if best is None or score < best[0]:
-            best = (score, np.array([*x, roll]), pos_err, tilt, inside)
-    if best is None:
-        return None
-    _, q, pos_err, tilt, inside = best
-    if not inside or pos_err > pos_tol_m or tilt > tilt_tol_deg:
-        return None
-    return q, pos_err, tilt
+    starts = [s[:4] for s in seeds]
+    groups = [starts]
+    if chunk and len(starts) > chunk:
+        Q = np.array([[*x0, roll] for x0 in starts])
+        F0 = kin.flange_many(Q) if exact else np.array([kin.flange(q) for q in Q])
+        order = np.argsort(np.linalg.norm((F0 @ tool)[:, :3] - face_target, axis=1), kind="stable")
+        groups = [[starts[i] for i in order[j:j + chunk]] for j in range(0, len(order), chunk)]
+    for group in groups:
+        best = None
+        for x, r in lm_many(res_many, group, iters=120):
+            x = np.array(x, float)
+            F = kin.flange(np.array([*x, roll]))
+            pos_err = float(np.linalg.norm(r[:3]))
+            tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(F[:3, 2] @ up)))))
+            inside = bool(np.all(x >= lo[:4]) and np.all(x <= hi[:4]))
+            score = (not inside, pos_err + DOWN_W * math.radians(tilt))
+            if best is None or score < best[0]:
+                best = (score, np.array([*x, roll]), pos_err, tilt, inside)
+        if best is None:
+            continue
+        _, q, pos_err, tilt, inside = best
+        if inside and pos_err <= pos_tol_m and tilt <= tilt_tol_deg:
+            return q, pos_err, tilt
+    return None

@@ -947,6 +947,20 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     pick_pub = node.create_publisher(String, f"/{robot_id}/pick_status", latched)
     vel_pub = node.create_publisher(Twist, f"/{robot_id}/cmd_vel", 10)
     base_state = {"st": None}
+    # The visual odometry's base pose, for the pick's line-up moves (pick_ros.CmdVelBase odom):
+    # (x, y, yaw, when it arrived), or None while RTAB-Map has lost tracking (it then publishes a
+    # zero pose with a 9999 covariance).
+    from nav_msgs.msg import Odometry
+    odom_state = {"o": None}
+
+    def on_odom(m):
+        if m.pose.covariance[0] >= 1.0:
+            odom_state["o"] = None
+            return
+        q, p_ = m.pose.pose.orientation, m.pose.pose.position
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        odom_state["o"] = (float(p_.x), float(p_.y), yaw, time.monotonic())
+    node.create_subscription(Odometry, f"/{robot_id}/odom", on_odom, 10)
     node.create_subscription(String, f"/{robot_id}/base_status",
                              lambda m: base_state.__setitem__("st", _json(m.data)), 10)
     pick = {"thread": None, "abort": threading.Event(), "subs": [], "done": False, "robot": None, "last": None,
@@ -1025,7 +1039,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
         ]
         abort = pick["abort"]
-        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort)
+        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"])
 
         said = {"text": "", "boxes": None, "marker": None}
 

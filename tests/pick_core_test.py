@@ -348,7 +348,7 @@ def test_consolidate_recovers_the_target():
 def test_pieces_match_handeyes_closures():
     run = HandeyeRun(keys=[[]], q_deg=np.degrees(POSES.rest_q)).run()
     L, st = run.locals, run.locals["st"]
-    core, bus, _, _ = make_core(q_deg=np.degrees(POSES.rest_q))
+    core, bus, _, _ = make_core(q_deg=np.degrees(POSES.rest_q), fast_ik=False, rest_dps=pc.PICK_DPS)  # handeye's own solves
     rng = np.random.default_rng(7)
     # aim_corrected / classify_face: top, side facing the arm, side turned away, slanted
     for _ in range(30):
@@ -455,6 +455,8 @@ def _pick_pair(target=TARGET, **core_kw):
     run.entries = fake_entries(run.bus, target)
     run.run(base_back_cm=core_kw.get("base_back_cm", 0.0))
     he_log = run.log[:run.snap]
+    # handeye's own solves and rest speed: the speed-ups (fast_ik, rest_dps) are PickCore's alone
+    core_kw = {"fast_ik": False, "rest_dps": pc.PICK_DPS, **core_kw}
     core, bus, mag, _ = make_core(q_deg=q0, head=(0.0, 0.0), **core_kw)
     core.entries = fake_entries(bus, target)
     bus.log.append(("magnet", "off"))  # cmd_pick switches the magnet off as it opens it
