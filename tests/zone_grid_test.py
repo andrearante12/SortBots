@@ -228,3 +228,14 @@ def test_config_file_loads_over_the_defaults():
     assert len(cfg["poses"]["pick"]) >= 3 and len(cfg["poses"]["drop"]) >= 3
     assert gcfg["verdict"]["gate_sectors"] == ["front", "left", "right"]
     assert gcfg["height"]["far_m"] == 0.12     # the nav band (configs/nav2_real.yaml)
+
+
+@pytest.mark.parametrize("kind", ["pick", "drop"])
+def test_the_configured_head_poses_see_every_gated_sector(kind):
+    """The shipped poses pass the gate on bare floor (a drop list that looked left once only saw
+    67% of the left sector, found on the Jetson 2026-11-29)."""
+    cfg, gcfg = zs.load_config(REPO / "configs" / "zone_survey.yaml")
+    gcfg = zg.merged({**gcfg, "stride": 2})
+    poses = [(p["tilt_deg"] - 17.0, p["pan_deg"]) for p in cfg["poses"][kind]]   # camera = head tilt - 17
+    v = run_survey([], poses, cfg=gcfg).result()
+    assert v["ok"], v["note"]

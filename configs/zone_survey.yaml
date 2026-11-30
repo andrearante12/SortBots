@@ -25,6 +25,7 @@ poses:
     - {pan_deg: -45.0, tilt_deg: 67.0}
     - {pan_deg: -90.0, tilt_deg: 67.0}
     - {pan_deg: 45.0, tilt_deg: 67.0}
+    - {pan_deg: 90.0, tilt_deg: 67.0}
 
 frames: 5                # depth frames per head pose
 settle_s: 0.5            # after the head reads there: the live head TF lags it by one read
