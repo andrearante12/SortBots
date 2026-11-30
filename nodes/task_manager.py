@@ -146,6 +146,41 @@ MODE_TIMEOUT_SEC = 15.0
 MODE_RESEND_SEC = 2.0
 
 
+# A couple of words on a FAILED task_status (`brief`) for the operator view's task row, beside
+# the full `reason` (its tooltip). Nav2's own word for an aborted goal is the error code of the
+# BT node that failed (Jazzy: ComputePathToPose 2xx, FollowPath 1xx), carried in the result.
+NAV_BRIEF = {203: "start off map", 204: "goal off map", 205: "start blocked", 206: "goal blocked",
+             207: "plan timeout", 208: "no path", 104: "too slow", 105: "stuck", 106: "no safe move",
+             107: "drive timeout"}
+
+
+def nav_brief(status: int, error_code: int | None) -> str:
+    """A failed navigate_to_pose in a couple of words: cancelled (status 5) or, aborted, by the
+    failing BT node's error code."""
+    if status == 5:
+        return "nav cancelled"
+    if error_code in NAV_BRIEF:
+        return NAV_BRIEF[error_code]
+    if error_code and 200 <= error_code < 300:
+        return "no path"
+    if error_code and 100 <= error_code < 200:
+        return "drive failed"
+    return "nav failed"
+
+
+def survey_brief(note: str) -> str:
+    n = note or ""
+    if "not enough seen" in n:
+        return "zone unseen"
+    if "within" in n:
+        return "zone blocked"
+    if "moved" in n or "wheels" in n:
+        return "base moved"
+    if "head not there" in n or "no depth" in n:
+        return "survey blind"
+    return "survey failed"
+
+
 class Task:
     """One queued job, its waypoints resolved to poses AT DISPATCH.
 
@@ -245,6 +280,7 @@ class TaskManager(Node):
         self.real = platform == "real"
         self.step: str | None = None              # which part of PICKING / PLACING runs
         self.reason: str | None = None            # why the task that just ended failed
+        self.brief: str | None = None             # ...in a couple of words (the task row)
         self.survey_pub = self.create_publisher(String, f"/{robot_id}/zone_survey_cmd", 10)
         self.create_subscription(
             String, f"/{robot_id}/zone_survey_result", self._on_survey_result, 10
@@ -429,7 +465,7 @@ class TaskManager(Node):
                 w["then"]()
             elif now >= w["deadline"]:
                 self._mode_wait = None
-                self._end_task("FAILED", reason="the robot stayed in manipulation mode "
+                self._end_task("FAILED", brief="stuck in manip", reason="the robot stayed in manipulation mode "
                                                 f"{MODE_TIMEOUT_SEC:.0f} s after the pick")
             elif now - w["sent"] >= MODE_RESEND_SEC:
                 w["sent"] = now
@@ -437,7 +473,8 @@ class TaskManager(Node):
             return
         if self._survey is not None and now >= self._survey["deadline"]:
             self._send(self.survey_pub, {"cmd": "cancel"})
-            self._end_task("FAILED", reason=f"no zone survey result in {SURVEY_TIMEOUT_SEC:.0f} s")
+            self._end_task("FAILED", brief="survey timeout",
+                           reason=f"no zone survey result in {SURVEY_TIMEOUT_SEC:.0f} s")
             return
         if (self.state == "IDLE" and self.queue and self.explorer.may_start_task()
                 and (self.nav_client.server_is_ready() or not self.queue[0].first_leg_needs_nav())
@@ -479,7 +516,8 @@ class TaskManager(Node):
                 f"no pick_result in {PICK_TIMEOUT_SEC:.0f}s ({self.state}) for task "
                 f"{self.current_task.task_id if self.current_task else None} — giving up")
             self._send_pick_request({"cmd": "cancel"})   # arm stops, magnet off
-            self._end_task("FAILED")
+            self._end_task("FAILED", brief=f"{'pick' if self.state == 'PICKING' else 'unload'} timeout",
+                           reason=f"no pick_result in {PICK_TIMEOUT_SEC:.0f} s")
 
     def _start_nav(self, wp: Waypoint, next_state: str) -> None:
         x, y, yaw = wp.x, wp.y, wp.yaw
@@ -497,7 +535,7 @@ class TaskManager(Node):
 
         if not self.nav_client.wait_for_server(timeout_sec=2.0):
             self.get_logger().error("navigate_to_pose server not available")
-            self._end_task("FAILED")
+            self._end_task("FAILED", brief="no Nav2", reason="navigate_to_pose server not available")
             return
 
         self._set_state(next_state)
@@ -530,7 +568,7 @@ class TaskManager(Node):
                 self._set_state("IDLE")
                 return
             self.get_logger().error(f"nav goal rejected for task {task.task_id}")
-            self._end_task("FAILED")
+            self._end_task("FAILED", brief="nav rejected", reason="Nav2 rejected the goal")
             return
         self._nav_goal_handle = goal_handle
         result_future = goal_handle.get_result_async()
@@ -540,12 +578,19 @@ class TaskManager(Node):
         if task is not self.current_task:
             return
         self._nav_goal_handle = None
-        status = future.result().status
+        res = future.result()
+        status = res.status
         if status != GoalStatus.STATUS_SUCCEEDED:
+            # Jazzy's NavigateToPose result: the failing BT node's error code and message
+            code = getattr(getattr(res, "result", None), "error_code", None)
+            msg = getattr(getattr(res, "result", None), "error_msg", "") or ""
+            leg = {"NAV_TO_PICKUP": "to the pick-up", "NAV_TO_DROPOFF": "to the drop-off"}.get(self.state, "")
             self.get_logger().error(
-                f"nav failed for task {task.task_id}: status={status}"
+                f"nav failed for task {task.task_id}: status={status} error_code={code} {msg}"
             )
-            self._end_task("FAILED")
+            self._end_task("FAILED", brief=nav_brief(status, code),
+                           reason=f"nav {leg} {'cancelled' if status == 5 else 'aborted'}"
+                                  f"{f' (error {code}' + (f': {msg}' if msg else '') + ')' if code else ''}")
             return
 
         if self.state == "NAV_TO_PICKUP":
@@ -600,7 +645,8 @@ class TaskManager(Node):
             self.get_logger().info(f"zone survey ok: {res.get('note', '')}")
             sv["then"]()
         else:
-            self._end_task("FAILED", reason=f"zone survey: {res.get('note') or 'not ok'}")
+            self._end_task("FAILED", brief=survey_brief(res.get("note")),
+                           reason=f"zone survey: {res.get('note') or 'not ok'}")
 
     # -- the real robot's mode ---------------------------------------------------------------------
 
@@ -652,7 +698,8 @@ class TaskManager(Node):
             return
         if result == "failed":
             self.get_logger().error(f"pick controller failed in {self.state} for task {task.task_id}")
-            self._end_task("FAILED", reason=f"the {'pick' if self.state == 'PICKING' else 'place'} "
+            self._end_task("FAILED", brief="pick failed" if self.state == "PICKING" else "unload failed",
+                           reason=f"the {'pick' if self.state == 'PICKING' else 'place'} "
                                             "failed (pick_status says why)")
         elif result == "picked" and self.state == "PICKING":
             self._pick_deadline = None
@@ -685,14 +732,14 @@ class TaskManager(Node):
         self._set_state(state)
         self._dwell_deadline = time.monotonic() + DWELL_SEC
 
-    def _end_task(self, final: str, reason: str | None = None) -> None:
-        # DONE / FAILED / CANCELLED go out with the task id (and a FAILED with why), then IDLE
-        # without.
+    def _end_task(self, final: str, reason: str | None = None, brief: str | None = None) -> None:
+        # DONE / FAILED / CANCELLED go out with the task id (and a FAILED with why: `reason` in
+        # full, `brief` in a couple of words for the task row), then IDLE without.
         if reason:
             self.get_logger().error(f"task {self.current_task.task_id if self.current_task else None}: {reason}")
-        self.reason = reason
+        self.reason, self.brief = reason, brief
         self._set_state(final)
-        self.reason = None
+        self.reason = self.brief = None
         self.current_task = None
         self._dwell_deadline = None
         self._pick_deadline = None
@@ -718,6 +765,7 @@ class TaskManager(Node):
             **({"task": self.current_task.summary()} if self.current_task else {}),
             **({"step": self.step} if self.current_task and self.step else {}),
             **({"reason": self.reason} if self.reason else {}),
+            **({"brief": self.brief} if self.brief else {}),
             **extra,
         }
         msg = String()

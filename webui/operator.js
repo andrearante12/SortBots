@@ -1101,6 +1101,7 @@
     let t = tasks.find((x) => x.id === summary.task_id);
     if (!t) { t = { id: summary.task_id, kind: summary.kind || "pickup", robot: robotId, state, at: Date.now() }; tasks.push(t); }
     if (summary.kind) Object.assign(t, { kind: summary.kind, goto: summary.goto, pickup: summary.pickup, dropoff: summary.dropoff });
+    if (summary.marker !== undefined) t.marker = summary.marker;
     if (t.state !== state) t.at = Date.now();
     t.robot = robotId; t.state = state;
     return t;
@@ -1112,7 +1113,13 @@
       if (t) { t.state = "FAILED"; t.reason = s.rejected.reason; t.at = Date.now(); }
       toast(`${nameOf(robotId)} rejected a task: ${s.rejected.reason}`);
     }
-    if (s.task_id) upsertTask(robotId, s.task || { task_id: s.task_id }, s.state);
+    if (s.task_id) {
+      const t = upsertTask(robotId, s.task || { task_id: s.task_id }, s.state);
+      // which part of a package task runs (task_manager `step`), and a failure's couple of words
+      // (`brief`, the row's second line) with the whole `reason` as its tooltip
+      t.step = s.step || null;
+      if (s.state === "FAILED" && (s.brief || s.reason)) Object.assign(t, { reasonShort: s.brief || "failed", reason: s.reason || s.brief });
+    }
     if (Array.isArray(s.queue)) { // an older task_manager sends no queue; trust nothing then
       const waiting = new Set(s.queue.map((q) => q.task_id));
       for (const q of s.queue) upsertTask(robotId, q, "QUEUED");
@@ -1134,7 +1141,8 @@
     DONE: ["done", "done"], FAILED: ["failed", "failed"], CANCELLED: ["cancelled", ""],
   }[t.state] || [t.state.toLowerCase(), "active"]);
   const taskTitle = (t) => (t.kind === "goto" && t.goto ? `Go to ${esc(t.goto)}`
-    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}` : `Task ${esc(t.id)}`);
+    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}` : `Task ${esc(t.id)}`);
+  const TASK_STEP = { survey: "surveying", pick: "picking", nav_mode: "to nav mode", place: "unloading" };
 
   function renderTasks() {
     const rank = (t) => (FINISHED.includes(t.state) ? 2 : ["QUEUED", "BIDDING", "CLAIMED"].includes(t.state) ? 1 : 0);
@@ -1145,7 +1153,7 @@
       const [label, cls] = TASK_LABEL(t), r = robots.get(t.robot), done = rank(t) === 2;
       return `<div class="tk ${done ? "finished" : ""}"><span class="t1">${taskTitle(t)}</span><span class="st ${cls}">${label}</span>
         ${done || t.pending ? "" : `<button class="x" data-cancel="${esc(t.id)}" title="Cancel this task" aria-label="Cancel task ${esc(t.id)}">&times;</button>`}
-        <span class="t2"${t.reason ? ` title="${esc(t.reason)}"` : ""}>${t.reason ? esc(t.reasonShort || "rejected: unknown waypoint") : esc(t.pending ? "sent to the fleet" : t.id) + (t.loaded && !done ? " · loaded" : "")}</span><span class="who">${r ? `<i style="--c:${r.color}"></i>${esc(nameOf(r.id))}` : t.fleet ? "Fleet" : ""}</span></div>`;
+        <span class="t2"${t.reason ? ` title="${esc(t.reason)}"` : ""}>${t.reason ? esc(t.reasonShort || "rejected: unknown waypoint") : esc(t.pending ? "sent to the fleet" : t.id) + (t.loaded && !done ? " · loaded" : "") + (t.step && !done && TASK_STEP[t.step] ? ` · ${TASK_STEP[t.step]}` : "")}</span><span class="who">${r ? `<i style="--c:${r.color}"></i>${esc(nameOf(r.id))}` : t.fleet ? "Fleet" : ""}</span></div>`;
     }).join("") : `<div class="none">No tasks yet. Queue some below.</div>`;
     const active = tasks.filter((t) => rank(t) === 0).length, waiting = tasks.filter((t) => rank(t) === 1).length;
     $("#tk-count").textContent = tasks.length ? `${active} running, ${waiting} waiting` : "";
@@ -2745,6 +2753,18 @@
     renderMoves();
   }
 
+  // The Box menu: the packages Pick knows (/api/packages), by top marker. Read when the queue
+  // menu opens, so a box added in the arm pad's Boxes editor shows up without a reload.
+  async function renderBoxOptions() {
+    const sel = $("#nt-box"), keep = sel.value;
+    let boxes = [];
+    try { boxes = ((await (await fetch("/api/packages")).json()) || {}).boxes || []; } catch (e) { return; }
+    sel.innerHTML = `<option value="">None: pause only</option>` +
+      boxes.map((b) => `<option value="${esc(b.id)}">Box ${esc(b.id)}${b.label ? ` · ${esc(b.label)}` : ""}</option>`).join("");
+    if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+  }
+  $("#newtask").addEventListener("toggle", () => { if ($("#newtask").open) renderBoxOptions(); });
+
   function renderMoves() {
     // A deleted waypoint leaves the draft too, rather than queueing a move task_manager rejects.
     const known = new Set(waypoints.map((w) => w.name));
@@ -2787,6 +2807,15 @@
     const pickup = $("#nt-from").value, dropoff = $("#nt-to").value;
     if (!pickup || !dropoff) return;
     if (pickup === dropoff) return toast("Pick-up and drop-off can't be the same waypoint.");
+    // a box: a package task, straight to a robot (the fleet auction prices nav-only tasks)
+    const box = $("#nt-box").value;
+    if (box !== "") {
+      const who = resolveRobot($("#nt-who").value);
+      if (!who) return toast("No robot is free. Pick one to queue the task on it.");
+      queueTask({ pickup, dropoff, marker: Number(box) }, who);
+      renderTasks();
+      return toast(`Box ${box}: ${pickup} to ${dropoff} queued for ${nameOf(who)}`);
+    }
     if ($("#nt-who").value === "auto" && fleetUp()) {
       requestFleet(pickup, dropoff);
       renderTasks();

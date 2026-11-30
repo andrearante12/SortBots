@@ -1092,6 +1092,9 @@
       <form class="fields" id="task-form" style="margin:0" hidden>
         <label>Pick up at<select id="nt-from"></select></label>
         <label>Drop off at<select id="nt-to"></select></label>
+        <!-- A box (configs/packages.yaml, by its top marker) makes it a package task on the real
+             robot: survey, Pick into the basket, drive, survey, Unload. None: the two pauses. -->
+        <label>Box<select id="nt-box" title="A box makes it a real pick and Unload (the robot finds it by its top marker); none: drive and pause"><option value="">None: pause only</option></select></label>
         <button class="btn primary" type="submit" id="nt-add">Add task</button>
       </form>
     </div>

@@ -626,3 +626,38 @@ def test_real_nav_only_task_is_still_a_dwell(real):
     real._tick()
     answer(real, succeeded=True)
     assert real.state == "PICKING" and requests(real) == [] and survey_cmds(real) == []
+
+
+# -- a couple of words on a FAILED status (`brief`, the operator view's task row) ---------------
+
+@pytest.mark.parametrize("status,code,want", [
+    (6, 206, "goal blocked"), (6, 208, "no path"), (6, 202, "no path"), (6, 105, "stuck"),
+    (6, 101, "drive failed"), (6, 0, "nav failed"), (6, None, "nav failed"), (5, 0, "nav cancelled"),
+])
+def test_nav_brief(tm, status, code, want):
+    assert tm.mod.nav_brief(status, code) == want
+
+
+def test_a_failed_nav_says_why_in_brief_and_reason(tm):
+    dispatch(tm, goto="A", task_id="t1")
+    tm._tick()
+    _goal, f = tm.nav_client.goals[-1]
+    h = _Handle(True)
+    f.resolve(h)
+    h.result_future.resolve(types.SimpleNamespace(
+        status=6, result=types.SimpleNamespace(error_code=206, error_msg="goal occupied")))
+    s = statuses(tm)[-2]
+    assert s["state"] == "FAILED" and s["brief"] == "goal blocked" and "206" in s["reason"]
+    assert "brief" not in statuses(tm)[-1]                         # IDLE carries no reason
+
+
+def test_real_failures_carry_a_brief(real):
+    real.pubs["/robot_0/zone_survey_cmd"].listeners = 1
+    dispatch(real, task_id="r1", marker=10, pickup=None, dropoff=None)
+    real._tick()
+    survey_says(real, False, "not enough seen front 75% (want 85%)")
+    assert statuses(real)[-2]["brief"] == "zone unseen"
+    dispatch(real, task_id="r2", marker=10, pickup=None, dropoff=None, survey=False)
+    real._tick()
+    result(real, "failed")
+    assert statuses(real)[-2]["brief"] == "pick failed"
