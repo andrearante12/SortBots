@@ -1094,6 +1094,16 @@ class Sim:
         tab = self.net.link_table()
         self.record({"s": "links", "links": [[e["a"], e["b"], round(e["snr_db"])] for e in tab]})
 
+    def _zones_sample(self) -> None:
+        """zones.mode: the zones of the robots alive now, when that set
+        changes (and at the start), for the replay's Zones view."""
+        live = tuple(r.k for r in self.robots if r.alive)
+        if live == self._zones_live:
+            return
+        self._zones_live = live
+        spots, own = self.zones.snapshot(live)
+        self.record({"s": "zones", "spots": spots, "grid": self._grid_json(own)})
+
     def _net_sample(self) -> None:
         # record.net_nodes: who sent and heard what, and each node's load, for
         # the replay's comms monitor. +3.3 kB a sample at 50 robots (2026-11-26).
@@ -1130,6 +1140,9 @@ class Sim:
                                   "grid": [self.grid.width, self.grid.height],
                                   "gateway": list(self.gateway_xy), "notes": self.notes}})
         self._world()
+        self._zones_live = None
+        if self.zones is not None:
+            self._zones_sample()
         nxt = {"gt": 0.0, "belief": 0.0, "net": float(rec["net_s"]), "board": float(rec["board_s"]),
                "session": 0.0, "bmap": 0.0, "links": 0.0}
         links_on = float(rec["links_s"]) > 0 and hasattr(self.net, "link_table")
@@ -1185,6 +1198,8 @@ class Sim:
             if t >= nxt["net"]:
                 nxt["net"] += float(rec["net_s"])
                 self._net_sample()
+                if self.zones is not None:
+                    self._zones_sample()
             if rec["belief_map_s"] and t >= nxt["bmap"]:
                 nxt["bmap"] += float(rec["belief_map_s"])
                 self._belief_maps()

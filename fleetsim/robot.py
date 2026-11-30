@@ -363,6 +363,7 @@ class Robot:
         """Rebuild the intent; send it now (transport: message) or leave it
         for the next Status to carry (transport: status)."""
         c = self.icfg
+        changed = self._intent_dirty
         moving = self.goal is not None and self.path and self.hold is None and self.pass_hold is None
         ended = False
         if moving and self.stc is not None:
@@ -385,6 +386,12 @@ class Robot:
             self.sim.share_intent(self, self.intent_msg)
         self.next_intent = now + 1.0 / float(c["hz"])
         self._intent_dirty = False
+        if changed and self.sim.cfg["record"]["intents"]:
+            # Only when it changed (a path, a hold, a wait): between changes
+            # the replay walks the last one on by its own times. Every
+            # re-announce recorded would be one event per robot per second.
+            self.sim.record({"s": "intent", "rid": self.rid, "pts": pts, "end": ended,
+                             "hold": self.hold is not None or self.pass_hold is not None})
 
     def intent_for_status(self, now: float) -> dict | None:
         """What this Status carries: the intent, offsets re-based to now."""

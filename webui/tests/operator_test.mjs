@@ -222,7 +222,8 @@ async function main() {
   // partition_heal split starting at 60 s so a cut is on the timeline.
   const fleetDir = tmpDir('sortbots-fleetsim-');
   const fs1 = spawnSync('/usr/bin/python3', ['-m', 'fleetsim', 'run', 'partition_heal', '--robots', '6', '--duration', '80',
-    '--set', 'record.belief_maps=[robot_0]', '--set', 'record.belief_map_s=5', '--out', path.join(fleetDir, 'fixture_run'), '--quiet'],
+    '--set', 'record.belief_maps=[robot_0]', '--set', 'record.belief_map_s=5',
+    '--set', 'zones.mode=idle', '--set', 'intent.enabled=true', '--out', path.join(fleetDir, 'fixture_run'), '--quiet'],
     { cwd: REPO_ROOT, encoding: 'utf8', timeout: 180000 });
   check('replay: the fleetsim fixture run was recorded', fs.existsSync(path.join(fleetDir, 'fixture_run', 'summary.json')), (fs1.stderr || '').slice(-300));
   // And a real `fleetsim bench` into data/fleetsim/bench/'s layout, for the Tests tab's
@@ -1581,12 +1582,26 @@ async function main() {
   check('replay: a robot with a recorded map shows its own map', (await rp()).own && /own map/.test(await $text('#rp-info')), await $text('#rp-info'));
   await click('#rp-own'); await sleep(150);
   check('replay: Own map off goes back to the true floor', !(await rp()).own);
+  // The fixture runs with zones.mode idle and path intents (recorded on each change).
+  await waitFor(async () => (await rp()).zones > 0, { what: 'the zones to decode', tries: 20 });
+  check('replay: Zones draws an idle spot per live robot', (await rp()).zones === 6 && !(await page.eval(`document.getElementById('rp-zones').disabled`)), JSON.stringify((await rp()).zones));
+  await click('#rp-zones'); await sleep(150);
+  check('replay: Zones off hides them', (await rp()).zones === 0);
+  await click('#rp-zones'); await sleep(150);
+  await page.eval(`window.sortbotsReplay.seek(8)`); await sleep(150);
+  check('replay: Intents draws the robots moving with an intent ahead', (await rp()).intents > 0 && !(await page.eval(`document.getElementById('rp-intents').disabled`)), JSON.stringify((await rp()).intents));
+  await click('#rp-intents'); await sleep(150);
+  check('replay: Intents off hides them', (await rp()).intents === 0);
+  await click('#rp-intents'); await sleep(150);
   await page.eval(`window.sortbotsReplay.select(1)`); await sleep(150);
   check('replay: a robot without one says how to record it', /record\.belief_maps/.test(await $text('#rp-info')), await $text('#rp-info'));
   await page.eval(`window.sortbotsReplay.select(-1); window.sortbotsReplay.seek(10)`);
   const t0 = (await rp()).T;
   await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ']', text: ']' }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ']' }); await sleep(100);
-  check('replay: ] jumps to the next event', (await rp()).T > t0 + 1, `${t0} -> ${(await rp()).T}`);
+  // It lands 1 s before the next trouble mark, so the mark sits just ahead.
+  const t1 = (await rp()).T;
+  const landed = await page.eval(`(() => { const T = ${t1}; return window.sortbotsReplay.marks().some((m) => Math.abs(m[0] - (T + 1)) < 0.06); })()`);
+  check('replay: ] jumps to the next event', t1 > t0 && landed, `${t0} -> ${t1}`);
   await page.eval(`window.sortbotsReplay.seek(10)`);
   await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', text: ' ' }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space' });
   await sleep(600);

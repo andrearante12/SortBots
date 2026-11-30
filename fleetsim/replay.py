@@ -333,6 +333,8 @@ def _pack(d: Path, ev_path: Path, root: Path) -> dict:
     board, net, links, belief = [], [], [], []
     net_raw: list[dict] = []    # the net events whole, for _comms
     bmaps: dict = {}
+    zones: list[list] = []      # [t, {rid: spot xy}, owner grid]: zones.mode, on each change
+    intents: dict = {}          # rid -> [t, [[x, y, dt], ...], ends, holding]: on each change
     disturb: list[dict] = []
     t_end = 0.0
     truncated = True            # no `end` event: the run died or is still going
@@ -441,6 +443,11 @@ def _pack(d: Path, ev_path: Path, root: Path) -> dict:
                                          if r in rows else None for r in rids]])
         elif s == "belief_map":
             bmaps.setdefault(ev.get("rid"), []).append([round(t, 2), ev.get("grid")])
+        elif s == "zones":
+            zones.append([round(t, 2), ev.get("spots") or {}, ev.get("grid")])
+        elif s == "intent":
+            intents.setdefault(ev.get("rid"), []).append(
+                [round(t, 2), ev.get("pts") or [], bool(ev.get("end")), bool(ev.get("hold"))])
         elif s == "end":
             truncated = False
 
@@ -477,5 +484,7 @@ def _pack(d: Path, ev_path: Path, root: Path) -> dict:
         "links": links,
         "belief": belief,
         "belief_maps": bmaps,
+        "zones": zones,
+        "intents": intents,
         "disturb": disturb,
     }

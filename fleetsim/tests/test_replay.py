@@ -315,3 +315,22 @@ def test_planned_stops_are_marked_apart_from_trouble(runs, tmp_path):
     assert w[2] == "robot_0" and w[3] == "planned wait (2.5 s)" and w[4] is not None
     y = next(m for m in p["marks"] if m[1] == "yield")
     assert y[3] == "yield (robot_0)"
+
+
+def test_zones_and_intents_come_through_for_their_views(tmp_path):
+    """zones.mode records the zones at the start (and on each change of who
+    is alive); intents are recorded on each change. Neither when off."""
+    record(tmp_path, "zi", scenario(config={"zones": {"mode": "idle"},
+                                            "intent": {"enabled": True}}))
+    p = replay.pack("zi", tmp_path)
+    assert len(p["zones"]) >= 1
+    t, spots, grid = p["zones"][0]
+    assert sorted(spots) == p["robots"] and grid["w"] == p["world"]["grid"]["w"]
+    assert any(p["intents"].get(rid) for rid in p["robots"])
+    t, pts, ends, hold = next(v for rows in p["intents"].values() for v in rows if v[1])
+    assert len(pts[0]) == 3  # x, y, dt
+
+
+def test_without_them_nothing_is_recorded(runs):
+    p = replay.pack("ideal", runs)
+    assert p["zones"] == [] and p["intents"] == {}

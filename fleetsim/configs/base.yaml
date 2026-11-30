@@ -420,6 +420,8 @@ record:
   paths: true                 # each robot's planned path, on every plan and replan. The
                               # `utilisation` metric reads it too: off, its home_frac and
                               # lost_no_path_s come out None
+  intents: true               # with intent.enabled: each robot's announced intent whenever its
+                              # path, hold or planned waits change (the replay's Intents view)
   links_s: 2.0                # radio one-hop links + SNR this often (0 = off). An ideal
                               # network has every link, so it never records them
   belief_maps: [robot_0]      # robots whose OWN map is snapshotted: a list, or all. ~5 KB a

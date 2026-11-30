@@ -50,6 +50,11 @@ SETTABLE = {
     "intent.plan": {"label": "Intent conflicts", "options": ["hold", "spacetime"]},
     "intent.map_check.enabled": {"label": "Intent map check", "options": ["false", "true"]},
     "zones.mode": {"label": "Zones and idle spots", "options": ["off", "idle", "soft", "hard"]},
+    # With zones on: soft's bid rule, its weight, hard's help, and the spots' radio chain.
+    "zones.affinity": {"label": "Zone affinity (soft)", "options": ["zone", "history"]},
+    "zones.weight": {"label": "Zone weight (soft, zone)", "options": ["0.5", "1.0", "2.0", "3.0"]},
+    "zones.help": {"label": "Idle robots help busy zones (hard)", "options": ["true", "false"]},
+    "zones.coverage": {"label": "Idle spots keep a radio chain", "options": ["radio", "none"]},
 }
 
 

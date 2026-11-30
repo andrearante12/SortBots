@@ -293,6 +293,25 @@ class Zones:
 
         return cost
 
+    def snapshot(self, live: tuple) -> tuple[dict, np.ndarray]:
+        """The zones of one live set, for the replay's Zones view: ({rid:
+        its idle spot xy}, an int8 grid of each free cell's owner, robot
+        index, -1 where no spot reaches). The sim records it for the robots
+        actually alive; each robot works the zones out from the ones it
+        hears, which can differ for a while."""
+        p = self._plans.get(live) or Plan(self, live)
+        ks = sorted(p.spot)
+        g = self.sim.grid
+        own = np.full(g.size, -1, dtype=np.int8)
+        if ks:
+            F = np.stack([self.spot_field(p.spot[k]) for k in ks]).astype(np.int64)
+            F = np.where(F == UNREACHED, np.iinfo(np.int64).max, F)
+            best = np.argmin(F, axis=0)
+            ok = F[best, np.arange(g.size)] != np.iinfo(np.int64).max
+            own = np.where(ok, np.array(ks, dtype=np.int8)[best], -1).astype(np.int8)
+        spots = {f"robot_{k}": [round(v, 2) for v in p.spot_xy(k)] for k in ks}
+        return spots, own.reshape(g.height, g.width)
+
     def summary(self) -> dict:
         return {"spots": len(self.order), "candidates": len(self.cells), **self.counts}
 

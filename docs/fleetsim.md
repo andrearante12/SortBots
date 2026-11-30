@@ -356,7 +356,12 @@ per receiver, that was a fifth of a 20-robot run.
 
 The replay marks a planned wait (and a hold, and a passage hold) with a
 pause glyph where the robot stood, and keeps them off the timeline's
-trouble row: an X is always trouble. The `nav` metric v4 counts `waits`,
+trouble row and out of `[` / `]`: an X is always trouble. Its **Intents**
+view draws where each robot announced it would be, from the moment shown
+on: a dot per point, a ring with the seconds left where it plans to wait,
+the selected robot's stronger. Intents are recorded only when they change
+(`record.intents`, a path, a hold or a wait: ~60 events in 300 s at 10
+robots), and walked on by their own times in between. The `nav` metric v4 counts `waits`,
 `wait_s` and `replans_intent`; `utilisation` v3 books the waits as
 `lost_wait_s`.
 
@@ -457,6 +462,11 @@ model's own link test on any two points), so the first k spots are always a
 relay chain: an idle robot at any of them hears the gateway even with no
 one moving. On the default floor a robot deep in the racks (y > 25) can't
 reach the gateway directly, and links fail across about three rack rows.
+
+The replay's **Zones** view tints each robot's zone in its own colour and
+rings its idle spot with its number, for the robots alive at the moment
+shown (the sim records the zones at the start and whenever who is alive
+changes; each robot's own view, from who it hears, can lag that).
 
 New scenarios: `bench_hot` (60 % of the tasks from 12 shelves in the far top
 right, where zones are known to lose: the busy zone's owner falls behind)

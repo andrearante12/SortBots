@@ -69,7 +69,7 @@
   let benches = [];                 // fleetsim bench dirs (list_benches), newest first
   const benchRuns = new Map();      // bench dir -> {runs, err, mtime}: fetched when opened
   const openBenches = new Set();    // the bench groups open in the list
-  const show = { paths: true, links: true, own: true, load: false };
+  const show = { paths: true, links: true, own: true, load: false, zones: true, intents: true };
   // The side panel covers a third of a phone's floor, so it starts closed there.
   let showInfo = !matchMedia("(max-width: 760px), (max-height: 520px) and (orientation: landscape)").matches;
 
@@ -101,7 +101,7 @@
     root.hidden = false;
     setLoading(`Loading ${dir}…`);
     stop();
-    run = null; idx = null; truth = null; floorCv = null; bmapCv.clear(); sel = -1; view = null;
+    run = null; idx = null; truth = null; floorCv = null; bmapCv.clear(); zoneCv.clear(); sel = -1; view = null;
     truthKey = ""; truthNow = null; hover = null; legSig = ""; hiddenKinds.clear(); monShown = null;
     showInfo = !phone.matches;
     $("#rp-info-toggle").setAttribute("aria-pressed", String(showInfo));
@@ -146,6 +146,10 @@
       bmapT: r.robots.map((rid) => col(r.belief_maps[rid] || [])),
       spans: [], kills: [],
     };
+    r.zones = r.zones || []; r.intents = r.intents || {};
+    idx.zonesT = col(r.zones);
+    idx.intT = r.robots.map((rid) => col(r.intents[rid] || []));
+    idx.hasIntents = r.robots.some((rid) => (r.intents[rid] || []).length);
     // The comms monitor's index. Rows and node rows share their sample index.
     const cm = r.comms || (r.comms = { kinds: [], rows: [], nodes: [], model: r.network, cap: 0.95 });
     idx.commsT = col(cm.rows);
@@ -336,6 +340,63 @@
     return null;
   }
 
+  // Zones (zones.mode; fleetsim/zones.py): one colour per robot, by index,
+  // spread round the hue circle so neighbours' zones differ.
+  const zoneHue = (k) => (k * 137.508) % 360;
+  const zoneCol = (k, a) => `hsla(${zoneHue(k)}, 65%, 50%, ${a})`;
+  const zoneCv = new Map(); // zones row index -> canvas | "pending"
+  let zonesShown = 0, intentsShown = 0; // drawn in the last frame (the test hook)
+  function zonesNow() {
+    if (!show.zones || !run.zones.length) return null;
+    const i = bisect(idx.zonesT, T);
+    if (i < 0) return null;
+    const c = zoneCv.get(i);
+    if (c === "pending") return null;
+    if (c) return { cv: c, spots: run.zones[i][1] };
+    zoneCv.set(i, "pending");
+    inflate(run.zones[i][2].z).then((cells) => {
+      if (!run) return;
+      const g = run.world.grid, cv2 = document.createElement("canvas");
+      cv2.width = g.w; cv2.height = g.h;
+      const im = cv2.getContext("2d").createImageData(g.w, g.h);
+      const rgbOf = new Map();
+      for (let r = 0; r < g.h; r++) {
+        const dst = (g.h - 1 - r) * g.w;
+        for (let q = 0; q < g.w; q++) {
+          const k = cells[r * g.w + q];
+          if (k < 0) continue;
+          let p = rgbOf.get(k);
+          if (!p) { p = hslRgb(zoneHue(k), 0.65, 0.5); rgbOf.set(k, p); }
+          const o = (dst + q) * 4;
+          im.data[o] = p[0]; im.data[o + 1] = p[1]; im.data[o + 2] = p[2]; im.data[o + 3] = 255;
+        }
+      }
+      cv2.getContext("2d").putImageData(im, 0, 0);
+      zoneCv.set(i, cv2); dirty = true; kick();
+    });
+    return null;
+  }
+  function hslRgb(h, s2, l) {
+    const a = s2 * Math.min(l, 1 - l), f = (n) => {
+      const k = (n + h / 30) % 12;
+      return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
+    };
+    return [f(0), f(8), f(4)];
+  }
+
+  // A robot's announced intent at T (intent.enabled; recorded on each change,
+  // walked on by its own times between): the [x, y, t] points still ahead.
+  function intentAt(i) {
+    const rows = run.intents[run.robots[i]];
+    if (!rows || !rows.length) return null;
+    const k = bisect(idx.intT[i], T);
+    if (k < 0) return null;
+    const [t0, pts, , hold] = rows[k];
+    const abs = pts.map((p) => [p[0], p[1], t0 + p[2]]);
+    if (!abs.length || abs[abs.length - 1][2] < T) return hold ? { pts: [], hold } : null;
+    return { pts: abs.filter((p, j) => p[2] >= T || (j + 1 < abs.length && abs[j + 1][2] >= T)), hold };
+  }
+
   // The info panel starts under the bar, however many rows the bar wrapped to.
   const phone = matchMedia("(max-width: 760px), (max-height: 520px) and (orientation: landscape)");
   function placeInfo() {
@@ -364,6 +425,14 @@
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(own ? own.cv : floorCv, fx, fy, g.w * g.res * s, g.h * g.res * s);
     root.dataset.own = own ? "1" : "";
+    const zn = own ? null : zonesNow();
+    zonesShown = zn ? Object.keys(zn.spots).length : 0;
+    intentsShown = 0;
+    if (zn) {
+      ctx.globalAlpha = 0.16;
+      ctx.drawImage(zn.cv, fx, fy, g.w * g.res * s, g.h * g.res * s);
+      ctx.globalAlpha = 1;
+    }
 
     const spans = activeSpans();
     // Blockages: a static obstacle that appeared mid-run (the truth changed; the
@@ -445,6 +514,54 @@
     if (sel >= 0) {
       const p = pathOf(sel);
       if (p) drawPath(p[2], ink, 2, [6, 4]);
+    }
+
+    // Idle spots: a ring in the robot's zone colour, its number beside it.
+    if (zn) {
+      ctx.font = "600 10px system-ui, sans-serif"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      for (const rid in zn.spots) {
+        const k = idx.rix.get(rid); if (k == null) continue;
+        const [a, b] = px(zn.spots[rid][0], zn.spots[rid][1]);
+        ctx.strokeStyle = zoneCol(k, 0.95); ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(a, b, 6, 0, 2 * Math.PI); ctx.stroke();
+        ctx.fillStyle = zoneCol(k, 0.95); ctx.fillText(String(k), a + 8, b);
+      }
+      ctx.textBaseline = "alphabetic";
+    }
+
+    // Intents: where each robot said it would be and when, from T on. A dot
+    // every point; a planned wait (two points at one place) a ring with the
+    // seconds left; the selected robot's drawn stronger.
+    if (show.intents && idx.hasIntents) {
+      ctx.font = "600 10px system-ui, sans-serif"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      run.robots.forEach((_, i) => {
+        const it = intentAt(i), pose = poseAt(i);
+        if (!it || !pose || deadAt(run.robots[i])) return;
+        if (it.pts.length) intentsShown++;
+        const strong = i === sel, c = css(MODE_COL[modeOf(i)]);
+        ctx.globalAlpha = strong ? 0.95 : 0.55;
+        if (it.pts.length) {
+          ctx.strokeStyle = c; ctx.lineWidth = strong ? 2 : 1.2; ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          const [a0, b0] = px(pose[0], pose[1]); ctx.moveTo(a0, b0);
+          for (const p of it.pts) { if (p[2] < T) continue; const [a, b] = px(p[0], p[1]); ctx.lineTo(a, b); }
+          ctx.stroke(); ctx.setLineDash([]);
+          ctx.fillStyle = c;
+          for (let j = 0; j < it.pts.length; j++) {
+            const p = it.pts[j];
+            if (p[2] < T) continue;
+            const [a, b] = px(p[0], p[1]);
+            const q = it.pts[j - 1];
+            if (q && Math.hypot(q[0] - p[0], q[1] - p[1]) < 0.05 && p[2] - Math.max(q[2], T) > 0.5) {
+              ctx.strokeStyle = c; ctx.lineWidth = 1.5;
+              ctx.beginPath(); ctx.arc(a, b, 7, 0, 2 * Math.PI); ctx.stroke();
+              if (strong || s > 10) ctx.fillText(`${Math.round(p[2] - Math.max(q[2], T))} s`, a + 9, b);
+            } else { ctx.beginPath(); ctx.arc(a, b, strong ? 2.5 : 1.8, 0, 2 * Math.PI); ctx.fill(); }
+          }
+        }
+        ctx.globalAlpha = 1;
+      });
+      ctx.textBaseline = "alphabetic";
     }
 
     // Gateway.
@@ -949,6 +1066,16 @@
     $("#rp-meta").title = r.truncated ? "No end event: the run crashed or was still running when this was read (docs/fleetsim.md, Known issues)" : "";
     $("#rp-links").disabled = !r.links.length;
     $("#rp-links").closest("label").title = r.links.length ? "One-hop radio links, darker = stronger" : "Recorded on radio-network runs only: an ideal network links everyone";
+    $("#rp-zones").disabled = !r.zones.length;
+    $("#rp-zones").checked = show.zones && !!r.zones.length;
+    $("#rp-zones").closest("label").title = r.zones.length
+      ? "Each robot's zone (tinted, one colour per robot) and its idle spot (ring, robot number), for the robots alive at T (zones.mode)"
+      : "Recorded on runs with zones.mode on (and recorded since 2026-11-30)";
+    $("#rp-intents").disabled = !idx.hasIntents;
+    $("#rp-intents").checked = show.intents && idx.hasIntents;
+    $("#rp-intents").closest("label").title = idx.hasIntents
+      ? "Where each robot announced it would be, from now on: a dot per point, a ring with the seconds left for a planned wait; the selected robot's drawn stronger (intent.enabled)"
+      : "Recorded on runs with intent.enabled (and recorded since 2026-11-30)";
     $("#rp-load").disabled = !idx.hasNodeLoad;
     $("#rp-load").checked = show.load && idx.hasNodeLoad;
     $("#rp-load").closest("label").title = idx.hasNodeLoad
@@ -999,7 +1126,8 @@
   }
   function jumpMark(dir) {
     if (!run || !run.marks.length) return;
-    const ms = run.marks.filter((m) => m[1] !== "done" && (sel < 0 || m[2] === run.robots[sel]));
+    // Trouble only, as the timeline's top row: planned stops (PLANNED) aren't events to hunt.
+    const ms = run.marks.filter((m) => m[1] !== "done" && !PLANNED.has(m[1]) && (sel < 0 || m[2] === run.robots[sel]));
     // A jump lands 1 s before the mark, so the mark just jumped to sits at T + 1.
     const next = dir > 0 ? ms.find((m) => m[0] > T + 1.05) : [...ms].reverse().find((m) => m[0] < T + 0.95);
     if (next) seek(Math.max(0, next[0] - 1));
@@ -1016,6 +1144,8 @@
   $("#rp-links").addEventListener("change", (e) => { show.links = e.target.checked; dirty = true; kick(); });
   $("#rp-load").addEventListener("change", (e) => { show.load = e.target.checked; dirty = true; kick(); });
   $("#rp-own").addEventListener("change", (e) => { show.own = e.target.checked; dirty = true; infoSig = ""; kick(); });
+  $("#rp-zones").addEventListener("change", (e) => { show.zones = e.target.checked; dirty = true; kick(); });
+  $("#rp-intents").addEventListener("change", (e) => { show.intents = e.target.checked; dirty = true; kick(); });
   $("#rp-info-toggle").addEventListener("click", () => {
     showInfo = !showInfo;
     $("#rp-info-toggle").setAttribute("aria-pressed", String(showInfo));
@@ -1175,10 +1305,12 @@
 
   window.sortbotsReplay = {
     open, close, seek, select, play: setPlaying, refreshRuns: () => refreshRuns(true),
+    marks: () => (run ? run.marks.filter((m) => m[1] !== "done" && !PLANNED.has(m[1])) : []),
     monitor: setMon, measure: setMeasure, load: (on) => { show.load = !!on; $("#rp-load").checked = show.load; dirty = true; kick(); },
     state: () => ({
       open: !root.hidden, loaded: !!run && !!floorCv, T, playing, sel, speed: SPEEDS[speedI],
       own: !!root.dataset.own, frames: window.__replayFrames || 0,
+      zones: zonesShown, intents: intentsShown,
       pose: run && sel >= 0 ? poseAt(sel) : null, mode: run && sel >= 0 ? modeOf(sel) : null,
       cut: run ? [...cutOff(activeSpans())] : [], runs: runs.map((r) => r.dir),
       benches: benches.map((b) => b.dir), benchRuns: Object.fromEntries([...benchRuns].map(([k, v]) => [k, (v.runs || []).map((r) => r.dir)])),
