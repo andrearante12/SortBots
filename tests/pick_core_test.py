@@ -1751,8 +1751,12 @@ def test_unload_sets_the_box_down_on_a_free_spot_and_lets_go_on_contact():
 def test_unload_with_nothing_under_it_lets_go_at_the_shortest_package():
     core, bus, reports, released = _unload_onto_table(pkg_h=0.0)
     assert core.unload(10) == "placed", reports[-4:]
+    # nothing to feel: it lets go at the lowest the arm reaches over the spot, which is the shortest
+    # package's height where the arm gets that low (said, where it doesn't)
     p = KIN.tool_point(released[-1], HC.magnet_m)
-    assert abs(p[2] - (core.st["spot"][2] + core.cfg.place_min_pkg_m)) < 0.006
+    low = core.spot_path(core.st["spot"])[-1][0]
+    assert abs(p[2] - (core.st["spot"][2] + low)) < 0.006 and low >= core.cfg.place_min_pkg_m - 1e-6
+    assert low <= core.cfg.place_min_pkg_m + 1e-6 or any("reaches down only to" in n for _, n in reports)
 
 
 def test_unload_refused_at_the_table_keeps_the_box_in_the_body():

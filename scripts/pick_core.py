@@ -1955,8 +1955,11 @@ class PickCore:
             spot, why = surface_spot.choose_spot(s, lambda p: self.spot_path(p, roll) is not None, want=want,
                                                  in_band=in_band)
             if spot is not None:
-                log.info("surface: no free spot the magnet reaches %.0f cm over: a short package drops a little",
-                         self.cfg.place_min_pkg_m * 100)
+                # said, not just logged: with the 38.1 mm magnet (2026-11-29) a table 14 cm under the
+                # arm's base is reached down to 7 cm, not 3, so a short box falls the difference
+                low = self.spot_path(spot, roll)[-1][0]
+                self.say(f"the arm reaches down only to {low * 100:.0f} cm over this table: a package shorter "
+                         f"than that drops the difference", 8.0)
         if spot is None:
             if band is None and len(ii):
                 lo = self.place_band(s["z"] + 0.10, 0.0, roll)

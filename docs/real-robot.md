@@ -166,11 +166,12 @@ Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"
    segmenter calls `table`. The answer is `/robot_0/pick_result`
    `{"task_id", "result", "note"}`.
 
-The segmenter is off on the robot unless asked for. For the table mask, start with
-`--dynamic-seg model` (scenario `real_map_dynseg`), and **re-export the detector once** with
-`scripts/dynamic_seg_models.sh export`, then rebuild the engines: `table` was appended to the
-vocabulary (`configs/dynamic_segment.yaml`). An engine exported before keeps masking movers on
-its first nine classes and finds no table, so the drop uses depth alone and says so.
+The segmenter runs by default on robot runs (`webui/session.py` REAL_RUN_DEFAULTS, its
+TensorRT server on the host: `scripts/jetson.sh seg start`). For the table mask, **re-export
+the detector once** with `scripts/dynamic_seg_models.sh export`, then rebuild the engines
+(`engines`, on the Jetson host): `table` was appended to the vocabulary
+(`configs/dynamic_segment.yaml`). An engine exported before keeps masking movers on its first
+nine classes and finds no table, so the drop uses depth alone and says so.
 
 Not done yet: lining the base up at the table when the spot is still out of reach (the existing
 `align_move` limits would apply; new base motion waits for a robot test), and named surfaces
