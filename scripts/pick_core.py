@@ -1808,13 +1808,13 @@ class PickCore:
                 self.torque_limit(cfg.press_torque)
                 try:
                     if fast:
-                        if not self.move_path(fast, "DESCENDING", DESCEND_MPS, stop_when=landed):
+                        # Not felt: the servos lag further behind as they speed up, and the felt
+                        # descent at this speed read that as landing 10-12 cm up and let the box go
+                        # there over an empty basket (2026-11-29). The depth said empty down to
+                        # here, the torque is the press's, and the slow feel below has the last cm.
+                        if not self.move_path(fast, "DESCENDING", DESCEND_MPS):
                             return False
-                        lag.update(at=None, n=0)   # the lag at the slower feel is its own baseline
-                    z_now = float(kin.tool_point(self.arm_q(), mm)[2] - tool[2])
-                    hit = fast and z_now > fast[-1][0] + PLACE_CONTACT_M   # sat on something on the way
-                    if not hit and not self.move_path(down[len(fast):], "DESCENDING", PLACE_FEEL_MPS,
-                                                      stop_when=landed):
+                    if not self.move_path(down[len(fast):], "DESCENDING", PLACE_FEEL_MPS, stop_when=landed):
                         return False
                 finally:
                     self.torque_limit(FULL_TORQUE)
@@ -1866,11 +1866,11 @@ class PickCore:
             T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
             pts = [(T @ np.append(e["centre"], 1.0))[:3] for e in ents if e.get("centre") is not None]
             fr = self.cam.latest() if self.cam is not None else None
-        except BaseException:
+        finally:
+            # Back where it was: the next box of a run is locked from there, straight away. Left on
+            # the basket to save a second, the next box was "seen in 0/20 frames" from either
+            # side and given up on (2026-11-29).
             self.move_head(*back)
-            raise
-        # The head stays on the basket: nothing before the next look needs it back, and the trip
-        # cost a second a box (2026-11-29); the next search starts where it last saw a box anyway.
         taken = set()
         for k, (dx, dy) in enumerate(cfg.place_spots_cm):
             c = tool + [dx / 100.0, dy / 100.0, 0.0]

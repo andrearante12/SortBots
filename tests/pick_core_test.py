@@ -922,6 +922,31 @@ def test_a_box_with_no_marker_in_view_is_seen_by_depth():
     pc._FILLED_SPOTS.clear()
 
 
+def test_the_basket_look_puts_the_head_back_and_the_fast_drop_isnt_felt():
+    # 2026-11-29, both from one run: the head left on the basket lost the next box of the run, and
+    # the drop into an empty half, felt at speed, "landed" 10 cm up and let the box go there
+    pc._FILLED_SPOTS.clear()
+    core, bus, mag, reports = make_core(place_hover=True, place_look=True,
+                                        place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+    core.go_rest()
+    before = dict(core.head_now())
+    q_pl = POSES.place_q
+    core.basket_depth = lambda fr, tool: [(0.0, -0.05), (0.0, -0.05)]   # both halves empty
+    assert core.look_in_basket(q_pl) == set()
+    assert all(abs(core.head_now()[m] - before[m]) < 0.5 for m in before), (core.head_now(), before)
+    calls = []
+    move_path = core.move_path
+    core.move_path = lambda zq, label, mps, stop_when=None: (calls.append((mps, stop_when is not None)),
+                                                              move_path(zq, label, mps, stop_when=stop_when))[1]
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    fast = [felt for mps, felt in calls if mps == pc.DESCEND_MPS]
+    slow = [felt for mps, felt in calls if mps == pc.PLACE_FEEL_MPS]
+    assert fast and not any(fast), calls     # down fast, unfelt
+    assert slow and all(slow), calls         # the last few cm felt
+    pc._FILLED_SPOTS.clear()
+    pc._CARGO.clear()
+
+
 def test_place_release_cm_lets_go_lower():
     # asked for 2026-11-29: the 6 cm hover dropped boxes too far
     pc._FILLED_SPOTS.clear()
