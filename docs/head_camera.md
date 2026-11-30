@@ -43,7 +43,8 @@ camera fit and the joint offsets are relative to those zeros.
   (`head_cam.MAGNET_FACE_M`, from the CAD in `hardware/magnet_effector/params.py`).
 - **The package target**: the magnet circle's centre is 35.68 mm left of and 47.93 mm below the
   midpoint of marker 10's top black edge, in the marker's own axes as printed
-  (`head_cam.TARGET_FROM_TOP_EDGE_M`). Markers are `DICT_4X4_50`, 20 mm black square.
+  (`head_cam.TARGET_FROM_TOP_EDGE_M`); other boxes are in `configs/packages.yaml` (below).
+  Markers are `DICT_4X4_50`, 20 mm black square.
 
 ## Stage 1: arm servos
 
@@ -266,10 +267,23 @@ Then run `scripts/arm.sh head handeye solve` and restart `pick` to load the new 
 
 ### Packages and several at once
 
-Each package's layout (where the magnet circle sits from the midpoint of its marker's top black
-edge) is in `head_cam.PACKAGE_TARGETS_M`, by ArUco id: box 10 (35.68 mm left, 47.93 mm below)
-box 4 (30.95 mm left, 44.04 mm below, measured 2026-11-28) and box 6 (placed like box 10's,
-2026-11-29). Add a box there.
+The boxes the pick knows are in `configs/packages.yaml` (`scripts/box_registry.py`), by the ArUco
+id of the marker on their top face: box 10 (white), box 4 (brown, measured 2026-11-28) and box 6
+(placed like box 10's, 2026-11-29). Each is measured with a ruler on the top face: the midpoint of
+the marker's top black edge is so many mm **right** of and **above** the magnet disc's centre, in
+the marker's axes as printed (negative = left / below): box 10 is 35.68 right, 47.93 above; box 4
+30.95 right, 44.04 above. `head_cam` turns that into `PACKAGE_TARGETS_M` (the disc from the
+marker, metres) and the locator ids into `PACKAGE_LOCATORS`.
+
+**Add a box from the operator view**: Robot view, Manip, the arm pad's ⋯ menu → **Boxes…**: marker
+id (0-49), an optional label, mm right, mm above, and any locator ids. Edit and Delete (two clicks)
+are in the same list. serve.py (`/api/packages`) validates it (ids 0-49, no id used twice by two
+boxes or a box and a locator, within ±150 mm) and writes the file atomically. A running pick needs
+no restart: the file is re-read, if it changed, at the start of every pick
+(`head_cam.refresh_packages`, from `PickCore.__init__`). The page writes the repo's copy, so commit
+it to keep a box, as with the calibration. A file that is missing or doesn't validate (a hand
+edit) leaves the pick on the built-in boxes (`box_registry.DEFAULT_BOXES`), the page says so, and
+it won't save over it until it is fixed by hand.
 
 Pick looks for every package listed. If it sees more than one, it takes the one nearest the arm,
 then the others one after another, each set down on the last at the place pose. With

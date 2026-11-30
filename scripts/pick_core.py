@@ -524,6 +524,9 @@ class PickCore:
 
     def __init__(self, io, cam, magnet, base, kin, headcam, poses, cfg=None, *, abort=None, report=None,
                  clock=time, detector=None):
+        # configs/packages.yaml, re-read (if it changed) once per pick: arm_driver builds a
+        # PickCore per pick, so a box added from the operator view needs no restart
+        head_cam.refresh_packages()
         self.io, self.cam, self.base, self.kin, self.hc = io, cam, base, kin, headcam
         self.cfg = cfg or PickConfig()
         self.poses = poses

@@ -163,6 +163,26 @@
   #maps-pop li .sub { font-size: .76rem; color: var(--muted); white-space: nowrap; }
   #maps-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
   #maps-pop .hint.bad { color: var(--stop); }
+  /* The pick's boxes (serve.py /api/packages -> configs/packages.yaml), from the arm pad's ⋯ menu */
+  #boxes-pop { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 7; width: 400px; max-width: calc(100vw - 24px);
+               max-height: calc(100vh - 70px); overflow: auto;
+               background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px var(--shadow); padding: 12px; }
+  #boxes-pop h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: .9rem; }
+  #boxes-pop h3 .muted { flex: 1; font-weight: 400; color: var(--muted); font-size: .76rem; }
+  #boxes-pop ul { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 2px; max-height: 32vh; overflow: auto; }
+  #boxes-pop li { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; }
+  #boxes-pop li:hover, #boxes-pop li.editing { background: var(--hover2); }
+  #boxes-pop li .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #boxes-pop li .nm b { font: 600 .8rem ui-monospace, monospace; margin-right: 6px; }
+  #boxes-pop li .sub { font: .74rem ui-monospace, monospace; color: var(--muted); white-space: nowrap; }
+  #boxes-pop .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; }
+  #boxes-pop label { display: flex; flex-direction: column; gap: 2px; font-size: .74rem; color: var(--muted); }
+  #boxes-pop input { min-width: 0; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; font-size: .84rem; }
+  #boxes-pop input[aria-invalid="true"] { border-color: var(--stop); }
+  #boxes-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+  #boxes-pop .hint { margin: 6px 0 0; font-size: .76rem; color: var(--muted); }
+  #boxes-pop .hint.bad { color: var(--stop); }
+  #boxes-pop .hint.warn { color: var(--warnink); }
   #alarms { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
   #alarms .dot { background: var(--faint); }
   #alarms.on { color: var(--stop); border-color: var(--stopb); font-weight: 600; }
@@ -867,6 +887,23 @@
     <p id="maps-empty" class="hint" hidden>No saved maps yet.</p>
     <div class="row end"><button class="btn small stop" id="maps-clear" type="button" title="Wipe the live map and restart odometry at the origin. What isn't saved is lost">Clear map</button></div>
     <p id="maps-msg" class="hint" hidden></p>
+  </div>
+  <div id="boxes-pop" hidden role="dialog" aria-label="Boxes">
+    <h3>Boxes <span class="muted">what Pick looks for, by ArUco id</span><button class="btn small" id="boxes-close" type="button" aria-label="Close">&times;</button></h3>
+    <p id="boxes-problem" class="hint warn" hidden></p>
+    <ul id="boxes-list"></ul>
+    <form id="boxes-form" novalidate>
+      <div class="grid">
+        <label>Marker id<input name="id" type="number" min="0" max="49" step="1" inputmode="numeric" title="The ArUco id of the marker on the box's top face (DICT_4X4_50: 0-49)"></label>
+        <label>Label<input name="label" type="text" maxlength="32" autocomplete="off" placeholder="optional, e.g. white"></label>
+        <label>mm right<input name="right_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is right of the magnet disc's centre (negative: left)"></label>
+        <label>mm above<input name="above_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is above the magnet disc's centre (negative: below)"></label>
+        <label>Locator ids<input name="locators" type="text" autocomplete="off" placeholder="optional, e.g. 0, 7" title="Markers on the box's other faces: seen alone they bring the robot over to read the top marker"></label>
+      </div>
+      <p class="hint">Measure from the magnet disc's centre to the midpoint of the marker's top black edge, in the marker's axes as printed. Changes count from the next Pick.</p>
+      <div class="row"><button class="btn small" id="boxes-cancel" type="button" hidden>Cancel</button><button class="btn small primary" id="boxes-save" type="submit">Add box</button></div>
+    </form>
+    <p id="boxes-msg" class="hint" hidden></p>
   </div>
   <span class="spacer"></span>
 <div id="test-chip" hidden title="A scored test is driving the sim"><span class="tp-dot"></span><span class="k">Test</span>

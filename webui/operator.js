@@ -1442,7 +1442,7 @@
         <div class="side">
           <button type="button" data-wf="1" title="Wrist up (hold, or the Z key)">wrist &#8593;</button><button type="button" data-wf="-1" title="Wrist down (hold, or the X key)">wrist &#8595;</button>
           <div class="lv" role="group" aria-label="Arm speed" title="Arm speed (keys 1-4); Space stops the arm"><button type="button" data-lv="0">L1</button><button type="button" data-lv="1">L2</button><button type="button" data-lv="2">L3</button><button type="button" data-lv="3">L4</button></div>
-          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><button type="button" data-arm-act="unload" title="Look down into the body, pick the package there and put it on the taught table pose (the base stays put: drive up to the table first)">Unload</button><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button><div class="hesec"><small>Calibration samples</small><div class="herow"><button type="button" data-arm-act="sample_look" title="Hand-eye sample, step 1: the camera finds the package marker's circle">Look</button><button type="button" data-arm-act="sample_touch" disabled title="Hand-eye sample, step 2: the arm's pose with the magnet on the circle">Touch</button></div><p class="hehint">Look: arm clear of the marker, base, box and head still. Touch: magnet flat and centred on the disc, nothing else moved. Moving the base in between spoils the sample.</p><p class="heout" hidden></p></div></div></details></div>
+          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><button type="button" data-arm-act="unload" title="Look down into the body, pick the package there and put it on the taught table pose (the base stays put: drive up to the table first)">Unload</button><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="boxes" title="The boxes Pick knows: each one's marker id and where its marker sits from the magnet disc (configs/packages.yaml). Add, edit or delete one">Boxes&#8230;</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button><div class="hesec"><small>Calibration samples</small><div class="herow"><button type="button" data-arm-act="sample_look" title="Hand-eye sample, step 1: the camera finds the package marker's circle">Look</button><button type="button" data-arm-act="sample_touch" disabled title="Hand-eye sample, step 2: the arm's pose with the magnet on the circle">Touch</button></div><p class="hehint">Look: arm clear of the marker, base, box and head still. Touch: magnet flat and centred on the disc, nothing else moved. Moving the base in between spoils the sample.</p><p class="heout" hidden></p></div></div></details></div>
         </div>
       </div>`;
     const perc = document.createElement("div");
@@ -1766,6 +1766,13 @@
     const more = pad.querySelector(".armmore");
     more.querySelector(".menu").addEventListener("click", () => { more.open = false; });
     document.addEventListener("pointerdown", (e) => { if (more.open && !more.contains(e.target)) more.open = false; });
+    // Boxes: the registry is the repo's (serve.py /api/packages), not this robot's, so one
+    // page-level popover; needs no pick node (it only edits a file the next pick reads).
+    pad.querySelector('[data-arm-act="boxes"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      more.open = false;
+      openBoxes();
+    });
     // Teaching a new place spot: pick and keep holding, drive there with the pad, save it.
     // Hidden once the place pose was taught (2026-11-19); drop `hidden` on the two buttons to
     // teach a new one. Unload and Save table (2026-11-20) are the reverse: the body out onto a
@@ -2426,6 +2433,121 @@
     const pop = $("#maps-pop");
     if (!pop.hidden && !pop.contains(e.target) && e.target.id !== "maps-btn") { pop.hidden = true; $("#maps-btn").setAttribute("aria-expanded", "false"); }
   });
+
+  // -- Boxes: the packages Pick knows (serve.py /api/packages -> configs/packages.yaml) ----------
+  // Before 2026-11-29 a new box meant editing head_cam.py. The operator measures with a ruler on
+  // the top face: the marker's top-edge midpoint is R mm right and A mm above the magnet disc's
+  // centre, so the form takes exactly those two numbers and box_registry converts. One box per
+  // POST (serve.py validates the whole registry and refuses an id used twice); the pick re-reads
+  // the file at the start of every pick (head_cam.refresh_packages), so no restart.
+  const boxesPop = $("#boxes-pop"), boxesForm = $("#boxes-form");
+  let boxesList = [], boxesEditing = null;   // null: the form adds; an id: it edits that box
+  function boxesMsg(text, bad) { const m = $("#boxes-msg"); m.textContent = text || ""; m.hidden = !text; m.classList.toggle("bad", !!bad); }
+  const fmtMm = (v) => String(Math.round(v * 100) / 100);
+  function renderBoxes() {
+    const ul = $("#boxes-list");
+    ul.replaceChildren(...boxesList.map((b) => {
+      const li = document.createElement("li");
+      li.dataset.box = b.id;
+      li.classList.toggle("editing", boxesEditing === b.id);
+      li.innerHTML = `<span class="nm"><b></b><span></span></span><span class="sub"></span><button class="btn small" type="button" data-box-edit>Edit</button><button class="btn small stop" type="button" data-box-del>Delete</button>`;
+      li.querySelector(".nm b").textContent = `box ${b.id}`;
+      li.querySelector(".nm span").textContent = b.label || "";
+      li.querySelector(".sub").textContent = `${fmtMm(b.right_mm)} R · ${fmtMm(b.above_mm)} up` + (b.locators.length ? ` · loc ${b.locators.join(", ")}` : "");
+      li.querySelector(".sub").title = `marker ${fmtMm(b.right_mm)} mm right of and ${fmtMm(b.above_mm)} mm above the magnet centre` + (b.locators.length ? `; locator markers ${b.locators.join(", ")}` : "");
+      return li;
+    }));
+    if (!boxesList.length) { const li = document.createElement("li"); li.className = "sub"; li.textContent = "No boxes: Pick finds nothing until one is added."; ul.append(li); }
+  }
+  function boxesFill(b) {
+    boxesEditing = b ? b.id : null;
+    const f = boxesForm.elements;
+    f.id.value = b ? b.id : ""; f.label.value = b ? b.label : "";
+    f.right_mm.value = b ? fmtMm(b.right_mm) : ""; f.above_mm.value = b ? fmtMm(b.above_mm) : "";
+    f.locators.value = b ? b.locators.join(", ") : "";
+    for (const i of boxesForm.querySelectorAll("input")) i.removeAttribute("aria-invalid");
+    $("#boxes-save").textContent = b ? `Save box ${b.id}` : "Add box";
+    $("#boxes-cancel").hidden = !b;
+    renderBoxes();
+  }
+  function boxesShow(out) {
+    boxesList = Array.isArray(out.boxes) ? out.boxes : [];
+    const p = $("#boxes-problem");
+    // a missing or hand-broken file: the pick runs on the built-in boxes, which is what is listed
+    p.textContent = out.problem ? `${out.problem}. Pick uses these built-in boxes.` : "";
+    p.hidden = !out.problem;
+    renderBoxes();
+  }
+  async function boxesCall(body) {
+    const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : undefined;
+    const res = await fetch("/api/packages", opts);
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || res.statusText);
+    return out;
+  }
+  async function openBoxes() {
+    boxesPop.hidden = false;
+    boxesMsg("");
+    boxesFill(null);
+    try { boxesShow(await boxesCall()); } catch (err) { boxesMsg(`Couldn't read the boxes: ${err.message}`, true); }
+  }
+  // The checks a ruler reading can fail, before a round trip; serve.py (box_registry.validate)
+  // still decides, and its words (an id used twice, by which box) land in the same line.
+  function boxesRead() {
+    const f = boxesForm.elements, bad = (el, msg) => { el.setAttribute("aria-invalid", "true"); el.focus(); throw new Error(msg); };
+    for (const i of boxesForm.querySelectorAll("input")) i.removeAttribute("aria-invalid");
+    const id = f.id.value.trim();
+    if (!/^\d+$/.test(id) || Number(id) > 49) bad(f.id, "Marker id: a whole number 0-49");
+    const mm = (el, what) => {
+      const v = el.value.trim(), n = Number(v);
+      if (v === "" || !Number.isFinite(n)) bad(el, `${what}: a number of mm (negative = ${what === "mm right" ? "left" : "below"})`);
+      if (Math.abs(n) > 150) bad(el, `${what}: within ±150 mm`);
+      return n;
+    };
+    const right_mm = mm(f.right_mm, "mm right"), above_mm = mm(f.above_mm, "mm above");
+    const locs = f.locators.value.split(/[\s,]+/).filter(Boolean);
+    if (locs.some((x) => !/^\d+$/.test(x) || Number(x) > 49)) bad(f.locators, "Locator ids: whole numbers 0-49, comma separated");
+    return { id: Number(id), label: f.label.value.trim(), right_mm, above_mm, locators: locs.map(Number) };
+  }
+  boxesForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    let box;
+    try { box = boxesRead(); } catch (err) { return boxesMsg(err.message, true); }
+    const was = boxesEditing;
+    $("#boxes-save").disabled = true;
+    try {
+      boxesShow(await boxesCall({ op: "upsert", box, ...(was !== null ? { was } : {}) }));
+      boxesFill(null);
+      boxesMsg(was !== null ? `Box ${box.id} saved: it counts from the next Pick.` : `Box ${box.id} added: it counts from the next Pick.`);
+    } catch (err) {
+      boxesMsg(err.message, true);
+    } finally {
+      $("#boxes-save").disabled = false;
+    }
+  });
+  $("#boxes-list").addEventListener("click", async (e) => {
+    const li = e.target.closest("li[data-box]");
+    if (!li) return;
+    const b = boxesList.find((x) => String(x.id) === li.dataset.box);
+    if (!b) return;
+    if (e.target.closest("[data-box-edit]")) { boxesMsg(""); return boxesFill(b); }
+    const del = e.target.closest("[data-box-del]");
+    if (!del) return;
+    if (!armConfirm(del, "Delete", "Delete?")) return boxesMsg(`Click Delete again to remove box ${b.id}: Pick stops looking for it.`);
+    try {
+      boxesShow(await boxesCall({ op: "delete", id: b.id }));
+      if (boxesEditing === b.id) boxesFill(null);
+      boxesMsg(`Box ${b.id} deleted.`);
+    } catch (err) {
+      boxesMsg(err.message, true);
+    }
+  });
+  $("#boxes-cancel").addEventListener("click", () => { boxesFill(null); boxesMsg(""); });
+  $("#boxes-close").addEventListener("click", () => { boxesPop.hidden = true; });
+  // composedPath, not contains(e.target): Edit re-renders the list, so by the time the click
+  // reaches the document its button is detached and would read as a click outside
+  document.addEventListener("click", (e) => { if (!boxesPop.hidden && !e.composedPath().includes(boxesPop)) boxesPop.hidden = true; });
+  boxesPop.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); boxesPop.hidden = true; } });
   $("#maps-save").addEventListener("submit", async (e) => {
     e.preventDefault();
     const name = $("#maps-name").value.trim();

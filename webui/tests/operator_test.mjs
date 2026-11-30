@@ -68,6 +68,25 @@ window.fetch = (url, opts) => {
   if (u.startsWith('/api/version') && window.__fakeVersion) return json(window.__fakeVersion);
   if (u.startsWith('/api/consoles') && window.__fakeConsoles) return json(window.__fakeConsoles);
   if (u.startsWith('/api/robots') && window.__fakeRobots) return json({ default: window.__fakeRobots[0], robots: window.__fakeRobots });
+  // The Boxes popover: an in-memory registry, never the real serve.py (it would rewrite the
+  // committed configs/packages.yaml). Refuses a marker used twice the way box_registry does.
+  if (u.startsWith('/api/packages')) {
+    if (!window.__pkgs) window.__pkgs = [{ id: 10, label: 'white', right_mm: 35.68, above_mm: 47.93, locators: [0] },
+      { id: 4, label: 'brown', right_mm: 30.95, above_mm: 44.04, locators: [7, 5] }, { id: 6, label: '', right_mm: 35.68, above_mm: 47.93, locators: [] }];
+    if (opts && opts.method === 'POST') {
+      const b = JSON.parse(opts.body); (window.__pkgPosts = window.__pkgPosts || []).push(b);
+      if (b.op === 'delete') window.__pkgs = window.__pkgs.filter((x) => x.id !== b.id);
+      else {
+        const old = b.was === undefined ? b.box.id : b.was;
+        const used = window.__pkgs.filter((x) => x.id !== old).flatMap((x) => [x.id, ...x.locators]);
+        const clash = [b.box.id, ...b.box.locators].find((i) => used.includes(i));
+        if (clash !== undefined) return Promise.resolve(new Response(JSON.stringify({ error: 'marker ' + clash + ' is used twice' }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
+        const k = window.__pkgs.findIndex((x) => x.id === old);
+        if (k >= 0) window.__pkgs[k] = b.box; else window.__pkgs.push(b.box);
+      }
+    }
+    return json({ boxes: window.__pkgs, problem: null });
+  }
   // Power off: record, never touch the real serve.py (it would write data/poweroff.request).
   if (u.startsWith('/api/robot/poweroff')) { (window.__powerPosts = window.__powerPosts || []).push(u); return json({ ok: true }); }
   // Stop all's dialog: record, never stop anything real.
@@ -409,6 +428,44 @@ async function main() {
     await he(`el.querySelector('[data-arm-act="sample_touch"]').click();`);
     await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'SAVED', busy: false, result: 'saved', note: 'sample 4 taken (marker 3): the current model puts the magnet 6.2 mm from where the camera puts the circle' }) });
     check(`${vp.label}: a taken sample shows its error and turns Touch off`, await he(`const o = el.querySelector('.heout'); return el.querySelector('[data-arm-act="sample_touch"]').disabled && o.textContent.includes('6.2 mm') && o.dataset.tone === 'ok';`));
+    // Boxes (2026-11-29): the ⋯ menu's registry editor, on the faked /api/packages. A box is
+    // entered as the operator measures it, mm right / above of the magnet centre.
+    await page.eval(`window.__pkgs = undefined; window.__pkgPosts = []`);
+    await he(`el.querySelector('[data-arm-act="boxes"]').click();`);
+    await sleep(150);
+    const boxRows = () => page.eval(`[...document.querySelectorAll('#boxes-list li[data-box]')].map((l) => l.textContent.replace(/EditDelete(\\?)?$/, '')).join(' | ')`);
+    const boxesText = () => page.eval(`document.querySelector('#boxes-msg').textContent`);
+    const pkgPosts = async () => JSON.parse(await page.eval(`JSON.stringify(window.__pkgPosts)`));
+    check(`${vp.label}: Boxes in the ⋯ menu opens the list from /api/packages`, await visible('#boxes-pop') && /box 10white35\.68 R · 47\.93 up · loc 0 \| box 4brown30\.95 R · 44\.04 up · loc 7, 5 \| box 6/.test(await boxRows()), await boxRows());
+    const fill = (v) => page.eval(`(() => { const f = document.querySelector('#boxes-form').elements; for (const [k, x] of Object.entries(${JSON.stringify(v)})) f[k].value = x; document.querySelector('#boxes-form').requestSubmit(); })()`);
+    await fill({ id: '60', label: '', right_mm: '1', above_mm: '1', locators: '' });
+    await sleep(50);
+    check(`${vp.label}: a bad marker id is refused inline, nothing posted`, /0-49/.test(await boxesText()) && (await pkgPosts()).length === 0 && await page.eval(`document.querySelector('#boxes-form [name="id"]').getAttribute('aria-invalid') === 'true'`), await boxesText());
+    await fill({ id: '12', label: 'red', right_mm: '30.5', above_mm: '-2', locators: '13, 14' });
+    await sleep(150);
+    const added = (await pkgPosts()).at(-1);
+    check(`${vp.label}: Add box posts the box in mm`, JSON.stringify(added) === JSON.stringify({ op: 'upsert', box: { id: 12, label: 'red', right_mm: 30.5, above_mm: -2, locators: [13, 14] } }), JSON.stringify(added));
+    check(`${vp.label}: the new box is listed and the form cleared`, /box 12red30\.5 R · -2 up · loc 13, 14/.test(await boxRows()) && /added/.test(await boxesText()) && await page.eval(`document.querySelector('#boxes-form [name="id"]').value === ''`), await boxRows());
+    await fill({ id: '15', label: '', right_mm: '1', above_mm: '1', locators: '0' });
+    await sleep(150);
+    check(`${vp.label}: serve.py's refusal (a marker used twice) shows inline`, /marker 0 is used twice/.test(await boxesText()) && await page.eval(`document.querySelector('#boxes-msg').classList.contains('bad')`), await boxesText());
+    await page.eval(`document.querySelector('#boxes-list li[data-box="12"] [data-box-edit]').click()`);
+    await sleep(50);
+    check(`${vp.label}: Edit fills the form and keeps the popover open`, await visible('#boxes-pop') && await page.eval(`(() => { const f = document.querySelector('#boxes-form').elements; return f.id.value === '12' && f.right_mm.value === '30.5' && f.locators.value === '13, 14' && document.querySelector('#boxes-save').textContent === 'Save box 12'; })()`));
+    await fill({ id: '20', right_mm: '31' });
+    await sleep(150);
+    const edited = (await pkgPosts()).at(-1);
+    check(`${vp.label}: saving an edit names the box it was`, edited.was === 12 && edited.box.id === 20 && edited.box.right_mm === 31 && /box 20red31 R/.test(await boxRows()), JSON.stringify(edited));
+    const nPosts = (await pkgPosts()).length;
+    await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').click()`);
+    await sleep(50);
+    check(`${vp.label}: Delete asks for a second click first`, (await pkgPosts()).length === nPosts && await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').textContent === 'Delete?'`));
+    await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').click()`);
+    await sleep(150);
+    check(`${vp.label}: the second click deletes it`, JSON.stringify((await pkgPosts()).at(-1)) === '{"op":"delete","id":20}' && !/box 20/.test(await boxRows()), await boxRows());
+    await shot(`${vp.label}-boxes`);
+    await page.eval(`document.body.click()`);
+    check(`${vp.label}: a click outside closes Boxes`, !(await visible('#boxes-pop')));
     await click(`#fleet .robot[data-id="${r0}"] [data-cam-mode="depth"]`);
     await sleep(100);
     check(`${vp.label}: leaving split shows one picture again`, (await page.eval(`[...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].filter((p) => p.offsetWidth).length`)) === 1);
