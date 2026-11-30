@@ -38,7 +38,8 @@ SETTABLE = {
     "network.radio.contention": {"label": "Radio contention", "options": ["global", "spatial"]},
     "status.recipients": {"label": "Status sent to", "options": ["all", "radius"]},
     "status.session_liveness": {"label": "Session liveness", "options": ["true", "false"]},
-    "record.belief_maps": {"label": "Own maps recorded", "options": ["all"]},
+    # Every robot's own map by default (2026-11-30); robot_0's alone is the old, smaller default.
+    "record.belief_maps": {"label": "Own maps recorded", "options": ["[robot_0]"]},
     "dispatch.method": {"label": "Task assignment",
                         "options": ["auction", "central_greedy", "central_hungarian"]},
     "map_share.recipients": {"label": "Map patches to", "options": ["radius", "all", "subscribers"]},

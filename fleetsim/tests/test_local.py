@@ -111,7 +111,10 @@ def _golden_run():
     tasks = [{"at_s": 1 + 2 * i, "pickup": f"shelf_{1 + i % 3}_{i % 3}", "dropoff": f"dock_{i % 4}"}
              for i in range(10)]
     raw = {"name": "t", "seed": 2, "duration_s": 400, "robots": 6,
-           "config": {"world": {"synthetic": SMALL}, "map_share": {"prior": "truth"}},
+           # record.belief_maps as when the golden was taken (the default became
+           # `all` on 2026-11-30: more snapshots, the same run)
+           "config": {"world": {"synthetic": SMALL}, "map_share": {"prior": "truth"},
+                      "record": {"belief_maps": ["robot_0"]}},
            "tasks": tasks, "stop": {"until": "tasks_done", "settle_s": 1},
            "actors": [{"id": "w", "shape": "cylinder", "radius": 0.25, "height": 1.75,
                        "path": {"waypoints": [[4.0, AISLE_Y], [13.0, AISLE_Y]], "speed_mps": 1.2,

@@ -46,12 +46,12 @@ def fake(monkeypatch):
 
 def test_argv_matches_terminal_command(runner, fake, tmp_path):
     state = runner.start("fleet_scale", 20, 1, 600,
-                         {"map_share.prior": "none", "record.belief_maps": "all"})
+                         {"map_share.prior": "none", "record.belief_maps": "[robot_0]"})
     argv = FakePopen.last
     assert argv[:7] == [fr.PYTHON, "-u", "-m", "fleetsim", "run", "fleet_scale", "--out"]
     assert Path(argv[7]).parent == tmp_path and Path(argv[7]).name == state["dir"]
     assert argv[8:] == ["--robots", "20", "--seed", "1", "--duration", "600",
-                        "--set", "map_share.prior=none", "--set", "record.belief_maps=all"]
+                        "--set", "map_share.prior=none", "--set", "record.belief_maps=[robot_0]"]
 
 
 @pytest.mark.parametrize("bad", [

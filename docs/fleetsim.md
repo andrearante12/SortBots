@@ -149,8 +149,10 @@ Only the paths feed a metric (`utilisation`, see [Benchmark metrics](#benchmark-
 The run's floor, waypoints, homes and gateway are
 recorded once (`world`). Paths are recorded on every plan and replan. Radio
 links are recorded every `links_s`. `belief_map` snapshots are taken every
-`belief_map_s` for the robots in `belief_maps` (default `[robot_0]`; `all`
-records every robot). Each node's load and traffic go into every `net`
+`belief_map_s` for the robots in `belief_maps` (default `all` since
+2026-11-30, so the replay's Own map works for any robot: a 20-robot
+bench_steady run is 0.87 MB of events and 7.3 MB in the replay, 2.5 MB of it
+the maps; `[robot_0]`, the old default, records one). Each node's load and traffic go into every `net`
 sample while `net_nodes` is on (the default).
 
 `fleetsim/replay.py` packs a run into one JSON document. Poses are stored as

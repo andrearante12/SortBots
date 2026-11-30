@@ -1522,18 +1522,18 @@ async function main() {
   await page.eval(`(() => { const s = document.getElementById('fr-scenario'); s.value = 'fleet_scale'; s.dispatchEvent(new Event('change')); })()`);
   check("fleet launch: picking a scenario fills in its own numbers",
     (await page.eval(`[document.getElementById('fr-robots').value, document.getElementById('fr-duration').value, document.getElementById('fr-seed').value].join()`)) === '50,900,1');
-  check('fleet launch: an override says what the scenario would do', /scenario default \(robot_0\)/.test(await $text('#fr-sets [data-set="record.belief_maps"]')), await $text('#fr-sets [data-set="record.belief_maps"]'));
+  check('fleet launch: an override says what the scenario would do', /scenario default \(all\)/.test(await $text('#fr-sets [data-set="record.belief_maps"]')), await $text('#fr-sets [data-set="record.belief_maps"]'));
   check('fleet launch: nothing shows a run before there is one', !(await visible('#fr-status')));
   await page.eval(`(() => {
     document.getElementById('fr-robots').value = '20'; document.getElementById('fr-duration').value = '600';
     document.querySelector('[data-set="map_share.prior"]').value = 'none';
-    document.querySelector('[data-set="record.belief_maps"]').value = 'all';
+    document.querySelector('[data-set="record.belief_maps"]').value = '[robot_0]';
     document.getElementById('fr-form').requestSubmit();
   })()`);
   await waitFor(async () => (await page.eval(`/running/.test(document.getElementById('fr-state').textContent)`)), { what: 'the run line', tries: 20 });
   const fleetPost = JSON.parse(await page.eval(`JSON.stringify(window.__fleetPosts)`));
   check('fleet launch: Run posts the same settings as the terminal command',
-    JSON.stringify(fleetPost) === JSON.stringify([{ name: 'fleet_scale', robots: 20, duration: 600, seed: 1, sets: { 'map_share.prior': 'none', 'record.belief_maps': 'all' } }]), JSON.stringify(fleetPost));
+    JSON.stringify(fleetPost) === JSON.stringify([{ name: 'fleet_scale', robots: 20, duration: 600, seed: 1, sets: { 'map_share.prior': 'none', 'record.belief_maps': '[robot_0]' } }]), JSON.stringify(fleetPost));
   check('fleet launch: it stays on the panel, with a clock and Stop', (await visible('#tests-pane')) && /running · 1:05/.test(await $text('#fr-state')) && (await visible('#fr-stop')) && !(await visible('#fr-replay')));
   check('fleet launch: Run is off while one runs', await page.eval(`document.getElementById('fr-run').disabled`));
   await sleep(1300);

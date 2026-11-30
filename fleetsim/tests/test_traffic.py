@@ -345,8 +345,10 @@ def test_defaults_reproduce_the_event_stream_from_before_traffic():
     tasks = [{"at_s": 1 + 3 * i, "pickup": f"shelf_2_{i % 4}", "dropoff": f"dock_{i % 4}"}
              for i in range(12)]
     raw = {"name": "t", "seed": 1, "duration_s": 600, "robots": 6,
+           # record.belief_maps as when the golden was taken (the default became
+           # `all` on 2026-11-30: more snapshots, the same run)
            "config": {"world": {"synthetic": {**SMALL, "narrow_aisles": [2]}},
-                      "map_share": {"prior": "truth"}},
+                      "map_share": {"prior": "truth"}, "record": {"belief_maps": ["robot_0"]}},
            "tasks": tasks, "stop": {"until": "tasks_done", "settle_s": 1}}
     s = sim.Sim(config.resolve(raw))
     s.run()
