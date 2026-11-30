@@ -401,10 +401,34 @@ async function main() {
     await page.eval(`(() => { const s = document.querySelector('${headSel} [data-head="tilt"]'); s.value = '0.8'; s.dispatchEvent(new Event('input', { bubbles: true })); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     const headCmd = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/head_cmd').at(-1) || null)`));
     check(`${vp.label}: moving a slider commands the head`, !!headCmd && headCmd.msg.name[1] === 'head_tilt_joint' && headCmd.msg.position[1] === 0.8 && headCmd.msg.position[0] === 0.1, JSON.stringify(headCmd));
-    // Unload / Save table (2026-11-20): the arm pad's reverse of Pick, one pick_request each.
-    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
-    const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
-    check(`${vp.label}: Unload and Save table send their pick requests`, JSON.stringify(pickReqs) === '["unload","save_table"]', JSON.stringify(pickReqs));
+    // Unload / Save table (2026-11-20): the arm pad's reverse of Pick. Unload opens a menu
+    // (2026-11-29); with no cargo listed it offers "any box", the old one-shot Unload.
+    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); [...el.querySelectorAll('.umenu button')].find((b) => /Any box/.test(b.textContent)).click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
+    const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: Unload (any box) and Save table send their pick requests`, JSON.stringify(pickReqs) === '[{"cmd":"unload"},{"cmd":"save_table"}]', JSON.stringify(pickReqs));
+    // The cargo (2026-11-29): what the magnet holds and what's in the basket, on the robot's row
+    // and over the picture; Unload lists every box, all of them, or forgets the basket.
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'HOLDING', note: 'holding', held: 6,
+      cargo: [{ id: 4, spot: 0, where: 'right' }, { id: 10, spot: 1, where: 'left' }] }) });
+    await sleep(150);
+    check(`${vp.label}: the robot's row says what it carries`,
+          /holding box 6 · basket: box 4 \(right\), box 10 \(left\)/.test(await $text(`#fleet .robot[data-id="${r0}"] .l3`)), await $text(`#fleet .robot[data-id="${r0}"] .l3`));
+    const umenu = async () => JSON.parse(await page.eval(`JSON.stringify((() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); const m = el.querySelector('.umenu'); return { open: !m.hidden, items: [...m.querySelectorAll('button')].map((b) => b.textContent) }; })())`));
+    const um = await umenu();
+    check(`${vp.label}: Unload lists all, each box (last in first), any box and forget`,
+          um.open && JSON.stringify(um.items) === '["All 2","Box 10 · left","Box 4 · right","Any box","Forget basket"]', JSON.stringify(um));
+    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'Box 4 · right').click(); })()`);
+    await umenu();
+    await page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'All 2').click(); })()`);
+    await umenu();
+    await page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'Forget basket').click(); })()`);
+    const unl = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: one box, all, and forget send their requests`,
+          JSON.stringify(unl) === '[{"cmd":"unload","id":4},{"cmd":"unload","all":true},{"cmd":"cargo_clear"}]', JSON.stringify(unl));
+    check(`${vp.label}: the menu closes after a choice`, await page.eval(`window.__operator.cams.get(${JSON.stringify(r0)}).el.querySelector('.umenu').hidden`));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'IDLE', note: 'ready', held: null, cargo: [] }) });
+    await sleep(150);
+    check(`${vp.label}: an empty robot shows no cargo line`, !(await page.eval(`!!document.querySelector('#fleet .robot[data-id="${r0}"] .l3')`)));
     // Hand-eye samples (2026-11-29): Look, then Touch only once a look worked; the node's words
     // (the touch's error in mm) show in the menu.
     const he = (q) => page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; ${q} })()`);

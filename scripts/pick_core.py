@@ -130,6 +130,73 @@ PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # empty half (asked for 2026-11-28). Still felt for, so a half emptied by hand is found; Unload
 # clears it.
 _FILLED_SPOTS = set()
+# What the robot carries, oldest first: [{"id": marker, "spot": place_spots_cm index or None}].
+# Kept on disk (cargo_attach, the arm driver's data/cargo_<robot>.json): a restart forgot the
+# box already in the basket and the next one was dropped on it (2026-11-29). Unload takes a box
+# out of it; it also seeds _FILLED_SPOTS, so a restart still sends the next box to the free half.
+_CARGO = []
+_CARGO_FILE = [None]
+
+
+def cargo_attach(path):
+    """Keep the cargo in `path` (JSON), loading it the first time; the same path again is a no-op."""
+    path = Path(path)
+    if _CARGO_FILE[0] == path:
+        return
+    _CARGO_FILE[0] = path
+    try:
+        raw = json.loads(path.read_text())
+        items = [{"id": int(e["id"]), "spot": None if e.get("spot") is None else int(e["spot"])}
+                 for e in raw.get("cargo", [])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        items = []
+    _CARGO[:] = items
+    _FILLED_SPOTS.clear()
+    _FILLED_SPOTS.update(e["spot"] for e in _CARGO if e["spot"] is not None)
+
+
+def _cargo_save():
+    path = _CARGO_FILE[0]
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"cargo": _CARGO}, indent=1))
+        tmp.replace(path)   # a reader sees the old list or the new one, never half
+    except OSError as e:
+        log.warning("cargo: couldn't save %s: %s", path, e)
+
+
+def cargo():
+    """[{"id", "spot"}], oldest first: a copy."""
+    return [dict(e) for e in _CARGO]
+
+
+def cargo_add(marker_id, spot):
+    _CARGO.append({"id": int(marker_id), "spot": None if spot is None else int(spot)})
+    _cargo_save()
+
+
+def cargo_remove(marker_id):
+    """Takes the newest entry for this box out (a stacked box is the one on top). -> its spot
+    entry or None. _FILLED_SPOTS follows what is left."""
+    for i in range(len(_CARGO) - 1, -1, -1):
+        if _CARGO[i]["id"] == int(marker_id):
+            e = _CARGO.pop(i)
+            _FILLED_SPOTS.clear()
+            _FILLED_SPOTS.update(x["spot"] for x in _CARGO if x["spot"] is not None)
+            _cargo_save()
+            return e
+    return None
+
+
+def cargo_clear():
+    _CARGO.clear()
+    _FILLED_SPOTS.clear()
+    _cargo_save()
+
+
 PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means a box is there
 # place_look by depth, not only markers: a box set down by its side face lies with its marker
 # sideways or under it, and the look saw "0 marker sightings" over a full half (2026-11-29). The
@@ -554,6 +621,7 @@ class PickCore:
                    "lift_tilt_rad": 0.0, "table_q": poses.table_q, "boxes": {}}
         self.head_goal = None
         self.unloading = False   # unload(): no pull-in, the table pose, no base move
+        self.unload_spot = None   # unload(): the place spot the cargo says the box is in
         self._reported = None
         self._ik_memo = {}
 
@@ -1640,6 +1708,7 @@ class PickCore:
         # place_hover: let go up there (the descent pressed the box onto the place spot, 2026-11-28),
         # felt for from higher up so a box already there is landed on; an unload still sets it
         # down on the table
+        placed_spot = None
         if cfg.place_hover and not self.unloading:
             h_rel = path[0][0]
             if cfg.place_release_cm is not None:   # lower than the hover: path solved all the way down
@@ -1708,6 +1777,7 @@ class PickCore:
                 log.info("place: releasing %.1f cm above the place pose at spot %d (%s)", z * 100, k + 1,
                          "on top of a box: every spot taken" if taken else "nothing under it")
                 _FILLED_SPOTS.add(k)
+                placed_spot = k
                 break
         elif not self.move_to(path[0][1], "MOVING", dps=carry_dps) or \
                 not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
@@ -1718,6 +1788,8 @@ class PickCore:
             return False
         self.clock.sleep(0.3)
         st["state"], st["flag"] = "lock", "HELD"
+        if not self.unloading:   # in the basket now (an unload's box leaves it in unload())
+            cargo_add(self.marker_id, placed_spot)
         self.say("placed: back to rest", 8.0)
         self.go_rest()
         if backed:
@@ -2306,17 +2378,45 @@ class PickCore:
         self.abort.clear()
         st["state"], st["plan"], st["visible"] = "lock", None, {}
         self.head_goal = self.head_now()
-        _FILLED_SPOTS.clear()   # a box is coming out: which half is left isn't known; feel again
+        # A box the cargo knows is looked for in its own half; one it doesn't (put in by hand, or
+        # before the cargo was kept) leaves the halves unknown: felt for again, as before.
+        known = [e for e in _CARGO if marker_id is not None and e["id"] == int(marker_id)]
+        self.unload_spot = known[-1]["spot"] if known else None
+        if not _CARGO:
+            _FILLED_SPOTS.clear()
         self.unloading = True
         try:
             result = self._chain(unload=True)
         finally:
             self.unloading = False
+        if result in ("placed", "picked"):
+            cargo_remove(self.marker_id)
         if self.abort.is_set():
             return "aborted"
         if result == "picked" and st["table_q"] is None:
             self.say("holding it: drive the arm over the table with the pad, then Save table", 1e9)
         return result
+
+    def unload_all(self, most=4):
+        """Unload every box the cargo lists, the last one in first (a stacked box is on top); with
+        none listed, Unload any box until one isn't found, at most `most`. Each goes to the table
+        pose. -> "placed" when at least one came out and the run ended on an empty body,
+        else the failing unload's result."""
+        todo = [e["id"] for e in reversed(_CARGO)][:most]
+        out = []
+        for mid in (todo or [None] * most):
+            r = self.unload(mid)
+            if r != "placed":
+                if r == "failed" and out and not todo:   # nothing more to find in the body
+                    break
+                if out:   # the failing unload already said why: keep its words on screen
+                    log.info("unload all: box %s out, then %s", ", ".join(map(str, out)), r)
+                return r
+            out.append(self.marker_id)
+        if out:
+            self.say(f"unloaded {len(out)} box{'es' if len(out) > 1 else ''} ({', '.join(map(str, out))})", 1e9)
+            return "placed"
+        return "failed"
 
     def _chain(self, unload=False):
         st = self.st
@@ -2329,7 +2429,11 @@ class PickCore:
         # Unload: the package sits where the place pose's magnet left it; look there first
         if unload:
             st["flag"] = "SEARCHING"
-            if not self.move_head(*self.aim_head_at(self.kin.tool_point(st["place_q"], self.hc.magnet_m))):
+            aim = self.kin.tool_point(st["place_q"], self.hc.magnet_m)
+            spot = getattr(self, "unload_spot", None)
+            if spot is not None and spot < len(self.cfg.place_spots_cm or ()):
+                aim = aim + [self.cfg.place_spots_cm[spot][0] / 100.0, self.cfg.place_spots_cm[spot][1] / 100.0, 0.0]
+            if not self.move_head(*self.aim_head_at(aim)):
                 return "failed"
         # Unload knows where the box is: unseen there, the arm is in the way, and a head sweep
         # can't help (68 s of it before the step-aside, 2026-11-28): straight to the step-aside
