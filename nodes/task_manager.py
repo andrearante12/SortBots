@@ -162,6 +162,27 @@ NAV_BRIEF = {203: "start off map", 204: "goal off map", 205: "start blocked", 20
 ANY_HEADING_MIN_M = 0.3
 FEEDBACK_POSE_MAX_AGE_S = 120.0   # Nav2's last map-frame pose beats odometry's this long
 
+# Seeing the box early, on the way to a pickup (real robot; arm_driver's package watch). Nav2's
+# last metre by the box's table is where it turned off its path and dithered (2026-11-30), and
+# the pick finds and lines up to the box itself from up to ~0.6 m and 120 deg away. So:
+#   seen within EARLY_PICK_M: Nav2 is cancelled, the survey and the pick start from there;
+#   seen further out (up to RETARGET_MAX_M): Nav2 is re-aimed once, at STAGE_M in front of the
+#   box on the robot's side, facing it.
+# A sighting counts once SEEN_AGREE of them agree within SEEN_AGREE_M (one frame can be wrong),
+# and only with a map pose from Nav2's feedback this fresh (the box is placed in the map with it).
+EARLY_PICK_M = 1.0
+RETARGET_MAX_M = 3.0
+STAGE_M = 0.8
+SEEN_AGREE, SEEN_AGREE_M = 2, 0.25
+SEEN_POSE_MAX_AGE_S = 1.0
+
+
+def stage_toward(robot, box, stage_m: float = STAGE_M):
+    """(x, y, yaw) stage_m short of `box` on the line from `robot`, facing the box."""
+    dx, dy = box[0] - robot[0], box[1] - robot[1]
+    d = math.hypot(dx, dy) or 1e-6
+    return box[0] - dx / d * stage_m, box[1] - dy / d * stage_m, math.atan2(dy, dx)
+
 
 def arrival_yaw(wp_x: float, wp_y: float, wp_yaw: float, heading: str, robot) -> float:
     """The goal yaw for a waypoint: its own for "fixed"; for "any", the bearing from `robot`
@@ -316,6 +337,13 @@ class TaskManager(Node):
         self._fb_pose: tuple | None = None        # (x, y, yaw, monotonic time)
         self._odom_pose: tuple | None = None
         self.create_subscription(Odometry, f"/{robot_id}/odom", self._on_odom, 10)
+        # the package watch (EARLY_PICK_M): arm_driver's sightings of the task's box
+        self.watch_pub = self.create_publisher(String, f"/{robot_id}/package_watch", 10)
+        self.create_subscription(String, f"/{robot_id}/package_seen", self._on_package_seen, 10)
+        self._watching = False
+        self._sightings: list = []        # recent (x, y) of the box in the map
+        self._retargeted = False
+        self._nav_seq = 0                 # a replaced or cancelled goal's late answers are ignored
         self._mode_wait: dict | None = None       # {deadline, sent, then}: waiting for nav mode
 
         self.create_subscription(
@@ -546,6 +574,44 @@ class TaskManager(Node):
             self._end_task("FAILED", brief=f"{'pick' if self.state == 'PICKING' else 'unload'} timeout",
                            reason=f"no pick_result in {PICK_TIMEOUT_SEC:.0f} s")
 
+    def _on_package_seen(self, msg: String) -> None:
+        """arm_driver saw the task's box on the way to the pickup: stop and pick, or re-aim."""
+        task = self.current_task
+        if self.state != "NAV_TO_PICKUP" or task is None or not task.package:
+            return
+        try:
+            s = json.loads(msg.data)
+            if int(s["id"]) != task.marker:
+                return
+            bx, by = float(s["x"]), float(s["y"])
+        except (ValueError, KeyError, TypeError):
+            return
+        fb = self._fb_pose
+        if fb is None or time.monotonic() - fb[3] > SEEN_POSE_MAX_AGE_S:
+            return                         # no fresh map pose to put the box in the map with
+        c, sn = math.cos(fb[2]), math.sin(fb[2])
+        box = (fb[0] + c * bx - sn * by, fb[1] + sn * bx + c * by)
+        self._sightings = [p for p in self._sightings if math.dist(p, box) <= SEEN_AGREE_M] + [box]
+        if len(self._sightings) < SEEN_AGREE:
+            return
+        box = (sum(p[0] for p in self._sightings) / len(self._sightings),
+               sum(p[1] for p in self._sightings) / len(self._sightings))
+        dist = math.hypot(box[0] - fb[0], box[1] - fb[1])
+        if dist <= EARLY_PICK_M:
+            self.get_logger().info(f"box {task.marker} seen {dist:.2f} m off: stopping Nav2, picking from here")
+            self._nav_seq += 1             # the cancelled goal's answer is not a failure
+            if self._nav_goal_handle is not None:
+                self._nav_goal_handle.cancel_goal_async()
+            self._nav_goal_handle = None
+            self._arrived("pick")
+        elif dist <= RETARGET_MAX_M and not self._retargeted:
+            self._retargeted = True
+            x, y, yaw = stage_toward(fb, box)
+            self.get_logger().info(f"box {task.marker} seen {dist:.2f} m off: re-aiming Nav2 at "
+                                   f"({x:.2f}, {y:.2f}), {STAGE_M} m in front of it, facing it")
+            self._start_nav(Waypoint({"name": f"box {task.marker}", "x": x, "y": y, "yaw": yaw}),
+                            next_state="NAV_TO_PICKUP")
+
     def _on_odom(self, msg) -> None:
         q, p = msg.pose.pose.orientation, msg.pose.pose.position
         self._odom_pose = (p.x, p.y, math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
@@ -589,15 +655,29 @@ class TaskManager(Node):
         self._set_state(next_state)
         self._nav_goal_handle = None
         task = self.current_task
+        self._nav_seq += 1
+        seq = self._nav_seq
         send_future = self.nav_client.send_goal_async(goal, feedback_callback=self._on_nav_feedback)
-        send_future.add_done_callback(lambda f: self._on_goal_response(f, task))
+        send_future.add_done_callback(lambda f: self._on_goal_response(f, task, seq))
+        # a real package task's way to the box: watch for it (_on_package_seen)
+        if self.real and task.package and task.marker is not None and next_state == "NAV_TO_PICKUP":
+            self._sightings = []
+            if not self._watching:
+                self._send(self.watch_pub, {"on": True, "ids": [task.marker]})
+                self._watching = True
 
     # Both nav callbacks carry the task they were sent for: once a task can be
     # cancelled mid-drive, a late response or result belongs to a task that is
     # no longer current and must not advance (or fail) whatever runs now.
 
-    def _on_goal_response(self, future, task: Task) -> None:
+    def _on_goal_response(self, future, task: Task, seq: int = 0) -> None:
         goal_handle = future.result()
+        if seq and seq != self._nav_seq:
+            # replaced by a re-aim, or dropped for an early pick before Nav2 answered: cancel it
+            # (Nav2 preempts it for a re-aim anyway; for an early pick nothing else would stop it)
+            if goal_handle.accepted:
+                goal_handle.cancel_goal_async()
+            return
         if task is not self.current_task:
             if goal_handle.accepted:
                 goal_handle.cancel_goal_async()   # cancelled before Nav2 answered
@@ -620,10 +700,10 @@ class TaskManager(Node):
             return
         self._nav_goal_handle = goal_handle
         result_future = goal_handle.get_result_async()
-        result_future.add_done_callback(lambda f: self._on_nav_result(f, task))
+        result_future.add_done_callback(lambda f: self._on_nav_result(f, task, seq))
 
-    def _on_nav_result(self, future, task: Task) -> None:
-        if task is not self.current_task:
+    def _on_nav_result(self, future, task: Task, seq: int = 0) -> None:
+        if task is not self.current_task or (seq and seq != self._nav_seq):
             return
         self._nav_goal_handle = None
         res = future.result()
@@ -801,6 +881,10 @@ class TaskManager(Node):
         self._set_state("IDLE")
 
     def _set_state(self, state: str) -> None:
+        if self._watching and state != "NAV_TO_PICKUP":
+            self._send(self.watch_pub, {"on": False})
+            self._watching = False
+            self._retargeted = False
         self.state = state
         status = self._publish_status()
         self.get_logger().info(f"state -> {state} ({status})")

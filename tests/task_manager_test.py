@@ -684,3 +684,56 @@ def test_an_any_heading_waypoint_is_driven_to_along_the_way_in(tm):
     tm._tick()
     o = tm.nav_client.goals[-1][0].pose.pose.orientation
     assert math.atan2(2 * o.w * o.z, 1 - 2 * o.z * o.z) == pytest.approx(math.pi / 2)   # facing +y, toward N
+
+
+
+# -- the box seen on the way to the pickup (arm_driver's package watch) ------------------------
+
+def seen(tm, x, y, box=10):
+    tm.subs["/robot_0/package_seen"](_Msg(json.dumps({"id": box, "marker": box, "x": x, "y": y, "z": 0.8})))
+
+
+def watch_cmds(tm):
+    return [json.loads(m) for m in tm.pubs["/robot_0/package_watch"].sent]
+
+
+def test_the_box_seen_close_stops_nav_and_picks_from_there(real):
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table", survey=False)
+    real._tick()
+    assert watch_cmds(real) == [{"on": True, "ids": [10]}]
+    h = answer(real)                                              # Nav2 accepted, still driving
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"])
+    seen(real, 0.8, 0.1)
+    assert real.state == "NAV_TO_PICKUP"                          # one sighting isn't enough
+    seen(real, 0.82, 0.12)
+    assert h.cancelled and real.state == "PICKING"
+    assert requests(real)[-1] == {"cmd": "auto", "id": 10, "task_id": "r1", "return_to_start": True}
+    assert watch_cmds(real)[-1] == {"on": False}
+    h.result_future.resolve(types.SimpleNamespace(status=5))     # the cancelled goal's answer
+    assert real.state == "PICKING"                                # ... is not a failure
+
+
+def test_the_box_seen_far_reaims_nav_once_in_front_of_it(real):
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table", survey=False)
+    real._tick()
+    first = answer(real)
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"])
+    seen(real, 2.0, 0.0); seen(real, 2.02, 0.0)
+    goal = real.nav_client.goals[-1][0].pose.pose
+    assert len(real.nav_client.goals) == 2 and goal.position.x == pytest.approx(2.01 - 0.8, abs=0.02)
+    assert real.state == "NAV_TO_PICKUP"
+    first.result_future.resolve(types.SimpleNamespace(status=6))   # the preempted goal: ignored
+    assert real.state == "NAV_TO_PICKUP"
+    seen(real, 2.0, 0.0); seen(real, 2.0, 0.0)
+    assert len(real.nav_client.goals) == 2                         # re-aimed once only
+
+
+def test_another_box_or_a_stale_pose_is_ignored(real):
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table", survey=False)
+    real._tick()
+    answer(real)
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"] - 5.0)        # no fresh map pose
+    seen(real, 0.5, 0.0); seen(real, 0.5, 0.0)
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"])
+    seen(real, 0.5, 0.0, box=4); seen(real, 0.5, 0.0, box=4)
+    assert real.state == "NAV_TO_PICKUP"

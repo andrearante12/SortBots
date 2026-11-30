@@ -520,3 +520,18 @@ def test_live_mount_is_the_measured_mount_at_the_nav_pose_and_follows_the_head()
 ])
 def test_task_result_maps_pick_core_onto_the_task_words(action, result, want):
     assert ad.task_result(action, result) == want
+
+
+def test_package_sightings_take_a_box_or_its_locators():
+    found = {10: {"depth_pt": [0.0, 0.0, 1.0], "size_px": 14.0}, 0: {"pnp_pt": [0.1, 0.0, 1.2], "size_px": 9.0},
+             7: {"depth_pt": [0, 0, 1.0]}, 33: {"depth_pt": [0, 0, 1.0]}}
+    got = ad.package_sightings(found, {10}, {0: 10, 7: 4})
+    assert sorted((b, m) for b, m, _, _ in got) == [(10, 0), (10, 10)]
+
+
+def test_marker_in_base_puts_a_point_ahead_of_a_level_camera_ahead_of_the_robot():
+    T = [[1, 0, 0, -0.12], [0, 1, 0, 0], [0, 0, 1, 1.17], [0, 0, 0, 1]]
+    x, y, z = ad.marker_in_base([0.0, 0.0, 2.0], T)              # 2 m along the optical axis
+    assert (round(x, 3), round(y, 3), round(z, 3)) == (1.88, 0.0, 1.17)
+    x, y, z = ad.marker_in_base([0.5, 0.0, 2.0], T)              # right in the image = -y
+    assert y == -0.5

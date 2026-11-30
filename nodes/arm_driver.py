@@ -896,6 +896,38 @@ def retreat_move(start, now):
     return dx, dy, turn
 
 
+# Package watch (2026-11-30): while task_manager drives to a pickup it asks for the box's markers
+# (/package_watch); seen, it is reported in base_link (/package_seen) so the robot can stop and
+# pick from where it is, or re-aim at the box, instead of Nav2's last metre (it turned off its
+# path and dithered by the table there). Cheap on purpose: the pick's ArUco detector with no face
+# fits (want = empty), a few frames a second, and only while asked.
+WATCH_HZ = 3.0
+# camera_link (x forward, y left, z up) <- colour optical (x right, y down, z forward), ROS's
+# convention; the ~1.5 cm between camera_link and the colour imager is below what this needs
+R_LINK_OPT = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+
+
+def marker_in_base(pt_opt, T_base_link):
+    """A marker's point in the colour optical frame -> base_link (x, y, z), given the 4x4
+    base_link <- camera_link (the live head mount)."""
+    p = [sum(R_LINK_OPT[r][c] * pt_opt[c] for c in range(3)) for r in range(3)]
+    return tuple(sum(T_base_link[r][c] * p[c] for c in range(3)) + T_base_link[r][3] for r in range(3))
+
+
+def package_sightings(found: dict, ids, locators: dict) -> list:
+    """The detector's {marker id: entry} -> [(box id, marker id, optical point, size_px)] for the
+    boxes in `ids`: a box's own (top) marker, or one of its locators (a marker on another face)."""
+    out = []
+    for mid, e in found.items():
+        box = int(mid) if int(mid) in ids else locators.get(int(mid))
+        if box is None or box not in ids:
+            continue
+        pt = e.get("depth_pt") or e.get("pnp_pt")
+        if pt is not None:
+            out.append((box, int(mid), pt, float(e.get("size_px", 0.0))))
+    return out
+
+
 def task_result(action, result) -> str:
     """A package task's answer on /pick_result ("picked" / "placed" / "failed", the words
     task_manager and the sim's magnet_pick share) from pick_core's result for `action`.
@@ -1456,6 +1488,72 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                 log.info("visual odometry " + ("paused: the head is turning, the wheels are still"
                                                if want else "resumed"))
         node.create_timer(1.0 / VO_TICK_HZ, vo_tick, clock=steady)
+    # -- package watch while driving to a pickup (task_manager; WATCH_HZ's comment) ----------------
+    import types as _types
+    watch = {"ids": None, "subs": [], "cam": None, "det": None, "seq": -1, "until": 0.0}
+    seen_pub = node.create_publisher(String, f"/{robot_id}/package_seen", 10)
+    with open(REPO / "configs" / "sensors" / "d435_real.yaml") as f:
+        _m = yaml.safe_load(f)["mount"]
+    fixed_mount = rpy_matrix(_m["xyz"], _m["rpy"])
+
+    def watch_stop():
+        for sub in watch["subs"]:
+            node.destroy_subscription(sub)
+        watch.update(ids=None, subs=[], cam=None)
+
+    def on_watch(msg):
+        cmd = _json(msg.data) or {}
+        if not cmd.get("on"):
+            if watch["ids"] is not None:
+                log.info("package watch off")
+            return watch_stop()
+        try:
+            ids = {int(i) for i in cmd.get("ids") or []}
+        except (TypeError, ValueError):
+            return
+        if not ids:
+            return
+        import pick_ros
+        if watch["det"] is None:
+            import pick_core
+            watch["det"] = pick_core.MarkerDetector()
+            watch["det"].want = set()     # sightings only: no face fits
+        if watch["cam"] is None:
+            cam = pick_ros.RosCamera(_types.SimpleNamespace(last={}))
+            watch["subs"] = [
+                node.create_subscription(Image, f"/{robot_id}/camera/rgb", cam.on_rgb, qos_profile_sensor_data),
+                node.create_subscription(Image, f"/{robot_id}/camera/depth", cam.on_depth, qos_profile_sensor_data),
+                node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
+            ]
+            watch["cam"] = cam
+        watch["ids"], watch["until"] = ids, time.monotonic() + float(cmd.get("timeout_s", 600.0))
+        log.info(f"package watch on: boxes {sorted(ids)}")
+
+    def watch_tick():
+        if watch["ids"] is None or pick["thread"] is not None:
+            return                       # a pick has its own camera and detector
+        if time.monotonic() > watch["until"]:
+            log.info("package watch timed out")
+            return watch_stop()
+        fr = watch["cam"].latest()
+        if fr is None or fr["stamp"] == watch["seq"]:
+            return
+        watch["seq"] = fr["stamp"]
+        import head_cam
+        try:
+            found, _, _ = watch["det"].markers(fr["color"], fr["depth"], fr["K"])
+        except Exception as e:  # noqa: BLE001 - a bad frame must not kill the node
+            return log.warning(f"package watch: {e}", throttle_duration_sec=10.0)
+        T = live.get("T") if live.get("on") and live.get("T") is not None else fixed_mount
+        for box, mid, pt, size in package_sightings(found, watch["ids"], head_cam.PACKAGE_LOCATORS):
+            x, y, z = marker_in_base(pt, T)
+            seen_pub.publish(String(data=json.dumps({
+                "id": box, "marker": mid, "x": round(x, 3), "y": round(y, 3), "z": round(z, 3),
+                "dist": round(math.hypot(x, y), 3), "size_px": round(size, 1)})))
+
+    node.create_subscription(String, f"/{robot_id}/package_watch", on_watch, 10)
+    node.create_timer(1.0 / WATCH_HZ, watch_tick, clock=steady)
+
     last = {"t": time.monotonic(), "head": None, "arm": None}
 
     def logged(key, what, state, message):
