@@ -9,6 +9,7 @@ the fake action client records goals and the test decides how Nav2 answers.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import types
 from pathlib import Path
@@ -96,7 +97,7 @@ class _ActionClient:
     def wait_for_server(self, timeout_sec=0):
         return self.ready
 
-    def send_goal_async(self, goal):
+    def send_goal_async(self, goal, feedback_callback=None):
         f = _Future()
         self.goals.append((goal, f))
         return f
@@ -132,6 +133,8 @@ def _install_stubs():
     mod("geometry_msgs.msg", PoseStamped=_Pose)
     mod("nav2_msgs")
     mod("nav2_msgs.action", NavigateToPose=types.SimpleNamespace(Goal=_Goal))
+    mod("nav_msgs")
+    mod("nav_msgs.msg", Odometry=object)
     mod("std_msgs")
     mod("std_msgs.msg", String=_Msg)
 
@@ -661,3 +664,23 @@ def test_real_failures_carry_a_brief(real):
     real._tick()
     result(real, "failed")
     assert statuses(real)[-2]["brief"] == "pick failed"
+
+
+
+# -- arrival heading "any" (a waypoint that doesn't care which way the robot ends up facing) ----
+
+def test_arrival_yaw(tm):
+    ay = tm.mod.arrival_yaw
+    assert ay(3, 4, 1.0, "fixed", (0, 0, 0)) == 1.0
+    assert ay(3, 4, 1.0, "any", None) == 1.0                        # no pose: the waypoint's own
+    assert ay(1, 1, 0.0, "any", (0, 0, 2.0)) == pytest.approx(math.pi / 4)
+    assert ay(0.1, 0.0, 0.5, "any", (0, 0, 2.0)) == 2.0             # nearly there: no turn
+
+
+def test_an_any_heading_waypoint_is_driven_to_along_the_way_in(tm):
+    tm.wps_file.write_text(json.dumps({"sim": [{"name": "N", "x": 0, "y": 5, "yaw": 0, "heading": "any"}]}))
+    tm._odom_pose = (0.0, 0.0, 0.0)
+    dispatch(tm, goto="N", task_id="g1")
+    tm._tick()
+    o = tm.nav_client.goals[-1][0].pose.pose.orientation
+    assert math.atan2(2 * o.w * o.z, 1 - 2 * o.z * o.z) == pytest.approx(math.pi / 2)   # facing +y, toward N

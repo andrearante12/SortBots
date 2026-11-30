@@ -334,3 +334,13 @@ def test_rollup_reports_the_worst_state_across_a_fleet(maps):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_waypoint_arrival_heading_is_kept_and_checked():
+    import maps_lib as ml
+    out = ml.validate_waypoints([{"name": "A", "x": 1, "y": 2, "yaw": 0.5, "heading": "any"},
+                                 {"name": "B", "x": 0, "y": 0, "yaw": 1.0, "heading": "fixed"},
+                                 {"name": "C", "x": 0, "y": 0}])
+    assert out[0]["heading"] == "any" and "heading" not in out[1] and "heading" not in out[2]
+    with pytest.raises(ml.MapError):
+        ml.validate_waypoints([{"name": "D", "x": 0, "y": 0, "heading": "sideways"}])

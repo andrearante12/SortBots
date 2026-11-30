@@ -586,6 +586,12 @@
   .wp .del { padding-right: 6px; }
   .wp .del:hover { color: var(--stop); } .wp .ren:hover { color: var(--ink); }
   .wp .ren { opacity: 0; } .wp:hover .ren, .wp .ren:focus-visible { opacity: 1; }
+  /* arrival heading: the chip's second button, and its inline editor (operator.js startHeading) */
+  .wp .hd { background: none; border: none; color: var(--muted); padding: 0 3px; font-variant-numeric: tabular-nums; font-size: 11px; }
+  .wp .hd:hover { color: var(--ink); }
+  .wp .hdedit { display: inline-flex; align-items: center; gap: 2px; }
+  .wp .hdedit input { width: 4.2em; font: inherit; font-size: 11px; }
+  .wp .hdedit .any { font: inherit; font-size: 11px; padding: 0 5px; }
   .wp input { width: 9em; border: 1px solid var(--info); border-radius: 4px; padding: 0 4px; background: var(--surface); font-size: .84rem; }
   .tk .x { grid-column: 3; grid-row: 1 / 3; align-self: center; background: none; border: none; color: var(--faint); font-size: 1.1rem; padding: 0 2px; }
   .tk .x:hover { color: var(--stop); }

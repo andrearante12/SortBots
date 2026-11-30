@@ -840,6 +840,16 @@
       ctx.fillStyle = "#f2b705"; ctx.strokeStyle = palette.ink; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(a, b - 9); ctx.lineTo(a + 6, b); ctx.lineTo(a, b + 9); ctx.lineTo(a - 6, b); ctx.closePath();
       ctx.fill(); ctx.stroke();
+      // its arrival heading: an arrow (canvas y points down; the view's turn applies), or a ring for "any"
+      ctx.strokeStyle = palette.ink; ctx.lineWidth = 1.5;
+      if (w.heading === "any") { ctx.beginPath(); ctx.arc(a, b, 13, 0, 2 * Math.PI); ctx.setLineDash([2, 3]); ctx.stroke(); ctx.setLineDash([]); }
+      else {
+        const t = -((w.yaw || 0) + view.rot);
+        ctx.beginPath(); ctx.moveTo(a + Math.cos(t) * 9, b + Math.sin(t) * 9); ctx.lineTo(a + Math.cos(t) * 19, b + Math.sin(t) * 19);
+        ctx.moveTo(a + Math.cos(t) * 19, b + Math.sin(t) * 19); ctx.lineTo(a + Math.cos(t) * 19 - Math.cos(t - 0.5) * 6, b + Math.sin(t) * 19 - Math.sin(t - 0.5) * 6);
+        ctx.moveTo(a + Math.cos(t) * 19, b + Math.sin(t) * 19); ctx.lineTo(a + Math.cos(t) * 19 - Math.cos(t + 0.5) * 6, b + Math.sin(t) * 19 - Math.sin(t + 0.5) * 6);
+        ctx.stroke();
+      }
       ctx.fillStyle = palette.ink; ctx.fillText(w.name, a, b - 14);
     }
     // The gateway pin only matters to the comms overlay; shown while it or the tool is on.
@@ -2688,7 +2698,7 @@
     renderTaskOptions();
     if (renaming) return; // the 10 s poll would otherwise wipe the input mid-word
     $("#wps").innerHTML = waypoints.length ? waypoints.map((w) =>
-      `<span class="wp" data-wp="${esc(w.name)}"><button class="go" data-go="${esc(w.name)}" title="Send the selected robot here">${esc(w.name)}</button><button class="ren" data-ren="${esc(w.name)}" title="Rename ${esc(w.name)}" aria-label="Rename ${esc(w.name)}">&#9998;</button><button class="del" data-del="${esc(w.name)}" title="Delete ${esc(w.name)}" aria-label="Delete ${esc(w.name)}">&times;</button></span>`
+      `<span class="wp" data-wp="${esc(w.name)}"><button class="go" data-go="${esc(w.name)}" title="Send the selected robot here">${esc(w.name)}</button><button class="hd" data-hd="${esc(w.name)}" title="${w.heading === "any" ? "Arrives facing the way it drove in (no turn at the end)" : `Arrives facing ${headingDeg(w)}° (map frame)`}: click to change" aria-label="Arrival heading of ${esc(w.name)}">${w.heading === "any" ? "any" : `${headingDeg(w)}°`}</button><button class="ren" data-ren="${esc(w.name)}" title="Rename ${esc(w.name)}" aria-label="Rename ${esc(w.name)}">&#9998;</button><button class="del" data-del="${esc(w.name)}" title="Delete ${esc(w.name)}" aria-label="Delete ${esc(w.name)}">&times;</button></span>`
     ).join("") : `<div class="none" style="padding:0">None yet. Click Add, then the map.</div>`;
   }
 
@@ -2696,6 +2706,41 @@
   // each send the selected robot there first). The chip's label becomes a text field. Enter or leaving the field
   // saves, Escape cancels. Same limits serve.py enforces (maps_lib.validate_waypoints),
   // checked here first so a typo gets a message instead of a 400.
+  // Arrival heading (2026-11-30): the angle the robot faces at the waypoint, map frame, ccw from
+  // +x (drag on the map while placing, or type it here), or "any": task_manager aims the goal
+  // along the robot's way in, so Nav2 doesn't turn on the spot at the end (it dithered at a
+  // pickup to face a 0 deg nobody chose, the default of a click without a drag).
+  const headingDeg = (w) => Math.round((((w.yaw || 0) * 180) / Math.PI + 360) % 360);
+  function startHeading(name) {
+    const chip = [...document.querySelectorAll("#wps .wp")].find((c) => c.dataset.wp === name);
+    const w = waypoints.find((x) => x.name === name);
+    if (!chip || !w) return;
+    renaming = name;   // the same guard as a rename: refreshes leave the chip alone meanwhile
+    const box = document.createElement("span");
+    box.className = "hdedit";
+    box.innerHTML = `<input type="number" min="0" max="359" step="5" aria-label="Arrival heading of ${esc(name)} in degrees"><span>°</span><button type="button" class="any" title="Arrive facing the way it drove in">Any</button>`;
+    const input = box.querySelector("input");
+    input.value = headingDeg(w);
+    chip.querySelector(".hd").replaceWith(box);
+    input.focus(); input.select();
+    let finished = false;
+    const finish = (how) => {
+      if (finished) return;
+      finished = true; renaming = null;
+      if (how === "any") return saveWaypoints(waypoints.map((x) => (x.name === name ? { ...x, heading: "any" } : x)));
+      const deg = Number(input.value);
+      if (how !== "save" || !Number.isFinite(deg)) return renderWaypoints();
+      const yaw = Math.atan2(Math.sin((deg * Math.PI) / 180), Math.cos((deg * Math.PI) / 180));
+      saveWaypoints(waypoints.map((x) => { if (x.name !== name) return x; const { heading, ...rest } = x; return { ...rest, yaw }; }));
+    };
+    box.querySelector(".any").addEventListener("mousedown", (e) => e.preventDefault());   // keep the input's blur from saving first
+    box.querySelector(".any").addEventListener("click", () => finish("any"));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); finish("save"); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish("cancel"); }
+    });
+    input.addEventListener("blur", () => finish("save"));
+  }
   function startRename(name) {
     const chip = [...document.querySelectorAll("#wps .wp")].find((c) => c.dataset.wp === name);
     if (!chip) return;
@@ -3271,12 +3316,18 @@
     if (id) cancelTask(id);
   });
   $("#wps").addEventListener("click", (e) => {
-    const go = e.target.dataset.go, del = e.target.dataset.del, ren = e.target.dataset.ren;
+    const go = e.target.dataset.go, del = e.target.dataset.del, ren = e.target.dataset.ren, hd = e.target.dataset.hd;
     if (ren) return startRename(ren);
+    if (hd) return startHeading(hd);
     if (go) {
       const w = waypoints.find((x) => x.name === go);
       if (!selected) return toast("Select a robot first, then pick a waypoint");
-      if (w) sendNav(selected, w.x, w.y, w.yaw || 0, w.name);
+      const r = robots.get(selected);
+      // "any": aimed along the way in from where the robot is (task_manager's arrival_yaw)
+      const yaw = w && w.heading === "any" && r && r.pose
+        ? (Math.hypot(w.x - r.pose.x, w.y - r.pose.y) < 0.3 ? r.pose.yaw : Math.atan2(w.y - r.pose.y, w.x - r.pose.x))
+        : (w && w.yaw) || 0;
+      if (w) sendNav(selected, w.x, w.y, yaw, w.name);
     } else if (del && confirm(`Delete waypoint ${del}?`)) {
       saveWaypoints(waypoints.filter((w) => w.name !== del));
     }

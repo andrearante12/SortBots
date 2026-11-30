@@ -106,6 +106,7 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
@@ -152,6 +153,26 @@ MODE_RESEND_SEC = 2.0
 NAV_BRIEF = {203: "start off map", 204: "goal off map", 205: "start blocked", 206: "goal blocked",
              207: "plan timeout", 208: "no path", 104: "too slow", 105: "stuck", 106: "no safe move",
              107: "drive timeout"}
+
+
+# A waypoint with heading "any" (nodes/waypoints.py): the goal's yaw is the bearing from the
+# robot to it when the leg starts, so Nav2 arrives as it drove in instead of turning on the spot
+# at the end; a fixed 0 deg had the robot dither at the pickup to face map +x, whichever way the
+# box was (Jetson 2026-11-30). Nearer than this the bearing is noise: keep the robot's own yaw.
+ANY_HEADING_MIN_M = 0.3
+FEEDBACK_POSE_MAX_AGE_S = 120.0   # Nav2's last map-frame pose beats odometry's this long
+
+
+def arrival_yaw(wp_x: float, wp_y: float, wp_yaw: float, heading: str, robot) -> float:
+    """The goal yaw for a waypoint: its own for "fixed"; for "any", the bearing from `robot`
+    (x, y, yaw in the map frame, or None) to it, the robot's yaw when it is nearly there, and
+    the waypoint's own when nothing says where the robot is."""
+    if heading != "any" or robot is None:
+        return wp_yaw
+    dx, dy = wp_x - robot[0], wp_y - robot[1]
+    if math.hypot(dx, dy) < ANY_HEADING_MIN_M:
+        return robot[2]
+    return math.atan2(dy, dx)
 
 
 def nav_brief(status: int, error_code: int | None) -> str:
@@ -289,6 +310,12 @@ class TaskManager(Node):
         self.mode_pub = self.create_publisher(String, f"/{robot_id}/robot_mode_cmd", 10)
         self.create_subscription(String, f"/{robot_id}/robot_mode", self._on_robot_mode, 10)
         self.robot_mode: str | None = None
+        # Where the robot is, for a heading-"any" waypoint (arrival_yaw): Nav2's feedback during a
+        # leg (map frame), else odometry (the odom frame, which a fresh map starts on). No TF
+        # listener: decoding /tf in Python is ~20% of an Orin core (nodes/obstacle_cloud.py).
+        self._fb_pose: tuple | None = None        # (x, y, yaw, monotonic time)
+        self._odom_pose: tuple | None = None
+        self.create_subscription(Odometry, f"/{robot_id}/odom", self._on_odom, 10)
         self._mode_wait: dict | None = None       # {deadline, sent, then}: waiting for nav mode
 
         self.create_subscription(
@@ -519,8 +546,29 @@ class TaskManager(Node):
             self._end_task("FAILED", brief=f"{'pick' if self.state == 'PICKING' else 'unload'} timeout",
                            reason=f"no pick_result in {PICK_TIMEOUT_SEC:.0f} s")
 
+    def _on_odom(self, msg) -> None:
+        q, p = msg.pose.pose.orientation, msg.pose.pose.position
+        self._odom_pose = (p.x, p.y, math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+
+    def _on_nav_feedback(self, fb_msg) -> None:
+        try:
+            p = fb_msg.feedback.current_pose.pose
+        except AttributeError:
+            return
+        q = p.orientation
+        self._fb_pose = (p.position.x, p.position.y,
+                         math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)),
+                         time.monotonic())
+
+    def _robot_pose(self):
+        fb = self._fb_pose
+        if fb is not None and time.monotonic() - fb[3] <= FEEDBACK_POSE_MAX_AGE_S:
+            return fb[:3]
+        return self._odom_pose
+
     def _start_nav(self, wp: Waypoint, next_state: str) -> None:
-        x, y, yaw = wp.x, wp.y, wp.yaw
+        x, y = wp.x, wp.y
+        yaw = arrival_yaw(x, y, wp.yaw, getattr(wp, "heading", "fixed"), self._robot_pose())
         self.step = None
 
         goal = NavigateToPose.Goal()
@@ -541,7 +589,7 @@ class TaskManager(Node):
         self._set_state(next_state)
         self._nav_goal_handle = None
         task = self.current_task
-        send_future = self.nav_client.send_goal_async(goal)
+        send_future = self.nav_client.send_goal_async(goal, feedback_callback=self._on_nav_feedback)
         send_future.add_done_callback(lambda f: self._on_goal_response(f, task))
 
     # Both nav callbacks carry the task they were sent for: once a task can be
