@@ -38,8 +38,11 @@ max_base_turn_deg: 3.0
 cloud_voxel_m: 0.01      # /zone_cloud and data/zones/<zone>.npy
 cloud_max_points: 200000
 # false: the verdict is reported, and the task goes on whatever it says (first runs, while the
-# self box and the thresholds are tuned on the robot)
-gate: true
+# self box and the thresholds are tuned on the robot). OFF on the robot for now: the first
+# survey there (2026-11-29) saw only 75% of the front ring (the strip ahead to ~0.55 m stayed
+# unseen: the arm at rest in the view, or the head-to-camera offset at steep tilt, unchecked)
+# and 3 cells against the body. Back to true once those are understood.
+gate: false
 
 # -- nodes/zone_grid.py --------------------------------------------------------------------------
 stride: 4
