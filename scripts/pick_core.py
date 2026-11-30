@@ -126,6 +126,10 @@ FIND_SURVEY_FRAMES = 6
 # before saying the top marker won't read.
 LOCATOR_TOP_UP_M, LOCATOR_APPROACHES = 0.03, 2
 ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
+# approach_any_marker: a marker that isn't a package's this near the pan axis is the robot's own
+# (one on its body, 16 cm off and 5 cm under the arm, was "driven up to": a 101 deg turn, and
+# again from there, since it went along; 2026-11-29). In reach, a drive-up couldn't help anyway.
+ANY_MIN_R_M = 0.35
 # A package's top marker found smaller than this (px across) is too far to lock: found in a few
 # frames, it gave the lock 0-3 of 20 a metre off (box 4, 8-11 px, 2026-11-28), and stepping the arm
 # aside can't help that. The base drives up to it first (approach), as for a front marker.
@@ -2021,7 +2025,17 @@ class PickCore:
         locs = tuple(i for i, b in head_cam.PACKAGE_LOCATORS.items() if b in want)
         anym = (ANY_MARKER,) if self.cfg.approach_any_marker and not self.unloading else ()
         look = (want + locs + anym) if (locs or anym or len(want) > 1) else self.marker_id
-        seen = self.entries(look, n=3, timeout=1.5, give_up_s=1.0)
+
+        def near_hint(e):   # a marker that's no package's, in reach: the robot's own (ANY_MIN_R_M)
+            if int(e.get("id", self.marker_id)) in want + locs or e.get("centre") is None:
+                return False
+            hd = e.get("head_deg") or (self.head_now()["head_pan"], self.head_now()["head_tilt"])
+            p = (self.hc.matrix(*hd) @ np.append(e["centre"], 1.0))[:3]
+            return float(np.hypot(p[0] - head_cam.PAN_AXIS_X_M, p[1])) < ANY_MIN_R_M
+
+        def glance(**kw):
+            return [e for e in self.entries(look, **kw) if not (anym and near_hint(e))]
+        seen = glance(n=3, timeout=1.5, give_up_s=1.0)
         if not seen and not search:
             st["flag"] = "HELD"
             return True
@@ -2042,7 +2056,7 @@ class PickCore:
                 tried.add(key)
                 if not self.move_head(pan, tilt):
                     return False
-                seen = self.entries(look, n=3, timeout=1.2, give_up_s=0.8)
+                seen = glance(n=3, timeout=1.2, give_up_s=0.8)
                 if seen:
                     break
             if not seen:

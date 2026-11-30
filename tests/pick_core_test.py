@@ -1325,6 +1325,33 @@ def test_any_marker_in_view_is_driven_up_to_when_asked():
     assert core.auto_pick() == "failed" and world.moves == [] and world.turns == []
 
 
+def test_the_robots_own_marker_is_no_box_to_drive_up_to():
+    # 2026-11-29: marker 1, on the robot 16 cm from the arm, stopped the head search and was
+    # "driven up to" (a 101 deg turn, twice: it went along). The box was further round.
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, approach_any_marker=True)
+    core.go_rest()
+    pan0 = bus.pos["head_pan"]
+    own = np.array([0.15, 0.06, -0.05])          # on the robot: where it is whatever the base does
+    moves = []
+    core.base = types.SimpleNamespace(move=lambda *a: moves.append(a) or True,
+                                      move_xy=lambda *a: moves.append(a) or True,
+                                      turn=lambda *a: moves.append(a) or True)
+
+    def entries(marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        out = []
+        for k in range(n):
+            if pc.ANY_MARKER in ids:
+                out.append(marker_entry(bus, own, k=k, marker_id=1))
+            if (10 in ids or pc.ANY_MARKER in ids) and abs(bus.pos["head_pan"] - pan0) > 20:
+                out.append(marker_entry(bus, TARGET, k=k, marker_id=10))
+        return out
+    core.entries = entries
+    assert core.auto_pick(10) == "placed", reports[-4:]
+    assert not any("marker 1 (not a package's)" in note for _, note in reports)
+    assert moves == [], moves
+
+
 class FlickerWorld(StrafeWorld):
     """One flat box whose top marker, beyond readable_m, is a few px and reads one frame in five."""
 
