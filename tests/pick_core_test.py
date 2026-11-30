@@ -216,6 +216,9 @@ def fake_entries(bus, p_base, normal=(0.0, 0.0, 1.0), visible=lambda: True):
 
 
 def make_core(q_deg=None, head=pc.PICK_HEAD, magnet_confirms=True, place=True, rest=True, **cfg):
+    # TARGET predates the basket and sits 5 cm from the place pose, where the real basket is: the
+    # basket rule (skip_basket) only in the tests about it
+    cfg.setdefault("skip_basket", False)
     bus = FakeBus(q_deg, head)
     log = bus.log
     mag = FakeMagnet(log, magnet_confirms)
@@ -1350,6 +1353,43 @@ def test_the_robots_own_marker_is_no_box_to_drive_up_to():
     assert core.auto_pick(10) == "placed", reports[-4:]
     assert not any("marker 1 (not a package's)" in note for _, note in reports)
     assert moves == [], moves
+
+
+def test_pick_leaves_the_box_in_its_own_basket_and_finds_the_one_its_arm_hides():
+    # 2026-11-29: Pick's search found box 10 in the basket and moved it to the other half; the
+    # box the arm hid at rest was never looked for
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
+    core, bus, mag, reports = make_core(skip_basket=True)
+    core.go_rest()
+    pan0 = bus.pos["shoulder_pan"]
+    in_basket = KIN.tool_point(POSES.place_q, HC.magnet_m) + [0.0, 0.0, 0.01]
+
+    def entries(marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        out = []
+        for k in range(n):
+            if 4 in ids or pc.ANY_MARKER in ids:
+                out.append(marker_entry(bus, in_basket, k=k, marker_id=4))
+            if (10 in ids or pc.ANY_MARKER in ids) and abs(bus.pos["shoulder_pan"] - pan0) > 20:
+                out.append(marker_entry(bus, outside, k=k, marker_id=10))
+        return out
+    outside = np.array([0.236, 0.023, 0.194])   # test_a_high_grab's box: well clear of the basket
+    core.entries = entries
+    assert core.auto_pick() == "placed", reports[-4:]
+    assert core.marker_id == 10
+    assert not any("marker 4 in view" in note or "LOCKED" in note and "4" == str(core.marker_id)
+                   for _, note in reports)
+    assert [e["id"] for e in pc.cargo()] == [10]
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
+
+
+def test_a_box_is_listed_in_one_place_only():
+    pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None
+    pc.cargo_add(10, 0)
+    pc.cargo_add(4, 1)
+    pc.cargo_add(10, 1)      # box 10 picked up again and put in the other half
+    assert pc.cargo() == [{"id": 4, "spot": 1}, {"id": 10, "spot": 1}] and pc._FILLED_SPOTS == {1}
+    pc._CARGO.clear(); pc._FILLED_SPOTS.clear()
 
 
 class FlickerWorld(StrafeWorld):

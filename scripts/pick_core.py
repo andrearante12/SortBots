@@ -130,6 +130,11 @@ ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
 # (one on its body, 16 cm off and 5 cm under the arm, was "driven up to": a 101 deg turn, and
 # again from there, since it went along; 2026-11-29). In reach, a drive-up couldn't help anyway.
 ANY_MIN_R_M = 0.35
+# A package marker this near a place spot (xy), and under the place pose's magnet + BASKET_UP_M,
+# is in the robot's own basket: Pick leaves it alone (only Unload takes boxes from there). Pick's
+# head search found box 10 in the basket, 16 cm out, and moved it to the other half (2026-11-29).
+BASKET_R_M = 0.12
+BASKET_UP_M = 0.12
 # A package's top marker found smaller than this (px across) is too far to lock: found in a few
 # frames, it gave the lock 0-3 of 20 a metre off (box 4, 8-11 px, 2026-11-28), and stepping the arm
 # aside can't help that. The base drives up to it first (approach), as for a front marker.
@@ -183,7 +188,12 @@ def cargo():
 
 
 def cargo_add(marker_id, spot):
+    """A box is in one place: an older entry for the same id (picked up again from wherever it
+    was, by hand or by Pick) goes first."""
+    _CARGO[:] = [e for e in _CARGO if e["id"] != int(marker_id)]
     _CARGO.append({"id": int(marker_id), "spot": None if spot is None else int(spot)})
+    _FILLED_SPOTS.clear()
+    _FILLED_SPOTS.update(e["spot"] for e in _CARGO if e["spot"] is not None)
     _cargo_save()
 
 
@@ -269,6 +279,8 @@ class PickConfig:
     # not handeye's (2026-11-29, for speed): yes/no reach checks by the quick IK search and paths
     # solved on from their last pose (face_ik), and go_rest at rest_dps. Off, every solve and the
     # trip to rest are handeye's own (the tests that hold PickCore to handeye's writes).
+    # not handeye's (2026-11-29): Pick leaves a package in the robot's own basket alone (in_basket)
+    skip_basket: bool = True
     fast_ik: bool = True
     rest_dps: float = REST_DPS
     place_release_cm: float | None = None   # place_hover lets go this high over the place pose (None: the hover)
@@ -938,11 +950,14 @@ class PickCore:
         if self.find_ids and not st.get("visible"):
             # several packages and none chosen yet (find_marker saw none, e.g. the arm hid the
             # body): which one is seen from here
-            seen = self.entries(self.find_ids, n=3, timeout=1.5, give_up_s=1.0)
+            seen = [e for e in self.entries(self.find_ids, n=3, timeout=1.5, give_up_s=1.0)
+                    if self.unloading or not self.in_basket(e)]
             if seen:
                 hp = self.head_now()
                 self.choose(seen, self.hc.matrix(hp["head_pan"], hp["head_tilt"]))
-        ents = self.entries(self.marker_id, n=LOCK_FRAMES, timeout=6.0)
+        # Pick never locks a box already in the basket (in_basket): that one is Unload's
+        ents = [e for e in self.entries(self.marker_id, n=LOCK_FRAMES, timeout=6.0)
+                if self.unloading or not self.in_basket(e)]
         pts = np.array([m["target_pt"] for m in ents]).reshape(-1, 3)
         cons = (consolidate(ents, cfg.marker_m, head_cam.target_offset(self.marker_id))
                 if len(ents) >= LOCK_MIN_FRAMES else None)
@@ -2034,7 +2049,8 @@ class PickCore:
             return float(np.hypot(p[0] - head_cam.PAN_AXIS_X_M, p[1])) < ANY_MIN_R_M
 
         def glance(**kw):
-            return [e for e in self.entries(look, **kw) if not (anym and near_hint(e))]
+            return [e for e in self.entries(look, **kw)
+                    if not (anym and near_hint(e)) and not (not self.unloading and self.in_basket(e))]
         seen = glance(n=3, timeout=1.5, give_up_s=1.0)
         if not seen and not search:
             st["flag"] = "HELD"
@@ -2107,6 +2123,20 @@ class PickCore:
             return True
         self.say(f"marker {self.marker_id} in view, head {hg['head_pan']:+.0f}/{hg['head_tilt']:+.0f}", 8.0)
         return True
+
+    def in_basket(self, e):
+        """A package marker's sighting that sits in the robot's own basket (BASKET_R_M of a place
+        spot, under the place pose's magnet + BASKET_UP_M). False without a place pose."""
+        q_pl = self.st.get("place_q")
+        if not self.cfg.skip_basket or q_pl is None or e.get("centre") is None:
+            return False
+        hd = e.get("head_deg") or (self.head_now()["head_pan"], self.head_now()["head_tilt"])
+        p = (self.hc.matrix(*hd) @ np.append(e["centre"], 1.0))[:3]
+        tool = self.kin.tool_point(q_pl, self.hc.magnet_m)
+        if p[2] > tool[2] + BASKET_UP_M:
+            return False
+        return any(float(np.hypot(p[0] - tool[0] - dx / 100.0, p[1] - tool[1] - dy / 100.0)) < BASKET_R_M
+                   for dx, dy in (self.cfg.place_spots_cm or [(0.0, 0.0)]))
 
     def locate(self, seen, T):
         """find_marker saw only front markers: st["approach"] = (box, where its top is, arm
@@ -2294,7 +2324,8 @@ class PickCore:
             if look is not None and not self.move_head(*look):
                 return ()
             locs = tuple(i for i, b in head_cam.PACKAGE_LOCATORS.items() if b in ids)
-            seen = self.entries(tuple(ids) + locs, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+            seen = [e for e in self.entries(tuple(ids) + locs, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+                    if self.unloading or not self.in_basket(e)]
             for e in seen:   # a front marker stands for its box, where the box's centre is
                 b = head_cam.PACKAGE_LOCATORS.get(int(e.get("id", -1)))
                 if b is not None and e.get("centre") is not None:
