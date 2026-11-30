@@ -255,6 +255,7 @@ def main(argv=None) -> int:
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, Image, JointState, PointCloud2, PointField
     from std_msgs.msg import String
+    from std_srvs.srv import Empty
     from tf2_ros import Buffer, TransformListener
 
     from obstacle_cloud import depth_to_metres, quat_matrix
@@ -290,6 +291,15 @@ def main(argv=None) -> int:
             self.wheels: str | None = None
             self.wheels_at = -1e9
             self.create_subscription(String, f"/{rid}/base_status", self.on_base_status, 10)
+            # Mapping is paused for the survey: the head looks down at bare floor, where visual
+            # odometry loses track (12 resets in an 11 s survey, Jetson 2026-11-29) and RTAB-Map
+            # would add nodes on a pose that isn't moving with the robot. It resumes once the
+            # head is back at its nav pose, on the view odometry last tracked (finish/_release).
+            self.map_pause = self.create_client(Empty, f"/{rid}/rtabmap/pause")
+            self.map_resume = self.create_client(Empty, f"/{rid}/rtabmap/resume")
+            self.mapping_paused = False
+            self.head_nav: tuple | None = None
+            self.restore: dict | None = None   # the result, held until the head is home
             self.create_timer(0.1, self.step, clock=self.steady)
             self.status({"state": "idle"})
             self.get_logger().info(f"up for {rid}: {len(cfg['poses'].get('pick', []))} pick poses, "
@@ -309,6 +319,8 @@ def main(argv=None) -> int:
                 return
             if isinstance(s, dict) and "pan" in s and "tilt" in s:
                 self.head, self.head_at = (float(s["pan"]), float(s["tilt"])), self.now()
+            if isinstance(s, dict) and isinstance(s.get("nav"), dict):
+                self.head_nav = (float(s["nav"]["pan"]), float(s["nav"]["tilt"]))
 
         def on_base_status(self, m):
             try:
@@ -339,6 +351,11 @@ def main(argv=None) -> int:
                 return
             if self.job:
                 self.finish(False, "replaced by a new survey")
+            if self.restore:
+                self._release()
+            if self.map_pause.service_is_ready():
+                self.map_pause.call_async(Empty.Request())
+                self.mapping_paused = True
             poses = cfg["poses"].get(cmd["kind"]) or []
             self.job = {"task_id": cmd.get("task_id"), "zone": cmd.get("zone"), "kind": cmd["kind"],
                         "t0": self.now()}
@@ -387,6 +404,8 @@ def main(argv=None) -> int:
 
         # -- the loop ----------------------------------------------------------------------------
         def step(self):
+            if self.restore is not None:
+                return self._restoring()
             if self.seq is None:
                 return
             now = self.now()
@@ -428,7 +447,8 @@ def main(argv=None) -> int:
             body = {"task_id": job.get("task_id"), "zone": job.get("zone"), "kind": job.get("kind"),
                     "ok": ok, "note": "; ".join([note] + notes), "verdict": verdict,
                     "elapsed_s": round(self.now() - job.get("t0", self.now()), 1)}
-            self.result_pub.publish(String(data=json.dumps(body, default=str)))
+            # the result waits for the head to be home and mapping to resume (_restoring)
+            self.restore = {"body": body, "deadline": self.now() + 5.0, "home_at": None}
             self.get_logger().info(f"survey {job.get('zone')!r}: {'ok' if ok else 'NOT ok'}: {body['note']}")
             status = {"state": "done" if ok else "failed", **body}
             if survey is not None:
@@ -439,6 +459,26 @@ def main(argv=None) -> int:
                 self.publish_cloud(pts)
                 self.save(job, status, pts)
             self.status(status)
+
+        def _restoring(self):
+            """After a survey: wait for the head at its nav pose (head_state), 0.5 s more for
+            the live head TF and odometry to settle on it, then resume mapping and answer."""
+            r, now = self.restore, self.now()
+            home = (self.head is not None and self.head_nav is not None and now - self.head_at < 1.0
+                    and max(abs(self.head[0] - self.head_nav[0]), abs(self.head[1] - self.head_nav[1]))
+                    <= math.radians(cfg["head_tol_deg"]))
+            if home and r["home_at"] is None:
+                r["home_at"] = now
+            if (r["home_at"] is not None and now - r["home_at"] >= 0.5) or now >= r["deadline"]:
+                self._release()
+
+        def _release(self):
+            r, self.restore = self.restore, None
+            if self.mapping_paused and self.map_resume.service_is_ready():
+                self.map_resume.call_async(Empty.Request())
+            self.mapping_paused = False
+            if r is not None:
+                self.result_pub.publish(String(data=json.dumps(r["body"], default=str)))
 
         def publish_cloud(self, pts: np.ndarray):
             out = PointCloud2()

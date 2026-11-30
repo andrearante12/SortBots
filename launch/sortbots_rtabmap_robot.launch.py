@@ -167,6 +167,7 @@ def generate_launch_description():
     depth_filter = LaunchConfiguration("depth_filter")
     recon_source = LaunchConfiguration("recon_source")
     wait_imu_to_init = LaunchConfiguration("wait_imu_to_init")
+    wheel_odometry = LaunchConfiguration("wheel_odometry")
     slam_role = LaunchConfiguration("slam_role")
     keyframe_rate = LaunchConfiguration("keyframe_rate")
     keyframe_decimation = LaunchConfiguration("keyframe_decimation")
@@ -339,6 +340,17 @@ def generate_launch_description():
                 "robot until a base driver publishes wheel/optical odom — two "
                 "odom sources would fight over the same TF edge, so flip this "
                 "back off the day nodes/base_driver.py exists."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "wheel_odometry",
+            default_value="false",
+            description=(
+                "Real robot driving itself (sortbots_bringup sets it with nav2 on "
+                "platform:=real): rgbd_odometry takes nodes/base_driver.py's "
+                "<robot_id>/wheel_odom -> base_link TF as its motion guess and is "
+                "held planar (Reg/Force3DoF). Its TF then becomes "
+                "odom -> wheel_odom, the correction above the wheels."
             ),
         ),
         DeclareLaunchArgument(
@@ -547,6 +559,20 @@ def generate_launch_description():
                 # 2.4 -> 1.3 m, SLAM ATE 2.6 -> 0.7 m. At 1x speed SLAM ATE is
                 # unchanged (0.19 m); short-window drift is ~1-2 points higher.
                 "Odom/Strategy": "1",
+                # wheel_odometry:=true. The guess is the wheels' motion since the last
+                # frame, which seeds the feature search (a turn the camera alone would
+                # lose is no longer a jump in the dark), and with it set rgbd_odometry
+                # publishes odom -> wheel_odom instead of odom -> base_link, so the
+                # tree is odom -> wheel_odom -> base_link: base_link moves with the wheels
+                # at 30 Hz, and visual odometry corrects above them. Force3DoF because a
+                # robot on its own wheels moves in the floor's plane (the 6-DoF estimate
+                # had base_link 11 cm under the floor and 3 deg tilted, Jetson 2026-11-29).
+                # Off without Nav2, where the robot may be carried with its wheels free.
+                "guess_frame_id": PythonExpression([
+                    "'", robot_id, "/wheel_odom' if '", wheel_odometry,
+                    "'.lower() in ('true', '1') else ''"]),
+                "Reg/Force3DoF": PythonExpression([
+                    "'true' if '", wheel_odometry, "'.lower() in ('true', '1') else 'false'"]),
             }],
             remappings=[
                 ("rgb/image", ["/", robot_id, "/camera/rgb"]),

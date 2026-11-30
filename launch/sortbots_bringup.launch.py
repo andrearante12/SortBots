@@ -274,13 +274,19 @@ def _make_per_robot_actions(
         # drive pad (and later Nav2) drive both platforms. Real only: Isaac drives the sim's
         # wheels itself. It opens the wheel board only while commands arrive, so the Robot
         # view's drive bridge can still have it the rest of the time (nodes/base_driver.py).
+        # With Nav2 on, the base is driving itself, so its wheel odometry becomes
+        # rgbd_odometry's motion guess (the TF <id>/wheel_odom -> base_link; see
+        # base_driver.py and sortbots_rtabmap_robot.launch.py's wheel_odometry). Without it
+        # the pose was visual odometry alone, 0.3-0.9 s late (Nav2 overshot its turns) and
+        # lost whenever the head looked at bare floor (Jetson 2026-11-29).
+        wheel_odom = platform == "real" and as_bool(nav2)
         if platform == "real":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
                     "--robot-id", rid,
-                ],
+                ] + (["--odom-tf"] if wheel_odom else []),
                 output="screen",
             ))
         # The arm's board: the pan/tilt head on /<id>/head_cmd (the camera tile's sliders),
@@ -352,6 +358,7 @@ def _make_per_robot_actions(
             rtabmap_args["camera_odometry"] = "true"
             rtabmap_args["wait_imu_to_init"] = "false"
             rtabmap_args["slam_role"] = slam_role
+            rtabmap_args["wheel_odometry"] = "true" if wheel_odom else "false"
         # Map-lifecycle overrides (localization / an explicit --map path /
         # delete_db_on_start) are a single-robot concept today — see module
         # docstring; every OTHER robot in a multi-robot robot_ids list falls

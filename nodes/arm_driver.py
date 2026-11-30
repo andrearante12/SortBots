@@ -852,6 +852,26 @@ def _json(text):
     return v if isinstance(v, dict) else None
 
 
+# Visual odometry paused while the head turns over still wheels (run_node's vo_tick). A turning
+# head is a moving camera on a still body: odometry sees the whole view swing and, with the head
+# TF a servo's lag behind, reads part of the swing as the body's. The robot's pose on the map
+# wandered with every head sweep of a pick or a survey, and odometry lost track 12 times in one
+# survey (Jetson 2026-11-29). Paused, odom -> wheel_odom holds and the wheels keep base_link; on
+# resume odometry tracks the new view or resets to its last pose, both right for a still base.
+VO_TICK_HZ = 20.0
+VO_SETTLE_S = 0.6        # held this long after the head's last change: the servo settles, the TF catches up
+VO_HEAD_STEP_DEG = 0.3   # a smaller change is read jitter, not a turn
+
+
+def vo_should_pause(now: float, head_moved_at: float, wheels_raw) -> bool:
+    """Pause visual odometry: the head changed within VO_SETTLE_S and the wheels are still.
+    wheels_raw is base_driver's last sent speeds (None: no base_status yet, so taken as still);
+    while the wheels drive, odometry must run, whatever the head does."""
+    if wheels_raw and any(wheels_raw):
+        return False
+    return now - head_moved_at < VO_SETTLE_S
+
+
 def task_result(action, result) -> str:
     """A package task's answer on /pick_result ("picked" / "placed" / "failed", the words
     task_manager and the sim's magnet_pick share) from pick_core's result for `action`.
@@ -1365,6 +1385,32 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         node.create_timer(1.0 / HEAD_TF_HZ, publish_head_tf, clock=steady)
         log.info(f"head_tf live: base_link -> camera_link from the head at {HEAD_TF_HZ:.0f} Hz"
                  f"{'' if live['hc'] else ' (no head model: fixed mount)'}")
+
+        # Visual odometry held still while the head turns and the wheels don't (vo_should_pause).
+        from std_srvs.srv import Empty as _Empty
+        vo_cli = {"pause": node.create_client(_Empty, f"/{robot_id}/rgbd_odometry/pause_odom"),
+                  "resume": node.create_client(_Empty, f"/{robot_id}/rgbd_odometry/resume_odom")}
+        vo = {"paused": False, "moved_at": -1e9, "last": None}
+
+        def vo_tick():
+            now = time.monotonic()
+            cur = head_deg_now()
+            if cur is not None:
+                c = (float(cur["head_pan"]), float(cur["head_tilt"]))
+                if vo["last"] is None:
+                    vo["last"] = c
+                elif max(abs(c[0] - vo["last"][0]), abs(c[1] - vo["last"][1])) > VO_HEAD_STEP_DEG:
+                    vo["moved_at"], vo["last"] = now, c
+            want = vo_should_pause(now, vo["moved_at"], (base_state["st"] or {}).get("wheels_raw"))
+            if want != vo["paused"]:
+                cli = vo_cli["pause" if want else "resume"]
+                if not cli.service_is_ready():
+                    return
+                cli.call_async(_Empty.Request())
+                vo["paused"] = want
+                log.info("visual odometry " + ("paused: the head is turning, the wheels are still"
+                                               if want else "resumed"))
+        node.create_timer(1.0 / VO_TICK_HZ, vo_tick, clock=steady)
     last = {"t": time.monotonic(), "head": None, "arm": None}
 
     def logged(key, what, state, message):
