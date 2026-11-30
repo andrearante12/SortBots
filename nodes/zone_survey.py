@@ -315,8 +315,18 @@ def main(argv=None) -> int:
                 s = json.loads(m.data)
             except ValueError:
                 return
-            if isinstance(s, dict) and isinstance(s.get("state"), str):
-                self.wheels, self.wheels_at = s["state"], self.now()
+            if not isinstance(s, dict):
+                return
+            # wheels_raw (the speeds last sent), not "state": base_driver says "driving" while it
+            # HOLDS the board, which is idle_release_s (3 s) past the wheels stopping, so every
+            # survey started on Nav2's arrival read as moving (Jetson 2026-11-29)
+            if isinstance(s.get("wheels_raw"), list):
+                self.wheels = "driving" if any(s["wheels_raw"]) else "idle"
+            elif isinstance(s.get("state"), str):
+                self.wheels = s["state"]
+            else:
+                return
+            self.wheels_at = self.now()
 
         def on_cmd(self, m):
             cmd = parse_cmd(m.data)
