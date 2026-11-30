@@ -239,3 +239,19 @@ def test_the_configured_head_poses_see_every_gated_sector(kind):
     poses = [(p["tilt_deg"] - 17.0, p["pan_deg"]) for p in cfg["poses"][kind]]   # camera = head tilt - 17
     v = run_survey([], poses, cfg=gcfg).result()
     assert v["ok"], v["note"]
+
+
+def test_with_wheel_state_odometry_drift_is_reported_not_taken_for_motion():
+    """On the robot a turning head moved the VO pose 4 cm / 4 deg with the wheels still."""
+    s = zs.Survey((0, 0, 0), zg.pose_matrix(0, 0, 0), CFG, zs.SURVEY_DEFAULTS)
+    d, T = frame([])
+    pts, rng = survey_pts(d, T, CFG)
+    s.add_frame(pts, rng, (0.04, 0.0, math.radians(4)), wheels="idle")
+    s.close_pose(0)
+    v = s.result()
+    assert "moved" not in v["note"] and v["odom_drift"] == {"m": 0.04, "deg": 4.0}
+    s2 = zs.Survey((0, 0, 0), zg.pose_matrix(0, 0, 0), CFG, zs.SURVEY_DEFAULTS)
+    s2.add_frame(pts, rng, (0.0, 0.0, 0.0), wheels="driving")
+    s2.close_pose(0)
+    v2 = s2.result()
+    assert not v2["ok"] and "wheels drove" in v2["note"]

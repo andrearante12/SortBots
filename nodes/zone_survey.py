@@ -27,8 +27,9 @@ in nav mode, where a /head_cmd still turns the head and arm_driver's live head T
 camera's transform right. For each head pose in configs/zone_survey.yaml: command it, wait
 until /head_state says it is there (no head_state at all, as in the sim: a fixed wait),
 settle, take `frames` depth frames, fit the floor, classify, add to the grid. Then the
-verdict, and nav mode again, which hands the head back to its nav pose. A base that moves
-during the survey fails it (the frames would not line up).
+verdict, and nav mode again, which hands the head back to its nav pose. Wheels that drive
+during the survey fail it (base_driver's /base_status); the map pose's own wander while the
+head turns is visual odometry, reported as odom_drift, not taken for motion (Survey.add_frame).
 
 The TF listener exists only while a survey runs: decoding all of /tf in Python costs ~20% of
 an Orin core with Nav2 up (nodes/obstacle_cloud.py, 2026-11-20).
@@ -164,12 +165,28 @@ class Survey:
         self.cloud: list[np.ndarray] = []
         self.fits: list[dict] = []
         self.moved: str | None = None
+        self.drift = (0.0, 0.0)        # the most the map pose wandered (m, deg): see add_frame
 
-    def add_frame(self, pts_base: np.ndarray, ranges: np.ndarray, robot_pose: tuple) -> None:
+    def add_frame(self, pts_base: np.ndarray, ranges: np.ndarray, robot_pose: tuple,
+                  wheels: str | None = None) -> None:
+        """robot_pose: the map pose localization gives now. wheels: base_driver's state
+        ("driving" / "idle"), None where nothing reports it (the sim).
+
+        With the wheels reporting, THEY say whether the base moved, and the map pose's change
+        is only drift, reported: on the robot a turning head moves the visual odometry's
+        estimate though the wheels stand still (4 cm / 4 deg in a 7 s survey, Jetson
+        2026-11-29: the live head TF lags the camera by a read, so part of the head's turn
+        reads as the body's). Every frame is placed with the START pose, so drift can't
+        smear the grid. Without wheel state the pose is all there is to go on."""
         dx = math.hypot(robot_pose[0] - self.start[0], robot_pose[1] - self.start[1])
         dyaw = abs(math.degrees(math.atan2(math.sin(robot_pose[2] - self.start[2]),
                                            math.cos(robot_pose[2] - self.start[2]))))
-        if dx > self.cfg["max_base_move_m"] or dyaw > self.cfg["max_base_turn_deg"]:
+        self.drift = (max(self.drift[0], dx), max(self.drift[1], dyaw))
+        if wheels is not None:
+            if wheels == "driving":
+                self.moved = "the wheels drove during the survey"
+                return
+        elif dx > self.cfg["max_base_move_m"] or dyaw > self.cfg["max_base_turn_deg"]:
             self.moved = f"the base moved {dx * 100:.0f} cm / {dyaw:.0f} deg during the survey"
             return
         keep = zg.outside_box(pts_base, self.gcfg["self_box"])
@@ -196,6 +213,7 @@ class Survey:
 
     def result(self) -> dict:
         v = self.grid.verdict(self.start)
+        v["odom_drift"] = {"m": round(self.drift[0], 3), "deg": round(self.drift[1], 2)}
         if not any(f.get("points") for f in self.fits):
             v["ok"], v["note"] = False, "no depth frames reached the survey"
         if self.moved:
@@ -268,6 +286,10 @@ def main(argv=None) -> int:
             self.cloud_pub = self.create_publisher(PointCloud2, f"/{rid}/zone_cloud", latched)
             self.create_subscription(String, f"/{rid}/zone_survey_cmd", self.on_cmd, 10)
             self.create_subscription(String, f"/{rid}/head_state", self.on_head_state, 10)
+            # base_driver's wheels: whether the base really moved (Survey.add_frame)
+            self.wheels: str | None = None
+            self.wheels_at = -1e9
+            self.create_subscription(String, f"/{rid}/base_status", self.on_base_status, 10)
             self.create_timer(0.1, self.step, clock=self.steady)
             self.status({"state": "idle"})
             self.get_logger().info(f"up for {rid}: {len(cfg['poses'].get('pick', []))} pick poses, "
@@ -287,6 +309,14 @@ def main(argv=None) -> int:
                 return
             if isinstance(s, dict) and "pan" in s and "tilt" in s:
                 self.head, self.head_at = (float(s["pan"]), float(s["tilt"])), self.now()
+
+        def on_base_status(self, m):
+            try:
+                s = json.loads(m.data)
+            except ValueError:
+                return
+            if isinstance(s, dict) and isinstance(s.get("state"), str):
+                self.wheels, self.wheels_at = s["state"], self.now()
 
         def on_cmd(self, m):
             cmd = parse_cmd(m.data)
@@ -341,7 +371,8 @@ def main(argv=None) -> int:
             if d is None:
                 return
             pts, rng = zg.deproject(d, self.K, gcfg["stride"], gcfg["min_range_m"], gcfg["max_range_m"])
-            self.survey.add_frame(zg.transform(pts, T_bo), rng, pose)
+            wheels = self.wheels if self.now() - self.wheels_at < 2.0 else None
+            self.survey.add_frame(zg.transform(pts, T_bo), rng, pose, wheels)
             self.seq.frame()
 
         # -- the loop ----------------------------------------------------------------------------
