@@ -30,7 +30,14 @@ profile: "848,480,15"
 #   xyz in metres, rpy in radians (pitch > 0 tilts the camera DOWN).
 mount:
   # z measured 2026-11-19: 1.165 m from the floor fit (the depth origin, head tilted down).
-  xyz: [0.0, 0.0, 1.17]
+  # x measured 2026-11-29 from two in-place turns on the pad (-187 and +122 deg): with x 0 each
+  # turn read as 21-25 cm of FORWARD travel either way round, the signature of a lever arm, and
+  # fitting it gave the camera 11.7 / 12.6 cm behind the point the base turns about (2.7 cm
+  # rms). The tape on 2026-11-17 said 9.6 cm behind the wheel centre. base_link stays the turn
+  # centre (wheel odometry and Nav2's footprint assume it), so the camera moves instead: every
+  # turn had shifted the robot on its map, and Nav2 saw turns as forward motion. y the fit
+  # couldn't settle (+3.1 vs +0.2 cm): left 0.
+  xyz: [-0.12, 0.0, 1.17]
   # pitch = the camera's REAL pitch at the head's nav pose (configs/arm_board.yaml
   # head.nav_pose, 32 deg on the head's own scale = 15 deg down measured): nav mode holds the
   # head there, and mapping only knows the camera's pose from this line. Roll measured -1.3
