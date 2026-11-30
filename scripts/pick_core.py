@@ -190,10 +190,13 @@ def cargo():
 def cargo_add(marker_id, spot):
     """A box is in one place: an older entry for the same id (picked up again from wherever it
     was, by hand or by Pick) goes first."""
+    left = {e["spot"] for e in _CARGO if e["id"] == int(marker_id)}
     _CARGO[:] = [e for e in _CARGO if e["id"] != int(marker_id)]
+    # the half it left is free unless another box is listed there (a half felt full stays full)
+    _FILLED_SPOTS.difference_update(left - {e["spot"] for e in _CARGO})
     _CARGO.append({"id": int(marker_id), "spot": None if spot is None else int(spot)})
-    _FILLED_SPOTS.clear()
-    _FILLED_SPOTS.update(e["spot"] for e in _CARGO if e["spot"] is not None)
+    if spot is not None:
+        _FILLED_SPOTS.add(int(spot))
     _cargo_save()
 
 
