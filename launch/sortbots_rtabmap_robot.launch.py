@@ -34,6 +34,7 @@ from launch.substitutions import (
     PythonExpression,
 )
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -571,8 +572,11 @@ def generate_launch_description():
                 "guess_frame_id": PythonExpression([
                     "'", robot_id, "/wheel_odom' if '", wheel_odometry,
                     "'.lower() in ('true', '1') else ''"]),
-                "Reg/Force3DoF": PythonExpression([
-                    "'true' if '", wheel_odometry, "'.lower() in ('true', '1') else 'false'"]),
+                # value_type str: launch turns a bare 'true' into a bool, and RTAB-Map declares
+                # every Reg/... parameter a string; a bool killed rgbd_odometry at start
+                # ("Wrong parameter type", Jetson 2026-11-30)
+                "Reg/Force3DoF": ParameterValue(PythonExpression([
+                    "'true' if '", wheel_odometry, "'.lower() in ('true', '1') else 'false'"]), value_type=str),
             }],
             remappings=[
                 ("rgb/image", ["/", robot_id, "/camera/rgb"]),
