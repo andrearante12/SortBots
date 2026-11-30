@@ -5,7 +5,7 @@
 #   scripts/jetson.sh build     # build the image (first time ~10-20 min)
 #   scripts/jetson.sh console   # start the dashboard console in the container
 #   scripts/jetson.sh shell     # a shell in the running container, ROS sourced
-#   scripts/jetson.sh bridge start BUNDLE   # fleet mesh bridge (docs/commsim.md step 7)
+#   scripts/jetson.sh bridge start BUNDLE   # fleet topics onto the mesh: nodes/fleet_udp.py (docs/commsim.md step 7)
 #   scripts/jetson.sh logs      # follow the console's output
 #   scripts/jetson.sh stop      # stop the robot pipeline, the console, the container
 #   scripts/jetson.sh status    # container + camera + console at a glance
@@ -185,8 +185,10 @@ case "${1:-}" in
     ;;
 
   bridge)
-    # The fleet mesh bridge, inside the container (it needs the image's
-    # glibc). BUNDLE is this robot's commsim.hw.deploy folder; it must be
+    # The fleet topics onto the mesh, inside the container, on the console's
+    # DDS (--ipc host + the shm profile above): nodes/fleet_udp.py, plus the
+    # zenoh bridge only if the bundle still has a bridge.json5 (it needs the
+    # image's glibc). BUNDLE is this robot's commsim.hw.deploy folder; it must be
     # under the repo or ~/.ros, the only host paths the container sees.
     running || { echo "[jetson] container '$NAME' is not running:  scripts/jetson.sh console"; exit 1; }
     case "${2:-}" in

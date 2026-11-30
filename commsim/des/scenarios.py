@@ -179,7 +179,8 @@ def run_one(spec):
     sim = Sim(cfg, spec["variant"], spec["n"], seed=spec["seed"], warmup_s=20.0,
               layout=spec.get("layout", "warehouse"),
               steady_s=T_END - 20.0, status_transport=spec.get("status_transport"),
-              track_gaps=True)
+              tasks_transport=spec.get("tasks_transport"),
+              overrides=spec.get("overrides"), track_gaps=True)
     if spec["scenario"] == "timer_misorder":
         # Allocators share one Params object; copy so only this run is affected
         import copy
@@ -240,6 +241,7 @@ def run_one(spec):
     out = {
         **{k: spec[k] for k in ("scenario", "variant", "n", "seed")},
         "tag": spec.get("tag", ""), "status_transport": sim.status_transport,
+        "tasks_transport": sim.tasks_transport,
         "zenoh_lease_s": sim.lease_s,
         "orig_interval_ms": int(sim.cfg["batman"]["orig_interval_ms"]),
         "max_open_bids": sim.params.max_open_bids, "reroute_delay_s": sim.reroute_delay_s,
@@ -261,6 +263,7 @@ def run_one(spec):
         "ctl_p95_ms": res["ctl_p95_ms"], "ctl_p99_ms": res["ctl_p99_ms"],
         "auction_p95_s": res["auction_p95_s"], "auction_max_s": res["auction_max_s"],
         "session_drops": res["session_drops"],
+        **{k: res[k] for k in ("udp_resent", "udp_expired", "udp_skipped", "udp_dup")},
         "gw_view_violations": res["gw_view_violations"], "gw_view_max_s": res["gw_view_max_s"],
     }
     vt = ctx.get("victim_tasks") or []
@@ -387,7 +390,10 @@ def main(argv=None):
     ap.add_argument("--status-timeout", type=float, default=None)
     ap.add_argument("--lease-ms", type=int, default=None, help="zenoh transport lease")
     ap.add_argument("--status-transport", choices=["tcp", "udp"], default=None)
+    ap.add_argument("--tasks-transport", choices=["tcp", "udp"], default=None,
+                    help="default: hardware.ros_bridge.tasks_transport from the config")
     ap.add_argument("--configs", nargs="*", default=[], help="extra YAML layers over base.yaml")
+    ap.add_argument("--set", nargs="*", default=[], help="variant overrides key=json")
     ap.add_argument("--tag", default="", help="label stored with each row")
     ap.add_argument("--max-open-bids", type=int, default=None)
     ap.add_argument("--ogm-ms", type=int, default=None, help="batman originator interval")
@@ -400,10 +406,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     specs = [{"scenario": sc, "variant": v, "n": n, "seed": s, "status_timeout": a.status_timeout,
               "lease_ms": a.lease_ms, "status_transport": a.status_transport,
+              "tasks_transport": a.tasks_transport,
+              "overrides": {k: json.loads(v) for k, v in (x.split("=", 1) for x in a.set)} or None,
               "configs": a.configs, "tag": a.tag, "max_open_bids": a.max_open_bids,
               "ogm_ms": a.ogm_ms, "reroute_s": a.reroute_s, "layout": a.layout}
              for sc in a.scenarios for v in a.variants for n in a.n for s in a.seeds
-             if not (sc in ("band_loss", "link_loss_g24") and v in ("V3", "V2", "V1", "phase0"))]
+             if not (sc in ("band_loss", "link_loss_g24") and v in ("V3", "V2", "V1", "phase0"))
+             and not (sc == "relay_dies" and n < 2)]
     a.out.mkdir(parents=True, exist_ok=True)
     with ProcessPoolExecutor(a.jobs) as ex, open(a.out / "runs.jsonl", "a") as f:
         for o in ex.map(run_one, specs):

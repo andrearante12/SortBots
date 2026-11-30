@@ -347,9 +347,14 @@ REAL_RUN_FLAGS = {
     "slam_role": _choice("--slam-role", {"all", "robot"}),
     # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.
     "nav": _switch("--nav", when=True),
+    # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
+    # bids and the gateway's board shows it win; nothing drives the task. --nav runs
+    # fleet_tasks anyway, beside task_manager.
+    "fleet_tasks": _switch("--fleet-tasks", when=True),
 }
 
-REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {"slam_role": "all", "nav": False}
+REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
+    "slam_role": "all", "nav": False, "fleet_tasks": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
