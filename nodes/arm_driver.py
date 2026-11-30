@@ -872,6 +872,30 @@ def vo_should_pause(now: float, head_moved_at: float, wheels_raw) -> bool:
     return now - head_moved_at < VO_SETTLE_S
 
 
+# A package task's pick backs the robot out to where the pick began before answering (request
+# "return_to_start": true). The line-up drives the base up against the box's table (+28 cm and
+# 43 deg in one run), and Nav2 starting the next leg from there was stopped by the collision
+# monitor and spun into the table for two minutes (Jetson 2026-11-30). Where the pick began is
+# where Nav2 parked it, so it was clear. The sim's pick backs out the same way (pick_planner).
+RETREAT_MPS, RETREAT_DPS = 0.08, 20.0
+RETREAT_MIN_M, RETREAT_MIN_DEG = 0.03, 5.0
+RETREAT_MAX_M = 0.9          # farther than the line-up can have gone: odometry jumped, don't drive it
+
+
+def retreat_move(start, now):
+    """The move back from pose `now` to pose `start` (x, y, yaw rad, odometry frame):
+    (dx forward, dy left in metres in the robot's CURRENT frame, then turn degrees ccw), or None
+    if it's too small to bother. Strafe first, holding the heading, then turn: the reverse of the
+    line-up's turn-then-strafe."""
+    ex, ey = start[0] - now[0], start[1] - now[1]
+    c, s = math.cos(now[2]), math.sin(now[2])
+    dx, dy = c * ex + s * ey, -s * ex + c * ey
+    turn = math.degrees(math.atan2(math.sin(start[2] - now[2]), math.cos(start[2] - now[2])))
+    if math.hypot(dx, dy) < RETREAT_MIN_M and abs(turn) < RETREAT_MIN_DEG:
+        return None
+    return dx, dy, turn
+
+
 def task_result(action, result) -> str:
     """A package task's answer on /pick_result ("picked" / "placed" / "failed", the words
     task_manager and the sim's magnet_pick share) from pick_core's result for `action`.
@@ -1099,6 +1123,24 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         core_ref.append(core)
         args = dict(pick["args"])
 
+        def back_out(start_pose):
+            """After a task's pick: drive back to where the pick began (retreat_move). The box is
+            already in the basket, so a back-out that can't run is logged, not a failed pick."""
+            now_pose = odom_state["o"]
+            if start_pose is None or now_pose is None:
+                return log.warning("back-out skipped: no odometry pose at the pick's start or end")
+            mv = retreat_move(start_pose, now_pose)
+            if mv is None:
+                return
+            dx, dy, turn = mv
+            if math.hypot(dx, dy) > RETREAT_MAX_M:
+                return log.warning(f"back-out skipped: {math.hypot(dx, dy):.2f} m is more than the line-up "
+                                   "can have moved (odometry jumped?)")
+            report("MOVING", f"BACKING OUT to where the pick began: base {dx * 100:+.0f} cm forward, "
+                             f"{dy * 100:+.0f} cm left, then turning {turn:+.0f} deg")
+            if not base.move_xy(dx, dy, RETREAT_MPS) or not base.turn(turn, RETREAT_DPS):
+                log.warning("back-out stopped short (aborted, or the base didn't drive)")
+
         def run():
             result, note = "failed", ""
             try:
@@ -1147,11 +1189,14 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     core.head_goal = core.head_now()
                     result = core.pick_from_here()
                 else:
+                    start_pose = odom_state["o"]      # where Nav2 parked it (retreat_move)
                     core.start()
                     # {"id": N}: that box only (a package task); none: every package in view
                     mid = args.get("id")
                     result = core.auto_pick(marker_id=None if mid is None else int(mid),
                                             place=action != "pick_hold")
+                    if result == "placed" and args.get("return_to_start") and not abort.is_set():
+                        back_out(start_pose)
                     if action == "pick_hold" and result == "picked":
                         core.say("holding it: drive the arm to the place spot with the pad, then Save place", 1e9)
             except Exception as e:   # the thread must always end in a status, never silently

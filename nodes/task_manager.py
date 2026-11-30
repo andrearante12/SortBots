@@ -673,7 +673,10 @@ class TaskManager(Node):
         self._set_state("PICKING")
         self._pick_deadline = time.monotonic() + PICK_TIMEOUT_SEC
         if self.real:
-            self._send_pick_request({"cmd": "auto", "id": task.marker, "task_id": task.task_id})
+            # return_to_start: back out to where Nav2 parked it once the box is in the basket, so
+            # the next leg doesn't start against the table (arm_driver.retreat_move)
+            self._send_pick_request({"cmd": "auto", "id": task.marker, "task_id": task.task_id,
+                                     "return_to_start": True})
         else:
             self._send_pick_request({"cmd": "attach", "package": task.package,
                                      "task_id": task.task_id, **task.cargo})

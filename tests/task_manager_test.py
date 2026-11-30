@@ -520,7 +520,7 @@ def test_real_package_task_runs_the_whole_flow(real):
     assert survey_cmds(real) == [{"cmd": "survey", "task_id": "r1", "kind": "pick", "zone": "shelf"}]
     assert requests(real) == []
     survey_says(real, True)
-    assert requests(real) == [{"cmd": "auto", "id": 10, "task_id": "r1"}]
+    assert requests(real) == [{"cmd": "auto", "id": 10, "task_id": "r1", "return_to_start": True}]
     # in the basket: nav mode before Nav2 drives
     mode_is(real, "manip")
     result(real, "picked")
@@ -566,7 +566,7 @@ def test_real_survey_answer_for_another_task_is_ignored_and_a_silent_one_times_o
 def test_real_without_a_survey_node_or_with_survey_off_goes_straight_to_the_pick(real):
     dispatch(real, task_id="r1", marker=10, pickup=None, dropoff=None)
     real._tick()
-    assert requests(real) == [{"cmd": "auto", "id": 10, "task_id": "r1"}] and survey_cmds(real) == []
+    assert requests(real) == [{"cmd": "auto", "id": 10, "task_id": "r1", "return_to_start": True}] and survey_cmds(real) == []
     result(real, "failed")
     real.pubs["/robot_0/zone_survey_cmd"].listeners = 1
     dispatch(real, task_id="r2", marker=10, pickup=None, dropoff=None, survey=False)
