@@ -125,6 +125,37 @@ def body_to_wheel_raw(x, y, w, cfg):
     return [degps_to_raw(d) for d in degps]
 
 
+def wheel_raw_to_body(raw, cfg):
+    """Raw wheel speeds (steps/s, left/back/right: Present_Speed) -> body velocity (m/s,
+    m/s, rad/s): body_to_wheel_raw run backwards, for wheel odometry (nodes/base_driver.py).
+
+    Three wheels, three unknowns, so it is an exact 3x3 solve (Cramer's rule, no numpy),
+    not a fit. It inherits forward_sign: if strafe turns out mirrored too (drive_base.yaml's
+    note on a base mounted 180 deg round), both directions are wrong here the same way.
+    """
+    r_wheel, r_base = float(cfg["wheel_radius_m"]), float(cfg["base_radius_m"])
+    rows, rim = [], []
+    for a, r in zip(cfg["wheel_angles_deg"], raw):
+        a = math.radians(a - 90)
+        rows.append((math.cos(a), math.sin(a), r_base))
+        rim.append(math.radians(float(r) / STEPS_PER_DEG) * r_wheel)
+
+    def det(m):
+        return (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+
+    d = det(rows)
+    sol = []
+    for col in range(3):
+        m = [list(row) for row in rows]
+        for i in range(3):
+            m[i][col] = rim[i]
+        sol.append(det(m) / d)
+    x, y, w = sol
+    return x * float(cfg.get("forward_sign", 1.0)), y, w
+
+
 def holders(dev, proc="/proc"):
     """[(pid, command)] of OTHER processes with `dev` open. Linux /proc only; a process we may
     not inspect (another user's) is skipped, which only means it isn't named."""

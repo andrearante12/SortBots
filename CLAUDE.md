@@ -43,6 +43,12 @@ platform:=real`. Runbook: `docs/real-robot.md`.
   after recalibrating. On the Jetson the Robot view runs on the host (miniforge's
   lerobot env) with the ROS console stopped, reached by SSH tunnel
   (`docs/real-robot.md`).
+- A package task (nav → pick into the basket → nav → Unload) is task_manager with
+  `--platform real` talking to `arm_driver` (`pick_request` with a `task_id` is
+  answered on `/pick_result`), with a head-down zone survey at each stage pose
+  (`nodes/zone_survey.py`, `zone_grid.py`). The pick leaves the robot in manip
+  mode; task_manager asks for nav before driving again (`docs/real-robot.md`,
+  "A package task").
 
 ## Layout
 

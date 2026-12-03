@@ -35,8 +35,8 @@ def test_real_scenario_uses_run_robot_and_only_its_flags(tmp_path):
     argv = sm.launcher_argv(s, s["run"])
     assert argv[0].endswith("scripts/run_robot.sh")
     assert argv[1:] == ["--robot-id", "robot_0", "--resume", "--slam-role", "all",
-                        "--dynamic-seg", "model", "--nav",
-                        "--keep-console"]   # movers masked and nav + tasks on by default
+                        "--dynamic-seg", "model", "--nav", "--odometry", "cuvslam",
+                        "--keep-console"]   # movers masked, nav + tasks on, odometry on the GPU
     # Defaults come from the real table: no sim keys leak into `run`.
     assert set(s["run"]) == set(sm.REAL_RUN_FLAGS)
 
@@ -139,11 +139,23 @@ def test_real_nav_flag_reaches_run_robot():
     assert "--nav" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": False}, "real")
 
 
-def test_real_runs_mask_movers_by_default():
-    # dynamic_seg defaults on for the robot: the launch form's runs and presets alike
+def test_real_runs_mask_movers_with_gpu_odometry_by_default():
+    # dynamic_seg on with odometry on the GPU (2026-12-02), which frees the CPU the detector
+    # starved Nav2 of (2026-11-30). The launch form's runs and presets alike; a scenario can
+    # still turn either back (real_tasks_cpu).
     import session as sm
-    argv = sm.build_argv(dict(sm.REAL_RUN_DEFAULTS), "real")
-    assert argv[argv.index("--dynamic-seg") + 1] == "model"
-    assert "--dynamic-seg" in sm.build_argv(sm.config_to_run({"map": "new"}, "real"), "real")
-    assert "--dynamic-seg" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off"}, "real")
+    for run in (dict(sm.REAL_RUN_DEFAULTS), sm.config_to_run({"map": "new"}, "real")):
+        argv = sm.build_argv(run, "real")
+        assert argv[argv.index("--dynamic-seg") + 1] == "model"
+        assert argv[argv.index("--odometry") + 1] == "cuvslam"
+    off = sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off", "odometry": "rtabmap"}, "real")
+    assert "--dynamic-seg" not in off and "--odometry" not in off
     assert sm.RUN_DEFAULTS["dynamic_seg"] == "off"   # the sim keeps it opt-in
+
+
+def test_real_odometry_flag():
+    # rtabmap is the stock value: no flag, so every existing real run's argv is unchanged
+    assert sm.build_argv({"odometry": "rtabmap"}, "real") == []
+    assert sm.build_argv({"odometry": "cuvslam"}, "real") == ["--odometry", "cuvslam"]
+    with pytest.raises(sm.ScenarioError):
+        sm.build_argv({"odometry": "orb"}, "real")

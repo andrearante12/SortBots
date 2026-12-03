@@ -34,6 +34,7 @@ from launch.substitutions import (
     PythonExpression,
 )
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -167,6 +168,8 @@ def generate_launch_description():
     depth_filter = LaunchConfiguration("depth_filter")
     recon_source = LaunchConfiguration("recon_source")
     wait_imu_to_init = LaunchConfiguration("wait_imu_to_init")
+    wheel_odometry = LaunchConfiguration("wheel_odometry")
+    odometry = LaunchConfiguration("odometry")
     slam_role = LaunchConfiguration("slam_role")
     keyframe_rate = LaunchConfiguration("keyframe_rate")
     keyframe_decimation = LaunchConfiguration("keyframe_decimation")
@@ -342,6 +345,17 @@ def generate_launch_description():
             ),
         ),
         DeclareLaunchArgument(
+            "wheel_odometry",
+            default_value="false",
+            description=(
+                "Real robot driving itself (sortbots_bringup sets it with nav2 on "
+                "platform:=real): rgbd_odometry takes nodes/base_driver.py's "
+                "<robot_id>/wheel_odom -> base_link TF as its motion guess and is "
+                "held planar (Reg/Force3DoF). Its TF then becomes "
+                "odom -> wheel_odom, the correction above the wheels."
+            ),
+        ),
+        DeclareLaunchArgument(
             "wait_imu_to_init",
             default_value="true",
             description=(
@@ -349,6 +363,17 @@ def generate_launch_description():
                 "True in sim (IMU at ~60 Hz). MUST be false on hardware with "
                 "no IMU publisher — a plain D435 has none — or RTAB-Map waits "
                 "forever and the map never starts."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "odometry",
+            default_value="rtabmap",
+            description=(
+                "camera_odometry:=true only — what tracks the camera. rtabmap: "
+                "rgbd_odometry, on the CPU. cuvslam: nodes/gpu_odometry.py, with "
+                "the tracking on the Jetson's GPU by scripts/cuvslam_server.py on "
+                "the host (scripts/jetson.sh vo start). Same /<id>/odom, TF and "
+                "pause/resume/reset services either way; no odom_info with cuvslam."
             ),
         ),
         DeclareLaunchArgument(
@@ -512,7 +537,7 @@ def generate_launch_description():
         Node(
             condition=IfCondition(PythonExpression([
                 "'", camera_odometry, "'.lower() in ('true', '1') and '",
-                slam_role, "' != 'workstation'"])),
+                slam_role, "' != 'workstation' and '", odometry, "' == 'rtabmap'"])),
             package="rtabmap_odom",
             executable="rgbd_odometry",
             name="rgbd_odometry",
@@ -547,6 +572,23 @@ def generate_launch_description():
                 # 2.4 -> 1.3 m, SLAM ATE 2.6 -> 0.7 m. At 1x speed SLAM ATE is
                 # unchanged (0.19 m); short-window drift is ~1-2 points higher.
                 "Odom/Strategy": "1",
+                # wheel_odometry:=true. The guess is the wheels' motion since the last
+                # frame, which seeds the feature search (a turn the camera alone would
+                # lose is no longer a jump in the dark), and with it set rgbd_odometry
+                # publishes odom -> wheel_odom instead of odom -> base_link, so the
+                # tree is odom -> wheel_odom -> base_link: base_link moves with the wheels
+                # at 30 Hz, and visual odometry corrects above them. Force3DoF because a
+                # robot on its own wheels moves in the floor's plane (the 6-DoF estimate
+                # had base_link 11 cm under the floor and 3 deg tilted, Jetson 2026-11-29).
+                # Off without Nav2, where the robot may be carried with its wheels free.
+                "guess_frame_id": PythonExpression([
+                    "'", robot_id, "/wheel_odom' if '", wheel_odometry,
+                    "'.lower() in ('true', '1') else ''"]),
+                # value_type str: launch turns a bare 'true' into a bool, and RTAB-Map declares
+                # every Reg/... parameter a string; a bool killed rgbd_odometry at start
+                # ("Wrong parameter type", Jetson 2026-11-30)
+                "Reg/Force3DoF": ParameterValue(PythonExpression([
+                    "'true' if '", wheel_odometry, "'.lower() in ('true', '1') else 'false'"]), value_type=str),
             }],
             remappings=[
                 ("rgb/image", ["/", robot_id, "/camera/rgb"]),
@@ -554,6 +596,23 @@ def generate_launch_description():
                 ("rgb/camera_info", ["/", robot_id, "/camera/camera_info"]),
                 ("odom", ["/", robot_id, "/odom"]),
             ],
+        ),
+
+        # odometry:=cuvslam: the same odometry, tracked on the GPU (nodes/gpu_odometry.py's
+        # docstring). It takes raw depth for the same reason rgbd_odometry does, the wheel
+        # guess and planar hold on the same flag, and serves rgbd_odometry's service names.
+        ExecuteProcess(
+            condition=IfCondition(PythonExpression([
+                "'", camera_odometry, "'.lower() in ('true', '1') and '",
+                slam_role, "' != 'workstation' and '", odometry, "' == 'cuvslam'"])),
+            cmd=[
+                "python3", os.path.join(REPO_ROOT, "nodes", "gpu_odometry.py"),
+                "--robot-id", robot_id,
+                PythonExpression(["'--wheel-guess --planar' if '", wheel_odometry,
+                                  "'.lower() in ('true', '1') else ''"]),
+            ],
+            shell=True,
+            output="screen",
         ),
 
         # slam_role:=robot — the keyframe stream the workstation maps from:

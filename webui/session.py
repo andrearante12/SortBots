@@ -363,6 +363,9 @@ REAL_RUN_FLAGS = {
     "recon_source": RUN_FLAGS["recon_source"],
     # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.
     "nav": _switch("--nav", when=True),
+    # What tracks the camera: rtabmap = rgbd_odometry on the CPU, cuvslam = the Jetson's GPU
+    # (nodes/gpu_odometry.py + the host's scripts/cuvslam_server.py, jetson.sh vo start).
+    "odometry": _omit_at("rtabmap", _choice("--odometry", {"rtabmap", "cuvslam"})),
     # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
     # bids and the gateway's board shows it win; nothing drives the task. --nav runs
     # fleet_tasks anyway, beside task_manager.
@@ -380,8 +383,20 @@ REAL_RUN_FLAGS = {
 # nav on by default too (2026-11-20): Nav2, the explorer (not autostarted) and task_manager, so
 # click-to-go and queued tasks just work; a task queued on a run without it waited forever. It's
 # real CPU on the Orin next to RTAB-Map: a run that says nav: false leaves it off.
+# dynamic_seg OFF by default again (2026-11-30): with it on, the Orin ran at load 15-18 on 6
+# cores (467% of 600% CPU), and Nav2 starved: the control loop missed its rate, the collision
+# monitor stopped the base on a late obstacle cloud, the controller "failed to make progress"
+# and the BT ran recoveries on a robot with a good path. Off: load ~11, 413%. Nav2 doesn't use
+# it (its obstacles are obstacle_cloud's); what it buys is people kept out of the map. A run
+# that says dynamic_seg: model still turns it on (real_map_dynseg).
+# dynamic_seg ON again, with odometry on the GPU (2026-12-02): rgbd_odometry was 46% of a core
+# against gpu_odometry's ~18% (node + host server) on the same frames (docs/real-robot.md, GPU
+# odometry), the CPU the detector needs. Benched on a rendered drive only, with the camera
+# unplugged: real_tasks_cpu is the previous defaults (CPU odometry, no detector) if it doesn't
+# hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
+# is down, so a missing server costs the GPU, not the odometry.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
-    "slam_role": "all", "nav": True, "dynamic_seg": "model", "fleet_tasks": False}
+    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

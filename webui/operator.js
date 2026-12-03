@@ -844,6 +844,16 @@
       ctx.fillStyle = "#f2b705"; ctx.strokeStyle = palette.ink; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(a, b - 9); ctx.lineTo(a + 6, b); ctx.lineTo(a, b + 9); ctx.lineTo(a - 6, b); ctx.closePath();
       ctx.fill(); ctx.stroke();
+      // its arrival heading: an arrow (canvas y points down; the view's turn applies), or a ring for "any"
+      ctx.strokeStyle = palette.ink; ctx.lineWidth = 1.5;
+      if (w.heading === "any") { ctx.beginPath(); ctx.arc(a, b, 13, 0, 2 * Math.PI); ctx.setLineDash([2, 3]); ctx.stroke(); ctx.setLineDash([]); }
+      else {
+        const t = -((w.yaw || 0) + view.rot);
+        ctx.beginPath(); ctx.moveTo(a + Math.cos(t) * 9, b + Math.sin(t) * 9); ctx.lineTo(a + Math.cos(t) * 19, b + Math.sin(t) * 19);
+        ctx.moveTo(a + Math.cos(t) * 19, b + Math.sin(t) * 19); ctx.lineTo(a + Math.cos(t) * 19 - Math.cos(t - 0.5) * 6, b + Math.sin(t) * 19 - Math.sin(t - 0.5) * 6);
+        ctx.moveTo(a + Math.cos(t) * 19, b + Math.sin(t) * 19); ctx.lineTo(a + Math.cos(t) * 19 - Math.cos(t + 0.5) * 6, b + Math.sin(t) * 19 - Math.sin(t + 0.5) * 6);
+        ctx.stroke();
+      }
       ctx.fillStyle = palette.ink; ctx.fillText(w.name, a, b - 14);
     }
     // The gateway pin only matters to the comms overlay; shown while it or the tool is on.
@@ -1105,6 +1115,7 @@
     let t = tasks.find((x) => x.id === summary.task_id);
     if (!t) { t = { id: summary.task_id, kind: summary.kind || "pickup", robot: robotId, state, at: Date.now() }; tasks.push(t); }
     if (summary.kind) Object.assign(t, { kind: summary.kind, goto: summary.goto, pickup: summary.pickup, dropoff: summary.dropoff });
+    if (summary.marker !== undefined) t.marker = summary.marker;
     if (t.state !== state) t.at = Date.now();
     t.robot = robotId; t.state = state;
     return t;
@@ -1116,7 +1127,13 @@
       if (t) { t.state = "FAILED"; t.reason = s.rejected.reason; t.at = Date.now(); }
       toast(`${nameOf(robotId)} rejected a task: ${s.rejected.reason}`);
     }
-    if (s.task_id) upsertTask(robotId, s.task || { task_id: s.task_id }, s.state);
+    if (s.task_id) {
+      const t = upsertTask(robotId, s.task || { task_id: s.task_id }, s.state);
+      // which part of a package task runs (task_manager `step`), and a failure's couple of words
+      // (`brief`, the row's second line) with the whole `reason` as its tooltip
+      t.step = s.step || null;
+      if (s.state === "FAILED" && (s.brief || s.reason)) Object.assign(t, { reasonShort: s.brief || "failed", reason: s.reason || s.brief });
+    }
     if (Array.isArray(s.queue)) { // an older task_manager sends no queue; trust nothing then
       const waiting = new Set(s.queue.map((q) => q.task_id));
       for (const q of s.queue) upsertTask(robotId, q, "QUEUED");
@@ -1138,7 +1155,8 @@
     DONE: ["done", "done"], FAILED: ["failed", "failed"], CANCELLED: ["cancelled", ""],
   }[t.state] || [t.state.toLowerCase(), "active"]);
   const taskTitle = (t) => (t.kind === "goto" && t.goto ? `Go to ${esc(t.goto)}`
-    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}` : `Task ${esc(t.id)}`);
+    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}` : `Task ${esc(t.id)}`);
+  const TASK_STEP = { survey: "surveying", pick: "picking", nav_mode: "to nav mode", place: "unloading" };
 
   function renderTasks() {
     const rank = (t) => (FINISHED.includes(t.state) ? 2 : ["QUEUED", "BIDDING", "CLAIMED"].includes(t.state) ? 1 : 0);
@@ -1149,7 +1167,7 @@
       const [label, cls] = TASK_LABEL(t), r = robots.get(t.robot), done = rank(t) === 2;
       return `<div class="tk ${done ? "finished" : ""}"><span class="t1">${taskTitle(t)}</span><span class="st ${cls}">${label}</span>
         ${done || t.pending ? "" : `<button class="x" data-cancel="${esc(t.id)}" title="Cancel this task" aria-label="Cancel task ${esc(t.id)}">&times;</button>`}
-        <span class="t2"${t.reason ? ` title="${esc(t.reason)}"` : ""}>${t.reason ? esc(t.reasonShort || "rejected: unknown waypoint") : esc(t.pending ? "sent to the fleet" : t.id) + (t.loaded && !done ? " · loaded" : "")}</span><span class="who">${r ? `<i style="--c:${r.color}"></i>${esc(nameOf(r.id))}` : t.fleet ? "Fleet" : ""}</span></div>`;
+        <span class="t2"${t.reason ? ` title="${esc(t.reason)}"` : ""}>${t.reason ? esc(t.reasonShort || "rejected: unknown waypoint") : esc(t.pending ? "sent to the fleet" : t.id) + (t.loaded && !done ? " · loaded" : "") + (t.step && !done && TASK_STEP[t.step] ? ` · ${TASK_STEP[t.step]}` : "")}</span><span class="who">${r ? `<i style="--c:${r.color}"></i>${esc(nameOf(r.id))}` : t.fleet ? "Fleet" : ""}</span></div>`;
     }).join("") : `<div class="none">No tasks yet. Queue some below.</div>`;
     const active = tasks.filter((t) => rank(t) === 0).length, waiting = tasks.filter((t) => rank(t) === 1).length;
     $("#tk-count").textContent = tasks.length ? `${active} running, ${waiting} waiting` : "";
@@ -2684,7 +2702,7 @@
     renderTaskOptions();
     if (renaming) return; // the 10 s poll would otherwise wipe the input mid-word
     $("#wps").innerHTML = waypoints.length ? waypoints.map((w) =>
-      `<span class="wp" data-wp="${esc(w.name)}"><button class="go" data-go="${esc(w.name)}" title="Send the selected robot here">${esc(w.name)}</button><button class="ren" data-ren="${esc(w.name)}" title="Rename ${esc(w.name)}" aria-label="Rename ${esc(w.name)}">&#9998;</button><button class="del" data-del="${esc(w.name)}" title="Delete ${esc(w.name)}" aria-label="Delete ${esc(w.name)}">&times;</button></span>`
+      `<span class="wp" data-wp="${esc(w.name)}"><button class="go" data-go="${esc(w.name)}" title="Send the selected robot here">${esc(w.name)}</button><button class="hd" data-hd="${esc(w.name)}" title="${w.heading === "any" ? "Arrives facing the way it drove in (no turn at the end)" : `Arrives facing ${headingDeg(w)}° (map frame)`}: click to change" aria-label="Arrival heading of ${esc(w.name)}">${w.heading === "any" ? "any" : `${headingDeg(w)}°`}</button><button class="ren" data-ren="${esc(w.name)}" title="Rename ${esc(w.name)}" aria-label="Rename ${esc(w.name)}">&#9998;</button><button class="del" data-del="${esc(w.name)}" title="Delete ${esc(w.name)}" aria-label="Delete ${esc(w.name)}">&times;</button></span>`
     ).join("") : `<div class="none" style="padding:0">None yet. Click Add, then the map.</div>`;
   }
 
@@ -2692,6 +2710,41 @@
   // each send the selected robot there first). The chip's label becomes a text field. Enter or leaving the field
   // saves, Escape cancels. Same limits serve.py enforces (maps_lib.validate_waypoints),
   // checked here first so a typo gets a message instead of a 400.
+  // Arrival heading (2026-11-30): the angle the robot faces at the waypoint, map frame, ccw from
+  // +x (drag on the map while placing, or type it here), or "any": task_manager aims the goal
+  // along the robot's way in, so Nav2 doesn't turn on the spot at the end (it dithered at a
+  // pickup to face a 0 deg nobody chose, the default of a click without a drag).
+  const headingDeg = (w) => Math.round((((w.yaw || 0) * 180) / Math.PI + 360) % 360);
+  function startHeading(name) {
+    const chip = [...document.querySelectorAll("#wps .wp")].find((c) => c.dataset.wp === name);
+    const w = waypoints.find((x) => x.name === name);
+    if (!chip || !w) return;
+    renaming = name;   // the same guard as a rename: refreshes leave the chip alone meanwhile
+    const box = document.createElement("span");
+    box.className = "hdedit";
+    box.innerHTML = `<input type="number" min="0" max="359" step="5" aria-label="Arrival heading of ${esc(name)} in degrees"><span>°</span><button type="button" class="any" title="Arrive facing the way it drove in">Any</button>`;
+    const input = box.querySelector("input");
+    input.value = headingDeg(w);
+    chip.querySelector(".hd").replaceWith(box);
+    input.focus(); input.select();
+    let finished = false;
+    const finish = (how) => {
+      if (finished) return;
+      finished = true; renaming = null;
+      if (how === "any") return saveWaypoints(waypoints.map((x) => (x.name === name ? { ...x, heading: "any" } : x)));
+      const deg = Number(input.value);
+      if (how !== "save" || !Number.isFinite(deg)) return renderWaypoints();
+      const yaw = Math.atan2(Math.sin((deg * Math.PI) / 180), Math.cos((deg * Math.PI) / 180));
+      saveWaypoints(waypoints.map((x) => { if (x.name !== name) return x; const { heading, ...rest } = x; return { ...rest, yaw }; }));
+    };
+    box.querySelector(".any").addEventListener("mousedown", (e) => e.preventDefault());   // keep the input's blur from saving first
+    box.querySelector(".any").addEventListener("click", () => finish("any"));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); finish("save"); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish("cancel"); }
+    });
+    input.addEventListener("blur", () => finish("save"));
+  }
   function startRename(name) {
     const chip = [...document.querySelectorAll("#wps .wp")].find((c) => c.dataset.wp === name);
     if (!chip) return;
@@ -2749,6 +2802,18 @@
     renderMoves();
   }
 
+  // The Box menu: the packages Pick knows (/api/packages), by top marker. Read when the queue
+  // menu opens, so a box added in the arm pad's Boxes editor shows up without a reload.
+  async function renderBoxOptions() {
+    const sel = $("#nt-box"), keep = sel.value;
+    let boxes = [];
+    try { boxes = ((await (await fetch("/api/packages")).json()) || {}).boxes || []; } catch (e) { return; }
+    sel.innerHTML = `<option value="">None: pause only</option>` +
+      boxes.map((b) => `<option value="${esc(b.id)}">Box ${esc(b.id)}${b.label ? ` · ${esc(b.label)}` : ""}</option>`).join("");
+    if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+  }
+  $("#newtask").addEventListener("toggle", () => { if ($("#newtask").open) renderBoxOptions(); });
+
   function renderMoves() {
     // A deleted waypoint leaves the draft too, rather than queueing a move task_manager rejects.
     const known = new Set(waypoints.map((w) => w.name));
@@ -2791,6 +2856,15 @@
     const pickup = $("#nt-from").value, dropoff = $("#nt-to").value;
     if (!pickup || !dropoff) return;
     if (pickup === dropoff) return toast("Pick-up and drop-off can't be the same waypoint.");
+    // a box: a package task, straight to a robot (the fleet auction prices nav-only tasks)
+    const box = $("#nt-box").value;
+    if (box !== "") {
+      const who = resolveRobot($("#nt-who").value);
+      if (!who) return toast("No robot is free. Pick one to queue the task on it.");
+      queueTask({ pickup, dropoff, marker: Number(box) }, who);
+      renderTasks();
+      return toast(`Box ${box}: ${pickup} to ${dropoff} queued for ${nameOf(who)}`);
+    }
     if ($("#nt-who").value === "auto" && fleetUp()) {
       requestFleet(pickup, dropoff);
       renderTasks();
@@ -3246,12 +3320,18 @@
     if (id) cancelTask(id);
   });
   $("#wps").addEventListener("click", (e) => {
-    const go = e.target.dataset.go, del = e.target.dataset.del, ren = e.target.dataset.ren;
+    const go = e.target.dataset.go, del = e.target.dataset.del, ren = e.target.dataset.ren, hd = e.target.dataset.hd;
     if (ren) return startRename(ren);
+    if (hd) return startHeading(hd);
     if (go) {
       const w = waypoints.find((x) => x.name === go);
       if (!selected) return toast("Select a robot first, then pick a waypoint");
-      if (w) sendNav(selected, w.x, w.y, w.yaw || 0, w.name);
+      const r = robots.get(selected);
+      // "any": aimed along the way in from where the robot is (task_manager's arrival_yaw)
+      const yaw = w && w.heading === "any" && r && r.pose
+        ? (Math.hypot(w.x - r.pose.x, w.y - r.pose.y) < 0.3 ? r.pose.yaw : Math.atan2(w.y - r.pose.y, w.x - r.pose.x))
+        : (w && w.yaw) || 0;
+      if (w) sendNav(selected, w.x, w.y, yaw, w.name);
     } else if (del && confirm(`Delete waypoint ${del}?`)) {
       saveWaypoints(waypoints.filter((w) => w.name !== del));
     }

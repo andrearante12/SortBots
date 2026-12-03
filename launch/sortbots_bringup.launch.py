@@ -150,6 +150,10 @@ def _make_per_robot_actions(
     if head_tf not in ("static", "live"):
         raise ValueError(f"head_tf:={head_tf!r} — expected static or live")
     fleet_radio = context.launch_configurations.get("fleet_radio", "false")
+    # Real only: what tracks the camera (sortbots_rtabmap_robot.launch.py's odometry).
+    odometry = context.launch_configurations.get("odometry", "rtabmap")
+    if odometry not in ("rtabmap", "cuvslam"):
+        raise ValueError(f"odometry:={odometry!r} — expected rtabmap or cuvslam")
     raw = robot_ids_cfg.perform(context).strip()
     robot_ids = [r.strip() for r in raw.split(",") if r.strip()] if raw else [primary_robot_id]
     platform = platform_cfg.perform(context)
@@ -274,13 +278,19 @@ def _make_per_robot_actions(
         # drive pad (and later Nav2) drive both platforms. Real only: Isaac drives the sim's
         # wheels itself. It opens the wheel board only while commands arrive, so the Robot
         # view's drive bridge can still have it the rest of the time (nodes/base_driver.py).
+        # With Nav2 on, the base is driving itself, so its wheel odometry becomes
+        # rgbd_odometry's motion guess (the TF <id>/wheel_odom -> base_link; see
+        # base_driver.py and sortbots_rtabmap_robot.launch.py's wheel_odometry). Without it
+        # the pose was visual odometry alone, 0.3-0.9 s late (Nav2 overshot its turns) and
+        # lost whenever the head looked at bare floor (Jetson 2026-11-29).
+        wheel_odom = platform == "real" and as_bool(nav2)
         if platform == "real":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
                     "--robot-id", rid,
-                ],
+                ] + (["--odom-tf"] if wheel_odom else []),
                 output="screen",
             ))
         # The arm's board: the pan/tilt head on /<id>/head_cmd (the camera tile's sliders),
@@ -352,6 +362,8 @@ def _make_per_robot_actions(
             rtabmap_args["camera_odometry"] = "true"
             rtabmap_args["wait_imu_to_init"] = "false"
             rtabmap_args["slam_role"] = slam_role
+            rtabmap_args["wheel_odometry"] = "true" if wheel_odom else "false"
+            rtabmap_args["odometry"] = odometry
         # Map-lifecycle overrides (localization / an explicit --map path /
         # delete_db_on_start) are a single-robot concept today — see module
         # docstring; every OTHER robot in a multi-robot robot_ids list falls
@@ -451,11 +463,29 @@ def _make_per_robot_actions(
             cmd=[
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "task_manager.py"),
-                "--robot-id", rid,
+                # the platform picks the waypoint set AND the package task's shape (the real
+                # pick's marker + Unload, or the sim's magnet_pick): never left to the env alone
+                "--robot-id", rid, "--platform", platform,
             ],
             output="screen",
             condition=IfCondition(task_manager),
         ))
+
+        # The zone survey: task_manager's look round a pick or drop zone, head tilted down,
+        # before the real pick's own base moves go to work there (nodes/zone_survey.py). Real
+        # only for now: it hands the head back by asking arm_driver for nav mode, and the sim
+        # has no arm_driver, so its head would stay down. task_manager skips the survey when
+        # this isn't running. Idle it is one 5 Hz head_state subscription.
+        if platform == "real":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "zone_survey.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+                condition=IfCondition(task_manager),
+            ))
 
         # Fleet auction (commsim's allocator): wins tasks for this robot and
         # hands them to task_manager as `fleet-<id>`. Every robot bids: tasks
@@ -812,6 +842,15 @@ def generate_launch_description():
                 "which is read-only and never grows the map. Ignored when "
                 "localization:=true (never deletes what you're localizing "
                 "against — see sortbots_rtabmap_robot.launch.py)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "odometry",
+            default_value="rtabmap",
+            description=(
+                "platform:=real only — rtabmap: rgbd_odometry on the CPU. cuvslam: "
+                "nodes/gpu_odometry.py, tracked on the Jetson's GPU by "
+                "scripts/cuvslam_server.py on the host (scripts/jetson.sh vo start)."
             ),
         ),
         DeclareLaunchArgument(

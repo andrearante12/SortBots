@@ -146,6 +146,83 @@ ros2 topic pub --once /robot_0/cancel_task std_msgs/String '{data: all}'
 Speed is capped at 0.15 m/s (`configs/nav2_real.yaml`) under base_driver's own cap. The
 E-STOP latches in base_driver and stops Nav2's output from reaching the wheels.
 
+### A package task
+
+Nav to the pickup, pick the box into the basket, nav to the drop-off, unload it onto the
+table. `task_manager` drives it, and `arm_driver` runs the same pick as the Robot view's
+buttons:
+
+| Step | task_manager state / `step` | What runs |
+|---|---|---|
+| drive to the pickup's stage pose | `NAV_TO_PICKUP` | Nav2 |
+| look round it | `PICKING` / `survey` | `nodes/zone_survey.py` |
+| pick that box into the basket | `PICKING` / `pick` | `pick_request {"cmd": "auto", "id": marker}` (Pick) |
+| back to nav mode | `PICKING` / `nav_mode` | `robot_mode_cmd nav`, wait for `/robot_mode` |
+| drive to the drop-off's stage pose | `NAV_TO_DROPOFF` | Nav2 |
+| look round it | `PLACING` / `survey` | `nodes/zone_survey.py` |
+| put it on the table | `PLACING` / `place` | `pick_request {"cmd": "unload", "id": marker}` (Unload) |
+
+A failed step ends the task `FAILED`, with `reason` on `/robot_0/task_status`. A pick that
+ends holding the box on the magnet (no place pose, or the place refused) counts as
+failed: the box isn't carried across the room on the magnet.
+
+**Before the first one:**
+
+1. Teach the poses the pick uses, as for the buttons: the place pose (the basket) and the
+   table pose (Unload). Clear the cargo if the basket was emptied by hand.
+2. The box must be in `configs/packages.yaml`. Its top marker id is the task's `marker`.
+3. **Pickup waypoint:** a stage pose the pick can work from. Put it ~0.8–1.2 m from the
+   box, facing it, with the box on the arm's side or ahead. From there the pick finds the
+   marker with the head and lines the base up itself: at most 60 cm of move and 120° of
+   turn (`configs/arm_board.yaml`, `pick_core` `ALIGN_*`). Farther than that is refused.
+4. **Drop-off waypoint:** Unload uses a taught joint pose and doesn't move the base. The
+   waypoint must therefore put the table under that pose. Nav2 stops within 0.25 m and
+   0.25 rad of the goal, which is coarse for this. Until the drop has its own surface
+   detection and final approach, check the stop by eye on the first runs.
+
+**Dispatch** from a shell in the container (`scripts/jetson.sh shell`). The operator view's
+Tasks pane can't send package tasks yet.
+
+```bash
+ros2 topic pub --once /robot_0/dispatch_task std_msgs/String \
+  '{data: "{\"task_id\": \"p1\", \"marker\": 10, \"pickup\": \"shelf\", \"dropoff\": \"table\"}"}'
+ros2 topic echo /robot_0/task_status        # state, step, reason
+ros2 topic echo /robot_0/zone_status        # the survey's verdict and grid
+ros2 topic pub --once /robot_0/cancel_task std_msgs/String '{data: all}'
+```
+
+`pickup` or `dropoff` null means "here": no Nav2 leg. `"survey": false` skips the surveys.
+
+**The zone survey.** At the nav tilt the floor is out of view for the first ~1.2–1.7 m,
+and the obstacle band starts 12 cm up. The pick's line-up moves (including backing up)
+drive on `cmd_vel` outside Nav2's costmaps and collision monitor. RTAB-Map adds nothing
+then either: manipulation pauses it, and `real_nav` localizes read-only. So at each stage
+pose, with the base stopped and still in nav mode, `zone_survey.py` does this:
+
+1. Turns the head through the poses in `configs/zone_survey.yaml`: camera ~50° down to the
+   front, both sides and the arm's side, then ~35° for a table top.
+2. Takes a few depth frames at each pose. It drops points inside the robot's own box, fits
+   the floor, and marks obstacles from 3 cm up near the robot (12 cm far out). Points below
+   the floor are marked as a step down.
+3. Builds a 5 cm grid in the map frame.
+
+It passes when 85% of the 0.4–1.2 m ring round the robot was seen in front and on both
+sides, and nothing stands within 10 cm of the footprint. It can't see behind the mast, so
+the rear is reported but not gated. A base that moves during the survey fails it. At the
+end it asks for nav mode, which hands the head back. Results:
+
+- `/robot_0/zone_status` (latched): the verdict, the floor fit per head pose, and the grid
+  as text rows (`.` free, `#` occupied, `v` step down, `?` unseen).
+- `/robot_0/zone_cloud` (latched, map frame, 1 cm voxels): every non-self point it saw. This
+  is the input meant for the drop's surface detection, which isn't built yet.
+- `data/zones/<zone>.json` and `.npy`: the last survey of each zone.
+
+**Not yet tuned on the robot:** the self box, the obstacle height and the head poses. On
+the first runs set `gate: false`: the verdict is still reported, and the task goes on
+whatever it says. Survey bare floor at a stage pose first. Any `#` cell next to the body
+means the self box is too small. Floor cells reading `#` far out mean the height threshold
+is too low.
+
 ### Turning the head while mapping
 
 The camera sits on the pan/tilt head, so its pose relative to the body changes when the
@@ -185,12 +262,54 @@ SORTBOTS_WORKSTATION=<workstation> scripts/jetson.sh console   # then scenario r
 Without a workstation, the default `--slam-role all` maps on the Jetson at `nice 10`.
 `docker/slam_bench/` and `scripts/slam_bench/` reproduce the bench.
 
+### GPU odometry (cuVSLAM)
+
+Since 2026-12-02 visual odometry runs on the Orin's GPU by default, with the person
+detector on (`odometry: cuvslam`, `dynamic_seg: model` in `webui/session.py`'s real
+defaults). Scenario `real_tasks_cpu` brings back the earlier setup, with CPU odometry
+(`rgbd_odometry`) and the detector off, for comparison or as a fallback. If the host
+server isn't up, `run_robot.sh` falls back to `rgbd_odometry` and says so. Running
+`run_robot.sh` by hand still defaults to CPU odometry; pass `--odometry cuvslam`.
+`nodes/gpu_odometry.py` replaces `rgbd_odometry` in the container. It publishes the
+same `/<id>/odom` and TF, holds the wheel guess and planar mode the same way, and
+answers the same `rgbd_odometry/{pause,resume,reset}_odom` services. NVIDIA's cuVSLAM
+does the tracking in `scripts/cuvslam_server.py` on the **host**, because its JetPack 6
+build is a py3.10 wheel against the host's CUDA. Frames reach it through `/dev/shm`,
+which the container shares. Isaac ROS (cuVSLAM as a ROS package) is Humble on
+JetPack 6 and needs JetPack 7.2 for Jazzy. The standalone wheel needs neither.
+
+```bash
+scripts/jetson.sh vo start      # jetson.sh console starts it too; installs the wheel the first time
+scripts/jetson.sh vo status     # a timing line every 30 s while a run tracks
+PYTHONPATH=models/.cuvslam python3 scripts/vo_synth_check.py   # end-to-end check, no camera
+```
+
+`scripts/vo_synth_check.py` renders a drive through a textured room with ground truth.
+It scores the server directly, or with `--ros` (in the container) whatever publishes
+`/odom`, so the two backends can be compared on the same frames. A rendered room only
+proves the plumbing.
+
+Measured on the Orin on 2026-12-02 with the rendered drive (848×480, 15 Hz, two runs
+each):
+
+| | CPU, one core | rate | drift | head sweep, still base |
+|---|---|---|---|---|
+| `rgbd_odometry` | 46% | 15 Hz | 0.2–0.6% | 5–8 cm, 1–1.7° |
+| `gpu_odometry` | 12% node + ~6% server | 15 Hz | 0.3–0.7% | 3 cm, 0.2° |
+
+The GPU tracks a frame in about 5 ms. The server idles at about 260 MB of RAM, and the
+GPU shares that RAM. A `/dev/shm` full of zombie Fast DDS segments (2.6 GB from killed
+processes) ran the first tracker out of CUDA memory. The node reconnected about 1 s
+later, but run `fastdds shm clean` after killing ROS processes by hand. Not yet
+measured: tracking on the D435 in the warehouse. With this backend the Features overlay
+is empty, because there is no `odom_info`.
+
 **Next hardware steps:**
 
 - Wheel odometry from the base driver (`odom`): the base drives open-loop today, and
   Nav2's odometry is RTAB-Map's visual odometry alone.
 - An MPU6050 driver feeding `imu_filter_madgwick`.
-- cuVSLAM, which needs JetPack 7.2.
+- cuVSLAM on the D435: the default, but benched offline only (above). Compare against `real_tasks_cpu`.
 - Mesh radios (see [Fleet comms](commsim.md)).
 
 ## The arm, pick and place, and the Robot view on the Jetson

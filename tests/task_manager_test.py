@@ -9,11 +9,13 @@ the fake action client records goals and the test decides how Nav2 answers.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import types
 from pathlib import Path
 
 import pytest
+from collections import deque
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,8 +41,9 @@ class _Node:
         return _Logger()
 
     def create_publisher(self, _type, topic, qos):
-        pub = types.SimpleNamespace(sent=[], qos=qos)
+        pub = types.SimpleNamespace(sent=[], qos=qos, listeners=0)
         pub.publish = lambda m: pub.sent.append(json.loads(m.data) if topic.endswith("task_status") else m.data)
+        pub.get_subscription_count = lambda: pub.listeners
         self.pubs[topic] = pub
         return pub
 
@@ -94,7 +97,7 @@ class _ActionClient:
     def wait_for_server(self, timeout_sec=0):
         return self.ready
 
-    def send_goal_async(self, goal):
+    def send_goal_async(self, goal, feedback_callback=None):
         f = _Future()
         self.goals.append((goal, f))
         return f
@@ -130,6 +133,8 @@ def _install_stubs():
     mod("geometry_msgs.msg", PoseStamped=_Pose)
     mod("nav2_msgs")
     mod("nav2_msgs.action", NavigateToPose=types.SimpleNamespace(Goal=_Goal))
+    mod("nav_msgs")
+    mod("nav_msgs.msg", Odometry=object)
     mod("std_msgs")
     mod("std_msgs.msg", String=_Msg)
 
@@ -464,3 +469,271 @@ def test_nav_only_dispatches_are_untouched_by_all_this(tm):
     tm.clock["t"] += tm.mod.DWELL_SEC + 0.1
     tm._tick()
     assert tm.state == "NAV_TO_DROPOFF"
+
+
+
+# -- the real robot's package task (arm_driver + pick_core, the zone survey) --------------------
+
+@pytest.fixture
+def real(tmp_path, monkeypatch):
+    _install_stubs()
+    wps = tmp_path / "nav_waypoints.json"
+    wps.write_text(json.dumps({"real": [
+        {"name": "shelf", "x": 1, "y": 2, "yaw": 0},
+        {"name": "table", "x": 3, "y": 4, "yaw": 1.5},
+    ]}))
+    monkeypatch.setenv("SORTBOTS_NAV_WAYPOINTS", str(wps))
+    sys.path.insert(0, str(REPO_ROOT / "nodes"))
+    sys.modules.pop("task_manager", None)
+    import task_manager
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(task_manager.time, "monotonic", lambda: clock["t"])
+    node = task_manager.TaskManager("robot_0", "real")
+    node.clock, node.mod = clock, task_manager
+    yield node
+    sys.path.remove(str(REPO_ROOT / "nodes"))
+
+
+def survey_cmds(tm):
+    return [json.loads(m) for m in tm.pubs["/robot_0/zone_survey_cmd"].sent]
+
+
+def survey_says(tm, ok, note="", task_id="r1"):
+    tm.subs["/robot_0/zone_survey_result"](_Msg(json.dumps({"task_id": task_id, "ok": ok, "note": note})))
+
+
+def mode_is(tm, mode):
+    tm.subs["/robot_0/robot_mode"](_Msg(json.dumps({"mode": mode, "mapping": "running"})))
+
+
+def mode_cmds(tm):
+    return [json.loads(m) for m in tm.pubs["/robot_0/robot_mode_cmd"].sent]
+
+
+def test_real_package_task_runs_the_whole_flow(real):
+    real.pubs["/robot_0/zone_survey_cmd"].listeners = 1          # a zone_survey node is up
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table")
+    assert statuses(real)[-1]["queue"][0] == {"task_id": "r1", "kind": "pickup", "pickup": "shelf",
+                                              "dropoff": "table", "package": "10", "marker": 10}
+    real._tick()
+    assert real.state == "NAV_TO_PICKUP"
+    answer(real, succeeded=True)
+    # at the stage pose: the survey first, no pick yet
+    assert real.state == "PICKING" and statuses(real)[-1]["step"] == "survey"
+    assert survey_cmds(real) == [{"cmd": "survey", "task_id": "r1", "kind": "pick", "zone": "shelf"}]
+    assert requests(real) == []
+    survey_says(real, True)
+    assert requests(real) == [{"cmd": "auto", "id": 10, "task_id": "r1", "return_to_start": True}]
+    # in the basket: nav mode before Nav2 drives
+    mode_is(real, "manip")
+    result(real, "picked")
+    assert mode_cmds(real)[-1] == {"mode": "nav"} and len(real.nav_client.goals) == 1
+    real._tick()
+    assert len(real.nav_client.goals) == 1                        # still manip: no goal yet
+    mode_is(real, "nav")
+    real._tick()
+    assert real.state == "NAV_TO_DROPOFF" and real.nav_client.goals[-1][0].pose.pose.position.x == 3.0
+    answer(real, succeeded=True)
+    assert real.state == "PLACING" and survey_cmds(real)[-1]["kind"] == "drop"
+    survey_says(real, True)
+    assert requests(real)[-1] == {"cmd": "unload", "id": 10, "task_id": "r1"}
+    result(real, "placed")
+    assert [s["state"] for s in statuses(real)[-2:]] == ["DONE", "IDLE"]
+    assert mode_cmds(real)[-1] == {"mode": "nav"}
+
+
+def test_real_survey_that_says_no_fails_the_task_with_why(real):
+    real.pubs["/robot_0/zone_survey_cmd"].listeners = 1
+    dispatch(real, task_id="r1", marker=4, pickup="shelf", dropoff="table")
+    real._tick()
+    answer(real, succeeded=True)
+    survey_says(real, False, "not enough seen right 40%")
+    assert requests(real) == []
+    s = statuses(real)[-2]
+    assert s["state"] == "FAILED" and "not enough seen" in s["reason"]
+
+
+def test_real_survey_answer_for_another_task_is_ignored_and_a_silent_one_times_out(real):
+    real.pubs["/robot_0/zone_survey_cmd"].listeners = 1
+    dispatch(real, task_id="r1", marker=4, pickup="shelf", dropoff="table")
+    real._tick()
+    answer(real, succeeded=True)
+    survey_says(real, True, task_id="old")
+    assert requests(real) == [] and real.state == "PICKING"
+    real.clock["t"] += real.mod.SURVEY_TIMEOUT_SEC + 1
+    real._tick()
+    assert statuses(real)[-2]["state"] == "FAILED"
+    assert survey_cmds(real)[-1] == {"cmd": "cancel"}
+
+
+def test_real_without_a_survey_node_or_with_survey_off_goes_straight_to_the_pick(real):
+    dispatch(real, task_id="r1", marker=10, pickup=None, dropoff=None)
+    real._tick()
+    assert requests(real) == [{"cmd": "auto", "id": 10, "task_id": "r1", "return_to_start": True}] and survey_cmds(real) == []
+    result(real, "failed")
+    real.pubs["/robot_0/zone_survey_cmd"].listeners = 1
+    dispatch(real, task_id="r2", marker=10, pickup=None, dropoff=None, survey=False)
+    real._tick()
+    assert requests(real)[-1]["task_id"] == "r2" and survey_cmds(real) == []
+
+
+def test_real_robot_stuck_in_manip_fails_after_the_mode_timeout(real):
+    dispatch(real, task_id="r1", marker=10, pickup=None, dropoff="table")
+    real._tick()
+    result(real, "picked")
+    n = len(mode_cmds(real))
+    real.clock["t"] += real.mod.MODE_RESEND_SEC + 0.1
+    real._tick()
+    assert len(mode_cmds(real)) == n + 1                           # asked again
+    real.clock["t"] += real.mod.MODE_TIMEOUT_SEC
+    real._tick()
+    s = statuses(real)[-2]
+    assert s["state"] == "FAILED" and "manipulation mode" in s["reason"]
+    assert real.nav_client.goals == []
+
+
+def test_real_task_from_manip_mode_asks_for_nav_before_the_first_leg(real):
+    mode_is(real, "manip")
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table")
+    real._tick()
+    assert real.nav_client.goals == [] and mode_cmds(real) == [{"mode": "nav"}]
+    mode_is(real, "nav")
+    real._tick()
+    assert real.state == "NAV_TO_PICKUP"
+
+
+def test_cancel_mid_survey_tells_the_survey(real):
+    real.pubs["/robot_0/zone_survey_cmd"].listeners = 1
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table")
+    real._tick()
+    answer(real, succeeded=True)
+    real.subs["/robot_0/cancel_task"](_Msg("r1"))
+    assert survey_cmds(real)[-1] == {"cmd": "cancel"} and statuses(real)[-2]["state"] == "CANCELLED"
+    survey_says(real, True)                                        # late: nothing happens
+    assert requests(real) == []
+
+
+@pytest.mark.parametrize("payload", [
+    {"package": "x", "pickup": "shelf", "dropoff": "table"},              # no marker
+    {"marker": 99, "pickup": "shelf", "dropoff": "table"},                # not a 4x4_50 id
+    {"marker": True, "pickup": "shelf", "dropoff": "table"},
+    {"marker": 10, "pickup": "nowhere", "dropoff": "table"},
+])
+def test_real_malformed_package_tasks_are_rejected(real, payload):
+    dispatch(real, task_id="bad", **payload)
+    assert statuses(real)[-1]["rejected"]["task_id"] == "bad" and real.queue == deque()
+
+
+def test_real_nav_only_task_is_still_a_dwell(real):
+    dispatch(real, task_id="n1", pickup="shelf", dropoff="table")
+    real._tick()
+    answer(real, succeeded=True)
+    assert real.state == "PICKING" and requests(real) == [] and survey_cmds(real) == []
+
+
+# -- a couple of words on a FAILED status (`brief`, the operator view's task row) ---------------
+
+@pytest.mark.parametrize("status,code,want", [
+    (6, 206, "goal blocked"), (6, 208, "no path"), (6, 202, "no path"), (6, 105, "stuck"),
+    (6, 101, "drive failed"), (6, 0, "nav failed"), (6, None, "nav failed"), (5, 0, "nav cancelled"),
+])
+def test_nav_brief(tm, status, code, want):
+    assert tm.mod.nav_brief(status, code) == want
+
+
+def test_a_failed_nav_says_why_in_brief_and_reason(tm):
+    dispatch(tm, goto="A", task_id="t1")
+    tm._tick()
+    _goal, f = tm.nav_client.goals[-1]
+    h = _Handle(True)
+    f.resolve(h)
+    h.result_future.resolve(types.SimpleNamespace(
+        status=6, result=types.SimpleNamespace(error_code=206, error_msg="goal occupied")))
+    s = statuses(tm)[-2]
+    assert s["state"] == "FAILED" and s["brief"] == "goal blocked" and "206" in s["reason"]
+    assert "brief" not in statuses(tm)[-1]                         # IDLE carries no reason
+
+
+def test_real_failures_carry_a_brief(real):
+    real.pubs["/robot_0/zone_survey_cmd"].listeners = 1
+    dispatch(real, task_id="r1", marker=10, pickup=None, dropoff=None)
+    real._tick()
+    survey_says(real, False, "not enough seen front 75% (want 85%)")
+    assert statuses(real)[-2]["brief"] == "zone unseen"
+    dispatch(real, task_id="r2", marker=10, pickup=None, dropoff=None, survey=False)
+    real._tick()
+    result(real, "failed")
+    assert statuses(real)[-2]["brief"] == "pick failed"
+
+
+
+# -- arrival heading "any" (a waypoint that doesn't care which way the robot ends up facing) ----
+
+def test_arrival_yaw(tm):
+    ay = tm.mod.arrival_yaw
+    assert ay(3, 4, 1.0, "fixed", (0, 0, 0)) == 1.0
+    assert ay(3, 4, 1.0, "any", None) == 1.0                        # no pose: the waypoint's own
+    assert ay(1, 1, 0.0, "any", (0, 0, 2.0)) == pytest.approx(math.pi / 4)
+    assert ay(0.1, 0.0, 0.5, "any", (0, 0, 2.0)) == 2.0             # nearly there: no turn
+
+
+def test_an_any_heading_waypoint_is_driven_to_along_the_way_in(tm):
+    tm.wps_file.write_text(json.dumps({"sim": [{"name": "N", "x": 0, "y": 5, "yaw": 0, "heading": "any"}]}))
+    tm._odom_pose = (0.0, 0.0, 0.0)
+    dispatch(tm, goto="N", task_id="g1")
+    tm._tick()
+    o = tm.nav_client.goals[-1][0].pose.pose.orientation
+    assert math.atan2(2 * o.w * o.z, 1 - 2 * o.z * o.z) == pytest.approx(math.pi / 2)   # facing +y, toward N
+
+
+
+# -- the box seen on the way to the pickup (arm_driver's package watch) ------------------------
+
+def seen(tm, x, y, box=10):
+    tm.subs["/robot_0/package_seen"](_Msg(json.dumps({"id": box, "marker": box, "x": x, "y": y, "z": 0.8})))
+
+
+def watch_cmds(tm):
+    return [json.loads(m) for m in tm.pubs["/robot_0/package_watch"].sent]
+
+
+def test_the_box_seen_close_stops_nav_and_picks_from_there(real):
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table", survey=False)
+    real._tick()
+    assert watch_cmds(real) == [{"on": True, "ids": [10]}]
+    h = answer(real)                                              # Nav2 accepted, still driving
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"])
+    seen(real, 0.8, 0.1)
+    assert real.state == "NAV_TO_PICKUP"                          # one sighting isn't enough
+    seen(real, 0.82, 0.12)
+    assert h.cancelled and real.state == "PICKING"
+    assert requests(real)[-1] == {"cmd": "auto", "id": 10, "task_id": "r1", "return_to_start": True}
+    assert watch_cmds(real)[-1] == {"on": False}
+    h.result_future.resolve(types.SimpleNamespace(status=5))     # the cancelled goal's answer
+    assert real.state == "PICKING"                                # ... is not a failure
+
+
+def test_the_box_seen_far_reaims_nav_once_in_front_of_it(real):
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table", survey=False)
+    real._tick()
+    first = answer(real)
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"])
+    seen(real, 2.0, 0.0); seen(real, 2.02, 0.0)
+    goal = real.nav_client.goals[-1][0].pose.pose
+    assert len(real.nav_client.goals) == 2 and goal.position.x == pytest.approx(2.01 - 0.8, abs=0.02)
+    assert real.state == "NAV_TO_PICKUP"
+    first.result_future.resolve(types.SimpleNamespace(status=6))   # the preempted goal: ignored
+    assert real.state == "NAV_TO_PICKUP"
+    seen(real, 2.0, 0.0); seen(real, 2.0, 0.0)
+    assert len(real.nav_client.goals) == 2                         # re-aimed once only
+
+
+def test_another_box_or_a_stale_pose_is_ignored(real):
+    dispatch(real, task_id="r1", marker=10, pickup="shelf", dropoff="table", survey=False)
+    real._tick()
+    answer(real)
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"] - 5.0)        # no fresh map pose
+    seen(real, 0.5, 0.0); seen(real, 0.5, 0.0)
+    real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"])
+    seen(real, 0.5, 0.0, box=4); seen(real, 0.5, 0.0, box=4)
+    assert real.state == "NAV_TO_PICKUP"

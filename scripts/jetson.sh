@@ -7,6 +7,7 @@
 #   scripts/jetson.sh shell     # a shell in the running container, ROS sourced
 #   scripts/jetson.sh bridge start BUNDLE   # fleet topics onto the mesh: nodes/fleet_udp.py (docs/commsim.md step 7)
 #   scripts/jetson.sh seg start # dynamic_segment's TensorRT server, on the host (stop | status)
+#   scripts/jetson.sh vo start  # GPU visual odometry (cuVSLAM) server, on the host (stop | status)
 #   scripts/jetson.sh logs      # follow the console's output
 #   scripts/jetson.sh stop      # stop the robot pipeline, the console, the container
 #   scripts/jetson.sh status    # container + camera + console at a glance
@@ -104,6 +105,10 @@ case "${1:-}" in
     # failure only warns: runs still start, without the movers masked.
     bash "$SCRIPT_DIR/jetson.sh" seg start || \
       echo "[jetson] WARNING: no dynamic_seg server; robot runs will log that they can't reach it"
+    # Same for the GPU odometry server (runs that say odometry: cuvslam). Idle it holds only a
+    # CUDA context; the tracker is made when a run's gpu_odometry.py connects.
+    bash "$SCRIPT_DIR/jetson.sh" vo start || \
+      echo "[jetson] WARNING: no cuvslam server; odometry: cuvslam runs will have no odometry"
     if running; then
       echo "[jetson] container '$NAME' is already running:  scripts/jetson.sh logs"
       exit 0
@@ -243,6 +248,44 @@ case "${1:-}" in
     esac
     ;;
 
+  vo)
+    # gpu_odometry's tracker (scripts/cuvslam_server.py), on the HOST: cuVSLAM ships for
+    # JetPack 6 only as a py3.10 wheel built against the host's CUDA 12.6, which the Jazzy
+    # container has neither of. The wheel goes into models/.cuvslam (gitignored) on first start.
+    VO_PID=/tmp/sortbots_vo_server.pid VO_LOG=/tmp/sortbots_vo_server.log
+    VO_LIB="$REPO_ROOT/models/.cuvslam"
+    VO_WHEEL_VER=17.0.1
+    VO_WHEEL="cuvslam-${VO_WHEEL_VER}+cu12-cp310-cp310-manylinux_2_35_aarch64.whl"
+    vo_up() { [[ -f "$VO_PID" ]] && kill -0 "$(cat "$VO_PID")" 2>/dev/null; }
+    case "${2:-status}" in
+      start)
+        vo_up && { echo "[jetson] vo server already running (pid $(cat "$VO_PID"))"; exit 0; }
+        if ! PYTHONPATH="$VO_LIB" /usr/bin/python3 -c 'import cuvslam' 2>/dev/null; then
+          echo "[jetson] installing cuvslam $VO_WHEEL_VER into models/.cuvslam (NVIDIA's release wheel, ~110 MB)"
+          cache="$HOME/.cache/sortbots/wheels"; mkdir -p "$cache"
+          if [[ ! -f "$cache/$VO_WHEEL" ]]; then
+            curl -fsSL -o "$cache/$VO_WHEEL.part" \
+              "https://github.com/nvidia-isaac/cuVSLAM/releases/download/v$VO_WHEEL_VER/${VO_WHEEL/+/%2B}" || exit 1
+            mv "$cache/$VO_WHEEL.part" "$cache/$VO_WHEEL"
+          fi
+          /usr/bin/python3 -m pip install -q --target "$VO_LIB" "$cache/$VO_WHEEL" || exit 1
+        fi
+        PYTHONPATH="$VO_LIB" setsid /usr/bin/python3 "$REPO_ROOT/scripts/cuvslam_server.py" \
+          >"$VO_LOG" 2>&1 < /dev/null &
+        echo $! > "$VO_PID"
+        sleep 3
+        vo_up && echo "[jetson] vo server up (pid $(cat "$VO_PID")), log $VO_LOG" \
+              || { echo "[jetson] vo server died:"; tail -20 "$VO_LOG"; exit 1; } ;;
+      stop)
+        vo_up && kill "$(cat "$VO_PID")" && echo "[jetson] vo server stopped" || echo "[jetson] vo server not running"
+        rm -f "$VO_PID" ;;
+      status)
+        vo_up && echo "[jetson] vo server running (pid $(cat "$VO_PID"))" || echo "[jetson] vo server not running"
+        [[ -f "$VO_LOG" ]] && tail -5 "$VO_LOG" ;;
+      *) echo "usage: scripts/jetson.sh vo start | stop | status"; exit 2 ;;
+    esac
+    ;;
+
   logs)
     exec docker logs -f "$NAME"
     ;;
@@ -332,7 +375,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
     [[ -z "${1:-}" || "${1:-}" == "-h" || "${1:-}" == "--help" ]] && exit 0
     exit 2
     ;;

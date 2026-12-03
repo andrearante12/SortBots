@@ -42,6 +42,7 @@ GOAL_POSITION = (42, 2)
 GOAL_VELOCITY = (46, 2)    # sign-magnitude, sign on bit 15
 LOCK = (55, 1)
 PRESENT_POSITION = (56, 2)
+PRESENT_SPEED = (58, 2)    # steps/s, sign-magnitude on bit 15 like Goal_Velocity
 PRESENT_VOLTAGE = (62, 1)  # 0.1 V
 MAX_ACCELERATION = (85, 1)
 

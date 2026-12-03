@@ -1,0 +1,32 @@
+# Real-robot scenario — see real_map_fresh.yaml for the format. real_map_fresh with Nav2 and
+# task_manager, minus the person detector (dynamic_seg off: no nodes/dynamic_segment.py, no
+# depth filter, the host's model server left idle). For package-task tests and for telling
+# CPU starvation from a navigation bug: with it on, the Orin ran at load ~15-18 on 6 cores
+# (467% of 600% CPU), and Nav2 missed its control rate, the collision monitor stopped the base
+# on a late obstacle cloud, and the controller "failed to make progress" (2026-11-30). Nav2
+# doesn't need the detector: its obstacles are nodes/obstacle_cloud.py's. The cost: a person
+# walking past gets mapped.
+name: real_tasks_lite
+
+title: Real robot — fresh map, tasks, no person detection
+description: >
+  A fresh camera map with Nav2 and task_manager on, and the person detector off
+  to leave the Orin's CPU to SLAM and Nav2. Place waypoints, then queue moves or
+  package tasks. People who walk through get mapped, so keep the space clear.
+  Keep the E-STOP in reach.
+
+platform: real
+status: ready
+
+run:
+  robot_id: robot_0
+  resume: false
+  localize: false
+  map: null
+  nav: true
+  dynamic_seg: "off"
+
+overrides: [resume]
+
+capture:
+  bag: false

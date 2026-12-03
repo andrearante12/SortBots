@@ -872,6 +872,26 @@ async function main() {
     check(`${vp.label}: DONE finishes the task`, /done/.test(await $text('#tasks')));
     await shot(`${vp.label}-fleet`);
 
+    // A package task (2026-11-29): a Box makes the dispatch carry its marker; the row shows the
+    // box, the step under way, and a failure's couple of words with the reason as its tooltip.
+    await page.eval(`document.getElementById('newtask').open = false; document.getElementById('newtask').open = true`);
+    await sleep(200);
+    const boxOpts = await page.eval(`[...document.querySelectorAll('#nt-box option')].map((o) => o.value).join(',')`);
+    check(`${vp.label}: the Box menu lists the registry's boxes`, boxOpts === ',10,4,6', boxOpts);
+    await page.eval(`document.getElementById('nt-who').value = ${JSON.stringify(r1)}; document.getElementById('nt-from').value = ${JSON.stringify(pick)}; document.getElementById('nt-to').value = ${JSON.stringify(drop)}; document.getElementById('nt-box').value = '10'`);
+    await page.eval(`window.__published.length = 0; document.getElementById('task-form').requestSubmit()`);
+    const pkgDisp = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/dispatch_task').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: a task with a box dispatches its marker`, pkgDisp.length === 1 && pkgDisp[0].marker === 10 && pkgDisp[0].pickup === pick, JSON.stringify(pkgDisp));
+    const pid = pkgDisp[0] && pkgDisp[0].task_id;
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: pid, state: 'PICKING', step: 'survey', queue_depth: 0, task: { task_id: pid, kind: 'pickup', pickup: pick, dropoff: drop, package: '10', marker: 10 } }) });
+    await sleep(200);
+    check(`${vp.label}: a package task's row shows its box and step`, /box 10/.test(await $text('#tasks')) && /surveying/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 160));
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: pid, state: 'FAILED', step: 'survey', brief: 'goal blocked', reason: 'nav to the pick-up aborted (error 206)', queue_depth: 0, task: { task_id: pid, kind: 'pickup', pickup: pick, dropoff: drop, marker: 10 } }) });
+    await sleep(200);
+    const failRow = await page.eval(`(() => { const r = [...document.querySelectorAll('#tasks .tk')].find((x) => /box 10/.test(x.textContent)); const t2 = r && r.querySelector('.t2'); return t2 ? t2.textContent + '|' + t2.title : ''; })()`);
+    check(`${vp.label}: a failed task says why in a couple of words`, failRow === 'goal blocked|nav to the pick-up aborted (error 206)', failRow);
+    await page.eval(`document.getElementById('nt-box').value = ''`);
+
     // -- demo ----------------------------------------------------------------------------------------------
     // configs/demo_tasks.yaml (served live by serve.py) is one list, queued all at once so
     // the robots run in parallel. Its waypoint names are the warehouse map's, so swap

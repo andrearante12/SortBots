@@ -28,7 +28,7 @@ RTAB-Map octomap_occupied/empty ─► recon_cloud_relay --source octomap ─►
 
 | Setting | Values | What it does |
 |---|---|---|
-| `dynamic_seg` | `off` (default), `model`, `oracle` | `model` adds the detector and SAM. `oracle` uses Isaac's instance segmentation of the world's actors (sim only). Either one also runs the depth filter on `platform: real`. |
+| `dynamic_seg` | `off` (sim default), `model` (real default since 2026-12-02), `oracle` | `model` adds the detector and SAM. `oracle` uses Isaac's instance segmentation of the world's actors (sim only). Either one also runs the depth filter on `platform: real`. |
 | `seg_policy` | `open` (default), `strict` | `strict` holds each `depth_static` frame until its own mask arrives. Use it when recording a map to keep. |
 | `recon_source` | `cloud_map` (default), `octomap` | `octomap` builds the 3D reconstruction from RTAB-Map's ray-traced OctoMap, and lets each robot's empty space erase another robot's stale voxels. |
 
