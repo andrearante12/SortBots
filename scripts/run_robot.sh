@@ -167,11 +167,12 @@ if ! lsusb 2>/dev/null | grep -qi "8086:0b07"; then
 fi
 
 # The GPU tracker is a host process the container can't start (scripts/jetson.sh vo start).
-# Not fatal: gpu_odometry.py retries every 5 s, so starting it late still works, but until
-# then there is no odometry, and that should be said here, not found later in the log.
+# cuvslam is the operator view's default (webui/session.py REAL_RUN_DEFAULTS), so a server that
+# isn't up must not leave the robot without odometry: fall back to rgbd_odometry on the CPU.
 if [[ "$ODOMETRY" == "cuvslam" ]] && ! (exec 3<>/dev/tcp/127.0.0.1/7312) 2>/dev/null; then
   echo "[run_robot] WARNING: --odometry cuvslam but no cuvslam_server on 127.0.0.1:7312;"
-  echo "            start it on the Jetson HOST: scripts/jetson.sh vo start (no odometry until then)"
+  echo "            falling back to rgbd_odometry (CPU). For the GPU: scripts/jetson.sh vo start on the HOST"
+  ODOMETRY=rtabmap
 fi
 
 stop_pipeline

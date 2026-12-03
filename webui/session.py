@@ -385,11 +385,15 @@ REAL_RUN_FLAGS = {
 # and the BT ran recoveries on a robot with a good path. Off: load ~11, 413%. Nav2 doesn't use
 # it (its obstacles are obstacle_cloud's); what it buys is people kept out of the map. A run
 # that says dynamic_seg: model still turns it on (real_map_dynseg).
-# odometry stays rtabmap by default (2026-12-02) until cuvslam has been run on the D435 itself:
-# it was benched on a replayed TUM sequence only, with the camera unplugged.
+# dynamic_seg ON again, with odometry on the GPU (2026-12-02): rgbd_odometry was 46% of a core
+# against gpu_odometry's ~18% (node + host server) on the same frames (docs/real-robot.md, GPU
+# odometry), the CPU the detector needs. Benched on a rendered drive only, with the camera
+# unplugged: real_tasks_cpu is the previous defaults (CPU odometry, no detector) if it doesn't
+# hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
+# is down, so a missing server costs the GPU, not the odometry.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {"slam_role": "all", "nav": True,
-                                                                              "dynamic_seg": "off",
-                                                                              "odometry": "rtabmap"}
+                                                                              "dynamic_seg": "model",
+                                                                              "odometry": "cuvslam"}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

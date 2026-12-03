@@ -264,8 +264,12 @@ Without a workstation, the default `--slam-role all` maps on the Jetson at `nice
 
 ### GPU odometry (cuVSLAM)
 
-Visual odometry can run on the Orin's GPU instead of the CPU: scenario key
-`odometry: cuvslam` (`run_robot.sh --odometry cuvslam`, scenario `real_tasks_gpu`).
+Since 2026-12-02 visual odometry runs on the Orin's GPU by default, with the person
+detector on (`odometry: cuvslam`, `dynamic_seg: model` in `webui/session.py`'s real
+defaults). Scenario `real_tasks_cpu` brings back the earlier setup, with CPU odometry
+(`rgbd_odometry`) and the detector off, for comparison or as a fallback. If the host
+server isn't up, `run_robot.sh` falls back to `rgbd_odometry` and says so. Running
+`run_robot.sh` by hand still defaults to CPU odometry; pass `--odometry cuvslam`.
 `nodes/gpu_odometry.py` replaces `rgbd_odometry` in the container. It publishes the
 same `/<id>/odom` and TF, holds the wheel guess and planar mode the same way, and
 answers the same `rgbd_odometry/{pause,resume,reset}_odom` services. NVIDIA's cuVSLAM
@@ -305,7 +309,7 @@ is empty, because there is no `odom_info`.
 - Wheel odometry from the base driver (`odom`): the base drives open-loop today, and
   Nav2's odometry is RTAB-Map's visual odometry alone.
 - An MPU6050 driver feeding `imu_filter_madgwick`.
-- cuVSLAM on the D435: `odometry: cuvslam` is built and benched offline only (above).
+- cuVSLAM on the D435: the default, but benched offline only (above). Compare against `real_tasks_cpu`.
 - Mesh radios (see [Fleet comms](commsim.md)).
 
 ## The arm, pick and place, and the Robot view on the Jetson
