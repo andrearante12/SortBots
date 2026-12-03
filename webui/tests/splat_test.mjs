@@ -341,14 +341,23 @@ async function browserChecks() {
   await page.send('Page.addScriptToEvaluateOnNewDocument', { source: PRESERVE_BUFFER });
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
 
+  let bootView = null;
   const open = async (workerUrl) => {
     await page.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/operator.html?recon=splat&splat_worker=${encodeURIComponent(workerUrl)}` });
     await waitFor(() => page.eval(`!!(window.__operator && window.sortbotsCloud)`), { what: 'operator view' });
+    bootView = await page.eval(`window.__operator.stageView`);
     await page.eval(`window.__operator.setView('3d')`);
   };
 
+  // ?recon=splat must open the 3D cloud tab by itself, even when the last tab used was
+  // another one (a remembered "sim" tab used to win: 2026-12-03).
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/operator.html` });
+  await waitFor(() => page.eval(`!!window.__operator`), { what: 'operator view' });
+  await page.eval(`localStorage.setItem('sortbots.mapView', 'sim')`);
+
   // A. worker down: say so, and how to start it; Build can't be pressed.
   await open(`http://127.0.0.1:${DEAD_PORT}`);
+  check('?recon=splat opens the 3D cloud tab, not the last tab used', bootView === '3d', bootView);
   await waitFor(() => page.eval(`document.getElementById('splat-status').textContent.includes('unreachable')`), { what: 'worker down status' });
   let s = await page.eval(STATE);
   check('?recon=splat opens the 3D view in splat mode', s.mode === 'splat' && s.splatActive && s.ctl, JSON.stringify({ mode: s.mode, ctl: s.ctl }));

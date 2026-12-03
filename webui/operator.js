@@ -3635,7 +3635,13 @@
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
   refreshRoster(); loadWaypoints(); loadGateway(); loadSurfaceClasses(); pollSession(); loadVersion(); loadConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
-  try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
+  // ?recon=splat is a link to the splat (docs/real-robot.md), so it opens the 3D cloud tab
+  // whatever tab was last used; operator_cloud.js then picks splat mode inside it. Without
+  // this a remembered "sim" tab won and the link landed on "Simulation not running" (2026-12-03).
+  // setView("3d") also keeps loadWaypoints' "sim" restore off: that one only leaves the 2D map.
+  const reconSplat = new URLSearchParams(location.search).get("recon") === "splat";
+  if (reconSplat) setView("3d");
+  else try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
   setInterval(loadWaypoints, 10000); // another operator may have added pins
   // The People layer fades between reports (and after the last one), so it redraws on its own.
   setInterval(() => {
