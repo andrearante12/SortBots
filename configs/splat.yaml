@@ -55,3 +55,17 @@ train:
   depth_max: 8.0           # m, beyond this D435 depth is mostly noise
   snapshot_every: 3000     # write a viewable model.splat this often while training
   seed: 0
+
+drop:
+  # The clean, clickable model behind the operator view's Drop point mode
+  # (splat/dropmodel.py; every key of dropmodel.DEFAULTS may be set here). A
+  # `kind: drop` job builds only this (no GPU, about a minute); a splat job builds
+  # it too unless with_splat is false.
+  with_splat: true
+  voxel_m: 0.04
+  depth_max: 5.0       # m: not less, or a level head camera never sees the floor (dropmodel.DEFAULTS)
+  min_views: 3         # keyframes that must see a cube: one frame's noise is in one frame
+  ceiling_m: 2.4       # crop above the floor: the roof is never a drop point
+  min_height: 0.15     # m: flat tops between these heights over the floor are surfaces
+  max_height: 1.6
+  min_area: 0.06       # m^2 (~25 x 25 cm): a smaller top won't hold a package

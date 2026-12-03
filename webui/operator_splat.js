@@ -413,6 +413,23 @@
     return wh === ph || (loopback(wh) && loopback(ph)) ? "local" : loc.origin;
   }
 
+  // The splat worker's base URL: ?splat_worker=, else configs/splat.yaml's worker_url via
+  // serve.py. Shared with the Drop point mode (operator_droppoint.js), which uses the same
+  // worker. Only a found URL is kept: with none configured, the next call asks again.
+  let workerFound = null;
+  async function resolveWorker() {
+    if (workerFound) return workerFound;
+    let url = new URLSearchParams(location.search).get("splat_worker");
+    if (!url) {
+      try {
+        const res = await fetch("/api/splat/config");
+        if (res.ok) url = (await res.json()).worker_url;
+      } catch (e) { /* older serve.py: no endpoint */ }
+    }
+    workerFound = url ? String(url).replace(/\/+$/, "") : null;
+    return workerFound;
+  }
+
   const TERMINAL = ["done", "failed", "cancelled"];
   const POLL_MS = 3000;
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
@@ -433,15 +450,7 @@
     const message = (text) => { ui.msg.textContent = text || ""; ui.msg.hidden = !text; };
 
     async function workerUrl() {
-      if (worker) return worker;
-      let url = QS.get("splat_worker");
-      if (!url) {
-        try {
-          const res = await fetch("/api/splat/config");
-          if (res.ok) url = (await res.json()).worker_url;
-        } catch (e) { /* older serve.py: no endpoint */ }
-      }
-      worker = url ? String(url).replace(/\/+$/, "") : null;
+      if (!worker) worker = await resolveWorker();
       return worker;
     }
 
@@ -638,5 +647,5 @@
     };
   }
 
-  window.sortbotsSplat = { SplatView, WORKER_SRC, createPanel, sourceFor };
+  window.sortbotsSplat = { SplatView, WORKER_SRC, createPanel, sourceFor, resolveWorker };
 })();

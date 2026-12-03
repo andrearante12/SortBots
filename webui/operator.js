@@ -1150,7 +1150,7 @@
     DONE: ["done", "done"], FAILED: ["failed", "failed"], CANCELLED: ["cancelled", ""],
   }[t.state] || [t.state.toLowerCase(), "active"]);
   const taskTitle = (t) => (t.kind === "goto" && t.goto ? `Go to ${esc(t.goto)}`
-    : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)})`
+    : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)}${t.drop.height != null ? `, ${(+t.drop.height).toFixed(2)} m up` : ""})`
     : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}` : `Task ${esc(t.id)}`);
 
   function renderTasks() {
@@ -2509,6 +2509,20 @@
     setTool("select"); renderTasks();
     toast(`Drop on ${drop.cls} queued for ${nameOf(who)}`);
   });
+  // The 3D view's Drop point mode (operator_droppoint.js) sends the same drop task from a
+  // clicked surface; this is all of the operator view it needs.
+  const dropOps = {
+    selected: () => selected,
+    nameOf,
+    colorOf: (id) => (robots.get(id) || {}).color,
+    surfaceClasses: () => surfaceClasses,
+    queueDrop(drop) {
+      const who = queueTask({ drop }, selected);
+      renderTasks();
+      toast(`Drop on ${drop.cls} queued for ${nameOf(who)}`);
+      return who;
+    },
+  };
   $("#drop-pop").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && e.target.id !== "drop-cancel") { e.preventDefault(); $("#drop-go").click(); }
   });
@@ -3331,7 +3345,7 @@
     $("#comms-sec").hidden = !onMap; // the overlay draws on the 2D map only
     setComms(onMap && commsWanted);
     if (view3d) {
-      if (!cloudMounted) { window.sortbotsCloud.mount($("#cloud"), ros); cloudMounted = true; }
+      if (!cloudMounted) { window.sortbotsCloud.mount($("#cloud"), ros, dropOps); cloudMounted = true; }
       window.sortbotsCloud.show(); syncCloudRobots();
     } else if (cloudMounted) window.sortbotsCloud.hide();
     setSimView(v === "sim");
@@ -3635,11 +3649,12 @@
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
   refreshRoster(); loadWaypoints(); loadGateway(); loadSurfaceClasses(); pollSession(); loadVersion(); loadConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
-  // ?recon=splat is a link to the splat (docs/real-robot.md), so it opens the 3D cloud tab
-  // whatever tab was last used; operator_cloud.js then picks splat mode inside it. Without
-  // this a remembered "sim" tab won and the link landed on "Simulation not running" (2026-12-03).
-  // setView("3d") also keeps loadWaypoints' "sim" restore off: that one only leaves the 2D map.
-  const reconSplat = new URLSearchParams(location.search).get("recon") === "splat";
+  // ?recon=splat (or =drop) is a link to the splat or the drop model (docs/real-robot.md), so it
+  // opens the 3D cloud tab whatever tab was last used; operator_cloud.js then picks the mode
+  // inside it. Without this a remembered "sim" tab won and the link landed on "Simulation not
+  // running" (2026-12-03). setView("3d") also keeps loadWaypoints' "sim" restore off: that one
+  // only leaves the 2D map.
+  const reconSplat = ["splat", "drop"].includes(new URLSearchParams(location.search).get("recon"));
   if (reconSplat) setView("3d");
   else try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
   setInterval(loadWaypoints, 10000); // another operator may have added pins

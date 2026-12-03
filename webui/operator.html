@@ -483,6 +483,22 @@
   #splat-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   #splat-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
   #cloud canvas.splat-canvas { position: absolute; inset: 0; pointer-events: none; }
+  /* Drop point mode (operator_droppoint.js): the model's controls in the bar, the confirm
+     at the clicked surface, and a hint on the dark scene. */
+  #drop3d-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #drop3d-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  #drop3d-status:empty, #drop3d-msg:empty { display: none; }
+  #drop3d-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  #drop3d-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
+  #drop3d-hint { position: absolute; bottom: 14px; right: 14px; color: #8b95a0; font-size: .8rem; pointer-events: none; z-index: 1; }
+  #drop3d-pop { position: absolute; z-index: 4; width: 260px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+                box-shadow: 0 6px 24px var(--shadow); padding: 10px 12px; }
+  #drop3d-pop h3 { margin: 0 0 8px; font-size: .9rem; }
+  #drop3d-pop h3 .muted { display: block; font-weight: 400; color: var(--muted); font-size: .78rem; margin-top: 2px; }
+  #drop3d-pop label { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop3d-pop select { flex: 1; min-width: 0; padding: 3px 6px; }
+  #drop3d-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
+  #drop3d-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
   #comms { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   /* An on/off switch, not a button: it layers the model over the map, it doesn't
      change view, so it must not read as a third tab next to Map / 3D cloud. */
@@ -962,7 +978,15 @@
       <div class="seg" id="cl-mode" role="group" aria-label="3D view mode">
         <button type="button" data-m="cloud" class="active" title="The fleet's live point cloud (/fleet/recon_cloud)">Point cloud</button>
         <button type="button" data-m="splat" title="A photoreal Gaussian splat of a saved map, trained on the workstation's GPU after the run">Splat</button>
+        <button type="button" data-m="drop" title="A clean model of a saved map: click a table or shelf top to set a drop point for the selected robot">Drop point</button>
       </div>
+      <span id="drop3d-ctl" hidden>
+        <select id="drop3d-pick" aria-label="Drop model to show" title="Finished drop models on the splat worker, newest first"></select>
+        <span class="sep" aria-hidden="true"></span>
+        <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a drop model from"></select>
+        <button type="button" class="btn small" id="drop3d-build" title="Build a drop model from this saved map on the splat worker (about a minute, no GPU)">Build</button>
+        <span id="drop3d-status"></span>
+      </span>
       <span id="splat-ctl" hidden>
         <select id="splat-pick" aria-label="Splat to show" title="Finished splats on the splat worker, newest first"></select>
         <span class="sep" aria-hidden="true"></span>
@@ -972,6 +996,16 @@
       <span id="splat-status"></span>
     </div>
     <div id="splat-msg"></div>
+    <div id="drop3d-msg"></div>
+    <div id="drop3d-hint" hidden>Click a highlighted surface to drop there · drag to orbit · right-drag to slide · scroll to zoom</div>
+    <!-- Drop point confirm (operator_droppoint.js): opens at the clicked surface. Same task
+         as the 2D map's Drop tool, so the same choice: which surface class to look for. -->
+    <div id="drop3d-pop" hidden role="dialog" aria-label="Drop the package here">
+      <h3>Drop here <span id="drop3d-at" class="muted"></span></h3>
+      <label>On <select id="drop3d-cls" aria-label="Surface to set it down on"></select></label>
+      <p class="hint" id="drop3d-who"></p>
+      <div class="row end"><button class="btn small" type="button" id="drop3d-cancel">Cancel</button><button class="btn small primary" type="button" id="drop3d-go">Drop</button></div>
+    </div>
   </div>
   <!-- The Sim view: Isaac's own render of the floor, /sim/view/rgb via /snapshot polls.
        Isaac renders that camera only while this view sends its heartbeat (operator.js). -->
@@ -1220,6 +1254,7 @@
 <script src="vendor/OrbitControls.js"></script>
 <!-- Splat renderer + controls for the 3D view; before operator_cloud.js, which uses it. -->
 <script src="operator_splat.js"></script>
+<script src="operator_droppoint.js"></script>
 <script src="operator_cloud.js"></script>
 <script src="operator_comms.js"></script>
 <script src="operator.js"></script>

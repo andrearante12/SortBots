@@ -149,6 +149,8 @@ E-STOP latches in base_driver and stops Nav2's output from reaching the wheels.
 ### Drop tasks: a package set down on a pinned table
 
 The map's **Drop** tool: click a table on the map, choose a surface class (`table`), confirm.
+Or in 3D: 3D cloud → **Drop point**, click the table's top in a model of the saved map (see
+"Drop point" under Gaussian splats).
 Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"}}` →
 `nodes/task_manager.py`:
 
@@ -323,6 +325,41 @@ extract + 186 s training (15k steps), 1.42 M gaussians, 29.1 dB on the training 
 while Isaac holds the GPU. Output goes to `~/.cache/sortbots/splats/`.
 
 ```bash
-/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, dataset, convert, worker (no GPU)
+/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, dataset, convert, worker, drop model (no GPU)
 node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
+node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
 ```
+
+### Drop point: a clean 3D model to click a drop on
+
+3D cloud → **Drop point** (`webui/operator_droppoint.js`). The splat is for looking at, not
+for pointing into: wherever the head camera never looked it is fog, so zoomed out you see
+mostly floaters, and a gaussian has no surface for a click to land on. Drop point shows a
+model the same worker builds from the same keyframes (`splat/dropmodel.py`), with every
+source of that fog removed:
+
+| Filter | Removes |
+|---|---|
+| depth 0.3 to 5 m | the noisiest D435 depth (not 3 m: a level head camera first sees the floor ~3.1 m out) |
+| second-difference edge test | "flying pixels" strung between a near and a far surface |
+| seen from 3+ keyframes (4 cm cubes) | one frame's noise; a real surface is in every frame that looks at it |
+| floor to 2.4 m above it | the roof, and anything under the floor |
+| clusters under 40 cubes | floaters the rest let through |
+
+The camera is held to the model (the orbit point stays over its floor plan, it stays above
+the floor, it zooms out no further than the whole map), so there is nothing noisy to zoom
+out to. The flat tops a package can sit on (0.15 to 1.6 m up, 0.06 m² or more, standing on
+legs or sides) are highlighted. Select the robot, click a top, confirm: the same drop task as
+the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
+task_manager uses `x, y, cls`. A click off every top does nothing.
+
+The model comes from a `kind: "drop"` job: **Build** in the Drop point bar, or
+`curl -X POST -d '{"map": "NAME", "kind": "drop"}' http://<workstation>:8082/api/jobs`. No
+GPU, no Isaac wait. A splat job builds one too (`configs/splat.yaml` `drop.with_splat`).
+`?recon=drop` opens straight into this mode.
+
+**Measured** (RTX 4070 Laptop, 2026-12-03): `warehouse`, 1,160 keyframes: 17 s for the model
+(65 s for the job with extraction), 476 k voxels (4.8 MB), 93 surfaces at the shelf levels
+(0.20, 0.64, 0.96, 1.08 m ...). `fleet_warehouse_test`: 1.3 s, 71 k voxels, 11 surfaces. The
+`support` rule exists because `warehouse` (two sessions) holds its floor twice, the second
+copy 0.16 m up: an 8.9 m² "surface" standing on nothing. Not yet run on a real robot's map.

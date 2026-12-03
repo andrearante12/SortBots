@@ -1,0 +1,208 @@
+"""splat/dropmodel.py: the clean, clickable model behind the operator view's Drop point mode.
+
+No GPU, no ROS, no real map: a keyframe set is RENDERED here, depth by ray casting against
+boxes (a floor, a table on four legs, a "ghost floor" floating over nothing), from cameras on
+a ring looking at the table, in the layout splat/dataset.py writes (transforms.json, OpenCV
+c2w, uint16 mm depth PNGs). Needs numpy, scipy and Pillow, as the worker does.
+"""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("scipy")
+Image = pytest.importorskip("PIL.Image")
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "splat"))
+import dropmodel as D  # noqa: E402
+
+W, H, F = 212, 120, 150.0                             # a D435 at quarter resolution
+FLOOR = ((-3.0, -3.0, -0.05), (3.0, 3.0, 0.0))
+TOP = ((0.4, -0.5, 0.68), (1.4, 0.5, 0.72))           # a 1 x 1 m table top, face at 0.72 m
+LEGS = [((x, y, 0.0), (x + 0.05, y + 0.05, 0.68)) for x in (0.4, 1.35) for y in (-0.5, 0.45)]
+GHOST = ((-2.6, -2.6, 0.18), (-1.4, -1.4, 0.20))      # floats: no legs, nothing under it
+
+
+def look_at(pos, target):
+    """OpenCV c2w: x right, y down, z forward."""
+    f = np.asarray(target, float) - pos
+    f /= np.linalg.norm(f)
+    r = np.cross(f, [0, 0, 1.0])
+    r /= np.linalg.norm(r)
+    d = np.cross(f, r)
+    T = np.eye(4)
+    T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = r, d, f, pos
+    return T
+
+
+def render_depth(T, boxes):
+    """z-depth (m) along the optical axis; 0 where the ray hits nothing."""
+    v, u = np.mgrid[0:H, 0:W].astype(float)
+    dirs_c = np.stack([(u - W / 2) / F, (v - H / 2) / F, np.ones_like(u)], -1)   # z = 1
+    dirs = dirs_c @ T[:3, :3].T
+    o = T[:3, 3]
+    best = np.full((H, W), np.inf)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for lo, hi in boxes:
+            t1 = (np.asarray(lo) - o) / dirs
+            t2 = (np.asarray(hi) - o) / dirs
+            tn = np.nanmax(np.minimum(t1, t2), -1)
+            tf = np.nanmin(np.maximum(t1, t2), -1)
+            hit = (tf >= tn) & (tn > 0)
+            best = np.where(hit & (tn < best), tn, best)
+    return np.where(np.isfinite(best), best, 0.0)    # dirs_c has z = 1, so t IS z-depth
+
+
+def make_dataset(root: Path, *, n=16, noise_frame=None, ghost=True):
+    (root / "images").mkdir(parents=True)
+    (root / "depth").mkdir()
+    boxes = [FLOOR, TOP, *LEGS] + ([GHOST] if ghost else [])
+    frames = []
+    targets = [(0.9, 0.0, 0.5), (-2.0, -2.0, 0.1)]
+    for i in range(n):
+        a = 2 * np.pi * i / n
+        tgt = targets[i % 2]
+        pos = np.array([tgt[0] + 2.2 * np.cos(a), tgt[1] + 2.2 * np.sin(a), 1.1])
+        T = look_at(pos, tgt)
+        z = render_depth(T, boxes)
+        if i == noise_frame:
+            # One frame's worth of garbage: depth that puts points in mid-air.
+            rng = np.random.default_rng(0)
+            vv, uu = rng.integers(0, H, 400), rng.integers(0, W, 400)
+            z[vv, uu] = rng.uniform(0.8, 1.6, 400)
+        Image.fromarray(np.round(z * 1000).astype(np.uint16)).save(root / "depth" / f"{i}.png")
+        Image.fromarray(np.full((H, W, 3), 128, np.uint8)).save(root / "images" / f"{i}.jpg")
+        frames.append({"id": i, "file_path": f"images/{i}.jpg", "depth_file_path": f"depth/{i}.png",
+                       "w": W, "h": H, "fl_x": F, "fl_y": F, "cx": W / 2, "cy": H / 2,
+                       "transform_matrix": T.tolist()})
+    (root / "transforms.json").write_text(json.dumps({
+        "frame_convention": "opencv", "world_frame": "map", "depth_unit_scale_factor": 0.001,
+        "meta": {"map": "synthetic"}, "frames": frames}))
+    return root
+
+
+CFG = {"decimate": 1, "min_cluster": 10, "voxel_m": 0.04}
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    root = tmp_path_factory.mktemp("drop")
+    ds = make_dataset(root / "ds", noise_frame=3)
+    s = D.build(ds, root / "out", CFG, log=lambda m: None)
+    rec = np.fromfile(root / "out" / "drop.bin", D.BIN_DTYPE)
+    return s, rec, root
+
+
+def test_writes_the_files_the_view_reads(built):
+    s, rec, root = built
+    on_disk = json.loads((root / "out" / "drop.json").read_text())
+    assert on_disk["count"] == len(rec) == s["count"] > 1000
+    assert rec.dtype.itemsize == 10              # operator_droppoint.js BIN_STRIDE
+    assert on_disk["frame"] == "map" and on_disk["map"] == "synthetic"
+    assert on_disk["voxel"] == 0.04
+
+
+def test_finds_the_floor(built):
+    s, _, _ = built
+    assert abs(s["floor_z"] - 0.0) <= 0.04
+
+
+def test_the_table_is_one_surface_at_its_height(built):
+    s, _, _ = built
+    tables = [x for x in s["surfaces"] if abs(x["z"] - 0.72) <= 0.05]
+    assert len(tables) == 1, s["surfaces"]
+    t = tables[0]
+    assert abs(t["height"] - 0.72) <= 0.06
+    assert 0.6 <= t["area_m2"] <= 1.3, t["area_m2"]          # 1 m^2, voxel-rounded
+    assert abs(t["center"][0] - 0.9) < 0.1 and abs(t["center"][1]) < 0.1
+    cells = np.array(t["cells"])
+    assert len(cells) * 0.04 ** 2 == pytest.approx(t["area_m2"])
+
+
+def test_a_ghost_floor_is_not_a_surface(built):
+    """Flat, big, 0.2 m up, but standing on nothing: the double floor of a two-session map."""
+    s, _, _ = built
+    ghost = [x for x in s["surfaces"] if x["center"][0] < -1 and x["center"][1] < -1]
+    assert ghost == [], ghost
+
+
+def test_the_ghost_would_be_a_surface_without_the_support_rule(tmp_path):
+    ds = make_dataset(tmp_path / "ds")
+    s = D.build(ds, tmp_path / "out", {**CFG, "min_support": 0}, log=lambda m: None)
+    assert any(x["center"][0] < -1 and x["center"][1] < -1 for x in s["surfaces"]), s["surfaces"]
+
+
+def test_the_floor_is_never_a_surface(built):
+    s, _, _ = built
+    assert all(x["height"] >= D.DEFAULTS["min_height"] for x in s["surfaces"])
+
+
+def air_voxels(rec, voxel):
+    """Cubes in empty air: over the floor, outside the table's and the ghost's columns.
+    Nothing in the scene is there, so anything there is noise."""
+    x, y, z = ((rec[k] + 0.5) * voxel for k in ("ix", "iy", "iz"))
+    on_table = (x > 0.3) & (x < 1.5) & (y > -0.6) & (y < 0.6)
+    in_ghost = (x > -2.7) & (x < -1.3) & (y > -2.7) & (y < -1.3)
+    return int(((z > 0.1) & ~on_table & ~in_ghost).sum())
+
+
+def test_one_frames_noise_does_not_survive(built):
+    """400 mid-air points in ONE keyframe: min_views and the edge test throw every one away."""
+    s, rec, _ = built
+    assert air_voxels(rec, s["voxel"]) == 0
+
+
+def test_the_noise_shows_up_without_the_filters(tmp_path):
+    ds = make_dataset(tmp_path / "ds", noise_frame=3)
+    s = D.build(ds, tmp_path / "out", {**CFG, "min_views": 1, "min_cluster": 1, "edge_frac": 1e9},
+                log=lambda m: None)
+    rec = np.fromfile(tmp_path / "out" / "drop.bin", D.BIN_DTYPE)
+    assert air_voxels(rec, s["voxel"]) > 20
+
+
+def test_crops_to_the_ceiling(tmp_path):
+    ds = make_dataset(tmp_path / "ds")
+    s = D.build(ds, tmp_path / "out", {**CFG, "ceiling_m": 0.5}, log=lambda m: None)
+    rec = np.fromfile(tmp_path / "out" / "drop.bin", D.BIN_DTYPE)
+    assert ((rec["iz"] + 0.5) * s["voxel"]).max() <= s["floor_z"] + 0.5 + 0.04
+    assert all(x["z"] <= s["floor_z"] + 0.5 + 0.04 for x in s["surfaces"])
+
+
+def test_flying_pixels_at_a_depth_edge():
+    z = np.full((5, 6), 1.0, np.float32)
+    z[:, 3:] = 3.0                              # an edge between columns 2 and 3
+    bad = D.flying_mask(z, 0.04)
+    assert bad[:, 2].all() and bad[:, 3].all()
+    assert not bad[:, 0].any() and not bad[:, 5].any()
+    z[2, 0] = 0.0                               # a hole: its neighbours are edges too
+    assert D.flying_mask(z, 0.04)[1, 0]
+
+
+def test_a_surface_seen_at_a_low_angle_is_not_an_edge():
+    """The floor 3-5 m out: big steps from row to row, but smooth. It must survive."""
+    rows = 3.0 / (1 - np.linspace(0, 0.4, 40))  # depth of a plane seen at a grazing angle
+    z = np.repeat(rows[:, None], 8, axis=1).astype(np.float32)
+    assert np.abs(np.diff(rows) / rows[1:]).max() > 0.01
+    assert not D.flying_mask(z, 0.04)[1:-1, 1:-1].any()
+    z[20, 4] = 2.0                              # one pixel off the plane
+    assert D.flying_mask(z, 0.04)[20, 4]
+
+
+def test_no_depth_is_an_error(tmp_path):
+    ds = make_dataset(tmp_path / "ds", n=2)
+    meta = json.loads((ds / "transforms.json").read_text())
+    for f in meta["frames"]:
+        del f["depth_file_path"]
+    (ds / "transforms.json").write_text(json.dumps(meta))
+    with pytest.raises(D.DropModelError):
+        D.build(ds, tmp_path / "out", CFG, log=lambda m: None)
+
+
+def test_should_stop_cancels(tmp_path):
+    ds = make_dataset(tmp_path / "ds", n=4)
+    with pytest.raises(InterruptedError):
+        D.build(ds, tmp_path / "out", CFG, log=lambda m: None, should_stop=lambda: True)
+    assert not (tmp_path / "out" / "drop.json").exists()

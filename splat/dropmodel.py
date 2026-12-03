@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""A clean, clickable model of a saved map: the operator view's Drop point mode.
+
+    python3 splat/dropmodel.py DATASET_DIR OUT_DIR      # a keyframe set from splat/dataset.py
+
+The splat is for looking at, not for pointing into. It is fog wherever the head camera
+never looked (above the shelves, behind the walls, the far side of everything), so from
+far enough out the operator sees mostly floaters; and a gaussian has no surface, so a
+click has no exact depth to land on. This builds what a drop point needs instead, from
+the same keyframe set (depth + poses in the fleet `map` frame), numpy + scipy + Pillow:
+
+  voxels    every keyframe's depth back-projected into VOXEL_M cubes, and only cubes
+            that pass all of these survive:
+              * depth in [depth_min, depth_max] (5 m: see DEFAULTS for why not less);
+              * no depth edge: a pixel that bends the surface by more than edge_frac
+                (flying_mask) is half foreground half background, and floats in mid-air;
+              * seen from min_views different keyframes: one frame's noise is in one
+                frame, a real surface is in every frame that looks at it;
+              * between the floor and ceiling_m above it (the floor is found, not assumed);
+              * in a connected cluster of min_cluster cubes or more.
+  surfaces  the flat, horizontal tops the arm could set a package on: top cubes (with
+            clear_m of nothing above them) at min_height..max_height over the floor,
+            joined into sheets no thicker than flat_tol, of min_area or more, and STANDING
+            on something: min_support cubes between the floor and the top, under it or within
+            support_m of its edge (legs, shelf sides). Each one is a footprint of cells at
+            one height, what the view highlights and hit-tests.
+
+Writes OUT_DIR/drop.json (metadata + surfaces) and OUT_DIR/drop.bin (the voxels:
+int16 ix, iy, iz + uint8 r, g, b + 1 pad byte, little endian, 10 bytes each, cube
+centre = origin + (i + 0.5) * voxel). Cells are [ix, iy] in the same grid.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+DEFAULTS = {
+    "voxel_m": 0.04,
+    "decimate": 2,          # every Nth depth pixel each way; a keyframe overlaps its neighbours anyway
+    "depth_min": 0.3,       # m, the D435's near limit
+    # m. Not 3 (where D435 noise starts to grow): a head camera 1.24 m up and looking level
+    # first sees the floor ~3.1 m out, and without the floor every height is wrong
+    # (fleet_warehouse_test, 2026-12-03: the "floor" came out at a shelf, 1.12 m). min_views
+    # is what removes far noise; 5 m only drops the worst of it.
+    "depth_max": 5.0,
+    "edge_frac": 0.04,      # a bend this big (fraction of depth) marks a flying pixel (flying_mask)
+    "min_views": 3,         # keyframes that must see a cube
+    "ceiling_m": 2.4,       # crop this far above the floor: the roof is never a drop point
+    "min_cluster": 40,      # cubes; smaller connected clusters are floaters
+    # surfaces
+    "min_height": 0.15,     # m over the floor: lower is floor clutter, not a table
+    "max_height": 1.6,      # m over the floor
+    "clear_m": 0.20,        # nothing this far above a top cube (a package has to fit)
+    "flat_tol": 0.06,       # m: a sheet thicker than this is not one flat top
+    "min_area": 0.06,       # m^2 (~25 x 25 cm): a smaller top won't hold a package
+    # A table or shelf stands on legs or sides; a "ghost floor" stands on nothing. A map
+    # recorded in two sessions can hold the floor twice, the second copy offset in z
+    # (warehouse, 2026-12-03: an 8.9 m^2 "surface" 0.20 m up, the floor under it and
+    # nothing between). Every real top in that map had 100+ cubes of support; it had 0.
+    "min_support": 5,       # cubes between the floor and the top...
+    "support_m": 0.12,      # ...under the top or this close to its edge
+    "max_grid_cells": 250_000_000,  # dense grid for the cluster / surface steps; skip them above
+}
+FRAME_REDUCE = 40           # keyframes between merges of the running voxel tally
+BIN_DTYPE = np.dtype([("ix", "<i2"), ("iy", "<i2"), ("iz", "<i2"),
+                      ("r", "u1"), ("g", "u1"), ("b", "u1"), ("pad", "u1")])
+OFFSET = 1 << 20            # key packing: 21 bits per axis, +-40 km at 4 cm
+
+
+class DropModelError(RuntimeError):
+    pass
+
+
+def _pack(k: np.ndarray) -> np.ndarray:
+    k = k.astype(np.int64) + OFFSET
+    return (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
+
+
+def _unpack(p: np.ndarray) -> np.ndarray:
+    m = (1 << 21) - 1
+    return np.stack([(p >> 42) & m, (p >> 21) & m, p & m], axis=1) - OFFSET
+
+
+def flying_mask(z: np.ndarray, frac: float) -> np.ndarray:
+    """True where a depth pixel is not on a smooth surface: its second difference along a
+    row or a column, |z[i-1] - 2 z[i] + z[i+1]|, is over frac * z, or a neighbour has no
+    depth. Both pixels beside a depth jump fail it, and so does a "flying pixel" halfway
+    between the near and the far surface: those back-project to the classic mid-air streaks.
+
+    Not the first difference: a surface seen at a low angle (a table top from across the
+    room, the floor a few metres out) has a large depth step from row to row but no bend,
+    and a first-difference test threw nearly all of a synthetic table top away (2026-12-03)."""
+    bad = np.zeros(z.shape, bool)
+    tol = frac * z
+    d2 = np.abs(z[:-2, :] - 2 * z[1:-1, :] + z[2:, :])
+    bad[1:-1, :] |= d2 > tol[1:-1, :]
+    d2 = np.abs(z[:, :-2] - 2 * z[:, 1:-1] + z[:, 2:])
+    bad[:, 1:-1] |= d2 > tol[:, 1:-1]
+    # a missing neighbour is an edge too: the far side of a silhouette reads as no data
+    miss = z <= 0
+    bad[1:, :] |= miss[:-1, :]
+    bad[:-1, :] |= miss[1:, :]
+    bad[:, 1:] |= miss[:, :-1]
+    bad[:, :-1] |= miss[:, 1:]
+    return bad
+
+
+def frame_points(depth_m: np.ndarray, rgb: np.ndarray | None, f: dict, c: dict):
+    """One keyframe -> (xyz in map, rgb uint8) after the depth-range and edge filters."""
+    dec = max(1, int(c["decimate"]))
+    z = depth_m[::dec, ::dec].astype(np.float32)
+    z = np.where((z >= c["depth_min"]) & (z <= c["depth_max"]), z, 0.0)
+    ok = (z > 0) & ~flying_mask(z, c["edge_frac"])
+    dh, dw = depth_m.shape
+    sx, sy = dw / f["w"], dh / f["h"]          # depth may be stored at another size
+    v, u = np.nonzero(ok)
+    zz = z[v, u].astype(np.float64)
+    uu = u.astype(np.float64) * dec
+    vv = v.astype(np.float64) * dec
+    x = (uu - f["cx"] * sx) / (f["fl_x"] * sx) * zz
+    y = (vv - f["cy"] * sy) / (f["fl_y"] * sy) * zz
+    T = np.asarray(f["transform_matrix"], dtype=np.float64)   # OpenCV c2w
+    pts = np.stack([x, y, zz], axis=1) @ T[:3, :3].T + T[:3, 3]
+    if rgb is not None:
+        ih, iw = rgb.shape[:2]
+        ui = np.clip((uu / sx * iw / f["w"]).astype(int), 0, iw - 1)
+        vi = np.clip((vv / sy * ih / f["h"]).astype(int), 0, ih - 1)
+        col = rgb[vi, ui].astype(np.uint8)
+    else:
+        col = np.full((len(pts), 3), 160, np.uint8)
+    return pts, col
+
+
+class _Tally:
+    """Voxel key -> (keyframes that saw it, colour sum), merged every FRAME_REDUCE frames."""
+
+    def __init__(self):
+        self.keys = np.zeros(0, np.int64)
+        self.views = np.zeros(0, np.int64)
+        self.rgb = np.zeros((0, 3), np.float64)
+        self.pend: list[tuple] = []
+
+    def add_frame(self, keys: np.ndarray, rgb: np.ndarray) -> None:
+        if not len(keys):
+            return
+        u, inv = np.unique(keys, return_inverse=True)
+        n = np.bincount(inv, minlength=len(u)).astype(np.float64)
+        s = np.stack([np.bincount(inv, weights=rgb[:, a], minlength=len(u)) for a in range(3)], 1)
+        # one VIEW per frame, whatever number of pixels landed in the cube
+        self.pend.append((u, np.ones(len(u), np.int64), s / n[:, None]))
+        if len(self.pend) >= FRAME_REDUCE:
+            self.reduce()
+
+    def reduce(self) -> None:
+        if not self.pend:
+            return
+        ks = np.concatenate([self.keys] + [p[0] for p in self.pend])
+        vs = np.concatenate([self.views] + [p[1] for p in self.pend])
+        cs = np.concatenate([self.rgb * self.views[:, None]] + [p[2] for p in self.pend])
+        self.pend = []
+        u, inv = np.unique(ks, return_inverse=True)
+        self.views = np.bincount(inv, weights=vs, minlength=len(u)).astype(np.int64)
+        tot = np.stack([np.bincount(inv, weights=cs[:, a], minlength=len(u)) for a in range(3)], 1)
+        self.rgb = tot / np.maximum(self.views, 1)[:, None]
+        self.keys = u
+
+
+def find_floor(iz: np.ndarray) -> int:
+    """The floor's cube layer: the most populated layer in the lowest 40% of the cubes.
+    A warehouse floor is the biggest horizontal surface the head camera sees."""
+    if not len(iz):
+        raise DropModelError("no voxels survived the filters")
+    lo = np.percentile(iz, 40)
+    low = iz[iz <= lo]
+    vals, counts = np.unique(low, return_counts=True)
+    return int(vals[np.argmax(counts)])
+
+
+def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print) -> list[dict]:
+    """Flat horizontal tops over the floor (see the module docstring)."""
+    from scipy import ndimage
+
+    if not len(ijk):
+        return []
+    lo = ijk.min(axis=0)
+    dims = ijk.max(axis=0) - lo + 1
+    if int(np.prod(dims)) > c["max_grid_cells"]:
+        log(f"  surfaces: grid {tuple(dims)} too big, skipped")
+        return []
+    occ = np.zeros(tuple(dims), bool)
+    rel = ijk - lo
+    occ[rel[:, 0], rel[:, 1], rel[:, 2]] = True
+    clear = max(1, int(round(c["clear_m"] / voxel)))
+    # above[i, j, k]: any cube in k+1..k+clear. A cumulative sum along z does it in one pass.
+    cs = np.concatenate([np.zeros(tuple(dims[:2]) + (1,), np.int32), np.cumsum(occ, axis=2, dtype=np.int32)], axis=2)
+    k = np.arange(dims[2])
+    hi = np.minimum(k + clear, dims[2] - 1)
+    above = (cs[:, :, hi + 1] - cs[:, :, k + 1]) > 0
+    top = occ & ~above
+    fz = floor_iz - lo[2]
+    kmin = fz + int(math.ceil(c["min_height"] / voxel))
+    kmax = fz + int(math.floor(c["max_height"] / voxel))
+    top[:, :, :max(0, kmin)] = False
+    top[:, :, max(0, kmax + 1):] = False
+    # 26-connected: a flat top sampled by noisy depth wanders a layer up and down.
+    lab, n = ndimage.label(top, structure=np.ones((3, 3, 3), bool))
+    if not n:
+        return []
+    flat_layers = max(1, int(round(c["flat_tol"] / voxel)))
+    min_cells = c["min_area"] / (voxel * voxel)
+    out = []
+    objs = ndimage.find_objects(lab)
+    for li, sl in enumerate(objs, start=1):
+        if sl is None:
+            continue
+        m = lab[sl] == li
+        ii, jj, kk = np.nonzero(m)
+        kk = kk + sl[2].start
+        if kk.max() - kk.min() + 1 > flat_layers + 1:
+            continue
+        cells2 = np.zeros((sl[0].stop - sl[0].start, sl[1].stop - sl[1].start), bool)
+        cells2[ii, jj] = True
+        # Depth leaves pinholes in a top (specular spots, the arm's own shadow): close them
+        # so a click in one still hits the table.
+        cells2 = ndimage.binary_closing(np.pad(cells2, 1), iterations=1)[1:-1, 1:-1]
+        cells2 = ndimage.binary_fill_holes(cells2)
+        if cells2.sum() < min_cells:
+            continue
+        top_k = float(np.median(kk)) + lo[2]
+        if _support(occ, cells2, sl, int(round(top_k)) - lo[2], fz, c, voxel) < c["min_support"]:
+            continue
+        ci, cj = np.nonzero(cells2)
+        gi, gj = ci + sl[0].start + lo[0], cj + sl[1].start + lo[1]
+        z = (top_k + 1.0) * voxel                        # the top FACE of the cube layer
+        cx, cy = (gi.mean() + 0.5) * voxel, (gj.mean() + 0.5) * voxel
+        out.append({
+            "z": round(z, 4),
+            "height": round(z - (floor_iz + 1.0) * voxel, 4),
+            "area_m2": round(float(len(gi)) * voxel * voxel, 4),
+            "center": [round(cx, 4), round(cy, 4)],
+            "bbox": [round(float(gi.min()) * voxel, 4), round(float(gj.min()) * voxel, 4),
+                     round(float(gi.max() + 1) * voxel, 4), round(float(gj.max() + 1) * voxel, 4)],
+            "cells": np.stack([gi, gj], 1).astype(int).tolist(),
+        })
+    out.sort(key=lambda s: -s["area_m2"])
+    for i, s in enumerate(out):
+        s["id"] = i
+    return out
+
+
+def _support(occ, cells2, sl, top_k: int, fz: int, c: dict, voxel: float) -> int:
+    """Cubes strictly between the floor (+1 layer of slack) and the top (-1), under the
+    footprint grown by support_m. All indices are in occ's grid."""
+    from scipy import ndimage
+
+    grow = max(1, int(round(c["support_m"] / voxel)))
+    x0, y0 = sl[0].start - grow, sl[1].start - grow
+    m = ndimage.binary_dilation(np.pad(cells2, grow), iterations=grow)
+    # clip the grown footprint to the grid
+    gx0, gy0 = max(0, x0), max(0, y0)
+    gx1, gy1 = min(occ.shape[0], x0 + m.shape[0]), min(occ.shape[1], y0 + m.shape[1])
+    m = m[gx0 - x0:gx1 - x0, gy0 - y0:gy1 - y0]
+    k0, k1 = max(0, fz + 2), max(0, top_k - 1)
+    if k1 <= k0:
+        return 0
+    return int((occ[gx0:gx1, gy0:gy1, k0:k1] & m[:, :, None]).sum())
+
+
+def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, should_stop=None) -> dict:
+    """Keyframe set -> drop.json + drop.bin. Returns the summary that drop.json carries."""
+    from PIL import Image
+
+    c = {**DEFAULTS, **(cfg or {})}
+    voxel = float(c["voxel_m"])
+    ds_dir, out_dir = Path(ds_dir), Path(out_dir)
+    meta = json.loads((ds_dir / "transforms.json").read_text())
+    scale = float(meta.get("depth_unit_scale_factor", 0.001))
+    frames = [f for f in meta.get("frames", []) if f.get("depth_file_path")]
+    if not frames:
+        raise DropModelError("the keyframe set has no depth")
+    tally = _Tally()
+    for n, f in enumerate(frames):
+        if should_stop and should_stop():
+            raise InterruptedError("cancelled")
+        d = np.asarray(Image.open(ds_dir / f["depth_file_path"]), dtype=np.float32) * scale
+        try:
+            rgb = np.asarray(Image.open(ds_dir / f["file_path"]).convert("RGB"))
+        except OSError:
+            rgb = None
+        pts, col = frame_points(d, rgb, f, c)
+        tally.add_frame(_pack(np.floor(pts / voxel)), col.astype(np.float64))
+        if n and n % 200 == 0:
+            log(f"  {n}/{len(frames)} keyframes")
+    tally.reduce()
+    total = len(tally.keys)
+    keep = tally.views >= int(c["min_views"])
+    ijk = _unpack(tally.keys[keep])
+    rgb = tally.rgb[keep]
+    log(f"  {total} cubes seen, {int(keep.sum())} seen from {c['min_views']}+ keyframes")
+    floor_iz = find_floor(ijk[:, 2])
+    top_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
+    band = (ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= top_iz)
+    ijk, rgb = ijk[band], rgb[band]
+    floor_z = (floor_iz + 1.0) * voxel
+    log(f"  floor at z = {floor_z:.2f} m; {len(ijk)} cubes between it and {c['ceiling_m']} m above")
+    ijk, rgb = _drop_small_clusters(ijk, rgb, int(c["min_cluster"]), int(c["max_grid_cells"]), log)
+    surfaces = find_surfaces(ijk, voxel, floor_iz, c, log)
+    log(f"  {len(surfaces)} flat tops between {c['min_height']} and {c['max_height']} m"
+        + (": " + ", ".join(f"{s['height']:.2f} m / {s['area_m2']:.2f} m2" for s in surfaces[:6]) if surfaces else ""))
+    if len(ijk) and (np.abs(ijk).max() >= 32767):
+        raise DropModelError("the map is too large for int16 voxel indices")
+    rec = np.zeros(len(ijk), BIN_DTYPE)
+    rec["ix"], rec["iy"], rec["iz"] = ijk.T
+    c8 = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+    rec["r"], rec["g"], rec["b"] = c8.T
+    lo = ijk.min(axis=0) if len(ijk) else np.zeros(3, int)
+    hi = ijk.max(axis=0) + 1 if len(ijk) else np.zeros(3, int)
+    summary = {
+        "schema": 1,
+        "frame": meta.get("world_frame", "map"),
+        "map": (meta.get("meta") or {}).get("map"),
+        "voxel": voxel,
+        "count": int(len(rec)),
+        "floor_z": round(floor_z, 4),
+        "bounds": {"min": (lo * voxel).round(4).tolist(), "max": (hi * voxel).round(4).tolist()},
+        "keyframes": len(frames),
+        "params": {k: c[k] for k in DEFAULTS},
+        "surfaces": surfaces,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / ".drop.bin.tmp"
+    rec.tofile(tmp)
+    os.replace(tmp, out_dir / "drop.bin")
+    tmp = out_dir / ".drop.json.tmp"
+    tmp.write_text(json.dumps(summary, separators=(",", ":")))
+    os.replace(tmp, out_dir / "drop.json")
+    return summary
+
+
+def _drop_small_clusters(ijk, rgb, min_cluster: int, max_cells: int, log):
+    from scipy import ndimage
+
+    if not len(ijk) or min_cluster <= 1:
+        return ijk, rgb
+    lo = ijk.min(axis=0)
+    dims = ijk.max(axis=0) - lo + 1
+    if int(np.prod(dims)) > max_cells:
+        log(f"  clusters: grid {tuple(dims)} too big, skipped")
+        return ijk, rgb
+    occ = np.zeros(tuple(dims), bool)
+    rel = ijk - lo
+    occ[rel[:, 0], rel[:, 1], rel[:, 2]] = True
+    lab, n = ndimage.label(occ, structure=np.ones((3, 3, 3), bool))
+    sizes = np.bincount(lab.ravel())
+    keep = sizes[lab[rel[:, 0], rel[:, 1], rel[:, 2]]] >= min_cluster
+    log(f"  {n} clusters, {int((~keep).sum())} cubes in clusters under {min_cluster} removed")
+    return ijk[keep], rgb[keep]
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("dataset", type=Path)
+    ap.add_argument("out", type=Path)
+    for k, v in DEFAULTS.items():
+        ap.add_argument(f"--{k.replace('_', '-')}", type=type(v), default=None)
+    a = ap.parse_args(argv)
+    cfg = {k: getattr(a, k) for k in DEFAULTS if getattr(a, k) is not None}
+    try:
+        s = build(a.dataset, a.out, cfg)
+    except DropModelError as e:
+        print(f"dropmodel: {e}", file=sys.stderr)
+        return 1
+    print(f"{s['count']} voxels, {len(s['surfaces'])} surfaces -> {a.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

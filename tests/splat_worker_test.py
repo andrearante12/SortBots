@@ -160,7 +160,7 @@ def test_waits_for_isaac_then_trains(env):
     w.submit("warehouse")
     job = run_next(w)
     assert job.state == "done"
-    assert states == ["fetching", "extracting", "building", "waiting_for_gpu", "training"]
+    assert states == ["fetching", "extracting", "building", "modeling", "waiting_for_gpu", "training"]
 
 
 def test_force_skips_the_isaac_wait(env):
@@ -363,3 +363,126 @@ def test_dataset_poses_reaches_the_export(env):
     job = run_next(w)
     assert job.state == "done", job.error
     assert env["export_opts"] == [{"backend": "python", "poses": "odometry"}]
+
+
+# -- drop models (splat/dropmodel.py, the operator view's Drop point mode) -----------------
+
+def fake_dropmodel(monkeypatch, calls):
+    """Stand-in for dropmodel.build: the export here is fake PNGs, nothing to back-project."""
+    def build(ds_dir, out_dir, cfg=None, log=print, should_stop=None):
+        assert (Path(ds_dir) / "transforms.json").is_file()   # the keyframe set, before cleanup
+        calls.append(dict(cfg or {}))
+        out_dir = Path(out_dir)
+        (out_dir / "drop.bin").write_bytes(bytes(10 * 3))
+        s = {"schema": 1, "count": 3, "voxel": 0.04, "floor_z": 0.04, "surfaces": [{"id": 0}]}
+        (out_dir / "drop.json").write_text(json.dumps(s))
+        return s
+    monkeypatch.setattr(W.dropmodel, "build", build)
+
+
+def test_drop_job_builds_the_model_and_never_trains(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["drop"] = {"with_splat": True, "voxel_m": 0.05}
+    w = env["make"](isaac=lambda: True)      # Isaac up: a drop job has no GPU to wait for
+    w.submit("warehouse", kind="drop")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert job.kind == "drop"
+    assert not (job.dir / "model.splat").exists()          # train.py never ran
+    assert calls == [{"voxel_m": 0.05}]                     # with_splat is the worker's, not the builder's
+    assert job.result == {"voxels": 3, "surfaces": 1, "floor_z": 0.04}
+    assert job.to_dict()["drop_url"] == f"/drops/warehouse/{job.id}.json"
+    assert [d["job"] for d in w.drops()] == [job.id] and w.drops()[0]["surfaces"] == 1
+    assert w.splats() == []
+    assert w.drop_file("warehouse", "latest", "bin") == job.dir / "drop.bin"
+    assert w.drop_file("warehouse", job.id, "json") == job.dir / "drop.json"
+    assert w.drop_file("warehouse", job.id, "ply") is None
+    assert w.drop_file("../x", "latest", "json") is None
+    assert not (job.dir / "dataset").exists()               # cleaned up as for a splat
+    # The kind survives a restart.
+    assert env["make"]().jobs[job.id].kind == "drop"
+
+
+def test_splat_job_builds_a_drop_model_too(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    w = env["make"]()
+    w.submit("warehouse")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert (job.dir / "model.splat").is_file() and (job.dir / "drop.json").is_file()
+    assert job.result["psnr"] == 30.0                      # train.py's result, not overwritten
+    assert len(calls) == 1
+
+
+def test_splat_job_without_drop_when_with_splat_is_false(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["drop"] = {"with_splat": False}
+    w = env["make"]()
+    w.submit("warehouse")
+    assert run_next(w).state == "done" and calls == []
+
+
+def test_a_failed_drop_model_does_not_fail_the_splat(env):
+    # The real builder on the fake export: its PNGs don't decode.
+    seed_map(env["maps"], "warehouse")
+    w = env["make"]()
+    w.submit("warehouse")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert (job.dir / "model.splat").is_file() and not (job.dir / "drop.json").exists()
+    assert "drop model failed" in job.log_path.read_text()
+    # ...but it does fail a drop job, which has nothing else to show.
+    w.submit("warehouse", kind="drop")
+    job = run_next(w)
+    assert job.state == "failed" and job.error.startswith("drop model:")
+
+
+def test_drop_kind_is_checked_and_deduplicated_per_kind(env):
+    seed_map(env["maps"], "warehouse")
+    w = env["make"]()
+    with pytest.raises(W.JobError):
+        w.submit("warehouse", kind="mesh")
+    w.submit("warehouse")
+    w.submit("warehouse", kind="drop")                     # a splat and a drop model may queue together
+    with pytest.raises(W.JobError):
+        w.submit("warehouse", kind="drop")
+
+
+def test_http_drop_routes(env, monkeypatch):
+    fake_dropmodel(monkeypatch, [])
+    seed_map(env["maps"], "warehouse")
+    W.WORKER = env["make"]()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), W.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        req = urllib.request.Request(base + "/api/jobs", data=b'{"map": "warehouse", "kind": "drop"}',
+                                     method="POST", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 201 and json.loads(r.read())["kind"] == "drop"
+        job = run_next(W.WORKER)
+        with urllib.request.urlopen(base + "/api/drops") as r:
+            assert r.headers["Access-Control-Allow-Origin"] == "*"
+            d = json.loads(r.read())["drops"]
+            assert d[0]["job"] == job.id and d[0]["url"] == f"/drops/warehouse/{job.id}.json"
+        code, body = _get(f"{base}/drops/warehouse/latest.json")
+        assert code == 200 and json.loads(body)["count"] == 3
+        code, body = _get(f"{base}/drops/warehouse/{job.id}.bin")
+        assert code == 200 and len(body) == 30
+        assert _get(f"{base}/drops/warehouse/nope.json")[0] == 404
+        assert _get(f"{base}/drops/warehouse/latest.ply")[0] == 404
+        req = urllib.request.Request(base + "/api/jobs", data=b'{"map": "warehouse", "kind": "x"}',
+                                     method="POST", headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req)
+            raise AssertionError("expected 400")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+    finally:
+        srv.shutdown()
