@@ -23,10 +23,14 @@
   const HOST = window.location.hostname || "localhost";
   // Over https (Tailscale Funnel, 2026-10-28) the browser forbids ws:// and http://
   // sub-requests (mixed content), and Funnel only exposes 443/8443/10000, so the
-  // funnel maps 8443 -> rosbridge 9090 and 10000 -> web_video_server 8080.
+  // funnel maps 8443 -> rosbridge 9090.
   const SECURE = window.location.protocol === "https:";
   const ROSBRIDGE_URL = SECURE ? `wss://${HOST}:8443` : `ws://${HOST}:9090`;
-  const VIDEO_BASE = SECURE ? `https://${HOST}:10000` : `http://${HOST}:8080`;
+  // Camera frames come from serve.py (same origin), never web_video_server's 8080:
+  // 3.1.0 deadlocks for good with ~4 /snapshot requests in flight (2026-11-28), and
+  // Split mode in two tabs was exactly that. serve.py sends one request per topic
+  // upstream and shares it between tabs (webui/snapshot_proxy.py).
+  const snapshotUrl = (topic) => `/api/snapshot?topic=${encodeURIComponent(topic)}&_=${Date.now()}`;
   // A robot whose base_link transform hasn't updated for this long is "not responding".
   const ONLINE_TTL_MS = 5000;
   // explore_status / task_status are heartbeats; silence means the node is gone.
@@ -1408,8 +1412,8 @@
     renderTargets();
   }
 
-  // Camera tile per open robot: short /snapshot polls, never MJPEG, and always
-  // qos_profile=sensor_data (see app.js for the failure mode both avoid). The element
+  // Camera tile per open robot: short /api/snapshot polls, never MJPEG; serve.py adds
+  // qos_profile=sensor_data upstream (see app.js for the failure mode both avoid). The element
   // outlives list rebuilds (renderFleet re-slots it), so the picture doesn't blink.
   // Camera, depth or both stacked, per card; a new card starts on whichever was picked last.
   const CAM_TOPIC = { rgb: "camera/rgb", depth: "camera/depth_color" };
@@ -2185,7 +2189,7 @@
           msg.textContent = `No ${label} feed`;
           c.timers[feed] = setTimeout(tick, 3000);
         };
-        probe.src = `${VIDEO_BASE}/snapshot?topic=/${id}/${CAM_TOPIC[feed]}&qos_profile=sensor_data&_=${Date.now()}`;
+        probe.src = snapshotUrl(`/${id}/${CAM_TOPIC[feed]}`);
       };
       pic.style.backgroundImage = ""; msg.textContent = `Connecting to ${label}…`;
       tick();
@@ -3472,7 +3476,7 @@
       probe.onload = () => { if (token !== simView.token) return; pic.style.backgroundImage = `url(${probe.src})`; msg.textContent = ""; simView.timer = setTimeout(tick, 250); };
       // The first frames take a moment: the render product is created on the first beat.
       probe.onerror = () => { if (token !== simView.token) return; if (!pic.style.backgroundImage) msg.textContent = "Starting the sim camera…"; simView.timer = setTimeout(tick, 1500); };
-      probe.src = `${VIDEO_BASE}/snapshot?topic=/sim/view/rgb&qos_profile=sensor_data&_=${Date.now()}`;
+      probe.src = snapshotUrl("/sim/view/rgb");
     };
     tick();
   }

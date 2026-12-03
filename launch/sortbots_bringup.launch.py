@@ -424,11 +424,20 @@ def _make_per_robot_actions(
             condition=IfCondition(nav2),
         ))
 
+        # fleet_tasks:="" follows task_manager: the sim, and the real robot under
+        # run_robot.sh --nav. Without --nav the real robot runs no task_manager,
+        # which also kept it out of the auction: alive on the gateway's board,
+        # never bidding (2026-11-14). run_robot.sh --fleet-tasks starts it anyway.
+        fleet_flag = context.launch_configurations.get("fleet_tasks", "")
+        fleet_cond = IfCondition(fleet_flag) if fleet_flag else IfCondition(task_manager)
+
         # Mesh status broadcaster (self-reported pose — peers must not TF-eavesdrop). Its readers
         # (fleet_tasks' liveness, explorer keepouts, the depth filter's peer mask) are all about
         # OTHER robots, so a lone real robot skips it: ~15% of an Orin core, mostly its Python TF
-        # listener (2026-11-20). fleet_radio:=true (run_robot.sh --fleet) when it has peers.
-        if platform != "real" or fleet_radio == "true":
+        # listener (2026-11-20). fleet_radio:=true (run_robot.sh --fleet) when it has peers, and
+        # an explicit fleet_tasks:=true brings it too: the gateway's board counts a robot alive
+        # by its /fleet/status heartbeat, so an auction bidder without one would read as dead.
+        if platform != "real" or fleet_radio == "true" or fleet_flag == "true":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
@@ -460,7 +469,7 @@ def _make_per_robot_actions(
                 "--robot-id", rid, "--platform", platform,
             ],
             output="screen",
-            condition=IfCondition(task_manager),
+            condition=fleet_cond,
         ))
 
         # The other half of a PACKAGE task (task_manager.py): it publishes pick_request
@@ -751,6 +760,14 @@ def generate_launch_description():
                 "Start nodes/task_manager.py, the pickup->dropoff dispatch FSM, "
                 "and the fleet auction that feeds it (nodes/fleet_tasks.py: one "
                 "per robot plus the gateway)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "fleet_tasks",
+            default_value="",
+            description=(
+                "Start each robot's nodes/fleet_tasks.py (the auction) on its "
+                "own: true/false. Empty = follow task_manager."
             ),
         ),
         DeclareLaunchArgument(

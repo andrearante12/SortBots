@@ -43,6 +43,7 @@ NVIDIA warehouse assets, which takes a few minutes. Both are cached after that.
 | GUI out of memory on 8 GB | Kit alone takes ~6 GB: close other GPU apps, `--robots 1`, run headless |
 | Map greyed out "run `git lfs pull`" | git-lfs wasn't installed at clone time |
 | Dashboard up, no camera / "stale" | `ss -tlnp \| grep -E ':8080\|:8081\|:9090'`: all three should be listening |
+| Every camera tile hangs, topics still publishing | web_video_server deadlocked: something is polling `:8080/snapshot` directly instead of `/api/snapshot` |
 | Cameras die around sim t≈120 s | something polls `/snapshot` without `qos_profile=sensor_data` |
 | A node "hangs" with sim time on | its timer runs on the sim clock (see Timers in §5) |
 | Disk creeps up | Kit caches in `~/.cache/ov` and `~/.nvidia-omniverse/` are safe to delete |

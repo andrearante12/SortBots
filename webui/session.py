@@ -363,6 +363,10 @@ REAL_RUN_FLAGS = {
     "recon_source": RUN_FLAGS["recon_source"],
     # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.
     "nav": _switch("--nav", when=True),
+    # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
+    # bids and the gateway's board shows it win; nothing drives the task. --nav runs
+    # fleet_tasks anyway, beside task_manager.
+    "fleet_tasks": _switch("--fleet-tasks", when=True),
 }
 
 # dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
@@ -376,8 +380,8 @@ REAL_RUN_FLAGS = {
 # nav on by default too (2026-11-20): Nav2, the explorer (not autostarted) and task_manager, so
 # click-to-go and queued tasks just work; a task queued on a run without it waited forever. It's
 # real CPU on the Orin next to RTAB-Map: a run that says nav: false leaves it off.
-REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {"slam_role": "all", "nav": True,
-                                                                              "dynamic_seg": "model"}
+REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
+    "slam_role": "all", "nav": True, "dynamic_seg": "model", "fleet_tasks": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

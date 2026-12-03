@@ -110,6 +110,26 @@ def test_recon_source_flag():
         sm.build_argv({"recon_source": "splat"}, "sim")
 
 
+def test_real_fleet_tasks_starts_the_auction_without_task_manager(tmp_path):
+    """The real robot runs no task_manager, which also kept fleet_tasks off:
+    on the gateway's board but never bidding (2026-11-14)."""
+    on = _validate(tmp_path, {"name": "r", "platform": "real", "run": {"fleet_tasks": True}})
+    off = _validate(tmp_path, {"name": "r", "platform": "real", "run": {}})
+    assert "--fleet-tasks" in sm.build_argv(on["run"], "real")
+    assert "--fleet-tasks" not in sm.build_argv(off["run"], "real")
+
+
+def test_real_fleet_demo_drives_its_tasks(tmp_path):
+    """The demo's robot must drive what it wins: --nav brings task_manager, and
+    fleet_tasks with it. The first version (fleet_tasks alone) never moved."""
+    import yaml
+    from pathlib import Path
+    spec = yaml.safe_load((Path(__file__).resolve().parents[1]
+                           / "configs/scenarios/real_fleet_demo.yaml").read_text())
+    argv = sm.build_argv(_validate(tmp_path, spec)["run"], "real")
+    assert "--nav" in argv and "--localize" in argv
+
+
 def test_real_nav_flag_reaches_run_robot():
     # Nav2 + the explorer + task_manager on the robot (run_robot.sh --nav): on by default since
     # 2026-11-20 (a queued task waited forever without it); nav: false turns it off.

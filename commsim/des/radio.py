@@ -58,6 +58,10 @@ IP_UDP = 28
 ZENOH_PER_MSG = 68
 ZENOH_PER_BATCH = 4
 UDP_STATUS_OVERHEAD = 8  # UDP Status prototype: topic id + length ahead of the CDR bytes
+# nodes/fleet_udp.py headers (STATUS_H, DATA_H, ACK_H; the tests keep them equal)
+FLEET_UDP_STATUS = 9
+FLEET_UDP_DATA = 22
+FLEET_UDP_ACK = 17
 CDR_ENCAP = 4
 TCP_MSS = 1448
 UNICAST_FRAME_OVERHEAD = MAC_OVERHEAD + BATMAN_UNICAST + IP_TCP

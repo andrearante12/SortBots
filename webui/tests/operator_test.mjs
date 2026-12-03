@@ -246,6 +246,13 @@ async function main() {
   }, { what: 'headless chrome' });
 
   const pageErrors = [];
+  const snapshotUrls = []; // every camera frame the page asked for
+  // Frames go through serve.py's /api/snapshot (same origin), never web_video_server's
+  // :8080 straight from the browser: 3.1.0 deadlocks with ~4 in flight (2026-11-28).
+  const snapshotsViaServe = (topic) => {
+    const mine = snapshotUrls.filter((u) => new URL(u).searchParams.get('topic') === topic);
+    return mine.length > 0 && mine.every((u) => { const x = new URL(u); return x.port === String(PORT) && x.pathname === '/api/snapshot'; });
+  };
   const page = cdp(target.webSocketDebuggerUrl, (m, cdpApi) => {
     if (m.method === 'Runtime.exceptionThrown') {
       const d = m.params.exceptionDetails; pageErrors.push(d.exception?.description || d.text); return;
@@ -262,6 +269,7 @@ async function main() {
         responseHeaders: [{ name: 'Content-Type', value: 'image/png' }],
         body: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' });
     }
+    if (request.url.includes('/snapshot')) snapshotUrls.push(request.url);
     if (request.url.includes('/snapshot') || request.url.includes('fonts.googleapis')) {
       return cdpApi.send('Fetch.failRequest', { requestId, errorReason: 'Failed' });
     }
@@ -376,6 +384,7 @@ async function main() {
     const panes = JSON.parse(await page.eval(`JSON.stringify([...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].map((p) => ({ w: p.offsetWidth, msg: p.textContent })))`));
     check(`${vp.label}: split shows the camera and the depth`, panes.length === 2 && panes.every((p) => p.w > 0), JSON.stringify(panes));
     check(`${vp.label}: split streams both feeds`, /camera/.test(panes[0].msg) && /depth/.test(panes[1].msg), JSON.stringify(panes));
+    check(`${vp.label}: split polls both feeds through serve.py`, snapshotsViaServe(`/${r0}/camera/rgb`) && snapshotsViaServe(`/${r0}/camera/depth_color`), JSON.stringify(snapshotUrls.slice(-4)));
     check(`${vp.label}: split stacks them vertically`, await page.eval(`(() => { const p = [...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')]; return p[0].offsetLeft === p[1].offsetLeft && p[0].offsetTop < p[1].offsetTop; })()`));
     await emit('/sim/world', { data: JSON.stringify({ world: 't', title: 't', props: [], actors: [], marks: [], packages: [{ id: 'pkg_0', label: 'b', size: [0.1, 0.1, 0.1], color: [0.7, 0.6, 0.4], magnet_face: '+x', z: 0, marker: 0 }] }) });
     await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'dock', target: [-6.5, 11.49, 1.0] }) });
@@ -1281,6 +1290,7 @@ async function main() {
   check('sim view: opening it shows the sim picture instead of the map',
         (await visible('#simview')) && !(await visible('#map')) && !(await visible('#comms-sec')) && !(await visible('#tools')));
   check('sim view: opening it asks Isaac to render', JSON.stringify(await beats()) === '[true]', JSON.stringify(await beats()));
+  check('sim view: polls the render through serve.py', snapshotsViaServe('/sim/view/rgb'), JSON.stringify(snapshotUrls.slice(-2)));
   check('sim view: says it is waiting for the first frame', /Starting the sim camera/.test(await $text('#simview .msg')), await $text('#simview .msg'));
   await sleep(2300);
   check('sim view: keeps asking while open (a heartbeat, so a closed tab stops costing)', (await beats()).filter((b) => b).length >= 2, JSON.stringify(await beats()));
