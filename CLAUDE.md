@@ -43,6 +43,9 @@ platform:=real`. Runbook: `docs/real-robot.md`.
   after recalibrating. On the Jetson the Robot view runs on the host (miniforge's
   lerobot env) with the ROS console stopped, reached by SSH tunnel
   (`docs/real-robot.md`).
+- `scripts/jetson.sh record start|stop` (or the launch form's **record bag** on a real run)
+  writes a full recording: raw RGB-D, every topic, parameters/QoS, system load, host specs.
+  `scripts/recording.py info|export|replay` uses it offline (`docs/recording.md`).
 - A package task (nav → pick into the basket → nav → Unload) is task_manager with
   `--platform real` talking to `arm_driver` (`pick_request` with a `task_id` is
   answered on `/pick_result`), with a head-down zone survey at each stage pose
