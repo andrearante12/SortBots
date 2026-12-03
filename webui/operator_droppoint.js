@@ -129,7 +129,7 @@
       ui.pick.textContent = "";
       for (const d of drops) {
         const o = document.createElement("option");
-        o.value = d.url;
+        o.value = d.url; o.dataset.map = d.map;
         o.textContent = `${d.map} · ${plural(d.surfaces, "surface")}`;
         o.title = `${d.job} · ${(d.count || 0).toLocaleString()} voxels · from ${d.source}`;
         ui.pick.appendChild(o);
@@ -139,6 +139,13 @@
         o.value = ""; o.textContent = "(no models yet)";
         ui.pick.appendChild(o);
       } else if (keep && [...ui.pick.options].some((o) => o.value === keep)) ui.pick.value = keep;
+      else {
+        // First load: the newest model OF THE MAP last looked at, not the newest of any map
+        // (a rebuild of another map took over the view, 2026-12-03). ?drop_map= wins.
+        const want = new URLSearchParams(location.search).get("drop_map") || remembered();
+        const opt = want && [...ui.pick.options].find((o) => o.dataset.map === want);
+        if (opt) ui.pick.value = opt.value;
+      }
       let maps = [];
       try { maps = ((await (await fetch("/api/maps")).json()).maps || []).filter((m) => m.db_state === "complete"); } catch (e) { /* no library */ }
       const keepMap = ui.mapSel.value;
@@ -161,6 +168,13 @@
           : "No drop model yet, and no saved map to build one from. Save a map first.");
       }
       return true;
+    }
+
+    // The map of the model in view, kept across reloads.
+    function remembered() { try { return localStorage.getItem("sortbots.dropMap"); } catch (e) { return null; } }
+    function remember() {
+      const o = ui.pick.selectedOptions[0];
+      try { if (o && o.dataset.map) localStorage.setItem("sortbots.dropMap", o.dataset.map); } catch (e) { /* this tab only */ }
     }
 
     async function loadPicked() {
@@ -393,7 +407,7 @@
       if (finished) {
         await refreshLists();
         const opt = [...ui.pick.options].find((o) => o.value === finished.drop_url);
-        if (opt) { ui.pick.value = opt.value; loadPicked(); }
+        if (opt) { ui.pick.value = opt.value; remember(); loadPicked(); }
       }
     }
     async function build() {
@@ -414,7 +428,7 @@
         ui.build.disabled = !reachable;
       }
     }
-    ui.pick.addEventListener("change", loadPicked);
+    ui.pick.addEventListener("change", () => { remember(); loadPicked(); });
     ui.build.addEventListener("click", build);
 
     function show() {

@@ -121,6 +121,9 @@ function pureChecks() {
 const worker = { posts: [], jobs: [], polls: 0, dropRequests: [],
   drops: [{ map: MAP, job: `${MAP}-20261009T120000Z`, source: 'local', kind: 'drop', finished: 1791500000,
             count: MODEL.meta.count, surfaces: 1, url: `/drops/${MAP}/${MAP}-20261009T120000Z.json` }] };
+// A NEWER model of another map, listed first: the page must still open the map last looked at.
+worker.drops.unshift({ map: 'other_map', job: 'other_map-20261011T000000Z', source: 'local', kind: 'drop',
+  finished: 1791600000, count: 5, surfaces: 0, url: '/drops/other_map/other_map-20261011T000000Z.json' });
 
 function startFakeWorker() {
   const srv = http.createServer((req, res) => {
@@ -137,7 +140,7 @@ function startFakeWorker() {
         if (j.state === 'queued') j.state = 'modeling';
         else if (j.state === 'modeling') {
           j.state = 'done'; j.finished = Date.now() / 1000; j.drop_url = `/drops/${MAP}/${j.id}.json`;
-          worker.drops.unshift({ ...worker.drops[0], job: j.id, finished: j.finished, url: j.drop_url });
+          worker.drops.unshift({ ...worker.drops.find((d) => d.map === MAP), job: j.id, finished: j.finished, url: j.drop_url });
         }
       }
       return json({ jobs: [...worker.jobs].reverse() });
@@ -292,7 +295,7 @@ async function browserChecks() {
   // A. ?recon=drop opens the 3D tab in Drop point mode, whatever tab was last used.
   await page.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/operator.html` });
   await waitFor(() => page.eval(`!!window.__operator`), { what: 'operator view' });
-  await page.eval(`localStorage.setItem('sortbots.mapView', 'sim'); localStorage.setItem('sortbots.cloudMode', 'cloud')`);
+  await page.eval(`localStorage.setItem('sortbots.mapView', 'sim'); localStorage.setItem('sortbots.cloudMode', 'cloud'); localStorage.setItem('sortbots.dropMap', '${MAP}')`);
   await page.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/operator.html?recon=drop&splat_worker=${encodeURIComponent(`http://127.0.0.1:${WORKER_PORT}`)}` });
   await waitFor(() => page.eval(`!!(window.__operator && window.sortbotsCloud && window.sortbotsCloud.drop)`), { what: 'drop panel' });
   await waitFor(() => page.eval(`window.sortbotsCloud.drop.surfaces.length > 0`), { what: 'drop model to load', tries: 80 });
@@ -301,7 +304,9 @@ async function browserChecks() {
   let s = await page.eval(STATE);
   check('?recon=drop opens the 3D cloud tab in Drop point mode', s.view === '3d' && s.mode === 'drop' && s.active, JSON.stringify({ view: s.view, mode: s.mode }));
   check('Drop point shows its controls and hint, not the splat\'s', s.ctl && s.hint && !s.splatCtl);
-  check('the model is listed and loaded from the worker', s.picks.length === 1 && worker.dropRequests.some((p) => p.endsWith('.bin')), worker.dropRequests.join(','));
+  check('the model is listed and loaded from the worker', s.picks.length === 2 && worker.dropRequests.some((p) => p.endsWith('.bin')), worker.dropRequests.join(','));
+  check('it opens the map last looked at, not the newest model of another map',
+        worker.dropRequests.every((p) => p.startsWith(`/drops/${MAP}/`)), worker.dropRequests.join(','));
   check('info line counts voxels and surfaces', s.info.includes(MODEL.meta.count.toLocaleString('en-US')) && s.info.includes('1 surface') && !s.info.includes('1 surfaces'), s.info);
   check('one highlightable surface per model surface', s.surfaces === 1, s.surfaces);
   check('Drop point does not subscribe the live cloud', s.cloudSubs === 0, s.cloudSubs);
@@ -378,7 +383,7 @@ async function browserChecks() {
         worker.posts[0].kind === 'drop' && worker.posts[0].map === MAP && worker.posts[0].source === 'local', JSON.stringify(worker.posts[0]));
   await waitFor(() => worker.dropRequests.length >= reqsBefore + 2, { what: 'auto-load of the new model', tries: 60 });
   s = await page.eval(STATE);
-  check('a finished drop job is picked and loaded automatically', s.picks.length === 2 && worker.dropRequests.at(-1).includes('20261010T000000Z'), worker.dropRequests.slice(-2).join(','));
+  check('a finished drop job is picked and loaded automatically', s.picks.length === 3 && worker.dropRequests.at(-1).includes('20261010T000000Z'), worker.dropRequests.slice(-2).join(','));
 
   // F. Back to the point cloud: limits back, polls stop, the cloud subscribed again.
   await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
