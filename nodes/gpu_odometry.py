@@ -460,11 +460,11 @@ def run_node(a) -> None:
         node.create_timer(a.report_s, report, clock=Clock(clock_type=ClockType.STEADY_TIME))
     log.info(f"gpu_odometry: /{rid}/camera/{{rgb,depth}} -> /{rid}/odom, TF {odom_frame} -> "
              f"{wheel_frame if a.wheel_guess else base_frame}" + (", planar" if a.planar else ""))
+    from rclpy.executors import ExternalShutdownException
     try:
         rclpy.spin(node)
-    except (KeyboardInterrupt, Exception) as e:  # noqa: BLE001
-        if not isinstance(e, KeyboardInterrupt):
-            raise
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass   # the launch's SIGINT: rclpy has already shut down, a traceback here is only noise
     finally:
         if s["client"] is not None:
             s["client"].close()

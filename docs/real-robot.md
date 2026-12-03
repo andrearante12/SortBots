@@ -262,12 +262,50 @@ SORTBOTS_WORKSTATION=<workstation> scripts/jetson.sh console   # then scenario r
 Without a workstation, the default `--slam-role all` maps on the Jetson at `nice 10`.
 `docker/slam_bench/` and `scripts/slam_bench/` reproduce the bench.
 
+### GPU odometry (cuVSLAM)
+
+Visual odometry can run on the Orin's GPU instead of the CPU: scenario key
+`odometry: cuvslam` (`run_robot.sh --odometry cuvslam`, scenario `real_tasks_gpu`).
+`nodes/gpu_odometry.py` replaces `rgbd_odometry` in the container. It publishes the
+same `/<id>/odom` and TF, holds the wheel guess and planar mode the same way, and
+answers the same `rgbd_odometry/{pause,resume,reset}_odom` services. NVIDIA's cuVSLAM
+does the tracking in `scripts/cuvslam_server.py` on the **host**, because its JetPack 6
+build is a py3.10 wheel against the host's CUDA. Frames reach it through `/dev/shm`,
+which the container shares. Isaac ROS (cuVSLAM as a ROS package) is Humble on
+JetPack 6 and needs JetPack 7.2 for Jazzy. The standalone wheel needs neither.
+
+```bash
+scripts/jetson.sh vo start      # jetson.sh console starts it too; installs the wheel the first time
+scripts/jetson.sh vo status     # a timing line every 30 s while a run tracks
+PYTHONPATH=models/.cuvslam python3 scripts/vo_synth_check.py   # end-to-end check, no camera
+```
+
+`scripts/vo_synth_check.py` renders a drive through a textured room with ground truth.
+It scores the server directly, or with `--ros` (in the container) whatever publishes
+`/odom`, so the two backends can be compared on the same frames. A rendered room only
+proves the plumbing.
+
+Measured on the Orin on 2026-12-02 with the rendered drive (848×480, 15 Hz, two runs
+each):
+
+| | CPU, one core | rate | drift | head sweep, still base |
+|---|---|---|---|---|
+| `rgbd_odometry` | 46% | 15 Hz | 0.2–0.6% | 5–8 cm, 1–1.7° |
+| `gpu_odometry` | 12% node + ~6% server | 15 Hz | 0.3–0.7% | 3 cm, 0.2° |
+
+The GPU tracks a frame in about 5 ms. The server idles at about 260 MB of RAM, and the
+GPU shares that RAM. A `/dev/shm` full of zombie Fast DDS segments (2.6 GB from killed
+processes) ran the first tracker out of CUDA memory. The node reconnected about 1 s
+later, but run `fastdds shm clean` after killing ROS processes by hand. Not yet
+measured: tracking on the D435 in the warehouse. With this backend the Features overlay
+is empty, because there is no `odom_info`.
+
 **Next hardware steps:**
 
 - Wheel odometry from the base driver (`odom`): the base drives open-loop today, and
   Nav2's odometry is RTAB-Map's visual odometry alone.
 - An MPU6050 driver feeding `imu_filter_madgwick`.
-- cuVSLAM, which needs JetPack 7.2.
+- cuVSLAM on the D435: `odometry: cuvslam` is built and benched offline only (above).
 - Mesh radios (see [Fleet comms](commsim.md)).
 
 ## The arm, pick and place, and the Robot view on the Jetson
