@@ -127,3 +127,12 @@ def test_real_runs_mask_movers_by_default():
     assert "--dynamic-seg" in sm.build_argv(sm.config_to_run({"map": "new"}, "real"), "real")
     assert "--dynamic-seg" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off"}, "real")
     assert sm.RUN_DEFAULTS["dynamic_seg"] == "off"   # the sim keeps it opt-in
+
+
+def test_real_odometry_flag():
+    # rtabmap is the stock value: no flag, so every existing real run's argv is unchanged
+    assert sm.build_argv({"odometry": "rtabmap"}, "real") == []
+    assert sm.build_argv({"odometry": "cuvslam"}, "real") == ["--odometry", "cuvslam"]
+    with pytest.raises(sm.ScenarioError):
+        sm.build_argv({"odometry": "orb"}, "real")
+    assert sm.REAL_RUN_DEFAULTS["odometry"] == "rtabmap"   # until benched on the D435 itself

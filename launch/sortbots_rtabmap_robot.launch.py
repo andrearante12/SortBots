@@ -169,6 +169,7 @@ def generate_launch_description():
     recon_source = LaunchConfiguration("recon_source")
     wait_imu_to_init = LaunchConfiguration("wait_imu_to_init")
     wheel_odometry = LaunchConfiguration("wheel_odometry")
+    odometry = LaunchConfiguration("odometry")
     slam_role = LaunchConfiguration("slam_role")
     keyframe_rate = LaunchConfiguration("keyframe_rate")
     keyframe_decimation = LaunchConfiguration("keyframe_decimation")
@@ -365,6 +366,17 @@ def generate_launch_description():
             ),
         ),
         DeclareLaunchArgument(
+            "odometry",
+            default_value="rtabmap",
+            description=(
+                "camera_odometry:=true only — what tracks the camera. rtabmap: "
+                "rgbd_odometry, on the CPU. cuvslam: nodes/gpu_odometry.py, with "
+                "the tracking on the Jetson's GPU by scripts/cuvslam_server.py on "
+                "the host (scripts/jetson.sh vo start). Same /<id>/odom, TF and "
+                "pause/resume/reset services either way; no odom_info with cuvslam."
+            ),
+        ),
+        DeclareLaunchArgument(
             "slam_role",
             default_value="all",
             description=(
@@ -525,7 +537,7 @@ def generate_launch_description():
         Node(
             condition=IfCondition(PythonExpression([
                 "'", camera_odometry, "'.lower() in ('true', '1') and '",
-                slam_role, "' != 'workstation'"])),
+                slam_role, "' != 'workstation' and '", odometry, "' == 'rtabmap'"])),
             package="rtabmap_odom",
             executable="rgbd_odometry",
             name="rgbd_odometry",
@@ -584,6 +596,23 @@ def generate_launch_description():
                 ("rgb/camera_info", ["/", robot_id, "/camera/camera_info"]),
                 ("odom", ["/", robot_id, "/odom"]),
             ],
+        ),
+
+        # odometry:=cuvslam: the same odometry, tracked on the GPU (nodes/gpu_odometry.py's
+        # docstring). It takes raw depth for the same reason rgbd_odometry does, the wheel
+        # guess and planar hold on the same flag, and serves rgbd_odometry's service names.
+        ExecuteProcess(
+            condition=IfCondition(PythonExpression([
+                "'", camera_odometry, "'.lower() in ('true', '1') and '",
+                slam_role, "' != 'workstation' and '", odometry, "' == 'cuvslam'"])),
+            cmd=[
+                "python3", os.path.join(REPO_ROOT, "nodes", "gpu_odometry.py"),
+                "--robot-id", robot_id,
+                PythonExpression(["'--wheel-guess --planar' if '", wheel_odometry,
+                                  "'.lower() in ('true', '1') else ''"]),
+            ],
+            shell=True,
+            output="screen",
         ),
 
         # slam_role:=robot — the keyframe stream the workstation maps from:

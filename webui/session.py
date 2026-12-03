@@ -363,6 +363,9 @@ REAL_RUN_FLAGS = {
     "recon_source": RUN_FLAGS["recon_source"],
     # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.
     "nav": _switch("--nav", when=True),
+    # What tracks the camera: rtabmap = rgbd_odometry on the CPU, cuvslam = the Jetson's GPU
+    # (nodes/gpu_odometry.py + the host's scripts/cuvslam_server.py, jetson.sh vo start).
+    "odometry": _omit_at("rtabmap", _choice("--odometry", {"rtabmap", "cuvslam"})),
 }
 
 # dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
@@ -382,8 +385,11 @@ REAL_RUN_FLAGS = {
 # and the BT ran recoveries on a robot with a good path. Off: load ~11, 413%. Nav2 doesn't use
 # it (its obstacles are obstacle_cloud's); what it buys is people kept out of the map. A run
 # that says dynamic_seg: model still turns it on (real_map_dynseg).
+# odometry stays rtabmap by default (2026-12-02) until cuvslam has been run on the D435 itself:
+# it was benched on a replayed TUM sequence only, with the camera unplugged.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {"slam_role": "all", "nav": True,
-                                                                              "dynamic_seg": "off"}
+                                                                              "dynamic_seg": "off",
+                                                                              "odometry": "rtabmap"}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

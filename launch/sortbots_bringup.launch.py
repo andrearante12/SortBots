@@ -150,6 +150,10 @@ def _make_per_robot_actions(
     if head_tf not in ("static", "live"):
         raise ValueError(f"head_tf:={head_tf!r} — expected static or live")
     fleet_radio = context.launch_configurations.get("fleet_radio", "false")
+    # Real only: what tracks the camera (sortbots_rtabmap_robot.launch.py's odometry).
+    odometry = context.launch_configurations.get("odometry", "rtabmap")
+    if odometry not in ("rtabmap", "cuvslam"):
+        raise ValueError(f"odometry:={odometry!r} — expected rtabmap or cuvslam")
     raw = robot_ids_cfg.perform(context).strip()
     robot_ids = [r.strip() for r in raw.split(",") if r.strip()] if raw else [primary_robot_id]
     platform = platform_cfg.perform(context)
@@ -359,6 +363,7 @@ def _make_per_robot_actions(
             rtabmap_args["wait_imu_to_init"] = "false"
             rtabmap_args["slam_role"] = slam_role
             rtabmap_args["wheel_odometry"] = "true" if wheel_odom else "false"
+            rtabmap_args["odometry"] = odometry
         # Map-lifecycle overrides (localization / an explicit --map path /
         # delete_db_on_start) are a single-robot concept today — see module
         # docstring; every OTHER robot in a multi-robot robot_ids list falls
@@ -820,6 +825,15 @@ def generate_launch_description():
                 "which is read-only and never grows the map. Ignored when "
                 "localization:=true (never deletes what you're localizing "
                 "against — see sortbots_rtabmap_robot.launch.py)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "odometry",
+            default_value="rtabmap",
+            description=(
+                "platform:=real only — rtabmap: rgbd_odometry on the CPU. cuvslam: "
+                "nodes/gpu_odometry.py, tracked on the Jetson's GPU by "
+                "scripts/cuvslam_server.py on the host (scripts/jetson.sh vo start)."
             ),
         ),
         DeclareLaunchArgument(
