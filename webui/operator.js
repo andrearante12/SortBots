@@ -255,7 +255,9 @@
       const dst = (h - 1 - row) * w; // grid row 0 is the bottom; image row 0 is the top
       for (let col = 0; col < w; col++) {
         const v = msg.data[row * w + col];
-        if (v < 0) { px[dst + col] = palette.unknown; continue; }
+        // unknown: transparent, so the grid's rectangle doesn't show as a box (a diamond once the
+        // view is turned, 2026-11-20); the canvas background is under it
+        if (v < 0) { px[dst + col] = 0; continue; }
         px[dst + col] = v >= 50 ? palette.occ : palette.free;
         known++;
         if (col < minC) minC = col; if (col > maxC) maxC = col;
@@ -274,9 +276,12 @@
     render();
   }
 
-  // -- view (pan / zoom) ----------------------------------------------------------
+  // -- view (pan / zoom / rotate) -------------------------------------------------
+  // rot (2026-11-20): how far the map is turned on screen, radians, counter-clockwise; the
+  // view's only, never the map's. Text stays upright. Remembered per browser.
 
-  const view = { cx: 0, cy: 0, scale: 20, moved: false }; // centre in world m, px per m
+  const view = { cx: 0, cy: 0, scale: 20, rot: 0, moved: false }; // centre in world m, px per m
+  try { view.rot = Number(localStorage.getItem("sortbots.mapRot")) || 0; } catch (e) { /* storage blocked: north up */ }
   const canvas = $("#map");
   const ctx = canvas.getContext("2d");
   let cssW = 0, cssH = 0;
@@ -290,8 +295,38 @@
     if (!view.moved) fitView();
     dirty = true;
   }
-  const toPx = (x, y) => [cssW / 2 + (x - view.cx) * view.scale, cssH / 2 - (y - view.cy) * view.scale];
-  const toWorld = (px, py) => [view.cx + (px - cssW / 2) / view.scale, view.cy - (py - cssH / 2) / view.scale];
+  // Everything the map draws or hit-tests goes through these two (and screenToWorldDelta for
+  // pan and zoom), so the rotation lives here; a world angle drawn straight onto the canvas
+  // adds view.rot itself (the robot and waypoint arrows, the movers' arrows and ellipses).
+  const toPx = (x, y) => {
+    const ex = (x - view.cx) * view.scale, ey = (y - view.cy) * view.scale, c = Math.cos(view.rot), s = Math.sin(view.rot);
+    return [cssW / 2 + ex * c - ey * s, cssH / 2 - (ex * s + ey * c)];
+  };
+  // A screen offset (px, y down) as a world offset (m).
+  const screenToWorldDelta = (dpx, dpy) => {
+    const c = Math.cos(view.rot), s = Math.sin(view.rot), ex = dpx, ey = -dpy;
+    return [(ex * c + ey * s) / view.scale, (-ex * s + ey * c) / view.scale];
+  };
+  const toWorld = (px, py) => {
+    const [dx, dy] = screenToWorldDelta(px - cssW / 2, py - cssH / 2);
+    return [view.cx + dx, view.cy + dy];
+  };
+  function setMapRot(rad) {
+    view.rot = Math.atan2(Math.sin(rad), Math.cos(rad));   // keep it in (-pi, pi]
+    if (Math.abs(view.rot) < 1e-9) view.rot = 0;
+    try { localStorage.setItem("sortbots.mapRot", String(view.rot)); } catch (e) { /* this tab only */ }
+    syncMapDial();
+    dirty = true;
+  }
+  // The gizmo's x and y arrows lie where the map's axes do on screen; the readout is the turn.
+  function syncMapDial() {
+    const dial = $("#map-dial");
+    if (!dial) return;
+    const deg = Math.round(view.rot * 180 / Math.PI);
+    dial.querySelector(".frame").setAttribute("transform", `rotate(${-view.rot * 180 / Math.PI})`);
+    dial.querySelector(".deg").textContent = `${deg}°`;
+    dial.setAttribute("aria-valuenow", String(deg));
+  }
 
   function fitView() {
     let box = knownBox ? [...knownBox] : null;
@@ -302,7 +337,9 @@
     }
     if (!box || !cssW) return;
     const pad = 2; // m of breathing room
-    const w = Math.max(box[2] - box[0] + 2 * pad, 8), h = Math.max(box[3] - box[1] + 2 * pad, 8);
+    const bw = Math.max(box[2] - box[0] + 2 * pad, 8), bh = Math.max(box[3] - box[1] + 2 * pad, 8);
+    // the turned box's extent on screen
+    const c = Math.abs(Math.cos(view.rot)), s = Math.abs(Math.sin(view.rot)), w = bw * c + bh * s, h = bw * s + bh * c;
     view.scale = Math.min((cssW - 120) / w, (cssH - 80) / h);
     view.cx = (box[0] + box[2]) / 2; view.cy = (box[1] + box[3]) / 2;
     dirty = true;
@@ -375,7 +412,7 @@
         // Where it will be in one second at this velocity, floored so a slow walker's
         // arrow is still visible at fleet zoom.
         const len = Math.max(Math.hypot(o.vel[0], o.vel[1]) * view.scale, 14);
-        const ang = Math.atan2(-o.vel[1], o.vel[0]); // canvas y points down
+        const ang = Math.atan2(-o.vel[1], o.vel[0]) - view.rot; // canvas y points down; the view's turn
         const ex = a + Math.cos(ang) * len, ey = b + Math.sin(ang) * len;
         ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(ex, ey); ctx.stroke();
         ctx.beginPath(); ctx.moveTo(ex, ey);
@@ -396,7 +433,7 @@
           if (o.cov) {
             const [r1, r2, ang] = covEllipse(o.cov);
             ctx.globalAlpha = 0.15; ctx.beginPath();
-            ctx.ellipse(la, lb, Math.max(3, r1 * view.scale), Math.max(3, r2 * view.scale), -ang, 0, 7);
+            ctx.ellipse(la, lb, Math.max(3, r1 * view.scale), Math.max(3, r2 * view.scale), -(ang + view.rot), 0, 7);
             ctx.fill();
           }
           ctx.globalAlpha = 1; ctx.lineWidth = 2;
@@ -407,6 +444,119 @@
         ctx.fillStyle = "#fff"; ctx.fillText(label, a, b - 18);
       }
     }
+  }
+
+  // -- map layers: People and Costmap (2026-11-20) ---------------------------------------------
+  // The SLAM map is the permanent record, so movers are kept out of it (depth_static) and a
+  // keyframe can't be un-painted. These two are the live picture beside it:
+  //   People: /<id>/movers (nodes/dynamic_obstacle_filter.py mover_cells), the segmented
+  //     movers' floor cells. Each report is placed in `map` on arrival and kept MOVER_KEEP_MS,
+  //     fading, so a walker leaves a short trail and where they were clears by itself.
+  //   Costmap: Nav2's local costmap (/<id>/local_costmap/costmap, from raw depth, people
+  //     included): what the planner avoids right now. Subscribed only while shown (~50 KB a
+  //     message through rosbridge).
+  // Both remembered per browser; toggled by the buttons over the map (operator.html #map-layers).
+  const MOVER_KEEP_MS = 3000, MOVER_FRESH_MS = 800, COST_INK = [138, 92, 240]; // --tc of .pill.exploring
+  const layers = { people: true, costmap: false };
+  try { Object.assign(layers, JSON.parse(localStorage.getItem("sortbots.mapLayers") || "{}")); } catch (e) { /* defaults */ }
+
+  function onMovers(r, p) {
+    const base = lookupPose(p.frame || `${r.id}/base_link`);
+    if (!base) return;
+    const c = Math.cos(base.yaw), s = Math.sin(base.yaw);
+    const toMap = ([x, y]) => [base.x + c * x - s * y, base.y + s * x + c * y];
+    const now = performance.now();
+    r.movers = r.movers.filter((m) => now - m.t < MOVER_KEEP_MS);
+    if (p.movers && p.movers.length) {
+      r.movers.push({ t: now, cell: p.cell_m || 0.1,
+                      blobs: p.movers.map((m) => ({ at: toMap(m.at), cells: m.cells.map(toMap) })) });
+    }
+    dirty = true;
+  }
+  // Older reports first, so the newest cells paint on top.
+  function drawMovers() {
+    if (!layers.people) return;
+    const now = performance.now();
+    ctx.fillStyle = OBSTACLE_RED; ctx.strokeStyle = OBSTACLE_RED;
+    for (const r of robots.values()) {
+      for (const m of r.movers) {
+        const age = now - m.t;
+        if (age >= MOVER_KEEP_MS) continue;
+        const half = Math.max(1.5, (m.cell * view.scale) / 2);
+        ctx.globalAlpha = 0.55 * (1 - age / MOVER_KEEP_MS);
+        for (const b of m.blobs) for (const [x, y] of b.cells) {
+          const [a, bb] = toPx(x, y);
+          ctx.save(); ctx.translate(a, bb); ctx.rotate(-view.rot); ctx.fillRect(-half, -half, 2 * half, 2 * half); ctx.restore();
+        }
+      }
+      // A marker on each mover of the newest report while it's fresh: cells are a few
+      // pixels at fleet zoom, the halo is what's found (as drawObstacles' movers).
+      const last = r.movers[r.movers.length - 1];
+      if (!last || now - last.t > MOVER_FRESH_MS) continue;
+      ctx.globalAlpha = 1; ctx.font = '600 11px "IBM Plex Sans", system-ui, sans-serif'; ctx.textAlign = "center";
+      for (const b of last.blobs) {
+        const [a, bb] = toPx(b.at[0], b.at[1]);
+        ctx.beginPath(); ctx.arc(a, bb, 5, 0, 7); ctx.fill();
+        ctx.globalAlpha = 0.35; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(a, bb, 12, 0, 7); ctx.stroke();
+        ctx.globalAlpha = 1; ctx.fillText("person", a, bb - 16);
+      }
+    }
+    ctx.globalAlpha = 1; ctx.lineWidth = 2;
+  }
+  const moversShown = () => layers.people && [...robots.values()].some((r) => r.movers.length);
+
+  // Rasterised once per message; placed at draw time with the grid frame's live pose.
+  function onCostmap(r, msg) {
+    const { width: w, height: h } = msg.info;
+    if (!w || !h) return;
+    const off = (r.costmap && r.costmap.canvas) || document.createElement("canvas");
+    off.width = w; off.height = h;
+    const octx = off.getContext("2d"), img = octx.createImageData(w, h), d = img.data;
+    for (let row = 0; row < h; row++) {
+      const dst = (h - 1 - row) * w; // grid row 0 is the bottom
+      for (let col = 0; col < w; col++) {
+        const v = msg.data[row * w + col];
+        if (v <= 0) continue;
+        // lethal and inscribed strong; the inflation ramp faint, so it reads as a margin
+        const a = v >= 99 ? 170 : 20 + Math.round(v * 0.9), k = 4 * (dst + col);
+        d[k] = COST_INK[0]; d[k + 1] = COST_INK[1]; d[k + 2] = COST_INK[2]; d[k + 3] = a;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    r.costmap = { canvas: off, info: msg.info, frame: msg.header.frame_id };
+    dirty = true;
+  }
+  function drawCostmaps() {
+    if (!layers.costmap) return;
+    for (const r of robots.values()) {
+      const cm = r.costmap;
+      const pose = cm && lookupPose(cm.frame);
+      if (!pose) continue;
+      const { width: w, height: h, resolution: res, origin } = cm.info;
+      // the image's top-left (grid x min, y max) in map, then turned by the frame's yaw and the view's
+      const ox = origin.position.x, oy = origin.position.y + h * res, c = Math.cos(pose.yaw), s = Math.sin(pose.yaw);
+      const [dx, dy] = toPx(pose.x + c * ox - s * oy, pose.y + s * ox + c * oy);
+      ctx.imageSmoothingEnabled = false;
+      ctx.save(); ctx.translate(dx, dy); ctx.rotate(-(view.rot + pose.yaw));
+      ctx.drawImage(cm.canvas, 0, 0, w * res * view.scale, h * res * view.scale);
+      ctx.restore();
+    }
+  }
+  function syncCostmapSub(r) {
+    if (layers.costmap && !r.costmapSub) {
+      r.costmapSub = topic(`/${r.id}/local_costmap/costmap`, "nav_msgs/OccupancyGrid", { throttle_rate: 500, queue_length: 1 });
+      r.costmapSub.subscribe((msg) => onCostmap(r, msg));
+    } else if (!layers.costmap && r.costmapSub) {
+      r.costmapSub.unsubscribe(); r.costmapSub = null; r.costmap = null;
+    }
+  }
+  function setLayer(name, on) {
+    layers[name] = on;
+    try { localStorage.setItem("sortbots.mapLayers", JSON.stringify(layers)); } catch (e) { /* this tab only */ }
+    const b = document.querySelector(`#map-layers [data-layer="${name}"]`);
+    if (b) { b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
+    if (name === "costmap") for (const r of robots.values()) syncCostmapSub(r);
+    dirty = true;
   }
 
   // Camera tile, in a world with packages: what the plate detector found, which is what the
@@ -484,6 +634,18 @@
   // Camera tile: every obstacle, boxed in the depth image's pixels (in sim one camera
   // makes both images; the D435's depth is aligned to colour). The picture is drawn
   // `background-size: cover`, so invert a cover crop, not a contain letterbox.
+  // The Obstacles toggle: hides these boxes on every tile and remembers it per browser. Drawing
+  // only; the robot's obstacle data and the map are untouched.
+  function syncObstButton(c) {
+    const b = c.el.querySelector("[data-cam-obst]");
+    b.classList.toggle("on", c.obstOn);
+    b.setAttribute("aria-pressed", String(c.obstOn));
+  }
+  function setCamObst(on) {
+    obstDefault = on;
+    try { localStorage.setItem("sortbots.camObstacles", on ? "on" : "off"); } catch (e) { /* this tab only */ }
+    for (const [id, c] of cams) { c.obstOn = on; syncObstButton(c); drawCamObstacles(id); }
+  }
   function drawCamObstacles(id) {
     const c = cams.get(id);
     if (!c || !open.has(id)) return;
@@ -499,6 +661,7 @@
     // Manipulation mode: the boxes are the table and the package the arm is working on, and
     // they covered what the operator was aiming at (2026-11-16). Back in nav mode.
     if (r && r.mode && r.mode.mode === "manip") return;
+    if (!c.obstOn) return;
     if (!p || performance.now() - r.obstaclesAt > OBSTACLE_TTL_MS || !p.w || !p.h) return;
     g.font = '600 10px "IBM Plex Sans", system-ui, sans-serif'; g.textBaseline = "bottom";
     // Each picture showing gets the boxes: the depth is aligned to colour, so the same
@@ -637,7 +800,7 @@
       const [px, py] = toPx(pose.x, pose.y), r = Math.max(5, (a.radius || 0.3) * view.scale);
       // Heading tick, dashed while it stands still at a waypoint.
       ctx.strokeStyle = rgba(a.color, 1); ctx.lineWidth = 2; ctx.setLineDash(pose.moving ? [] : [3, 3]);
-      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px + r * 2 * Math.cos(pose.yaw), py - r * 2 * Math.sin(pose.yaw)); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px + r * 2 * Math.cos(pose.yaw + view.rot), py - r * 2 * Math.sin(pose.yaw + view.rot)); ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = palette.ink; ctx.fillText(a.label || a.id, px, py + r + 13);
     }
@@ -656,10 +819,14 @@
 
     if (mapCanvas && mapInfo) {
       const { width: w, height: h, resolution: res, origin } = mapInfo;
+      // the image's top-left (world x min, y max), then turned with the view about that corner
       const [dx, dy] = toPx(origin.position.x, origin.position.y + h * res);
       ctx.imageSmoothingEnabled = false; // crisp cells
-      ctx.drawImage(mapCanvas, dx, dy, w * res * view.scale, h * res * view.scale);
+      ctx.save(); ctx.translate(dx, dy); ctx.rotate(-view.rot);
+      ctx.drawImage(mapCanvas, 0, 0, w * res * view.scale, h * res * view.scale);
+      ctx.restore();
     }
+    drawCostmaps();
 
     drawWorld();
 
@@ -690,6 +857,7 @@
     }
 
     drawObstacles();
+    drawMovers();
 
     for (const r of robots.values()) {
       if (!r.pose) continue;
@@ -697,7 +865,7 @@
       ctx.globalAlpha = live ? 1 : 0.4;
       if (open.has(r.id)) { ctx.strokeStyle = r.color; ctx.lineWidth = selected === r.id ? 2.5 : 1.25; ctx.beginPath(); ctx.arc(a, b, 17, 0, 7); ctx.stroke(); }
       ctx.fillStyle = r.color; ctx.beginPath(); ctx.arc(a, b, 10, 0, 7); ctx.fill();
-      const yaw = -r.pose.yaw; // canvas y points down
+      const yaw = -(r.pose.yaw + view.rot); // canvas y points down; the view's turn
       ctx.fillStyle = palette.robotInk; ctx.beginPath();
       ctx.moveTo(a + Math.cos(yaw) * 13, b + Math.sin(yaw) * 13);
       ctx.lineTo(a + Math.cos(yaw + 2.5) * 6, b + Math.sin(yaw + 2.5) * 6);
@@ -717,7 +885,8 @@
     if (!r || !r.pose) return;
     const [a, b] = toPx(r.pose.x, r.pose.y), [ex, ey] = toPx(drag.wx, drag.wy);
     // A teleport keeps the robot's heading (or a pin's); a send faces the way it travels.
-    const tp = drag.tp, yaw = drag.wp ? -(drag.wp.yaw || 0) : tp ? -r.pose.yaw : Math.atan2(ey - b, ex - a); // canvas y points down
+    // canvas y points down; a world yaw also turns with the view (the free drag is screen-space already)
+    const tp = drag.tp, yaw = drag.wp ? -((drag.wp.yaw || 0) + view.rot) : tp ? -(r.pose.yaw + view.rot) : Math.atan2(ey - b, ex - a);
     ctx.strokeStyle = r.color; ctx.fillStyle = r.color; ctx.lineWidth = 2.5;
     // No path line for a teleport: it doesn't travel, it appears.
     if (!tp) { ctx.setLineDash([7, 5]); ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(ex, ey); ctx.stroke(); ctx.setLineDash([]); }
@@ -748,7 +917,7 @@
       id, color: COLORS[robots.size % COLORS.length], pose: null, linkAt: -Infinity, plan: [],
       explore: null, exploreAt: -Infinity, task: null, taskAt: -Infinity, queueDepth: 0,
       nav: null, seenStamp: {}, odom: null, odomAt: -Infinity,
-      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity, head: null, headAt: -Infinity, arm: null, armAt: -Infinity, mode: null,
+      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], movers: [], costmap: null, costmapSub: null, subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity, head: null, headAt: -Infinity, arm: null, armAt: -Infinity, mode: null,
     };
     robots.set(id, r);
     // Kept so removeRobot can drop them when a run leaves this robot out.
@@ -761,6 +930,14 @@
       try { p = JSON.parse(msg.data); } catch (e) { return; }
       onObstacles(r, p);
     });
+    // The segmented movers for the map's People layer; quiet unless dynamic_seg is on and
+    // something is in view.
+    sub(`/${id}/movers`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
+      let p;
+      try { p = JSON.parse(msg.data); } catch (e) { return; }
+      onMovers(r, p);
+    });
+    syncCostmapSub(r);
 
     // What the plate detector sees and what the pick is aiming at, for the camera tile.
     sub(`/${id}/packages`, "std_msgs/String", { throttle_rate: 200, queue_length: 1 }).subscribe((msg) => {
@@ -815,9 +992,11 @@
       if (c) syncPickLine(c);
     });
     sub(`/${id}/pick_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
+      const was = cargoText(r.pick);
       try { r.pick = JSON.parse(msg.data); } catch (e) { /* keep the last one */ }
+      if (cargoText(r.pick) !== was) renderFleet();
       const c = cams.get(id);
-      if (c) syncPickLine(c);
+      if (c) { syncPickLine(c); syncSample(c, r.pick); }
     });
     // The real base (nodes/base_driver.py): say why the pad doesn't move it. Without this
     // a held arrow on a board the Robot view holds, or one unplugged, did nothing silently.
@@ -878,6 +1057,7 @@
     if (!r) return;
     if (open.has(id)) closeRobot(id);
     for (const t of r.subs) t.unsubscribe();
+    if (r.costmapSub) r.costmapSub.unsubscribe();
     robots.delete(id);
     dirty = true;
     renderFleet();
@@ -1207,7 +1387,7 @@
       for (const dd of el.querySelectorAll("dd[data-f]")) if (dd.textContent !== f[dd.dataset.f]) dd.textContent = f[dd.dataset.f];
     }
     const rows = list.map((r) => ({ r, st: statusOf(r), isOpen: open.has(r.id), tile: tileOf(r) }));
-    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r))])]);
+    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick)])]);
     if (sig === lastFleetSig) return;
     lastFleetSig = sig;
     const onlineN = list.filter(online).length;
@@ -1218,6 +1398,7 @@
       <div class="robot ${isOpen ? "sel" : ""} ${r.id === selected ? "active" : ""} ${online(r) ? "" : "offline"}" data-id="${esc(r.id)}" style="--c:${r.color}">
         <div class="l1" tabindex="0" role="button" aria-expanded="${isOpen}"><span class="sw"></span><span class="name">${esc(nameOf(r.id))}</span>${r.id === selected && open.size > 1 ? `<span class="ctl" title="Map clicks and waypoint sends go to this robot">controls</span>` : ""}${battOf(r) == null ? "" : `<span class="batt ${battOf(r) < LOW_BATTERY_PCT ? "low" : ""}" title="Battery${battOf(r) < LOW_BATTERY_PCT ? ": below the reserve, so it won't bid for new tasks" : ""}">${battOf(r).toFixed(0)}%</span>`}<span class="tag pill ${tile.cls}">${esc(st.tag)}</span></div>
         <div class="l2">${st.tag === "on a task" ? tile.title + (tile.sub ? ` · ${tile.sub}` : "") : esc(st.detail) + (r.queueDepth ? ` · ${r.queueDepth} waiting` : "")}</div>
+        ${cargoText(r.pick) ? `<div class="l3" title="What it carries: the magnet's box, and the basket's (remembered across restarts)">${esc(cargoText(r.pick))}</div>` : ""}
         ${isOpen ? `<div class="more">
           <div class="cam-slot" data-cam="${esc(r.id)}"></div>
           <dl class="facts" data-id="${esc(r.id)}">${FACTS.map(([k, label]) => `<div${k === "pos" ? ' class="wide"' : k === "obst" || k === "hw" ? ' class="full"' : ""}><dt>${label}</dt><dd data-f="${k}">${esc(f[k])}</dd></div>`).join("")}</dl>
@@ -1241,31 +1422,34 @@
   const cams = new Map(); // id -> {el, head, pics: {rgb, depth}, mode, timers, token}
   let camDefault = "rgb";
   try { const m = localStorage.getItem("sortbots.camMode"); if (m === "depth" || m === "split") camDefault = m; } catch (e) { /* storage blocked: rgb */ }
+  // The Obstacles toggle (2026-11-20): on unless this browser turned it off.
+  let obstDefault = true;
+  try { obstDefault = localStorage.getItem("sortbots.camObstacles") !== "off"; } catch (e) { /* storage blocked: on */ }
 
   function camFor(id) {
     let c = cams.get(id);
     if (c) return c;
     const el = document.createElement("div");
     el.className = "cam";
-    el.innerHTML = `<div class="pics"><div class="pic" data-feed="rgb" data-label="Camera"><span class="msg"></span></div><div class="pic" data-feed="depth" data-label="Depth"><span class="msg"></span></div></div><canvas class="obst"></canvas><canvas class="feat"></canvas>
-      <button type="button" class="featbtn" data-cam-features aria-pressed="false" title="Show the visual features RTAB-Map is tracking (green = inlier driving the pose, amber = matched to the map, grey = detected only)">Features</button>
-      <span class="featstat"></span>
+    el.innerHTML = `<div class="pics"><div class="pic" data-feed="rgb" data-label="Camera"><span class="msg"></span></div><div class="pic" data-feed="depth" data-label="Depth"><span class="msg"></span></div></div><canvas class="obst"></canvas><canvas class="dynseg"></canvas><canvas class="feat"></canvas>
+      <div class="camtoggles"><button type="button" class="featbtn" data-cam-features aria-pressed="false" title="Show the visual features RTAB-Map is tracking (green = inlier driving the pose, amber = matched to the map, grey = detected only)">Features</button><button type="button" class="featbtn segbtn" data-cam-seg aria-pressed="false" title="Show what dynamic_segment masks out of the map (magenta fill = masked; solid box = masked and why; dashed = what the detector saw). Runs only with dynamic_seg on">Seg</button><button type="button" class="featbtn obstbtn on" data-cam-obst aria-pressed="true" title="Show the live obstacle boxes from raw depth (obstacle_cloud.py: amber = static, red = moving, with range). They're for avoidance, so people stay in them even while Seg keeps them out of the map">Obstacles</button></div>
+      <div class="camstats"><span class="featstat"></span><span class="segstat"></span></div>
       <div class="camsel" role="group" aria-label="Camera view"><button type="button" data-cam-mode="rgb">Camera</button><button type="button" data-cam-mode="depth">Depth</button><button type="button" data-cam-mode="split" title="Camera and depth, stacked">Split</button></div>
-      <div class="padmode" role="tablist" aria-label="What the pad controls" hidden><button type="button" data-padmode="drive" role="tab" title="Nav mode: drive the base, mapping runs (M switches)">Nav</button><button type="button" data-padmode="arm" role="tab" title="Manipulation mode: the arm, pick and rest, and the head (keys I/K/J/L, H centres); mapping pauses">Manip</button></div>
+      <div class="padmode" role="tablist" aria-label="What the pad controls" hidden><button type="button" data-padmode="drive" role="tab" title="Nav mode: drive the base, mapping runs (M switches)">Nav</button><button type="button" data-padmode="arm" role="tab" title="Manipulation mode: the arm, pick and rest, and the head (keys H/J/K/L, C centres); mapping pauses">Manip</button></div>
       <div class="drive" role="group" aria-label="Drive by hand" title="Drive by hand: hold an arrow. Keys W/A/S/D move, Q/E rotate, Space stops (they drive the robot in control)">
         <span></span><button type="button" data-drive="fwd" aria-label="Forward">&#9650;</button><span></span>
         <button type="button" data-drive="left" aria-label="Strafe left">&#9664;</button><button type="button" data-drive="stop" aria-label="Stop">&#9632;</button><button type="button" data-drive="right" aria-label="Strafe right">&#9654;</button>
         <button type="button" data-drive="rot-left" aria-label="Rotate left">&#8634;</button><button type="button" data-drive="back" aria-label="Back">&#9660;</button><button type="button" data-drive="rot-right" aria-label="Rotate right">&#8635;</button>
         <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s, 30 deg/s" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s, 60 deg/s" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s, 90 deg/s" hidden>L3</button>
       </div>
-      <div class="pickline" hidden><b></b><span></span></div>
+      <div class="pickline" hidden><b></b><span></span><div class="pboxes" hidden></div><div class="pcargo" hidden></div></div>
       <div class="armpad" role="group" aria-label="Move the arm" hidden>
         <div class="tp hand" title="Drag to move the hand: up = away, down = toward, left / right; let go and it stops. Keys: arrows"><i class="ax t">away</i><i class="ax b">toward</i><i class="ax l">left</i><i class="ax r">right</i><b class="knob"></b></div>
         <div class="tp z" title="Drag up / down to raise / lower the hand. Keys: Page Up / Page Down"><i class="ax t">up</i><i class="ax b">down</i><b class="knob"></b></div>
         <div class="side">
           <button type="button" data-wf="1" title="Wrist up (hold, or the Z key)">wrist &#8593;</button><button type="button" data-wf="-1" title="Wrist down (hold, or the X key)">wrist &#8595;</button>
           <div class="lv" role="group" aria-label="Arm speed" title="Arm speed (keys 1-4); Space stops the arm"><button type="button" data-lv="0">L1</button><button type="button" data-lv="1">L2</button><button type="button" data-lv="2">L3</button><button type="button" data-lv="3">L4</button></div>
-          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><button type="button" data-arm-act="unload" title="Look down into the body, pick the package there and put it on the taught table pose (the base stays put: drive up to the table first)">Unload</button><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button></div></details></div>
+          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><span class="unl"><button type="button" data-arm-act="unload" aria-haspopup="menu" title="Take packages out of the body onto the taught table pose (the base stays put: drive up to the table first). Pick all, or one box">Unload&#9662;</button><div class="umenu menu" role="menu" hidden></div></span><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="boxes" title="The boxes Pick knows: each one's marker id and where its marker sits from the magnet disc (configs/packages.yaml). Add, edit or delete one">Boxes&#8230;</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button><div class="hesec"><small>Calibration samples</small><div class="herow"><button type="button" data-arm-act="sample_look" title="Hand-eye sample, step 1: the camera finds the package marker's circle">Look</button><button type="button" data-arm-act="sample_touch" disabled title="Hand-eye sample, step 2: the arm's pose with the magnet on the circle">Touch</button></div><p class="hehint">Look: arm clear of the marker, base, box and head still. Touch: magnet flat and centred on the disc, nothing else moved. Moving the base in between spoils the sample.</p><p class="heout" hidden></p></div></div></details></div>
         </div>
       </div>`;
     const perc = document.createElement("div");
@@ -1277,8 +1461,13 @@
     head.innerHTML = HEAD_AXES.map(([key, label, lo, hi]) => `<label>${label}<input type="range" data-head="${key}" min="${lo}" max="${hi}" step="0.01" value="0" aria-label="Head ${key}"><output data-head-out="${key}"></output></label>`).join("");
     c = { el, head, perc, pics: { rgb: el.querySelector('[data-feed="rgb"]'), depth: el.querySelector('[data-feed="depth"]') },
           overlay: el.querySelector("canvas.obst"), feat: el.querySelector("canvas.feat"), featStat: el.querySelector(".featstat"),
-          mode: camDefault, timers: {}, token: 0, headAt: -Infinity, headSent: 0, features: false, featSub: null, featData: null, featAt: -Infinity };
+          mode: camDefault, timers: {}, token: 0, headAt: -Infinity, headSent: 0, features: false, featSub: null, featData: null, featAt: -Infinity,
+          // "dynseg", not "seg": .seg is the page's segmented-control class (opaque, flex), and
+          // a canvas.seg covered the camera picture (2026-11-20)
+          seg: el.querySelector("canvas.dynseg"), segStat: el.querySelector(".segstat"), segOn: false, segSub: null, segData: null, segAt: -Infinity,
+          obstOn: obstDefault };
     cams.set(id, c);
+    syncObstButton(c);
     wireHead(id, c);
     wireHeadKeys(id, c);
     wireArmPad(id, c, el.querySelector(".armpad"));
@@ -1309,10 +1498,10 @@
     c.head.addEventListener("change", send); // the last position, whatever the rate limit dropped
     c.headSend = send;
   }
-  // Head keys (2026-11-20, replacing the Head tab's pad): hold I/K to look up/down, J/L
-  // left/right; H centres. They move the sliders, which stay the one source of what is sent,
-  // so a key and a drag can't disagree. Tilt > 0 looks down, pan > 0 left.
-  const HEAD_KEY_RAD_S = 1.2, HEAD_KEYS = { i: ["tilt", -1], k: ["tilt", 1], j: ["pan", 1], l: ["pan", -1] };
+  // Head keys (2026-11-20, replacing the Head tab's pad), vim's: hold H/J/K/L to look left,
+  // down, up, right; C centres. They move the sliders, which stay the one source of what is
+  // sent, so a key and a drag can't disagree. Tilt > 0 looks down, pan > 0 left.
+  const HEAD_KEY_RAD_S = 1.2, HEAD_KEYS = { h: ["pan", 1], j: ["tilt", 1], k: ["tilt", -1], l: ["pan", -1] };
   function wireHeadKeys(id, c) {
     const setAxis = (key, rad) => {
       const inp = c.head.querySelector(`[data-head="${key}"]`);
@@ -1334,7 +1523,13 @@
     c.headKeys = {
       down(e) {
         const k = e.key.toLowerCase();
-        if (k === "h") { c.headAt = performance.now(); setAxis("pan", 0); setAxis("tilt", 0); c.headSend(); return true; }
+        if (k === "c") {
+          // in Nav, back to the pose mapping assumes (arm_driver's head_state "nav"), which also
+          // resumes mapping; otherwise straight ahead
+          const r = robots.get(id), n = r && r.mode && r.mode.mode === "nav" && r.head && r.head.nav;
+          c.headAt = performance.now(); setAxis("pan", n ? n.pan : 0); setAxis("tilt", n ? n.tilt : 0); c.headSend();
+          return true;
+        }
         if (!HEAD_KEYS[k]) return false;
         held.add(k);
         if (!timer) { last = performance.now(); timer = setInterval(step, 1000 / HEAD_HZ); }
@@ -1342,15 +1537,17 @@
       },
       up(e) { if (held.delete(e.key.toLowerCase()) && !held.size && timer) stop(); },
       release() { if (held.size) { held.clear(); stop(); } },
-      handles: (e) => e.key.toLowerCase() === "h" || !!HEAD_KEYS[e.key.toLowerCase()],
+      handles: (e) => e.key.toLowerCase() === "c" || !!HEAD_KEYS[e.key.toLowerCase()],
     };
   }
   // Nav holds the real head forward (arm_driver ignores head_cmd there): the sliders say so
   // instead of springing back. The sim has no robot_mode, so its head stays free.
+  // Nav used to lock the head; since 2026-11-20 it can turn there and arm_driver pauses mapping
+  // until it's back at the nav pose (C), so the sliders only say so.
   function syncHeadLock(c, r) {
-    const locked = !!(r && r.mode && r.mode.mode === "nav");
-    for (const s of c.head.querySelectorAll("[data-head]")) s.disabled = locked;
-    c.head.title = locked ? "Nav mode holds the camera forward (mapping assumes it). Manip to aim it." : "";
+    const nav = !!(r && r.mode && r.mode.mode === "nav");
+    for (const s of c.head.querySelectorAll("[data-head]")) s.disabled = false;
+    c.head.title = nav ? "Turning the head in Nav pauses mapping until it's back at the nav pose (C)." : "";
   }
   function syncHeads() {
     for (const [id, c] of cams) {
@@ -1576,12 +1773,57 @@
     const more = pad.querySelector(".armmore");
     more.querySelector(".menu").addEventListener("click", () => { more.open = false; });
     document.addEventListener("pointerdown", (e) => { if (more.open && !more.contains(e.target)) more.open = false; });
+    // Boxes: the registry is the repo's (serve.py /api/packages), not this robot's, so one
+    // page-level popover; needs no pick node (it only edits a file the next pick reads).
+    pad.querySelector('[data-arm-act="boxes"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      more.open = false;
+      openBoxes();
+    });
+    // Unload (asked for 2026-11-29): every box the robot carries, or one of them. The list is the
+    // node's cargo (pick_status.cargo, kept on disk); "any box" is the old Unload, for a box put in
+    // by hand. Forget clears the cargo when the basket was emptied without the robot.
+    const unl = pad.querySelector(".unl"), umenu = unl.querySelector(".umenu");
+    const unloadSend = (body, msg) => {
+      umenu.hidden = true;
+      const r = robots.get(id);
+      if (!r || !r.pick) return toast(`${nameOf(id)}: pick and place isn't running on this robot yet`);
+      publishString(`/${id}/pick_request`, JSON.stringify({ cmd: "unload", ...body }));
+      toast(`${nameOf(id)}: ${msg}`);
+    };
+    unl.querySelector('[data-arm-act="unload"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!umenu.hidden) { umenu.hidden = true; return; }
+      const r = robots.get(id), cargo = (r && r.pick && Array.isArray(r.pick.cargo)) ? r.pick.cargo : [];
+      const item = (label, title, fn) => {
+        const b = document.createElement("button");
+        b.type = "button"; b.setAttribute("role", "menuitem"); b.textContent = label; b.title = title;
+        b.addEventListener("click", (ev) => { ev.stopPropagation(); fn(); });
+        return b;
+      };
+      const items = [];
+      if (cargo.length) items.push(item(`All ${cargo.length}`, "Every box the robot carries, the last one in first", () => unloadSend({ all: true }, "unloading every box")));
+      for (const c of [...cargo].reverse()) {
+        items.push(item(`Box ${c.id}${c.where ? ` · ${c.where}` : ""}`, `Just box ${c.id}`, () => unloadSend({ id: c.id }, `unloading box ${c.id}`)));
+      }
+      items.push(item(cargo.length ? "Any box" : "Any box (none listed)", "Whatever box it finds in the body: one put in by hand", () => unloadSend({}, "unloading onto the table")));
+      if (cargo.length) {
+        items.push(item("Forget basket", "The basket was emptied by hand: clear what the robot thinks it carries", () => {
+          umenu.hidden = true;
+          publishString(`/${id}/pick_request`, JSON.stringify({ cmd: "cargo_clear" }));
+          toast(`${nameOf(id)}: forgetting the basket`);
+        }));
+      }
+      umenu.replaceChildren(...items);
+      umenu.hidden = false;
+    });
+    document.addEventListener("pointerdown", (e) => { if (!umenu.hidden && !unl.contains(e.target)) umenu.hidden = true; });
     // Teaching a new place spot: pick and keep holding, drive there with the pad, save it.
     // Hidden once the place pose was taught (2026-11-19); drop `hidden` on the two buttons to
     // teach a new one. Unload and Save table (2026-11-20) are the reverse: the body out onto a
     // table pose taught the same way (Unload with none saved picks and holds).
     for (const [act, msg] of [["pick_hold", "pick, then hold for you to place"], ["save_place", "saving the place pose"],
-                              ["unload", "unloading onto the table"], ["save_table", "saving the table pose"]]) {
+                              ["save_table", "saving the table pose"]]) {
       pad.querySelector(`[data-arm-act="${act}"]`).addEventListener("click", (e) => {
         e.stopPropagation();
         const r = robots.get(id);
@@ -1590,9 +1832,47 @@
         toast(`${nameOf(id)}: ${msg}`);
       });
     }
+    // Hand-eye touch samples (arm_driver sample_look / sample_touch, 2026-11-29): the same
+    // pick_request, but the answer lands next to the buttons (and in a toast, should the menu
+    // have shut). Touch is offered only after a look that worked: the node refuses a touch
+    // without one, and a failed touch (head moved) keeps the look, so Touch stays up to retry.
+    c.sample = { pending: null, look: false };
+    c.sampleOut = pad.querySelector(".heout");
+    c.sampleTouch = pad.querySelector('[data-arm-act="sample_touch"]');
+    for (const [act, msg] of [["sample_look", "looking for the marker…"], ["sample_touch", "taking the sample…"]]) {
+      pad.querySelector(`[data-arm-act="${act}"]`).addEventListener("click", (e) => {
+        e.stopPropagation();
+        const r = robots.get(id);
+        if (!r || !r.pick) return toast(`${nameOf(id)}: pick and place isn't running on this robot yet`);
+        if (act === "sample_look") c.sample.look = false;
+        c.sample.pending = act;
+        publishString(`/${id}/pick_request`, JSON.stringify({ cmd: act }));
+        showSample(c, msg, "busy");
+      });
+    }
     let fade = null;
     pad.addEventListener("pointerdown", () => { pad.classList.add("on"); clearTimeout(fade); });
     pad.addEventListener("pointerup", () => { clearTimeout(fade); fade = setTimeout(() => pad.classList.remove("on"), 3000); });
+  }
+  function showSample(c, text, tone) {
+    c.sampleOut.hidden = !text;
+    c.sampleOut.textContent = text || "";
+    c.sampleOut.dataset.tone = tone || "";
+    c.sampleTouch.disabled = !c.sample.look || !!c.sample.pending;
+  }
+  // The pick thread's last status carries `result`; a request refused before the thread starts
+  // (a pick running, no arm board) ends in BUSY or an idle FAILED instead. Statuses in between
+  // (STARTING, the core's own says) are the sample still running.
+  function syncSample(c, p) {
+    if (!c.sample || !c.sample.pending || !p) return;
+    const final = p.result !== undefined || p.phase === "BUSY" || (p.phase === "FAILED" && !p.busy);
+    if (!final) return;
+    const act = c.sample.pending, ok = p.result === "saved";
+    c.sample.pending = null;
+    if (act === "sample_look") c.sample.look = ok;
+    else if (ok || /^no look to finish/.test(p.note || "")) c.sample.look = false;
+    showSample(c, p.note || p.phase, ok ? "ok" : "bad");
+    toast(`${nameOf(c.robotId)}: ${p.note || p.phase}`);
   }
   function syncArmPads() {
     for (const [id, c] of cams) {
@@ -1658,7 +1938,31 @@
     c.pickLine.querySelector("b").textContent = p.phase;
     c.pickLine.querySelector("span").textContent = (p.note || "") + mapping;
     c.pickLine.dataset.tone = PICK_PHASE_TONE[p.phase] ?? (p.busy ? "busy" : "");
+    // The packages the pick has seen this run and what it's doing with each (pick_core.box):
+    // two boxes in view looked like one when only the note named the marker (2026-11-28).
+    const cargoEl = c.pickLine.querySelector(".pcargo"), ct = cargoText(p);
+    cargoEl.hidden = !ct;
+    cargoEl.textContent = ct;
+    const boxes = Array.isArray(p.boxes) ? p.boxes : [];
+    const row = c.pickLine.querySelector(".pboxes");
+    row.hidden = !boxes.length;
+    row.replaceChildren(...boxes.map((b) => {
+      const chip = document.createElement("em");
+      chip.dataset.st = b.state;
+      chip.textContent = `box ${b.id} · ${PICK_BOX_LABEL[b.state] || b.state}`;
+      return chip;
+    }));
   }
+  // What the robot carries (arm_driver's pick_status: held = the magnet's box, cargo = the
+  // basket's, kept across restarts): on its row in the robot list and over the picture.
+  function cargoText(p) {
+    if (!p) return "";
+    const parts = [], c = Array.isArray(p.cargo) ? p.cargo : [];
+    if (p.held != null) parts.push(`holding box ${p.held}`);
+    if (c.length) parts.push(`basket: ${c.map((e) => `box ${e.id}${e.where ? ` (${e.where})` : ""}`).join(", ")}`);
+    return parts.join(" · ");
+  }
+  const PICK_BOX_LABEL = { seen: "seen", next: "next", picking: "picking", placed: "placed", picked: "holding", failed: "failed" };
 
   // Keys drive the robot in control (the open card clicked into last), from anywhere on
   // the page except a form field; losing focus mid-drive releases everything, since the
@@ -1683,11 +1987,10 @@
     }
     if (e.code === "Space") { e.preventDefault(); if (armUp) cam.armKeys.stop(); if (cam && cam.headKeys) cam.headKeys.release(); return driveRelease(selected); }
     if (armUp && cam.armKeys.down(e)) { e.preventDefault(); return; }
-    // The head (I/K/J/L, H centres): any pad, but the real robot ignores head_cmd in Nav.
+    // The head (vim's H/J/K/L, C centres or, in Nav, back to the nav pose): any pad. In Nav
+    // arm_driver pauses mapping while it's turned (robot_mode's note says so).
     if (cam && cam.headKeys && cam.hasHead && cam.headKeys.handles(e)) {
       e.preventDefault();
-      const r = robots.get(selected);
-      if (r && r.mode && r.mode.mode === "nav") return toast(`${nameOf(selected)}: Nav holds the head forward; switch to Manip to aim it`);
       cam.headKeys.down(e);
       return;
     }
@@ -1771,6 +2074,89 @@
   }
   setInterval(() => { for (const [id, c] of cams) if (c.features && c.featData && performance.now() - c.featAt > FEATURE_TTL_MS) drawCamFeatures(id); }, 1000);
 
+  // -- dynamic segmentation overlay (nodes/dynamic_segment.py, 2026-11-20) ---------------------
+  // The Seg toggle, built like Features: /<id>/dynamic_seg/overlay is subscribed only while it
+  // is on, and the node builds the payload only while someone subscribes. The mask comes as
+  // run lengths over a 4x-pooled grid (a few KB, not a second image stream).
+  const SEG_TTL_MS = 1500, SEG_FILL = [255, 79, 216, 110], SEG_LINE = "#ff4fd8";
+  function setCamSeg(id, on) {
+    const c = camFor(id);
+    if (c.segOn === on) return;
+    c.segOn = on;
+    const b = c.el.querySelector("[data-cam-seg]");
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+    if (c.segSub) { c.segSub.unsubscribe(); c.segSub = null; }
+    c.segData = null;
+    if (on) {
+      c.segSub = topic(`/${id}/dynamic_seg/overlay`, "std_msgs/String", { throttle_rate: 100, queue_length: 1 });
+      c.segSub.subscribe((msg) => {
+        try { c.segData = JSON.parse(msg.data); } catch (e) { return; }
+        c.segAt = performance.now();
+        drawCamSeg(id);
+      });
+    }
+    drawCamSeg(id);
+  }
+  function segMaskCanvas(p) {
+    const cv = document.createElement("canvas");
+    cv.width = p.mw; cv.height = p.mh;
+    const g = cv.getContext("2d"), img = g.createImageData(p.mw, p.mh), d = img.data;
+    let i = 0, on = false;
+    for (const run of p.runs) {
+      if (on) for (let k = i; k < i + run; k++) { const o = k * 4; d[o] = SEG_FILL[0]; d[o + 1] = SEG_FILL[1]; d[o + 2] = SEG_FILL[2]; d[o + 3] = SEG_FILL[3]; }
+      i += run; on = !on;
+    }
+    g.putImageData(img, 0, 0);
+    return cv;
+  }
+  // Same cover-crop inversion as drawCamFeatures: the picture is `background-size: cover`.
+  function drawCamSeg(id) {
+    const c = cams.get(id);
+    if (!c) return;
+    const cv = c.seg, w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    if (cv.width !== w) cv.width = w;
+    if (cv.height !== h) cv.height = h;
+    const g = cv.getContext("2d");
+    g.clearRect(0, 0, w, h);
+    if (!c.segOn) { c.segStat.textContent = ""; return; }
+    const p = c.segData, fresh = p && performance.now() - c.segAt < SEG_TTL_MS;
+    if (!fresh || !p.w || !p.h) { c.segStat.textContent = "Waiting for segmentation (dynamic_seg on?)"; return; }
+    const ms = typeof p.latency_ms === "number" ? ` · ${Math.round(p.latency_ms)} ms` : "";
+    c.segStat.textContent = `${p.masked.length} masked · ${p.dets.length} detected · ${p.tracks} tracked${ms}`;
+    const pic = c.pics.rgb.offsetWidth ? c.pics.rgb : c.pics.depth;
+    const pw = pic.offsetWidth, ph = pic.offsetHeight;
+    const k = Math.max(pw / p.w, ph / p.h), ox = pic.offsetLeft + (pw - p.w * k) / 2, oy = pic.offsetTop + (ph - p.h * k) / 2;
+    g.save(); g.beginPath(); g.rect(pic.offsetLeft, pic.offsetTop, pw, ph); g.clip();
+    // one grid cell is `stride` image pixels (the last row/column may hang past the frame: clipped)
+    const cell = p.stride || 4;
+    if (p.runs.length > 1) g.drawImage(segMaskCanvas(p), ox, oy, p.mw * cell * k, p.mh * cell * k);
+    const label = (txt, x, y, col) => {
+      g.font = "600 11px system-ui, sans-serif";
+      const tw = g.measureText(txt).width;
+      g.fillStyle = "rgba(10,12,16,.75)"; g.fillRect(x, y - 14, tw + 8, 15);
+      g.fillStyle = col; g.fillText(txt, x + 4, y - 3);
+    };
+    // what the detector saw (dashed), then what was masked and why (solid, on top)
+    g.setLineDash([5, 4]); g.lineWidth = 1.5; g.strokeStyle = "rgba(255,255,255,.8)";
+    for (const d of p.dets) {
+      const [x0, y0, x1, y1] = d.bbox;
+      g.strokeRect(ox + x0 * k, oy + y0 * k, (x1 - x0) * k, (y1 - y0) * k);
+    }
+    g.setLineDash([]); g.lineWidth = 2; g.strokeStyle = SEG_LINE;
+    for (const m of p.masked) {
+      const [x0, y0, x1, y1] = m.bbox;
+      g.strokeRect(ox + x0 * k, oy + y0 * k, (x1 - x0) * k, (y1 - y0) * k);
+      label(`${m.cls || m.reason}${m.cls && m.reason !== "always" ? ` · ${m.reason}` : ""}`, ox + x0 * k, oy + y0 * k, "#fff");
+    }
+    for (const d of p.dets) if (!p.masked.some((m) => m.cls === d.cls && Math.abs(m.bbox[0] - d.bbox[0]) < 20)) {
+      label(`${d.cls} ${d.score.toFixed(2)}`, ox + d.bbox[0] * k, oy + d.bbox[3] * k + 14, "#d7dde3");
+    }
+    g.restore();
+  }
+  setInterval(() => { for (const [id, c] of cams) if (c.segOn && c.segData && performance.now() - c.segAt > SEG_TTL_MS) drawCamSeg(id); }, 1000);
+
   function syncCamButtons(c) {
     for (const b of c.el.querySelectorAll("[data-cam-mode]")) b.classList.toggle("on", b.dataset.camMode === c.mode);
     c.el.dataset.view = c.mode;
@@ -1837,7 +2223,7 @@
     }
   }
   function closeRobot(id) {
-    open.delete(id); stopCam(id); setCamFeatures(id, false);
+    open.delete(id); stopCam(id); setCamFeatures(id, false); setCamSeg(id, false);
     if (selected === id) selected = [...open].pop() ?? null; // control falls to the newest still open
     refreshSelection();
   }
@@ -1959,6 +2345,7 @@
     chip.hidden = false;
     chip.dataset.platform = plat;
     $("#estop-latch").hidden = plat !== "real";
+    $("#power-box").hidden = plat !== "real";
     $("#platform-label").textContent = plat === "real" ? "REAL" : "SIM";
     chip.title = plat === "real" ? "Driving the real robot (this console runs on the robot)" : "Driving the Isaac simulation";
     const here = location.host;
@@ -1981,6 +2368,24 @@
     }
     $("#platform-none").hidden = consoles.some((c) => { try { return new URL(c.url, location.href).host !== here; } catch (e) { return false; } });
   }
+  // Power off (REAL): serve.py drops a request the host acts on (jetson_host_setup.sh step 10).
+  function powerMsg(text, bad) { const m = $("#power-msg"); m.textContent = text; m.hidden = !text; m.classList.toggle("bad", !!bad); }
+  $("#power-off").addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const b = e.currentTarget;
+    if (!armConfirm(b, "Power off the Jetson", "Power off? Click again")) return powerMsg("The robot stack stops and the Jetson shuts down. Click again to power off.");
+    b.disabled = true;
+    try {
+      const res = await fetch("/api/robot/poweroff", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out.error || res.statusText);
+      powerMsg("Shutting down. Switch the battery off once the fan stops (about 20 s).");
+      pollSession();
+    } catch (err) {
+      b.disabled = false;
+      powerMsg(`Couldn't power off: ${err.message}`, true);
+    }
+  });
   $("#platform-chip").addEventListener("click", (e) => {
     e.stopPropagation();
     const pop = $("#platform-pop");
@@ -2085,6 +2490,121 @@
     const pop = $("#maps-pop");
     if (!pop.hidden && !pop.contains(e.target) && e.target.id !== "maps-btn") { pop.hidden = true; $("#maps-btn").setAttribute("aria-expanded", "false"); }
   });
+
+  // -- Boxes: the packages Pick knows (serve.py /api/packages -> configs/packages.yaml) ----------
+  // Before 2026-11-29 a new box meant editing head_cam.py. The operator measures with a ruler on
+  // the top face: the marker's top-edge midpoint is R mm right and A mm above the magnet disc's
+  // centre, so the form takes exactly those two numbers and box_registry converts. One box per
+  // POST (serve.py validates the whole registry and refuses an id used twice); the pick re-reads
+  // the file at the start of every pick (head_cam.refresh_packages), so no restart.
+  const boxesPop = $("#boxes-pop"), boxesForm = $("#boxes-form");
+  let boxesList = [], boxesEditing = null;   // null: the form adds; an id: it edits that box
+  function boxesMsg(text, bad) { const m = $("#boxes-msg"); m.textContent = text || ""; m.hidden = !text; m.classList.toggle("bad", !!bad); }
+  const fmtMm = (v) => String(Math.round(v * 100) / 100);
+  function renderBoxes() {
+    const ul = $("#boxes-list");
+    ul.replaceChildren(...boxesList.map((b) => {
+      const li = document.createElement("li");
+      li.dataset.box = b.id;
+      li.classList.toggle("editing", boxesEditing === b.id);
+      li.innerHTML = `<span class="nm"><b></b><span></span></span><span class="sub"></span><button class="btn small" type="button" data-box-edit>Edit</button><button class="btn small stop" type="button" data-box-del>Delete</button>`;
+      li.querySelector(".nm b").textContent = `box ${b.id}`;
+      li.querySelector(".nm span").textContent = b.label || "";
+      li.querySelector(".sub").textContent = `${fmtMm(b.right_mm)} R · ${fmtMm(b.above_mm)} up` + (b.locators.length ? ` · loc ${b.locators.join(", ")}` : "");
+      li.querySelector(".sub").title = `marker ${fmtMm(b.right_mm)} mm right of and ${fmtMm(b.above_mm)} mm above the magnet centre` + (b.locators.length ? `; locator markers ${b.locators.join(", ")}` : "");
+      return li;
+    }));
+    if (!boxesList.length) { const li = document.createElement("li"); li.className = "sub"; li.textContent = "No boxes: Pick finds nothing until one is added."; ul.append(li); }
+  }
+  function boxesFill(b) {
+    boxesEditing = b ? b.id : null;
+    const f = boxesForm.elements;
+    f.id.value = b ? b.id : ""; f.label.value = b ? b.label : "";
+    f.right_mm.value = b ? fmtMm(b.right_mm) : ""; f.above_mm.value = b ? fmtMm(b.above_mm) : "";
+    f.locators.value = b ? b.locators.join(", ") : "";
+    for (const i of boxesForm.querySelectorAll("input")) i.removeAttribute("aria-invalid");
+    $("#boxes-save").textContent = b ? `Save box ${b.id}` : "Add box";
+    $("#boxes-cancel").hidden = !b;
+    renderBoxes();
+  }
+  function boxesShow(out) {
+    boxesList = Array.isArray(out.boxes) ? out.boxes : [];
+    const p = $("#boxes-problem");
+    // a missing or hand-broken file: the pick runs on the built-in boxes, which is what is listed
+    p.textContent = out.problem ? `${out.problem}. Pick uses these built-in boxes.` : "";
+    p.hidden = !out.problem;
+    renderBoxes();
+  }
+  async function boxesCall(body) {
+    const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : undefined;
+    const res = await fetch("/api/packages", opts);
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || res.statusText);
+    return out;
+  }
+  async function openBoxes() {
+    boxesPop.hidden = false;
+    boxesMsg("");
+    boxesFill(null);
+    try { boxesShow(await boxesCall()); } catch (err) { boxesMsg(`Couldn't read the boxes: ${err.message}`, true); }
+  }
+  // The checks a ruler reading can fail, before a round trip; serve.py (box_registry.validate)
+  // still decides, and its words (an id used twice, by which box) land in the same line.
+  function boxesRead() {
+    const f = boxesForm.elements, bad = (el, msg) => { el.setAttribute("aria-invalid", "true"); el.focus(); throw new Error(msg); };
+    for (const i of boxesForm.querySelectorAll("input")) i.removeAttribute("aria-invalid");
+    const id = f.id.value.trim();
+    if (!/^\d+$/.test(id) || Number(id) > 49) bad(f.id, "Marker id: a whole number 0-49");
+    const mm = (el, what) => {
+      const v = el.value.trim(), n = Number(v);
+      if (v === "" || !Number.isFinite(n)) bad(el, `${what}: a number of mm (negative = ${what === "mm right" ? "left" : "below"})`);
+      if (Math.abs(n) > 150) bad(el, `${what}: within ±150 mm`);
+      return n;
+    };
+    const right_mm = mm(f.right_mm, "mm right"), above_mm = mm(f.above_mm, "mm above");
+    const locs = f.locators.value.split(/[\s,]+/).filter(Boolean);
+    if (locs.some((x) => !/^\d+$/.test(x) || Number(x) > 49)) bad(f.locators, "Locator ids: whole numbers 0-49, comma separated");
+    return { id: Number(id), label: f.label.value.trim(), right_mm, above_mm, locators: locs.map(Number) };
+  }
+  boxesForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    let box;
+    try { box = boxesRead(); } catch (err) { return boxesMsg(err.message, true); }
+    const was = boxesEditing;
+    $("#boxes-save").disabled = true;
+    try {
+      boxesShow(await boxesCall({ op: "upsert", box, ...(was !== null ? { was } : {}) }));
+      boxesFill(null);
+      boxesMsg(was !== null ? `Box ${box.id} saved: it counts from the next Pick.` : `Box ${box.id} added: it counts from the next Pick.`);
+    } catch (err) {
+      boxesMsg(err.message, true);
+    } finally {
+      $("#boxes-save").disabled = false;
+    }
+  });
+  $("#boxes-list").addEventListener("click", async (e) => {
+    const li = e.target.closest("li[data-box]");
+    if (!li) return;
+    const b = boxesList.find((x) => String(x.id) === li.dataset.box);
+    if (!b) return;
+    if (e.target.closest("[data-box-edit]")) { boxesMsg(""); return boxesFill(b); }
+    const del = e.target.closest("[data-box-del]");
+    if (!del) return;
+    if (!armConfirm(del, "Delete", "Delete?")) return boxesMsg(`Click Delete again to remove box ${b.id}: Pick stops looking for it.`);
+    try {
+      boxesShow(await boxesCall({ op: "delete", id: b.id }));
+      if (boxesEditing === b.id) boxesFill(null);
+      boxesMsg(`Box ${b.id} deleted.`);
+    } catch (err) {
+      boxesMsg(err.message, true);
+    }
+  });
+  $("#boxes-cancel").addEventListener("click", () => { boxesFill(null); boxesMsg(""); });
+  $("#boxes-close").addEventListener("click", () => { boxesPop.hidden = true; });
+  // composedPath, not contains(e.target): Edit re-renders the list, so by the time the click
+  // reaches the document its button is detached and would read as a click outside
+  document.addEventListener("click", (e) => { if (!boxesPop.hidden && !e.composedPath().includes(boxesPop)) boxesPop.hidden = true; });
+  boxesPop.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); boxesPop.hidden = true; } });
   $("#maps-save").addEventListener("submit", async (e) => {
     e.preventDefault();
     const name = $("#maps-name").value.trim();
@@ -2165,7 +2685,7 @@
     if (renaming) return; // the 10 s poll would otherwise wipe the input mid-word
     $("#wps").innerHTML = waypoints.length ? waypoints.map((w) =>
       `<span class="wp" data-wp="${esc(w.name)}"><button class="go" data-go="${esc(w.name)}" title="Send the selected robot here">${esc(w.name)}</button><button class="ren" data-ren="${esc(w.name)}" title="Rename ${esc(w.name)}" aria-label="Rename ${esc(w.name)}">&#9998;</button><button class="del" data-del="${esc(w.name)}" title="Delete ${esc(w.name)}" aria-label="Delete ${esc(w.name)}">&times;</button></span>`
-    ).join("") : `<div class="none" style="padding:0">None yet. Pick the waypoint tool and click the map.</div>`;
+    ).join("") : `<div class="none" style="padding:0">None yet. Click Add, then the map.</div>`;
   }
 
   // Inline rename, from the pencil (not a double-click on the label: its two clicks would
@@ -2494,10 +3014,10 @@
     for (const r of robots.values()) {
       Object.assign(r, { pose: null, linkAt: -Infinity, plan: [], explore: null, exploreAt: -Infinity, task: null, taskAt: -Infinity,
                          queueDepth: 0, nav: null, seenStamp: {}, odom: null, odomAt: -Infinity, obstacles: null, obstaclesAt: -Infinity,
-                         obstaclesMap: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity });
+                         obstaclesMap: [], movers: [], costmap: null, plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity });
     }
     for (const [id, c] of cams) {
-      c.head.hidden = true; c.perc.hidden = true; c.featData = null; drawCamFeatures(id);
+      c.head.hidden = true; c.perc.hidden = true; c.featData = null; drawCamFeatures(id); c.segData = null; drawCamSeg(id);
       c.overlay.getContext("2d").clearRect(0, 0, c.overlay.width, c.overlay.height);
       if (open.has(id)) startCam(id); else for (const pic of Object.values(c.pics)) pic.style.backgroundImage = "";
     }
@@ -2577,10 +3097,18 @@
   function setTool(t) {
     tool = t;
     for (const b of document.querySelectorAll("#tools button")) b.classList.toggle("active", b.dataset.t === t);
+    // the waypoint tool's button is in the task bar's Waypoints section (2026-11-20)
+    // ... and the gateway's in its Comms section
+    for (const [id, tt] of [["#wp-add", "wp"], ["#gw-add", "gw"]]) {
+      const b = $(id);
+      b.classList.toggle("active", t === tt); b.setAttribute("aria-pressed", String(t === tt));
+    }
     canvas.style.cursor = t === "wp" || t === "gw" ? "crosshair" : "grab";
     dirty = true; // the gateway pin shows with its tool
   }
   for (const b of document.querySelectorAll("#tools button")) b.addEventListener("click", () => setTool(b.dataset.t));
+  $("#wp-add").addEventListener("click", () => setTool(tool === "wp" ? "select" : "wp"));
+  $("#gw-add").addEventListener("click", () => setTool(tool === "gw" ? "select" : "gw"));
 
   let press = null; // {px, py, wx, wy, moved, panStart}
   // Pinch to zoom (phones have no wheel): two fingers down drop whatever one finger
@@ -2613,7 +3141,8 @@
     if (pinch && touches.size === 2) {
       const g = pinchGeom();
       view.scale = Math.min(200, Math.max(2, pinch.scale0 * g.d / pinch.d0));
-      view.cx = pinch.wx - (g.mx - cssW / 2) / view.scale; view.cy = pinch.wy + (g.my - cssH / 2) / view.scale;
+      const [ox, oy] = screenToWorldDelta(g.mx - cssW / 2, g.my - cssH / 2);
+      view.cx = pinch.wx - ox; view.cy = pinch.wy - oy;
       view.moved = true; dirty = true;
       return;
     }
@@ -2633,8 +3162,9 @@
     }
     if (press.moved && (tool === "select" || tool === "tp")) { // drag pans
       view.moved = true;
-      view.cx = press.cx - (px - press.px) / view.scale;
-      view.cy = press.cy + (py - press.py) / view.scale;
+      const [ox, oy] = screenToWorldDelta(px - press.px, py - press.py);   // turned with the view
+      view.cx = press.cx - ox;
+      view.cy = press.cy - oy;
       dirty = true;
     }
   });
@@ -2681,7 +3211,8 @@
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
     const [wx, wy] = toWorld(px, py), k = Math.exp(-e.deltaY * 0.0015);
     view.scale = Math.min(200, Math.max(2, view.scale * k));
-    view.cx = wx - (px - cssW / 2) / view.scale; view.cy = wy + (py - cssH / 2) / view.scale; // keep the point under the cursor
+    const [ox, oy] = screenToWorldDelta(px - cssW / 2, py - cssH / 2);
+    view.cx = wx - ox; view.cy = wy - oy; // keep the point under the cursor
     view.moved = true; dirty = true;
   }, { passive: false });
 
@@ -2694,6 +3225,8 @@
     const act = e.target.closest("[data-act]"), cam = e.target.closest("[data-cam-mode]");
     if (cam) return setCamMode(id, cam.dataset.camMode);
     if (e.target.closest("[data-cam-features]")) return setCamFeatures(id, !camFor(id).features);
+    if (e.target.closest("[data-cam-seg]")) return setCamSeg(id, !camFor(id).segOn);
+    if (e.target.closest("[data-cam-obst]")) return setCamObst(!camFor(id).obstOn);
     if (act) {
       if (act.dataset.act === "stop") { stopRobot(id); toast(`${nameOf(id)} stopped`); }
       if (act.dataset.act === "explore") toggleExplore(id);
@@ -2851,10 +3384,38 @@
       return;
     }
     if (e.target.closest && e.target.closest("input, select, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
+    // [ / ] collapse or reopen the robot list / task list, in any view
+    if (e.key === "[" || e.key === "]") { e.preventDefault(); return sideToggles[e.key === "[" ? "left" : "right"](); }
     if (stageView === "drive") return; // map tools have no map to act on
+    // { / } (Shift+[ / ]) turn the 2D map 15 deg left / right (the view only; the dial does it by hand)
+    if (e.key === "{" || e.key === "}") { e.preventDefault(); return setMapRot(view.rot + (e.key === "{" ? 1 : -1) * Math.PI / 12); }
     const t = { v: "select", f: "wp", r: "gw", t: "tp" }[e.key.toLowerCase()];
     if (t && !(t === "tp" && platform !== "sim")) setTool(t);
   });
+  // The orientation dial: drag around its centre and the map turns by as much as the pointer
+  // has (relative, so grabbing it never jumps); Shift snaps to 15 deg; double-click resets.
+  {
+    const dial = $("#map-dial");
+    let grab = null;
+    const angleAt = (e) => {
+      const r = dial.getBoundingClientRect();
+      return Math.atan2(-(e.clientY - (r.top + r.height / 2)), e.clientX - (r.left + r.width / 2));   // CCW, y up
+    };
+    dial.addEventListener("pointerdown", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      dial.setPointerCapture(e.pointerId); dial.classList.add("on");
+      grab = { a0: angleAt(e), rot0: view.rot };
+    });
+    dial.addEventListener("pointermove", (e) => {
+      if (!grab || !dial.hasPointerCapture(e.pointerId)) return;
+      let rot = grab.rot0 + (angleAt(e) - grab.a0);
+      if (e.shiftKey) rot = Math.round(rot / (Math.PI / 12)) * (Math.PI / 12);
+      setMapRot(rot);
+    });
+    for (const n of ["pointerup", "pointercancel", "lostpointercapture"]) dial.addEventListener(n, () => { grab = null; dial.classList.remove("on"); });
+    dial.addEventListener("dblclick", (e) => { e.stopPropagation(); setMapRot(0); });
+    syncMapDial();
+  }
   addEventListener("resize", resize);
   // The window resize event isn't enough: on iPhone it fires on rotation BEFORE the new
   // layout settles, so the map kept its portrait pixel size and CSS stretched it across
@@ -2874,9 +3435,9 @@
     const onMap = v === "2d";
     for (const b of document.querySelectorAll("#view button")) b.classList.toggle("active", b.dataset.v === v);
     // style.display, not [hidden]: #map / #tools set their own display, which beats the attribute.
-    canvas.style.display = $("#tools").style.display = onMap ? "" : "none";
+    canvas.style.display = $("#tools").style.display = $("#map-dial").style.display = $("#map-layers").style.display = onMap ? "" : "none";
     $("#cloud").hidden = !view3d;
-    $("#comms-toggle").hidden = !onMap; // the overlay draws on the 2D map only
+    $("#comms-sec").hidden = !onMap; // the overlay draws on the 2D map only
     setComms(onMap && commsWanted);
     if (view3d) {
       if (!cloudMounted) { window.sortbotsCloud.mount($("#cloud"), ros); cloudMounted = true; }
@@ -3083,8 +3644,9 @@
   // the map, then pushes the task list off the edge, and snaps to full width near the end.
   const SIDES = { left: { min: 200, max: Infinity, dflt: 260 }, right: { min: 240, max: 560, dflt: 296 } };
   const LEFT_SNAP_PX = 24;
+  const RAIL_PX = 24;   // a collapsed side bar's rail (operator.html --rail-w)
   function syncMapGone() {
-    const px = (side) => (document.body.classList.contains(`hide-${side}`) ? 0
+    const px = (side) => (document.body.classList.contains(`hide-${side}`) ? RAIL_PX
       : parseFloat(document.body.style.getPropertyValue(`--${side}-w`)) || SIDES[side].dflt);
     // The phone layouts stack the panes and have no handles: there the widths mean nothing.
     const sideBySide = getComputedStyle($("#rz-left")).display !== "none";
@@ -3116,24 +3678,27 @@
     h.addEventListener("dblclick", () => setSide(side, null));
   }
   addEventListener("resize", syncMapGone);
-  // Either side bar can be put away altogether; the choice is kept per browser.
-  for (const [side, name] of [["left", "robot list"], ["right", "task list"]]) {
-    const btn = $(`#hide-${side}`), key = `sortbots.hide.${side}`;
+  // Either side bar collapses to a slim rail: the button in its header, a click on the rail, or
+  // [ / ] (2026-11-20; the hide buttons used to be in the view menu). Kept per browser.
+  const sideToggles = {};
+  for (const side of ["left", "right"]) {
+    const key = `sortbots.hide.${side}`;
     const apply = (hide) => {
       document.body.classList.toggle(`hide-${side}`, hide);
-      btn.classList.toggle("on", !hide);
-      btn.title = btn.ariaLabel = `${hide ? "Show" : "Hide"} the ${name}`;
       syncMapGone();
       dispatchEvent(new Event("resize"));
+    };
+    const toggle = () => {
+      const hide = !document.body.classList.contains(`hide-${side}`);
+      try { localStorage.setItem(key, hide ? "1" : "0"); } catch (e) { /* this tab only */ }
+      apply(hide);
     };
     let hidden = false;
     try { hidden = localStorage.getItem(key) === "1"; } catch (e) { /* no storage: shown */ }
     apply(hidden);
-    btn.addEventListener("click", () => {
-      const hide = !document.body.classList.contains(`hide-${side}`);
-      try { localStorage.setItem(key, hide ? "1" : "0"); } catch (e) { /* this tab only */ }
-      apply(hide);
-    });
+    $(`#collapse-${side}`).addEventListener("click", toggle);
+    $(`#rail-${side}`).addEventListener("click", toggle);
+    sideToggles[side] = toggle;
   }
 
   let toastTimer = null;
@@ -3145,8 +3710,13 @@
   }
 
   function render() {
-    $("#coverage").hidden = !mapInfo;
-    if (mapInfo) $("#cov-n").textContent = `${Math.round(mappedM2).toLocaleString()} m²`;
+    // The mapped area rides in the Maps button when it shows (2026-11-20: the top bar was full);
+    // the separate figure only stands in where there is no Maps button.
+    const m2 = mapInfo ? `${Math.round(mappedM2).toLocaleString()} m²` : "";
+    const mapsBtn = $("#maps-btn");
+    mapsBtn.textContent = m2 ? `Maps · ${m2}` : "Maps";
+    $("#coverage").hidden = !mapInfo || !mapsBtn.hidden;
+    if (mapInfo) $("#cov-n").textContent = m2;
     dirty = true;
     renderEmpty();
   }
@@ -3176,6 +3746,17 @@
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
   try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
   setInterval(loadWaypoints, 10000); // another operator may have added pins
+  // The People layer fades between reports (and after the last one), so it redraws on its own.
+  setInterval(() => {
+    if (!moversShown()) return;
+    const now = performance.now();
+    for (const r of robots.values()) r.movers = r.movers.filter((m) => now - m.t < MOVER_KEEP_MS);
+    dirty = true; // once more after the last one goes, to erase it
+  }, 100);
+  for (const b of document.querySelectorAll("#map-layers [data-layer]")) {
+    setLayer(b.dataset.layer, !!layers[b.dataset.layer]);
+    b.addEventListener("click", () => setLayer(b.dataset.layer, !layers[b.dataset.layer]));
+  }
   setInterval(loadGateway, 10000);
   setInterval(loadVersion, 30000); // someone may switch branches on the host
   try { if (localStorage.getItem("sortbots.comms") === "on") $("#comms-toggle").click(); } catch (e) { /* default: off */ }

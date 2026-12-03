@@ -35,7 +35,8 @@ def test_real_scenario_uses_run_robot_and_only_its_flags(tmp_path):
     argv = sm.launcher_argv(s, s["run"])
     assert argv[0].endswith("scripts/run_robot.sh")
     assert argv[1:] == ["--robot-id", "robot_0", "--resume", "--slam-role", "all",
-                        "--keep-console"]
+                        "--dynamic-seg", "model", "--nav",
+                        "--keep-console"]   # movers masked and nav + tasks on by default
     # Defaults come from the real table: no sim keys leak into `run`.
     assert set(s["run"]) == set(sm.REAL_RUN_FLAGS)
 
@@ -91,6 +92,24 @@ def test_detect_platform_env_override(monkeypatch):
         sm.detect_platform()
 
 
+def test_dynamic_seg_and_policy_flags():
+    assert sm.build_argv({"dynamic_seg": "model", "seg_policy": "strict"}, "sim") == [
+        "--dynamic-seg", "model", "--seg-policy", "strict"]
+    assert sm.build_argv({"dynamic_seg": "off", "seg_policy": "open"}, "sim") == []
+    assert sm.build_argv({"dynamic_seg": "model"}, "real") == ["--dynamic-seg", "model"]
+    with pytest.raises(sm.ScenarioError, match="expected one of"):
+        sm.build_argv({"dynamic_seg": "oracle"}, "real")   # no simulator on hardware
+    with pytest.raises(sm.ScenarioError, match="expected one of"):
+        sm.build_argv({"seg_policy": "lenient"}, "sim")
+
+
+def test_recon_source_flag():
+    assert sm.build_argv({"recon_source": "octomap"}, "sim") == ["--recon-source", "octomap"]
+    assert sm.build_argv({"recon_source": "cloud_map"}, "real") == []
+    with pytest.raises(sm.ScenarioError, match="expected one of"):
+        sm.build_argv({"recon_source": "splat"}, "sim")
+
+
 def test_real_fleet_tasks_starts_the_auction_without_task_manager(tmp_path):
     """The real robot runs no task_manager, which also kept fleet_tasks off:
     on the gateway's board but never bidding (2026-11-14)."""
@@ -112,7 +131,19 @@ def test_real_fleet_demo_drives_its_tasks(tmp_path):
 
 
 def test_real_nav_flag_reaches_run_robot():
-    # real_explore: Nav2 + the explorer on the robot (run_robot.sh --nav); off by default.
+    # Nav2 + the explorer + task_manager on the robot (run_robot.sh --nav): on by default since
+    # 2026-11-20 (a queued task waited forever without it); nav: false turns it off.
     import session as sm
-    assert "--nav" in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": True}, "real")
-    assert "--nav" not in sm.build_argv(dict(sm.REAL_RUN_DEFAULTS), "real")
+    assert "--nav" in sm.build_argv(dict(sm.REAL_RUN_DEFAULTS), "real")
+    assert "--nav" in sm.build_argv(sm.config_to_run({"map": "new"}, "real"), "real")   # the launch form's runs too
+    assert "--nav" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": False}, "real")
+
+
+def test_real_runs_mask_movers_by_default():
+    # dynamic_seg defaults on for the robot: the launch form's runs and presets alike
+    import session as sm
+    argv = sm.build_argv(dict(sm.REAL_RUN_DEFAULTS), "real")
+    assert argv[argv.index("--dynamic-seg") + 1] == "model"
+    assert "--dynamic-seg" in sm.build_argv(sm.config_to_run({"map": "new"}, "real"), "real")
+    assert "--dynamic-seg" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off"}, "real")
+    assert sm.RUN_DEFAULTS["dynamic_seg"] == "off"   # the sim keeps it opt-in

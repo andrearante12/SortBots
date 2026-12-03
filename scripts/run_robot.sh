@@ -14,7 +14,8 @@
 # Usage:
 #   scripts/run_robot.sh [--robot-id robot_0] [--localize | --resume]
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
-#                        [--fleet-tasks]
+#                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
+#                        [--fleet] [--fleet-tasks]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -27,6 +28,10 @@
 # (launch/sortbots_slam_workstation.launch.py, tasks/slam_offload.md@6501799). The
 # default `all` maps on the Jetson as before, at lower CPU priority.
 #
+# --dynamic-seg model keeps people and carts out of the map: the depth filter
+# runs (it is otherwise off on hardware) and nodes/dynamic_segment.py masks
+# what it finds with the TensorRT engines under models/ (docs/mapping-movers.md).
+#
 # --nav adds Nav2, the explorer and task_manager (configs/nav2_real.yaml,
 # explorer_real.yaml): the operator view's Explore button, click-to-go and the Tasks
 # pane's point-to-point tasks then work as in the sim. Off by default: Nav2 is real CPU
@@ -34,6 +39,7 @@
 # rides on --nav because without Nav2 every task it took would just fail; on the robot
 # its tasks are nav-only (pickup/dropoff dwell, or goto). Never started: magnet_pick
 # (the arm's pick is nodes/arm_driver.py's).
+# --fleet starts nodes/fleet_radio.py, this robot's mesh heartbeat, for when it has peers.
 # nodes/base_driver.py drives the wheels from /<id>/cmd_vel (the drive pad, or Nav2),
 # capped at configs/drive_base.yaml's ros.speed_level and latched by /<id>/estop.
 # --fleet-tasks starts nodes/fleet_tasks.py without --nav, so the robot bids in the
@@ -64,7 +70,7 @@ PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry rtabmap_viz
                    task_manager.py scripted_pick.py magnet_pick.py explorer.py \
                    rtabmap_cloud_pump.py recon_cloud_relay.py \
                    map_merge.py static_transform_publisher \
-                   fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py recon_cloud_merge.py \
+                   fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py dynamic_segment.py recon_cloud_merge.py \
                    depth_colorizer.py feature_overlay.py obstacle_cloud.py \
                    obstacle_detector.py package_detector.py map_handoff.py rtabmap_sync \
                    base_driver.py arm_driver.py \
@@ -108,6 +114,7 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 
 ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
+DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -116,9 +123,17 @@ while [[ $# -gt 0 ]]; do
     --map)      MAP_DB="$2"; shift 2;;
     --keep-console) KEEP_CONSOLE=true; shift;;
     --slam-role) SLAM_ROLE="$2"; shift 2;;
+    # oracle is the simulator's ground truth; there is none on hardware.
+    --dynamic-seg) [[ "$2" =~ ^(off|model)$ ]] || { echo "[run_robot] --dynamic-seg is off or model, not: $2"; exit 2; }
+                DYNAMIC_SEG="$2"; shift 2;;
+    --seg-policy) [[ "$2" =~ ^(open|strict)$ ]] || { echo "[run_robot] --seg-policy is open or strict, not: $2"; exit 2; }
+                SEG_POLICY="$2"; shift 2;;
+    --recon-source) [[ "$2" =~ ^(cloud_map|octomap)$ ]] || { echo "[run_robot] --recon-source is cloud_map or octomap, not: $2"; exit 2; }
+                RECON_SOURCE="$2"; shift 2;;
     --nav)      NAV=true; shift;;
+    --fleet)    FLEET=true; shift;;
     --fleet-tasks) FLEET_TASKS=true; shift;;
-    -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
   esac
 done
@@ -191,7 +206,9 @@ setsid bash -c "$ROS_ENV; \
        nav2:=$NAV task_manager:=$NAV scripted_pick:=false explore:=$NAV explore_autostart:=false $FLEET_ARG \
        webui:=$WEBUI dashboard_port:=$DASHBOARD_PORT \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
-       delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE" \
+       delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE \
+       dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE \
+       fleet_radio:=$FLEET" \
   >"$BRINGUP_LOG" 2>&1 &
 
 # Wait for the camera for real rather than sleeping a fixed time: the D435

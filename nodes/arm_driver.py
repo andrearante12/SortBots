@@ -27,6 +27,8 @@ and a servo board takes one owner: anything that moves either goes through here.
                                               {"cmd": "unload"} the package in the body out
                                               onto the table pose (pick_core.unload), and
                                               {"cmd": "save_table"} saves that pose;
+                                              {"cmd": "finish"} takes the package the arm was
+                                              driven onto by hand: magnet on, lift, place;
                                               {"cmd": "rest"} back to the taught rest pose,
                                               releasing the magnet first if it's on;
                                               {"cmd": "cancel"} holds the arm where it is
@@ -48,9 +50,15 @@ and a servo board takes one owner: anything that moves either goes through here.
 Nav and manipulation are robot states. Manipulation pauses RTAB-Map's mapping (a full core on
 the Orin, 2026-11-16, and the robot isn't exploring while it picks); nav resumes it on the same
 map. Odometry runs in both: the place backs the base off, and the robot must stay localized.
-A pick or rest switches to manipulation by itself; nav is refused while one runs. Nav also
-holds the head at head.nav_pose and ignores /head_cmd: the camera's TF is a static mount, so
-a head turned while mapping would put the map's walls in the wrong place.
+A pick or rest switches to manipulation by itself; nav is refused while one runs. Nav holds
+the head at head.nav_pose, and a /head_cmd in nav still turns it (2026-11-20: looking around
+without leaving nav); entering nav, or a /head_cmd at the nav pose, hands it back.
+
+--head-tf live (the robot's default): this node publishes <id>/base_link -> <id>/camera_link
+from the head's angles (live_mount: the measured nav-pose mount times the hand-eye model's
+camera motion since the nav pose), so the head can turn while mapping and the walls stay put.
+--head-tf static: the launch publishes a fixed mount instead, and a head turned in nav pauses
+mapping until it is back at the nav pose, by where it IS, not just where it was sent.
 
 During a pick the pads are paused (their goal re-sends would fight it) and any arm pad touch
 aborts it, as any key did on handeye's page. An abort holds the arm and never drops the magnet.
@@ -111,6 +119,59 @@ RETRY_OPEN_S = 2.0
 MAGNET_PROBE_S = 5.0
 PEEK_S = 1.0  # while not holding the board: read where the head is this often, torque untouched
 POSE_STALE_S = 5.0  # a pose older than this isn't reported (a failed peek keeps the last one)
+NAV_TOL_DEG = 3.0   # "back at the nav pose": servo settle plus the tilt's sag under the camera
+# Live head TF (2026-11-20, --head-tf live, the robot's default): base_link -> camera_link
+# follows the head, so the camera can turn while mapping. Published this often (above the
+# camera's 15 fps, so tf2 interpolates every frame's stamp), from head reads this often while
+# the head moves (the state rate's 5 Hz poll otherwise). 30 / 20 Hz always cost ~20% of a core
+# on the Orin with Nav2 up (load 23, 2026-11-20).
+HEAD_TF_HZ, HEAD_READ_HZ = 20.0, 20.0
+HEAD_MOVING_S = 1.0   # this long after a head command or a changed read still counts as moving
+# camera_link (RealSense body: x forward, y left, z up) <- its optical frame (z forward, x right,
+# y down). The colour sensor's ~1.5 cm offset along y is left out: it only shifts the camera by
+# (I - R) * offset as the head turns, under 1 cm at 30 deg.
+LINK_FROM_OPTICAL = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+
+
+def rpy_matrix(xyz, rpy):
+    """4x4 from static_transform_publisher's xyz / roll-pitch-yaw (R = Rz Ry Rx)."""
+    import numpy as np
+    r, p, y = (float(v) for v in rpy)
+    cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
+    T = np.eye(4)
+    T[:3, :3] = [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                 [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                 [-sp, cp * sr, cp * cr]]
+    T[:3, 3] = [float(v) for v in xyz]
+    return T
+
+
+def live_mount(mount, hc, nav_deg: dict, cur_deg: dict):
+    """base_link <- camera_link with the head at cur_deg: the measured mount (true at the nav
+    pose, configs/sensors/d435_real.yaml) times how the camera moved since the nav pose, from
+    the hand-eye head model (head_cam.HeadCam: arm base <- optical frame at bus degrees). At
+    the nav pose it IS the mount, so turning live on moves nothing that was mapped."""
+    import numpy as np
+    L = np.eye(4)
+    L[:3, :3] = LINK_FROM_OPTICAL
+    rel = np.linalg.inv(hc.matrix(nav_deg["head_pan"], nav_deg["head_tilt"])) @ \
+        hc.matrix(cur_deg["head_pan"], cur_deg["head_tilt"])
+    return np.asarray(mount) @ L @ rel @ np.linalg.inv(L)
+
+
+def matrix_quat(R) -> tuple[float, float, float, float]:
+    """3x3 rotation -> (x, y, z, w)."""
+    m = [[float(R[i][j]) for j in range(3)] for i in range(3)]
+    t = m[0][0] + m[1][1] + m[2][2]
+    if t > 0:
+        s = math.sqrt(t + 1.0) * 2
+        return ((m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25 * s)
+    i = max(range(3), key=lambda k: m[k][k])
+    j, k = (i + 1) % 3, (i + 2) % 3
+    s = math.sqrt(1.0 + m[i][i] - m[j][j] - m[k][k]) * 2
+    q = [0.0, 0.0, 0.0, (m[k][j] - m[j][k]) / s]
+    q[i], q[j], q[k] = 0.25 * s, (m[j][i] + m[i][j]) / s, (m[k][i] + m[i][k]) / s
+    return q[0], q[1], q[2], q[3]
 # The arm board's link dropped out for ~1-2 s at a time (2026-11-16: ~25% of reads lost in
 # bursts, through lerobot too). The cause was the arm's half-seated servo cable loading the
 # shared line; reseated, 0 of 1488 were lost. Still ridden through, in case it comes back:
@@ -189,6 +250,7 @@ class Head:
         self.opener = opener or (lambda port, timeout_s=0.02: ft.Bus(port, timeout_s=timeout_s))
         self.holders_of = holders_of
         self.bus = None
+        self.looking = False    # nav: turned by the operator, so hold_nav leaves it (mapping pauses)
         self.target = None      # degrees, where the operator wants it
         self.goal = None        # degrees, slewed toward target, what was last sent
         self.pos = None         # degrees, last read
@@ -230,10 +292,32 @@ class Head:
         if self.bus is None and now >= self.next_open:
             self._open(now)
 
+    def nav_deg(self) -> dict:
+        return {HEAD_JOINTS[n]: self.to_deg(HEAD_JOINTS[n], rad) for n, rad in self.nav.items()}
+
+    def look(self, joints: dict, now: float):
+        """Nav mode's /head_cmd: turn the head and keep it there, or, sent to the nav pose,
+        hand it back to hold_nav."""
+        self.command(joints, now)
+        tgt = self.target or {}
+        self.looking = any(abs(tgt.get(m, d) - d) > NAV_TOL_DEG for m, d in self.nav_deg().items())
+
+    def off_nav(self) -> bool:
+        """The head is away from the nav pose, or still on its way back: what it last read AND
+        where it was sent both have to be there before mapping may resume."""
+        want = self.nav_deg()
+        return any(src and any(abs(src.get(m, d) - d) > NAV_TOL_DEG for m, d in want.items())
+                   for src in (self.pos, self.target))
+
     def hold_nav(self, now):
-        """Nav mode: aim at the nav pose and keep it there. Called at STATE_HZ, so a board
-        plugged in (or freed by another process) later is opened and aimed by itself."""
-        want = {HEAD_JOINTS[n]: self.to_deg(HEAD_JOINTS[n], rad) for n, rad in self.nav.items()}
+        """Nav mode: aim at the nav pose and keep it there, unless the operator turned it
+        (look). Called at STATE_HZ, so a board plugged in (or freed by another process)
+        later is opened and aimed by itself."""
+        if self.looking:
+            if self.bus is None and now >= self.next_open:
+                self._open(now)
+            return
+        want = self.nav_deg()
         if self.bus is None or self.target != want:
             self.command(self.nav, now)
 
@@ -431,6 +515,9 @@ class Head:
         if self.pos and now - self.pos_at <= POSE_STALE_S:
             s["pan"] = round(self.to_rad("head_pan", self.pos["head_pan"]), 4)
             s["tilt"] = round(self.to_rad("head_tilt", self.pos["head_tilt"]), 4)
+        # where nav holds it, for the page's "back to the nav pose" key, and whether it's turned
+        s["nav"] = {"pan": round(self.nav["head_pan_joint"], 4), "tilt": round(self.nav["head_tilt_joint"], 4)}
+        s["looking"] = self.looking
         return s
 
 
@@ -765,7 +852,7 @@ def _json(text):
     return v if isinstance(v, dict) else None
 
 
-def run_node(robot_id: str, cfg: dict):
+def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     import rclpy
     from rclpy.clock import Clock, ClockType
     from sensor_msgs.msg import JointState
@@ -794,8 +881,12 @@ def run_node(robot_id: str, cfg: dict):
     steady = Clock(clock_type=ClockType.STEADY_TIME)
 
     def on_head(msg):
+        live["moved_at"] = time.monotonic()   # the live head TF reads it fast while it moves
         if mode["mode"] == "nav":
-            return                     # nav holds the camera at the mount mapping assumes
+            # turned in nav: mapping pauses now, not at the next 1 s check (apply_mode)
+            head.look(dict(zip(msg.name, msg.position)), time.monotonic())
+            apply_mode()
+            return
         head.command(dict(zip(msg.name, msg.position)), time.monotonic())
 
     def on_arm(msg):
@@ -856,22 +947,66 @@ def run_node(robot_id: str, cfg: dict):
     pick_pub = node.create_publisher(String, f"/{robot_id}/pick_status", latched)
     vel_pub = node.create_publisher(Twist, f"/{robot_id}/cmd_vel", 10)
     base_state = {"st": None}
+    # The visual odometry's base pose, for the pick's line-up moves (pick_ros.CmdVelBase odom):
+    # (x, y, yaw, when it arrived), or None while RTAB-Map has lost tracking (it then publishes a
+    # zero pose with a 9999 covariance).
+    from nav_msgs.msg import Odometry
+    odom_state = {"o": None}
+
+    def on_odom(m):
+        if m.pose.covariance[0] >= 1.0:
+            odom_state["o"] = None
+            return
+        q, p_ = m.pose.pose.orientation, m.pose.pose.position
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        odom_state["o"] = (float(p_.x), float(p_.y), yaw, time.monotonic())
+    node.create_subscription(Odometry, f"/{robot_id}/odom", on_odom, 10)
     node.create_subscription(String, f"/{robot_id}/base_status",
                              lambda m: base_state.__setitem__("st", _json(m.data)), 10)
-    pick = {"thread": None, "abort": threading.Event(), "subs": [], "done": False, "robot": None, "last": None}
+    pick = {"thread": None, "abort": threading.Event(), "subs": [], "done": False, "robot": None, "last": None,
+            "args": {}, "held": None}
+    # What the robot carries (pick_core's cargo, kept on disk so a restart remembers the basket)
+    # and which box the magnet holds: on every pick_status, for the page's robot list and the
+    # Unload menu (asked for 2026-11-29).
+    cargo_path = REPO / "data" / f"cargo_{robot_id}.json"
+    spots_cm = list((cfg.get("pick") or {}).get("place_spots_cm") or [])
+
+    def spot_name(k):
+        if k is None or k >= len(spots_cm):
+            return None
+        if len(spots_cm) == 2:   # the basket's two halves: the one further +y (left) is "left"
+            return "left" if spots_cm[k][1] >= spots_cm[1 - k][1] else "right"
+        return f"spot {k + 1}"
+
+    def cargo_now():
+        if "pick_core" in sys.modules:
+            items = sys.modules["pick_core"].cargo()
+        else:   # no pick yet in this process: the file as the last one left it
+            try:
+                items = json.loads(cargo_path.read_text()).get("cargo", [])
+            except (OSError, ValueError, AttributeError):
+                items = []
+        return [{"id": e.get("id"), "spot": e.get("spot"), "where": spot_name(e.get("spot"))} for e in items]
+
+    def held_now():
+        if magnet is None or magnet.board != "ON":
+            pick["held"] = None if magnet is not None and magnet.board == "OFF" else pick["held"]
+            return None
+        return pick["held"]
 
     def pick_status(phase, note="", busy=False, **extra):
         mag = magnet.board if magnet else None
         msg = {"phase": phase, "busy": busy, "mode": "manipulation" if busy else "idle", "marker": 10,
-               "note": note, "cmd": "auto", "target": None, "magnet": extra.pop("magnet", mag), **extra}
+               "note": note, "cmd": "auto", "target": None, "magnet": extra.pop("magnet", mag), **extra,
+               "cargo": cargo_now(), "held": held_now()}
         pick["last"] = String(data=json.dumps(msg, default=str))
         pick_pub.publish(pick["last"])
 
     pick_status("IDLE", "ready" if (arm and magnet) else "no arm or magnet configured")
 
-    def publish_vel(x):
+    def publish_vel(x, y=0.0, w=0.0):
         t = Twist()
-        t.linear.x = float(x)
+        t.linear.x, t.linear.y, t.angular.z = float(x), float(y), float(w)
         vel_pub.publish(t)
 
     def start_pick(action="auto"):
@@ -879,6 +1014,7 @@ def run_node(robot_id: str, cfg: dict):
         page's reset button), the same thread and pausing, so a pad touch interrupts it too."""
         import pick_core
         import pick_ros
+        pick_core.cargo_attach(cargo_path)
         if pick["thread"] is not None:
             return pick_status("BUSY", "a pick is already running", busy=True)
         if arm is None or magnet is None:
@@ -903,22 +1039,31 @@ def run_node(robot_id: str, cfg: dict):
             node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
         ]
         abort = pick["abort"]
-        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort)
+        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"])
 
-        said = {"text": ""}
+        said = {"text": "", "boxes": None, "marker": None}
 
         def report(phase, text, **extra):
             if text:
                 said["text"] = text
                 log.info(f"pick {phase}: {text}")
             busy = phase in pick_core.PickCore.MOVING_FLAGS or phase in ("HELD", "LOCKED", "PLANNED", "HOVERING", "HOLDING")
-            pick_status(phase, text, busy=True if pick["thread"] else busy, **{k: v for k, v in extra.items() if k in ("state", "magnet")})
+            # the packages it has seen and their states, and which marker it is on: the page
+            # lists them (operator.js syncPickLine); kept for the final status after the run
+            said.update({k: extra[k] for k in ("boxes", "marker") if k in extra})
+            if extra.get("state") == "holding" or core_ref and core_ref[0].st["state"] == "holding":
+                pick["held"] = core_ref[0].marker_id if core_ref else extra.get("marker")
+            pick_status(phase, text, busy=True if pick["thread"] else busy,
+                        **{k: v for k, v in extra.items() if k in ("state", "magnet", "boxes", "marker")})
 
         # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only).
         fields = {f.name for f in dataclasses.fields(pick_core.PickConfig)}
         over = {k: v for k, v in (cfg.get("pick") or {}).items() if k in fields}
+        core_ref = []
         core = pick_core.PickCore(io, cam, pick_ros.MagnetIO(magnet), base, kin, hc, poses,
                                   cfg=pick_core.PickConfig(**over), abort=abort, report=report)
+        core_ref.append(core)
+        args = dict(pick["args"])
 
         def run():
             result, note = "failed", ""
@@ -940,8 +1085,33 @@ def run_node(robot_id: str, cfg: dict):
                         raise_result = None
                     result = raise_result or ("rest" if core.go_rest() else ("aborted" if abort.is_set() else "failed"))
                 elif action == "unload":
+                    # {"all": true}: every box in the cargo; {"id": N}: that box; neither: any box
                     core.start()
-                    result = core.unload()
+                    if args.get("all"):
+                        result = core.unload_all()
+                    else:
+                        result = core.unload(None if args.get("id") is None else int(args["id"]))
+                elif action in ("sample_look", "sample_touch"):
+                    # hand-eye touch samples without handeye's page (it needs the console down,
+                    # and the arm let go): LOOK with the arm clear, TOUCH with the magnet flat on
+                    # the circle; nothing moves (2026-11-28)
+                    core.hold(True)
+                    if action == "sample_look":
+                        msg, pick["look"] = core.sample_look()
+                        result = "saved" if pick["look"] else "failed"
+                    elif not pick.get("look"):
+                        msg, result = "no look to finish: sample_look first", "failed"
+                    else:
+                        msg = core.sample_touch(pick["look"], pick_core.CALIBRATION_DIR / "robots" / "sortbots_head"
+                                                / "handeye_samples.json")
+                        result = "saved" if msg.startswith("sample") else "failed"
+                        pick["look"] = None if result == "saved" else pick["look"]
+                    core.say(msg, 1e9)
+                elif action == "finish":
+                    # the arm was driven onto the package by hand: the head stays where it is
+                    # (core.start() would turn it), the pick takes it from the arm's pose
+                    core.head_goal = core.head_now()
+                    result = core.pick_from_here()
                 else:
                     core.start()
                     result = core.auto_pick(place=action != "pick_hold")
@@ -952,14 +1122,18 @@ def run_node(robot_id: str, cfg: dict):
                 log.error(f"pick crashed: {note}")
             # The pick's own last words say WHY ("magnet is ON: release before going to rest");
             # a bare "failed" in their place told the operator nothing (2026-11-16).
-            pick_status(result.upper(), note or said["text"] or result, busy=False, result=result)
+            pick["held"] = core.marker_id if core.st["state"] == "holding" else None
+            pick_status(result.upper(), note or said["text"] or result, busy=False, result=result,
+                        **({"boxes": said["boxes"]} if said["boxes"] else {}),
+                        **({"marker": said["marker"]} if said["marker"] is not None else {}))
             pick["done"] = True
 
         pick["done"] = False
         abort.clear()
         pick["thread"] = threading.Thread(target=run, daemon=True)
         log.info(f"pick: starting {action}")
-        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table"}.get(action, "pick and place"),
+        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table",
+                                 "finish": "taking the package from here"}.get(action, "pick and place"),
                     busy=True)
         pick["thread"].start()
 
@@ -973,10 +1147,18 @@ def run_node(robot_id: str, cfg: dict):
     def publish_mode():
         mode_pub.publish(String(data=json.dumps({k: mode[k] for k in ("mode", "mapping", "note")})))
 
+    HEAD_NOTE = "head turned: mapping paused until it's back at the nav pose (C)"
+
     def apply_mode():
-        """Make RTAB-Map match the mode. Re-run every second, so a mapping node that restarted,
-        or wasn't up yet when the mode was set, ends up paused or running as it should."""
-        want = "paused" if mode["mode"] == "manip" else "running"
+        """Make RTAB-Map match the mode, and the head in nav. Re-run at the state rate, so a
+        mapping node that restarted, or wasn't up yet when the mode was set, ends up paused or
+        running as it should, and mapping resumes as soon as a turned head is back."""
+        # with the live head TF a turned head maps correctly: no pause for it
+        head_off = mode["mode"] == "nav" and not live["on"] and head.off_nav()
+        if mode["note"] in ("", HEAD_NOTE) and mode["note"] != (HEAD_NOTE if head_off else ""):
+            mode["note"] = HEAD_NOTE if head_off else ""
+            publish_mode()
+        want = "paused" if mode["mode"] == "manip" or head_off else "running"
         if mode["applied"] == want:
             return
         cli = pause_cli if want == "paused" else resume_cli
@@ -1003,6 +1185,8 @@ def run_node(robot_id: str, cfg: dict):
             mode["note"] = "a pick is running: nav mode once it's done (or touch the arm pad to stop it)"
             return publish_mode()
         mode["note"] = ""
+        if m == "nav":
+            head.looking = False       # nav takes the head back to its pose; mapping waits for it
         if m != mode["mode"]:
             mode["mode"], mode["applied"] = m, None
             log.info(f"{m} mode")
@@ -1015,11 +1199,19 @@ def run_node(robot_id: str, cfg: dict):
 
     def on_pick_request(msg):
         cmd = _json(msg.data) or {}
-        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload") and estop["on"]:
+        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish") and estop["on"]:
             return pick_status("FAILED", "e-stop is latched: release it first")
-        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload"):
+        if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish", "sample_look", "sample_touch"):
             set_mode("manip")
+            if pick["thread"] is None:
+                pick["args"] = cmd
             start_pick(cmd["cmd"])
+        elif cmd.get("cmd") == "cargo_clear":
+            # the basket was emptied (or filled) by hand: forget what the robot thinks it carries
+            import pick_core
+            pick_core.cargo_attach(cargo_path)
+            pick_core.cargo_clear()
+            pick_status("IDLE", "forgot what's in the basket: the next pick feels both halves again")
         elif cmd.get("cmd") == "save_place":
             save_pose("pick_place_pose.json", "place")
         elif cmd.get("cmd") == "save_table":
@@ -1079,6 +1271,67 @@ def run_node(robot_id: str, cfg: dict):
     head_pub = node.create_publisher(String, f"/{robot_id}/head_state", 10)
     arm_pub = node.create_publisher(String, f"/{robot_id}/arm_state", 10)
     trace_pub = node.create_publisher(String, f"/{robot_id}/pick_trace", 10)
+
+    # -- live head TF ---------------------------------------------------------------------------
+    # base_link -> camera_link from the head's angles, so mapping keeps the walls where they are
+    # while the head turns. The launch starts no static mount when this is live, so it is ALWAYS
+    # published: the nav pose's mount when the head's angle is unknown or the model won't load.
+    live = {"on": head_tf == "live", "mount": None, "hc": None, "read_at": -1e9,
+            "moved_at": -1e9, "last_deg": None, "T": None, "T_for": None}
+    if live["on"]:
+        from geometry_msgs.msg import TransformStamped
+        from tf2_ros import TransformBroadcaster
+        import head_cam
+        with open(REPO / "configs" / "sensors" / "d435_real.yaml") as f:
+            m = yaml.safe_load(f)["mount"]
+        live["mount"] = rpy_matrix(m["xyz"], m["rpy"])
+        cam_json = REPO / "configs" / "calibration" / "robots" / "sortbots_head" / "sortbots_head_camera.json"
+        try:
+            live["hc"] = head_cam.HeadCam.load(cam_json)
+        except (OSError, ValueError, KeyError) as e:
+            log.warning(f"head_tf live without the head model ({e}): publishing the fixed nav-pose mount")
+        tf_bc = TransformBroadcaster(node)
+        # The same transform as a plain topic, re-sent when it changes and at 2 Hz: obstacle_cloud
+        # follows the head from this instead of a Python TF listener decoding all of /tf.
+        mount_pub = node.create_publisher(TransformStamped, f"/{robot_id}/camera_mount", 10)
+        live["mount_sent"] = -1e9
+
+        def head_deg_now():
+            """Where the head is, in bus degrees: the pick's own reads and goals while it owns the
+            board, else the driver's (20 Hz while holding it), else unknown."""
+            io = pick.get("io")
+            if pick["thread"] is not None and io is not None:
+                src = {**io.last, **io.goal}
+                if "head_pan" in src and "head_tilt" in src:
+                    return {"head_pan": src["head_pan"], "head_tilt": src["head_tilt"]}
+            if head.pos and time.monotonic() - head.pos_at <= POSE_STALE_S:
+                return head.pos
+            return None
+
+        def publish_head_tf():
+            cur = head_deg_now()
+            key = None if cur is None else (round(float(cur["head_pan"]), 2), round(float(cur["head_tilt"]), 2))
+            changed = key != live["T_for"] or live["T"] is None
+            if changed:                # the matrix work only when the head's angle moved
+                live["T"] = live["mount"] if live["hc"] is None or cur is None else \
+                    live_mount(live["mount"], live["hc"], head.nav_deg(), cur)
+                live["T_for"] = key
+            T = live["T"]
+            t = TransformStamped()
+            t.header.stamp = node.get_clock().now().to_msg()
+            t.header.frame_id, t.child_frame_id = f"{robot_id}/base_link", f"{robot_id}/camera_link"
+            t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = \
+                (float(v) for v in T[:3, 3])
+            q = matrix_quat(T[:3, :3])
+            t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = q
+            tf_bc.sendTransform(t)
+            now = time.monotonic()
+            if changed or now - live["mount_sent"] >= 0.5:
+                mount_pub.publish(t)
+                live["mount_sent"] = now
+        node.create_timer(1.0 / HEAD_TF_HZ, publish_head_tf, clock=steady)
+        log.info(f"head_tf live: base_link -> camera_link from the head at {HEAD_TF_HZ:.0f} Hz"
+                 f"{'' if live['hc'] else ' (no head model: fixed mount)'}")
     last = {"t": time.monotonic(), "head": None, "arm": None}
 
     def logged(key, what, state, message):
@@ -1101,6 +1354,18 @@ def run_node(robot_id: str, cfg: dict):
                 pick_finished()
             return                     # the pick owns the arm and head while it runs
         head.tick(now, dt)
+        # live head TF wants the head's angle fresher than the state rate's 5 Hz, but only while it
+        # moves: a head being slewed to a goal, a head command just in, or the last read changed
+        if live["on"] and head.bus is not None and now - live["read_at"] >= 1.0 / HEAD_READ_HZ:
+            slewing = head.goal is not None and head.target is not None and head.goal != head.target
+            if slewing or now - live["moved_at"] <= HEAD_MOVING_S:
+                live["read_at"] = now
+                head.poll(now)
+                if head.pos != live["last_deg"]:
+                    live["moved_at"] = now   # still turning (by hand, or settling): keep reading fast
+            live["last_deg"] = dict(head.pos) if head.pos else None
+            if slewing:
+                live["moved_at"] = now
         if arm is not None:
             if head.bus is None:
                 arm.engaged = False
@@ -1139,6 +1404,11 @@ def run_node(robot_id: str, cfg: dict):
         # that subscribes later, so without this the operator view never saw the pick (2026-11-16).
         if now - last.get("pick_pub", 0.0) >= 1.0:
             if pick["last"] is not None:
+                last_msg = _json(pick["last"].data) or {}
+                # the magnet let go, or a box was forgotten, since: the page shouldn't keep it
+                if last_msg.get("cargo") != cargo_now() or last_msg.get("held") != held_now():
+                    last_msg.update(cargo=cargo_now(), held=held_now())
+                    pick["last"] = String(data=json.dumps(last_msg, default=str))
                 pick_pub.publish(pick["last"])
             apply_mode()
             publish_mode()       # latched too, but rosbridge doesn't replay it to a late page
@@ -1149,6 +1419,7 @@ def run_node(robot_id: str, cfg: dict):
         if mode["mode"] == "nav":
             head.hold_nav(now)
         head.poll(now)
+        apply_mode()                   # cheap when nothing changed; resumes mapping once the head is back
         head_pub.publish(String(data=json.dumps(head.status())))
         if arm is not None:
             if head.bus is not None:
@@ -1193,8 +1464,12 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--robot-id", default="robot_0")
     p.add_argument("--config", type=Path, default=REPO / "configs" / "arm_board.yaml")
+    p.add_argument("--head-tf", choices=("static", "live"), default="static",
+                   help="live: publish base_link -> camera_link from the head's angles (the launch "
+                        "then starts no static mount); static: the mount is fixed, and a head turned "
+                        "in nav pauses mapping")
     args = p.parse_args(argv)
-    run_node(args.robot_id, load_config(args.config))
+    run_node(args.robot_id, load_config(args.config), head_tf=args.head_tf)
     return 0
 
 

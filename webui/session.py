@@ -310,6 +310,15 @@ RUN_FLAGS = {
     # diagnostic that separates perception failures from dock/arm ones). Stock value
     # emits no flag, so every existing scenario's argv is unchanged.
     "perception": _omit_at("camera", _choice("--perception", {"camera", "oracle"})),
+    # Keep movers out of the map (nodes/dynamic_segment.py + the depth filter):
+    # `model` is the open-vocab detector + SAM, `oracle` Isaac's instance
+    # segmentation of the world's actors (an extra annotator per camera).
+    # Stock values emit no flag, like perception.
+    "dynamic_seg": _omit_at("off", _choice("--dynamic-seg", {"off", "model", "oracle"})),
+    "seg_policy": _omit_at("open", _choice("--seg-policy", {"open", "strict"})),
+    # 3D reconstruction from RTAB-Map's OctoMap, which clears space seen through,
+    # instead of the ever-growing cloud_map (nodes/recon_cloud_relay.py).
+    "recon_source": _omit_at("cloud_map", _choice("--recon-source", {"cloud_map", "octomap"})),
 }
 
 RUN_DEFAULTS = {
@@ -330,6 +339,9 @@ RUN_DEFAULTS = {
     "map": None,
     "world": None,
     "perception": "camera",
+    "dynamic_seg": "off",
+    "seg_policy": "open",
+    "recon_source": "cloud_map",
 }
 
 
@@ -345,6 +357,10 @@ REAL_RUN_FLAGS = {
     # all = map on the Jetson; robot = map on the workstation from the robot's
     # keyframe stream (tasks/slam_offload.md@6501799). Real-only: sim has no Jetson.
     "slam_role": _choice("--slam-role", {"all", "robot"}),
+    # No oracle on hardware: there is no simulator to ask.
+    "dynamic_seg": _omit_at("off", _choice("--dynamic-seg", {"off", "model"})),
+    "seg_policy": RUN_FLAGS["seg_policy"],
+    "recon_source": RUN_FLAGS["recon_source"],
     # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.
     "nav": _switch("--nav", when=True),
     # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
@@ -353,8 +369,19 @@ REAL_RUN_FLAGS = {
     "fleet_tasks": _switch("--fleet-tasks", when=True),
 }
 
+# dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
+# keeps people out of the map. Needs the host's model server (scripts/jetson.sh seg start,
+# which `jetson.sh console` runs too); a run that says dynamic_seg: off skips it.
+# seg_policy stays open (the newest mask, up to 0.3 s old: ~85% of a walking person blanked,
+# measured live 2026-11-20). strict was tried the same day and stalled mapping: each depth frame
+# waits for its own mask, so depth_static came ~1 s late, at 1.5 Hz under the Orin's load, and
+# RTAB-Map's approx sync (queue 10, ~0.7 s of rgb) never paired it: "Did not receive data since
+# 5 seconds". strict needs a longer sync queue and CPU headroom first.
+# nav on by default too (2026-11-20): Nav2, the explorer (not autostarted) and task_manager, so
+# click-to-go and queued tasks just work; a task queued on a run without it waited forever. It's
+# real CPU on the Orin next to RTAB-Map: a run that says nav: false leaves it off.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
-    "slam_role": "all", "nav": False, "fleet_tasks": False}
+    "slam_role": "all", "nav": True, "dynamic_seg": "model", "fleet_tasks": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

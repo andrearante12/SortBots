@@ -41,6 +41,13 @@
 #     (rosbridge's restarts, a page, `ros2 topic echo`) found the publishers and got no data.
 #     That was the "stuck after boot" seen since 2026-11-16 (found 2026-11-19). Lingering
 #     keeps the owner logged in for logind's purposes; RemoveIPC=no covers the rest.
+# 10. sortbots-poweroff.path: the operator view's Power off button. The console's container has
+#     no say over the host, so serve.py drops data/poweroff.request and this shuts the Jetson
+#     down cleanly. Pulling the battery instead risks what it is writing, and doing it to a
+#     Jetson that is still booting counts as a failed boot: after a few in a row the firmware
+#     marked the SD system unbootable ("OS chain A status" in its setup menu) and booted a
+#     recovery kernel that hung (2026-11-29). Only a fresh request counts, so a file left by a
+#     power cut can't shut the robot down on its next boot.
 #  7. The checkout is shared by every user (all in the owner's group), but
 #     without setgid dirs each user's new files land in THEIR group: 247 of
 #     liam's files were unwritable to andre, and a branch switch half-applied
@@ -219,12 +226,50 @@ cat > /etc/systemd/system.conf.d/sortbots-watchdog.conf <<'CONF'
 RebootWatchdogSec=60s
 CONF
 
+# 10 -------------------------------------------------------------------------
+REQUEST="$REPO_ROOT/data/poweroff.request"
+cat > /usr/local/sbin/sortbots-poweroff <<PWR
+#!/bin/sh
+# Installed by scripts/jetson_host_setup.sh (step 10): edit that, not this.
+f="$REQUEST"
+t=\$(stat -c %Y "\$f" 2>/dev/null) || exit 0
+rm -f "\$f"   # first, always: a request left in place would fire again on the next boot
+age=\$(( \$(date +%s) - t ))
+# Older than two minutes, or from the "future": left over from before a power cut, or written
+# before this was installed. This board has no RTC battery and boots at the last saved time
+# until NTP jumps it, so an old file can look like either.
+if [ "\$age" -lt -5 ] || [ "\$age" -gt 120 ]; then
+  logger -t sortbots-poweroff "ignored a stale power-off request (\${age}s old)"
+  exit 0
+fi
+logger -t sortbots-poweroff "power off requested from the operator view"
+sleep 3   # the page's answer, and the session's own stop, get out first
+systemctl poweroff
+PWR
+chmod 755 /usr/local/sbin/sortbots-poweroff
+cat > /etc/systemd/system/sortbots-poweroff.service <<'UNIT'
+[Unit]
+Description=SortBots: power off when the operator view asks
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sortbots-poweroff
+UNIT
+cat > /etc/systemd/system/sortbots-poweroff.path <<UNIT
+[Unit]
+Description=SortBots: watch for the operator view's power-off request
+[Path]
+PathExists=$REQUEST
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 systemctl daemon-reload
 systemctl reload NetworkManager
 systemctl enable docker tailscaled >/dev/null
 systemctl enable --now sortbots-net-watchdog.timer
 systemctl enable sortbots-console.service
 systemctl enable sortbots-efi-watchdog.service >/dev/null
+systemctl enable --now sortbots-poweroff.path >/dev/null
 # restart, not --now: a rerun rewrites the script, and --now leaves the old copy running
 systemctl restart sortbots-efi-watchdog.service
 systemctl daemon-reexec   # picks up RebootWatchdogSec
@@ -239,4 +284,5 @@ echo "  watchdog : $(systemctl is-active sortbots-net-watchdog.timer)"
 echo "  console  : $(systemctl is-enabled sortbots-console.service), $(systemctl is-active sortbots-console.service)"
 echo "  keep ipc : linger $(loginctl show-user "$OWNER" -p Linger --value), RemoveIPC=no from the next logind start"
 echo "  efi wdog : $(systemctl is-active sortbots-efi-watchdog.service) (forced reboots so far: $(wc -l < /var/lib/sortbots/efi-resets.log 2>/dev/null || echo 0))"
+echo "  poweroff : $(systemctl is-active sortbots-poweroff.path) (operator view → REAL chip → Power off)"
 echo "Also: Tailscale admin console → Machines → $(hostname) → Disable key expiry."

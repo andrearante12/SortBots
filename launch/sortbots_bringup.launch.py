@@ -127,16 +127,37 @@ def _make_per_robot_actions(
     shared_map_cfg,
     robot_stagger_cfg,
     perception_cfg,
+    dynamic_seg_cfg,
+    seg_policy_cfg,
+    recon_source_cfg,
 ):
     primary_robot_id = robot_id_cfg.perform(context)
     perception = perception_cfg.perform(context)
     if perception not in ("camera", "oracle"):
         raise ValueError(f"perception:={perception!r} — expected camera or oracle")
+    dynamic_seg = dynamic_seg_cfg.perform(context)
+    if dynamic_seg not in ("off", "model", "oracle"):
+        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model or oracle")
+    seg_policy = seg_policy_cfg.perform(context)
+    if seg_policy not in ("open", "strict"):
+        raise ValueError(f"seg_policy:={seg_policy!r} — expected open or strict")
+    recon_source = recon_source_cfg.perform(context)
+    if recon_source not in ("cloud_map", "octomap"):
+        raise ValueError(f"recon_source:={recon_source!r} — expected cloud_map or octomap")
+    # Real only (the sim's head TF comes from Isaac): live = arm_driver publishes the camera mount
+    # from the head's angles, so the head can turn while mapping (2026-11-20).
+    head_tf = context.launch_configurations.get("head_tf", "live")
+    if head_tf not in ("static", "live"):
+        raise ValueError(f"head_tf:={head_tf!r} — expected static or live")
+    fleet_radio = context.launch_configurations.get("fleet_radio", "false")
     raw = robot_ids_cfg.perform(context).strip()
     robot_ids = [r.strip() for r in raw.split(",") if r.strip()] if raw else [primary_robot_id]
     platform = platform_cfg.perform(context)
     if platform not in ("sim", "real"):
         raise ValueError(f"platform:={platform!r} — expected sim or real")
+    if dynamic_seg == "oracle" and platform == "real":
+        raise ValueError("dynamic_seg:=oracle is the simulator's ground truth; "
+                         "use model on platform:=real")
     # A real robot has no warehouse scene; its anchor is the `real` spawn
     # entry. Forced rather than trusted so a forgotten scene:= can't anchor
     # hardware at a sim spawn pose (the fused /map would be offset by it).
@@ -190,7 +211,7 @@ def _make_per_robot_actions(
         if platform == "real":
             actions.append(IncludeLaunchDescription(
                 _include("sortbots_realsense.launch.py"),
-                launch_arguments={"robot_id": rid}.items(),
+                launch_arguments={"robot_id": rid, "head_tf": head_tf}.items(),
             ))
 
         # On the real robot the dashboard extras and the obstacle tracker run at nice 10 (as
@@ -270,7 +291,7 @@ def _make_per_robot_actions(
                 cmd=[
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "arm_driver.py"),
-                    "--robot-id", rid,
+                    "--robot-id", rid, "--head-tf", head_tf,
                 ],
                 output="screen",
             ))
@@ -288,28 +309,43 @@ def _make_per_robot_actions(
                     # and ~6k floor points a frame (1.5-4.4 m out) were marked as obstacles
                     # (2026-11-19). Matches configs/nav2_real.yaml's min_obstacle_height.
                     "--min-height-m", "0.12",
-                ],
+                ] + (["--live-mount"] if head_tf == "live" else []),   # the mount moves with the head
                 output="screen",
             ))
 
         # Before RTAB-Map: strip movers from depth so SLAM never sees them.
-        # Skipped on the real robot: one robot means no peer to paint into the
-        # map, Nav2 (the other consumer) is off, and on the Orin Nano the
-        # filter was ~1 core plus a 1.6 MB republish per frame (measured
-        # 2026-10-02) — SLAM reads raw camera/depth instead.
-        depth_filter = platform != "real"
+        # Skipped on the real robot unless dynamic_seg is on: one robot means
+        # no peer to paint into the map, Nav2 (the other consumer) is off, and
+        # on the Orin Nano the filter was ~1 core plus a 1.6 MB republish per
+        # frame (measured 2026-10-02) — SLAM reads raw camera/depth instead.
+        # People and carts are the reason to pay that on hardware: with
+        # dynamic_seg the filter is what keeps them out of the map.
+        depth_filter = platform != "real" or dynamic_seg != "off"
         if depth_filter:
+            filter_cmd = [
+                "python3",
+                os.path.join(REPO_ROOT, "nodes", "dynamic_obstacle_filter.py"),
+                "--robot-id", rid,
+            ]
+            if dynamic_seg != "off":
+                filter_cmd += ["--dynamic-seg", "--map-conflict", "--seg-policy", seg_policy]
+            actions.append(ExecuteProcess(cmd=filter_cmd, output="screen"))
+        # Open-vocab detector + SAM over the motion/conflict prompts →
+        # camera/dynamic_seg, which the filter above unions into its mask.
+        if dynamic_seg != "off":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
-                    os.path.join(REPO_ROOT, "nodes", "dynamic_obstacle_filter.py"),
-                    "--robot-id", rid,
+                    os.path.join(REPO_ROOT, "nodes", "dynamic_segment.py"),
+                    "--robot-id", rid, "--platform", platform,
+                    "--mode", dynamic_seg,
                 ],
                 output="screen",
             ))
 
         rtabmap_args = {"robot_id": rid, "use_sim_time": use_sim_time, "rviz": rviz,
-                        "depth_filter": "true" if depth_filter else "false"}
+                        "depth_filter": "true" if depth_filter else "false",
+                        "recon_source": recon_source}
         if platform == "real":
             # Camera-only hardware: no odom publisher and no IMU yet, so
             # RTAB-Map supplies odom itself and must not wait on /imu.
@@ -395,15 +431,21 @@ def _make_per_robot_actions(
         fleet_flag = context.launch_configurations.get("fleet_tasks", "")
         fleet_cond = IfCondition(fleet_flag) if fleet_flag else IfCondition(task_manager)
 
-        # Mesh status broadcaster (self-reported pose — peers must not TF-eavesdrop).
-        actions.append(ExecuteProcess(
-            cmd=[
-                "python3",
-                os.path.join(REPO_ROOT, "nodes", "fleet_radio.py"),
-                "--robot-id", rid,
-            ],
-            output="screen",
-        ))
+        # Mesh status broadcaster (self-reported pose — peers must not TF-eavesdrop). Its readers
+        # (fleet_tasks' liveness, explorer keepouts, the depth filter's peer mask) are all about
+        # OTHER robots, so a lone real robot skips it: ~15% of an Orin core, mostly its Python TF
+        # listener (2026-11-20). fleet_radio:=true (run_robot.sh --fleet) when it has peers, and
+        # an explicit fleet_tasks:=true brings it too: the gateway's board counts a robot alive
+        # by its /fleet/status heartbeat, so an auction bidder without one would read as dead.
+        if platform != "real" or fleet_radio == "true" or fleet_flag == "true":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "fleet_radio.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+            ))
 
         actions.append(ExecuteProcess(
             cmd=[
@@ -535,6 +577,9 @@ def _make_per_robot_actions(
             "python3",
             os.path.join(REPO_ROOT, "nodes", "recon_cloud_merge.py"),
             "--robot-ids", ",".join(robot_ids),
+            # octomap relays also publish each robot's empty space, which lets
+            # one robot's look clear another robot's ghost (recon_fuse).
+            *(["--clear-with-free"] if recon_source == "octomap" else []),
             "--ros-args", "-p", ["use_sim_time:=", use_sim_time],
         ],
         output="screen",
@@ -563,8 +608,61 @@ def generate_launch_description():
     shared_map = LaunchConfiguration("shared_map")
     robot_stagger_s = LaunchConfiguration("robot_stagger_s")
     perception = LaunchConfiguration("perception")
+    dynamic_seg = LaunchConfiguration("dynamic_seg")
+    seg_policy = LaunchConfiguration("seg_policy")
+    recon_source = LaunchConfiguration("recon_source")
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            "fleet_radio",
+            default_value="false",
+            description=(
+                "Real robot: start nodes/fleet_radio.py (the mesh status heartbeat other robots "
+                "read). Off for a lone robot; true when it has peers. The sim always runs it."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "head_tf",
+            default_value="live",
+            description=(
+                "Real robot: live (nodes/arm_driver.py publishes base_link -> camera_link "
+                "from the head's angles, so the head can turn while mapping) or static (the "
+                "fixed mount in configs/sensors/d435_real.yaml; a head turned in nav pauses "
+                "mapping)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "recon_source",
+            default_value="cloud_map",
+            description=(
+                "3D reconstruction source: cloud_map (grows forever, the default "
+                "until octomap clearing is verified live) or octomap (clears space "
+                "seen through, and fuses robots with each other's free space). "
+                "See nodes/recon_cloud_relay.py and nodes/recon_fuse.py."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "dynamic_seg",
+            default_value="off",
+            description=(
+                "Keep people and other movers out of the map with segment masks "
+                "(nodes/dynamic_segment.py): `off`, `model` (open-vocab detector + "
+                "SAM over the depth filter's motion and map-conflict prompts), or "
+                "`oracle` (the simulator's instance segmentation of its actors; sim "
+                "only, separates the depth-filter half from the model). Anything but "
+                "off also runs the depth filter on platform:=real."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "seg_policy",
+            default_value="open",
+            description=(
+                "dynamic_seg only. open: a frame with no fresh mask goes to SLAM "
+                "unmasked (as without dynamic_seg). strict: depth_static waits for "
+                "each frame's own mask, so fewer frames reach SLAM but none "
+                "unmasked; use it when recording a map to keep."
+            ),
+        ),
         DeclareLaunchArgument(
             "perception",
             default_value="camera",
@@ -769,6 +867,9 @@ def generate_launch_description():
                 shared_map,
                 robot_stagger_s,
                 perception,
+                dynamic_seg,
+                seg_policy,
+                recon_source,
             ],
         ),
     ])

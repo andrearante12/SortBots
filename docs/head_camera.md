@@ -39,11 +39,12 @@ camera fit and the joint offsets are relative to those zeros.
   base sits slightly above the table.
 - **The camera's optical frame** (x right, y down, z out of the lens). The head's two servos move
   it; `scripts/head_cam.py` models `base_link <- camera` as a function of pan and tilt.
-- **The magnet face** is 47.1 mm out from the wrist-roll flange along the roll axis
+- **The magnet face** is 38.1 mm out from the wrist-roll flange along the roll axis
   (`head_cam.MAGNET_FACE_M`, from the CAD in `hardware/magnet_effector/params.py`).
 - **The package target**: the magnet circle's centre is 35.68 mm left of and 47.93 mm below the
   midpoint of marker 10's top black edge, in the marker's own axes as printed
-  (`head_cam.TARGET_FROM_TOP_EDGE_M`). Markers are `DICT_4X4_50`, 20 mm black square.
+  (`head_cam.TARGET_FROM_TOP_EDGE_M`); other boxes are in `configs/packages.yaml` (below).
+  Markers are `DICT_4X4_50`, 20 mm black square.
 
 ## Stage 1: arm servos
 
@@ -168,7 +169,7 @@ scripts/arm.sh head handeye solve --touch-z 0.046      # touched surface's heigh
 ```
 
 It fits **18 numbers**: the camera model (pan frame 6, tilt axis offset and roll 2, camera on
-the tilt frame 6, magnet length 1, held at 47.1 mm for touch-only sets) and, with 15+ samples,
+the tilt frame 6, magnet length 1, held at 38.1 mm for touch-only sets) and, with 15+ samples,
 **joint offsets for shoulder_lift, elbow_flex and wrist_flex**. It prints:
 
 - every sample's error, flagging outliers (more than 3x the median, or over 8 mm),
@@ -264,6 +265,49 @@ Each sample is added to `handeye_samples.json` as soon as it is taken. **Cancel 
 discards a look, and **Drop last sample [z]** removes the last sample taken in this session.
 Then run `scripts/arm.sh head handeye solve` and restart `pick` to load the new model.
 
+### Packages and several at once
+
+The boxes the pick knows are in `configs/packages.yaml` (`scripts/box_registry.py`), by the ArUco
+id of the marker on their top face: box 10 (white), box 4 (brown, measured 2026-11-28) and box 6
+(placed like box 10's, 2026-11-29). Each is measured with a ruler on the top face: the midpoint of
+the marker's top black edge is so many mm **right** of and **above** the magnet disc's centre, in
+the marker's axes as printed (negative = left / below): box 10 is 35.68 right, 47.93 above; box 4
+30.95 right, 44.04 above. `head_cam` turns that into `PACKAGE_TARGETS_M` (the disc from the
+marker, metres) and the locator ids into `PACKAGE_LOCATORS`.
+
+**Add a box from the operator view**: Robot view, Manip, the arm pad's ⋯ menu → **Boxes…**: marker
+id (0-49), an optional label, mm right, mm above, and any locator ids. Edit and Delete (two clicks)
+are in the same list. serve.py (`/api/packages`) validates it (ids 0-49, no id used twice by two
+boxes or a box and a locator, within ±150 mm) and writes the file atomically. A running pick needs
+no restart: the file is re-read, if it changed, at the start of every pick
+(`head_cam.refresh_packages`, from `PickCore.__init__`). The page writes the repo's copy, so commit
+it to keep a box, as with the calibration. A file that is missing or doesn't validate (a hand
+edit) leaves the pick on the built-in boxes (`box_registry.DEFAULT_BOXES`), the page says so, and
+it won't save over it until it is fixed by hand.
+
+Pick looks for every package listed. If it sees more than one, it takes the one nearest the arm,
+then the others one after another, each set down on the last at the place pose. With
+`place_hover` the place comes in from above, lowers slowly with the arm soft, and lets go when
+the arm meets something (a box already there) or at the hover height (nothing there). Boxes it
+didn't see together are picked one PICK at a time. Unload takes the highest box it sees, the top
+of a stack.
+
+`place_spots_cm` splits the place into spots (cm from the place pose's magnet point): on the
+robot the basket's right half (the place pose) and left half (+0.8, +15.5, where a box laid out by
+hand sat). Each is felt for from above in order; one where the box lands on something is taken,
+and the arm rises and tries the next. With every spot taken it stacks on the last.
+With `place_look` the pick first turns the head into the basket, once the package is lifted and the
+arm is out over the pick (clear of the basket): a half with any marker in it is tried last. Without
+a look, halves this process filled are tried last; Unload forgets them. The touch decides.
+
+A 2 cm top marker a metre off is ~10 px and reads in some frames, not others. Markers on a box's
+other faces (`head_cam.PACKAGE_LOCATORS`: 0 on box 10's front, 7 on box 4's) read from much
+further. Seeing only one of those, the pick drives up to that box as it would for its top face,
+then reads the top marker up close (at most twice). With `approach_any_marker` (on for the robot),
+any marker that is no package's is treated the same way: drive up, look for a package's top marker
+there. A package's own markers that the pick isn't after (a box already in the body) are ignored.
+Unload never drives.
+
 ### Side faces (boxes standing on end)
 
 When the marker and circle are on a vertical side, `pick` comes in sideways. Lock reads the
@@ -277,13 +321,46 @@ face's direction from depth, so this needs no setting:
 
 A side pick:
 
-1. Approaches along the face's normal from 6 cm out.
+1. Lines up on the face's normal as far back as the arm reaches (20, 16, 12, 9 or 6 cm out),
+   then pushes straight out along it. (From a fixed 6 cm, the joint move swung the forearm out
+   past the box and knocked packages over, 2026-11-28.)
 2. Stops 3 cm from the face.
 3. Switches the magnet on 10 mm from the face.
 4. Presses `--side-press-mm` (default 8 mm) with the wrist soft.
-5. Lifts 8 cm straight up.
+5. With `side_hold_check` (on for the robot): pulls 2 cm straight back and looks. If the box
+   didn't come with it, the magnet didn't grab: it backs off, switches the magnet off and doesn't
+   lift (lifting against an ungrabbed standing box tipped it over, 2026-11-28).
+6. Lifts 8 cm straight up.
 
 The face has to be about 20-25 cm from the pan axis (closer at greater height).
+
+**Lining the base up (the operator view's Pick, `align_base` in `configs/arm_board.yaml`).**
+A side face that is turned away, too near or too far no longer has to be fixed by hand. The
+pick works out where the shoulder_pan axis has to be: on the face's normal, at the middle of
+the distances where the arm reaches that height flat (about 18-34 cm at 20 cm up). With the
+arm at rest, it strafes the base there (`LINING UP` on the page), then looks and locks again.
+The wheels have no feedback, so it repeats up to 3 times, until the face is within 5 deg of
+square and the plan solves. It refuses a move over 60 cm (`align_max_move_m`) and any move
+that backs the base up more than `align_max_back_m` (10 cm by default; 60 on the robot, until a
+rear ultrasonic sensor watches behind it). With
+`align_base` off (and in `handeye pick`), a turned face is refused with the way to turn the box.
+
+With `align_turn` (on for the robot), the base first turns in place so the face ends up in front
+of the arm (`align_face_pan_deg`, default straight ahead), then strafes to 3/4 of the way up the
+reach band, which keeps the base further off the table. It refuses a turn over 120 deg. The turn
+is about base_link's origin, and `arm_xy_m` is where the arm sits on the base (from the camera
+mount and the head model, not measured), so the first move can come up a few cm short. The next
+look corrects that. Without the turn, the box stayed beside the robot and the arm swung about 90
+deg round with it on the way to the place pose.
+
+A face read as pointing more than 80 deg away from the camera is refused as a misread (the
+camera can't see a marker on a face turned away from it), and nothing moves. On 2026-11-28 a
+misread like that, with the limits taken off, backed the robot's neck into a table.
+
+A side pick is carried differently from a top one: after the 8 cm lift it pulls the box straight
+back toward the robot by 8 cm, then makes every joint move that carries it at half speed
+(`SIDE_RETRACT_M`, `SIDE_CARRY_DPS`). The side magnet pitch is `side_pitch_deg` in
+`configs/arm_board.yaml` (-18, jogged flush on 2026-11-28) until side flat poses are taught.
 
 Side-face flat poses (`r` with the magnet held flat on a side) are stored with `"face":
 "side"`. Their mean is the side pitch until `--side-pitch-deg` is given. Side-face touch
