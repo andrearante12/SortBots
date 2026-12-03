@@ -34,8 +34,9 @@ CFG = ft.load_config()
 
 
 class Bus:
-    def __init__(self, robots: dict, no_bid=(), status_hz=5.0, **cfg):
+    def __init__(self, robots: dict, no_bid=(), status_hz=5.0, copies=1, **cfg):
         cfg = {**CFG, **cfg}
+        self.copies = copies  # deliveries per publish: >1 = the bridge route leak
         self.params = Params.from_config(cfg)
         self.t = 0.0
         self.gw = ft.FleetTasks(None, self.params, WAYPOINTS, gateway=True, cfg=cfg)
@@ -70,7 +71,8 @@ class Bus:
                         for other_name, other in self.nodes.items():
                             if name in self.down or other_name in self.down:
                                 continue
-                            other.on_wire(val, self.t)
+                            for _ in range(self.copies):
+                                other.on_wire(val, self.t)
                     elif kind == "dispatch":
                         self.dispatched[name].append(val)
                     elif kind == "cancel":
@@ -558,3 +560,122 @@ def test_waypoints_can_be_a_loader_read_on_every_request():
     assert gw.request("shelf_a", "new_pin", 0.0) is None
     live["new_pin"] = Waypoint({"name": "new_pin", "x": 1.0, "y": 1.0})
     assert gw.request("shelf_a", "new_pin", 0.1) is not None
+
+
+def test_duplicate_task_messages_are_dropped():
+    n = ft.FleetTasks("robot_0", Params(), WAYPOINTS, cfg=CFG)
+    raw = ft.encode(2, {"type": "Claim", "task_id": 5, "cost": 1.0}, mid=7, boot="aa")
+    n.on_wire(raw, 0.0)
+    n.on_wire(raw, 0.0)
+    n.on_wire(raw, 0.0)
+    assert n.duplicates == 2
+
+
+def test_restarted_sender_is_not_a_duplicate():
+    n = ft.FleetTasks("robot_0", Params(), WAYPOINTS, cfg=CFG)
+    n.on_wire(ft.encode(2, {"type": "Claim", "task_id": 5, "cost": 1.0}, mid=0, boot="aa"), 0.0)
+    # same counter value, new process: a different boot id
+    n.on_wire(ft.encode(2, {"type": "Claim", "task_id": 6, "cost": 1.0}, mid=0, boot="bb"), 0.0)
+    assert n.duplicates == 0
+
+
+def test_messages_without_ids_still_pass():
+    n = ft.FleetTasks("robot_0", Params(), WAYPOINTS, cfg=CFG)
+    raw = ft.encode(2, {"type": "Claim", "task_id": 5, "cost": 1.0})
+    n.on_wire(raw, 0.0)
+    n.on_wire(raw, 0.0)
+    assert n.duplicates == 0
+
+
+def test_recent_ids_forget_old_entries():
+    r = ft.RecentIds(depth=4)
+    for mid in range(6):
+        assert not r.seen(1, "aa", mid)
+    assert r.seen(1, "aa", 5)
+    assert not r.seen(1, "aa", 0)   # aged out: too old to still be in flight
+
+
+def test_auction_is_the_same_when_every_message_arrives_three_times():
+    # zenoh-bridge-ros2dds 1.6+ route leak: each message delivered N times
+    results = []
+    for copies in (1, 3):
+        bus = Bus({"robot_0": near(1.0), "robot_1": near(5.0)}, copies=copies)
+        bus.run(1.0)
+        tid = bus.request()
+        bus.run(3.0)
+        results.append((bus.gw.alloc.tasks[tid].owner,
+                        [d["task_id"] for d in bus.dispatched["robot_0"]],
+                        [d["task_id"] for d in bus.dispatched["robot_1"]]))
+        if copies == 3:
+            assert sum(n.duplicates for n in bus.nodes.values()) > 0
+    assert results[0] == results[1]
+
+
+def _restart_gateway(bus, state_file, down_s=3.0):
+    bus.down.add("gateway")
+    bus.run(down_s)
+    bus.gw = bus.nodes["gateway"] = ft.FleetTasks(
+        None, bus.params, WAYPOINTS, gateway=True, cfg=CFG, now=bus.t, state_file=state_file)
+    bus.down.discard("gateway")
+
+
+def test_restarted_gateway_restores_its_tasks_and_can_re_announce_them(tmp_path):
+    """Live 2026-11-13: after a gateway restart the board learned the task
+    back from the owner's lease beacon, ids only. When the owner then lost the
+    lease the task flipped open/bidding at the gateway forever and was never
+    run again: nobody knew its pickup to re-announce it."""
+    state = tmp_path / "gw.json"
+    bus = Bus({"robot_0": near(1.0)})
+    bus.gw = bus.nodes["gateway"] = ft.FleetTasks(None, bus.params, WAYPOINTS, gateway=True,
+                                                  cfg=CFG, state_file=state)
+    bus.run(1.0)
+    tid = bus.request()
+    bus.run(3.0)
+    assert json.loads(state.read_text())["tasks"][0]["owner"] == ft.robot_num("robot_0")
+    _restart_gateway(bus, state)
+    bus.run(3.0)
+    row = bus.board(tid)
+    assert (row["pickup"], row["state"], row["owner"]) == ("shelf_a", "claimed", "robot_0")
+    bus.down.add("robot_0")  # owner cut off long enough to stop on lease_lost
+    bus.run(20.0)
+    assert bus.cancelled["robot_0"] == [f"fleet-{tid}"]
+    bus.down.discard("robot_0")
+    bus.run(10.0)
+    assert len(bus.dispatched["robot_0"]) == 2  # re-announced, won again
+    assert bus.board(tid)["owner"] == "robot_0"
+
+
+def test_task_finished_while_the_gateway_was_down_is_closed_on_its_board(tmp_path):
+    state = tmp_path / "gw.json"
+    bus = Bus({"robot_0": near(1.0)})
+    bus.gw = bus.nodes["gateway"] = ft.FleetTasks(None, bus.params, WAYPOINTS, gateway=True,
+                                                  cfg=CFG, state_file=state)
+    bus.run(1.0)
+    tid = bus.request()
+    bus.run(3.0)
+    bus.down.add("gateway")
+    bus.report("robot_0", tid, "DONE")  # the gateway never hears the Complete
+    _restart_gateway(bus, state)
+    assert bus.board(tid)["state"] == "claimed"  # what the file said
+    bus.run(25.0)  # lease runs out at the gateway, it re-announces, robot_0 answers
+    assert bus.board(tid)["state"] == "done"
+    assert len(bus.dispatched["robot_0"]) == 1  # not run twice
+
+
+def test_gateway_state_older_than_retention_is_not_restored(tmp_path):
+    state = tmp_path / "gw.json"
+    state.write_text(json.dumps({"saved_wall": 0.0, "next_id": 5, "tasks": [
+        {"task_id": 5, "pickup": "shelf_a", "dropoff": "zone_a",
+         "xy": [[-4.5, 5.2], [-4.5, 3.3]], "owner": None, "owner_cost": None}]}))
+    gw = ft.FleetTasks(None, Params(), WAYPOINTS, gateway=True, cfg=CFG, state_file=state)
+    assert gw.alloc.tasks == {}
+    assert any("NOT restored" in str(v) for _, v in gw.drain())
+
+
+def test_sim_gateway_without_a_state_file_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bus = Bus({"robot_0": near(1.0)})
+    bus.run(1.0)
+    bus.request()
+    bus.run(3.0)
+    assert list(tmp_path.iterdir()) == []

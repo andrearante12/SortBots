@@ -794,7 +794,7 @@ def test_the_second_box_goes_in_the_other_half_of_the_basket():
     other = _second_target()
     spots = ((0.0, 0.0), (0.8, 15.5))
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=spots)
     core.go_rest()
     world = TwoBoxes(bus, {10: other, 4: TARGET, 5: TARGET + [0.0, 0.0, 0.0]})
@@ -831,13 +831,13 @@ def test_the_second_box_goes_in_the_other_half_of_the_basket():
     world.picked.discard(5)
     assert core.auto_pick(5) == "placed", reports[-4:]
     assert released[2][2] > right[2] + 0.06 and np.linalg.norm(released[2][:2] - left[:2]) < 0.01
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_a_half_filled_earlier_is_tried_last():
     # 2026-11-28: the right half filled by the last pick, the next box goes straight to the left
     # (still felt for: no box was really there in this fake, so it lands on the floor)
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     pc._FILLED_SPOTS.add(0)
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
@@ -849,13 +849,13 @@ def test_a_half_filled_earlier_is_tried_last():
     assert core.auto_pick(10) == "placed"
     assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
     assert pc._FILLED_SPOTS == {0, 1}
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_a_half_with_a_box_seen_in_it_is_tried_last():
     # place_look (asked for 2026-11-28): the camera sees a box's marker in the right half, so the
     # new one goes straight to the left (nothing is really there in this fake: no touch needed)
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_look=True,
                                         place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
@@ -878,13 +878,13 @@ def test_a_half_with_a_box_seen_in_it_is_tried_last():
     assert core.auto_pick(10) == "placed", reports[-3:]
     assert core.st["spots_seen_taken"] == {0}
     assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_a_box_with_no_marker_in_view_is_seen_by_depth():
     # 2026-11-29: a box set down by its side face showed no marker, the look said "none taken"
     # and the next box was dropped on it. The depth camera sees it standing in the right half.
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_look=True,
                                         place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
@@ -922,13 +922,13 @@ def test_a_box_with_no_marker_in_view_is_seen_by_depth():
     assert core.auto_pick(10) == "placed", reports[-3:]
     assert core.st["spots_seen_taken"] == {0}
     assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_the_basket_look_puts_the_head_back_and_the_fast_drop_isnt_felt():
     # 2026-11-29, both from one run: the head left on the basket lost the next box of the run, and
     # the drop into an empty half, felt at speed, "landed" 10 cm up and let the box go there
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     core, bus, mag, reports = make_core(place_hover=True, place_look=True,
                                         place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
     core.go_rest()
@@ -946,13 +946,13 @@ def test_the_basket_look_puts_the_head_back_and_the_fast_drop_isnt_felt():
     slow = [felt for mps, felt in calls if mps == pc.PLACE_FEEL_MPS]
     assert fast and not any(fast), calls     # down fast, unfelt
     assert slow and all(slow), calls         # the last few cm felt
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     pc._CARGO.clear()
 
 
 def test_place_release_cm_lets_go_lower():
     # asked for 2026-11-29: the 6 cm hover dropped boxes too far
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_release_cm=2.0)
     core.go_rest()
@@ -962,7 +962,7 @@ def test_place_release_cm_lets_go_lower():
                                   magnet_set(on))[1]
     assert core.auto_pick(10) == "placed"
     assert abs(released[-1][2] - place[2] - 0.02) < 0.005, released[-1][2] - place[2]
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_one_box_seen_is_picked_alone():

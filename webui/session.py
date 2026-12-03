@@ -366,6 +366,10 @@ REAL_RUN_FLAGS = {
     # What tracks the camera: rtabmap = rgbd_odometry on the CPU, cuvslam = the Jetson's GPU
     # (nodes/gpu_odometry.py + the host's scripts/cuvslam_server.py, jetson.sh vo start).
     "odometry": _omit_at("rtabmap", _choice("--odometry", {"rtabmap", "cuvslam"})),
+    # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
+    # bids and the gateway's board shows it win; nothing drives the task. --nav runs
+    # fleet_tasks anyway, beside task_manager.
+    "fleet_tasks": _switch("--fleet-tasks", when=True),
 }
 
 # dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
@@ -391,9 +395,8 @@ REAL_RUN_FLAGS = {
 # unplugged: real_tasks_cpu is the previous defaults (CPU odometry, no detector) if it doesn't
 # hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
 # is down, so a missing server costs the GPU, not the odometry.
-REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {"slam_role": "all", "nav": True,
-                                                                              "dynamic_seg": "model",
-                                                                              "odometry": "cuvslam"}
+REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
+    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

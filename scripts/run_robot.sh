@@ -15,7 +15,7 @@
 #   scripts/run_robot.sh [--robot-id robot_0] [--localize | --resume]
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
 #                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
-#                        [--odometry rtabmap|cuvslam]
+#                        [--odometry rtabmap|cuvslam] [--fleet] [--fleet-tasks]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -46,6 +46,10 @@
 # --fleet starts nodes/fleet_radio.py, this robot's mesh heartbeat, for when it has peers.
 # nodes/base_driver.py drives the wheels from /<id>/cmd_vel (the drive pad, or Nav2),
 # capped at configs/drive_base.yaml's ros.speed_level and latched by /<id>/estop.
+# --fleet-tasks starts nodes/fleet_tasks.py without --nav, so the robot bids in the
+# fleet auction and the gateway's board shows what it wins, but nothing drives a won
+# task (it stays claimed until cancelled on the board). With --nav it already runs
+# beside task_manager, which drives the task (2026-11-28, docs/commsim.md "Demo").
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -113,7 +117,7 @@ if [[ "${1:-}" == "stop" ]]; then
   exit 0
 fi
 
-ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false
+ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
 DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -134,7 +138,8 @@ while [[ $# -gt 0 ]]; do
                 ODOMETRY="$2"; shift 2;;
     --nav)      NAV=true; shift;;
     --fleet)    FLEET=true; shift;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --fleet-tasks) FLEET_TASKS=true; shift;;
+    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
   esac
 done
@@ -200,6 +205,12 @@ ROS_ENV="source '$ROS_SETUP'; \
 #   (tasks/slam_offload.md@6501799) that delivered 1.6 Hz of 11.7 Hz published, and
 #   odometry processed 23 of 832 frames. Unset it to compare.
 
+# Only with --fleet-tasks: left unset, the launch starts fleet_tasks with
+# task_manager (--nav). Passing fleet_tasks:=false by default switched the
+# auction off under --nav (found merging main, 2026-11-28).
+FLEET_ARG=""
+[[ -n "$FLEET_TASKS" ]] && FLEET_ARG="fleet_tasks:=$FLEET_TASKS"
+
 echo "[run_robot] launching RTAB-Map + RealSense D435 for $ROBOT_ID..."
 # use_sim_time:=false — there is no /clock on hardware, and with it true every
 # node's clock would sit at zero waiting for one.
@@ -207,7 +218,7 @@ setsid bash -c "$ROS_ENV; \
   exec ros2 launch '$REPO_ROOT/launch/sortbots_bringup.launch.py' \
        platform:=real robot_id:=$ROBOT_ID robot_ids:=$ROBOT_ID \
        use_sim_time:=false rviz:=false \
-       nav2:=$NAV task_manager:=$NAV scripted_pick:=false explore:=$NAV explore_autostart:=false \
+       nav2:=$NAV task_manager:=$NAV scripted_pick:=false explore:=$NAV explore_autostart:=false $FLEET_ARG \
        webui:=$WEBUI dashboard_port:=$DASHBOARD_PORT \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE \
