@@ -6,7 +6,11 @@
 # .splat straight from here (CORS), so on the robot this must be the
 # WORKSTATION's tailnet name, not localhost — the Jetson never stores or serves
 # a splat. Override per page load with ?splat_worker=http://host:8082.
-worker_url: http://localhost:8082
+# The team's worker is the RTX 4070 laptop (`workstation` on the tailnet), so a
+# Jetson-served page reaches it from any browser on the tailnet. The MagicDNS
+# FQDN, not the bare name: a browser outside the tailnet's search domain can't
+# resolve `workstation` alone.
+worker_url: http://workstation.tail0d28f9.ts.net:8082
 
 worker:
   port: 8082

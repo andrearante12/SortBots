@@ -307,12 +307,15 @@ optimized or odometry, agrees better with the keyframes' own depth. On
 because that map's loop closures were ~10 cm off. A real robot's drifting visual odometry
 should pick the optimized graph. The job log says which one it used.
 
-**The real robot.** Save the map on the Jetson as usual. Open the Jetson's operator view
-from the machine running the worker: `worker_url: http://localhost:8082` then reaches it,
-and **Build** sends the Jetson's address as the source, so the worker pulls the DB over
-the tailnet (`GET /api/maps/<name>/db`, sha256-checked). From any other browser, set
-`?splat_worker=http://<workstation>:8082` or `worker_url`. The worker answers Chrome's
-private-network preflight, which a Jetson-origin page calling `localhost` needs.
+**The real robot.** Save the map on the Jetson as usual. `worker_url` points at the team's
+worker, the RTX 4070 laptop: `http://workstation.tail0d28f9.ts.net:8082`. So the Jetson's
+operator view reaches it from any browser on the tailnet, and **Build** sends the Jetson's
+address as the source, so the worker pulls the DB over the tailnet
+(`GET /api/maps/<name>/db`, sha256-checked). For a different worker, set
+`?splat_worker=http://<host>:8082` or `worker_url`. The worker answers Chrome's
+private-network preflight. Open the page over plain `http://`: an `https://` page (such
+as the workstation's `tailscale serve` of :8081) can't call the `http://` worker, because
+the browser blocks it as mixed content.
 
 **Measured** (RTX 4070 Laptop, 2026-11-17): `fleet_warehouse_test`, 79 keyframes, 3 s
 extract + 186 s training (15k steps), 1.42 M gaussians, 29.1 dB on the training views,
