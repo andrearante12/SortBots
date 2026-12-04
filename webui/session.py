@@ -113,6 +113,40 @@ def detect_platform() -> str:
     return "real" if Path("/etc/nv_tegra_release").exists() else "sim"
 
 
+# ---------------------------------------------------------------------------
+# Which robot this console is. Since there are two real robots (2026-12-03: the worker
+# XLeRobot and the support UGV, each on its own Jetson), a robot's console serves only its
+# own robot and only the scenarios for its role. configs/robots.yaml says which robot a host
+# is (`hosts:`); scripts/jetson.sh passes the host's name in as SORTBOTS_HOST, because the
+# container's own hostname is the container's. SORTBOTS_ROBOT_ID on the host wins.
+# ---------------------------------------------------------------------------
+
+ROLES = ("worker", "support")
+ROBOTS_YAML = REPO_ROOT / "configs" / "robots.yaml"
+
+
+def console_robot(roster_path: Path | None = None, env=None) -> dict:
+    """{"id", "role", "autostart"} for this real console's robot. Falls back to the first
+    robot with a `real` spawn (robot_0, the worker): a Jetson nobody has named keeps doing
+    what the only real robot did before there were two."""
+    env = os.environ if env is None else env
+    try:
+        raw = yaml.safe_load((roster_path or ROBOTS_YAML).read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        raw = {}
+    real = [r for r in raw.get("robots") or []
+            if isinstance(r, dict) and "real" in (r.get("spawn") or {})]
+    want, host = env.get("SORTBOTS_ROBOT_ID"), env.get("SORTBOTS_HOST")
+    pick = next((r for r in real if want and r.get("id") == want), None)
+    if pick is None and host:
+        pick = next((r for r in real if host in (r.get("hosts") or [])), None)
+    if pick is None:
+        pick = real[0] if real else {"id": want or "robot_0"}
+    role = pick.get("role", "worker")
+    return {"id": pick["id"], "role": role if role in ROLES else "worker",
+            "autostart": pick.get("autostart")}
+
+
 class ScenarioError(ValueError):
     """A scenario file, or a requested override, is not valid."""
 
@@ -370,6 +404,13 @@ REAL_RUN_FLAGS = {
     # bids and the gateway's board shows it win; nothing drives the task. --nav runs
     # fleet_tasks anyway, beside task_manager.
     "fleet_tasks": _switch("--fleet-tasks", when=True),
+    # camera = the D435 stack (RTAB-Map, obstacles, Nav2 if asked); none = the support
+    # robot's camera-less one (launch/sortbots_support.launch.py): base driver, wheel
+    # odometry as the pose, IMU, fleet link. run_robot.sh rejects nav/localize with none.
+    "sensors": _omit_at("camera", _choice("--sensors", {"camera", "none"})),
+    # The mesh heartbeat (nodes/fleet_radio.py) without the auction: a robot other robots
+    # can see, for comms tests. --fleet-tasks brings it anyway.
+    "fleet": _switch("--fleet", when=True),
 }
 
 # dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
@@ -396,7 +437,8 @@ REAL_RUN_FLAGS = {
 # hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
 # is down, so a missing server costs the GPU, not the odometry.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
-    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False}
+    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False,
+    "sensors": "camera", "fleet": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
@@ -506,12 +548,31 @@ def _validate(path: Path, raw: dict) -> dict:
     if not isinstance(capture, dict) or not isinstance(capture.get("bag", False), bool):
         raise ScenarioError("capture: must be a mapping with a boolean `bag`")
 
+    # Which real robots may run it (console_robot's role). Every real scenario before the
+    # support robot was the worker's, so that is the default.
+    role = raw.get("role", "worker")
+    if role not in ROLES:
+        raise ScenarioError(f"role: expected one of {list(ROLES)}, got {role!r}")
+    if platform != "real" and "role" in raw:
+        raise ScenarioError("role: only real scenarios have one (it picks the robot)")
+    if platform == "real":
+        camera_less = merged.get("sensors") == "none"
+        if camera_less and (merged.get("nav") or merged["localize"] or merged["resume"]):
+            raise ScenarioError("run: sensors: none has no map or Nav2 — "
+                                "nav, localize and resume must be false")
+        if camera_less != (role == "support"):
+            # Not a rule of nature, just today's robots: the worker has the camera and the
+            # support robot doesn't. Caught here so a card can't offer what can't run.
+            raise ScenarioError(f"run: sensors: {merged.get('sensors')} doesn't fit role: {role} "
+                                "(the support robot has no camera yet; the worker has one)")
+
     return {
         "name": name,
         "title": raw.get("title") or name,
         "description": (raw.get("description") or "").strip(),
         "status": status,
         "platform": platform,
+        "role": role if platform == "real" else None,
         "origin": raw.get("origin") or "file",
         "run": merged,
         "overrides": list(overrides),
@@ -1052,7 +1113,8 @@ def load_map_blocking(name: str, robot_id: str = "robot_0") -> dict:
     return {"loaded": name, "robot_id": rid, "db": str(dst), "waypoints": n}
 
 
-_PIPELINE_PATTERNS = ("spawn_warehouse.py", "sortbots_bringup.launch.py")
+# sortbots_support.launch.py: the support robot's camera-less stack (run_robot.sh --sensors none).
+_PIPELINE_PATTERNS = ("spawn_warehouse.py", "sortbots_bringup.launch.py", "sortbots_support.launch.py")
 
 
 MEM_GUARD_REPORT = Path("/tmp/sortbots_mem_guard.json")
@@ -1219,8 +1281,23 @@ class SessionManager:
                     f"scenario {name!r} is for platform {scenario['platform']!r}; "
                     f"this console runs {self.platform!r}"
                 )
+            if self.platform == "real" and config is None:
+                mine = console_robot()
+                if scenario.get("role", "worker") != mine["role"]:
+                    raise ScenarioError(
+                        f"scenario {name!r} is for a {scenario.get('role', 'worker')} robot; "
+                        f"this console is {mine['id']}, a {mine['role']}")
             if config is None:
                 run = apply_overrides(scenario, overrides)
+            if self.platform == "real" and config is not None and console_robot()["role"] == "support" \
+                    and run.get("sensors", "camera") != "none":
+                # The launch form builds the worker's camera stack; the support robot has none.
+                raise ScenarioError("the launch form starts the camera stack, and this robot has no "
+                                    "camera: start one of its scenarios instead")
+            if self.platform == "real":
+                # The robot this console runs on, whatever the file or form said: a scenario
+                # written for robot_0 must not start robot_0's topics on robot_1's Jetson.
+                run = {**run, "robot_id": console_robot()["id"]}
             argv = launcher_argv(scenario, run)
             self._apply_waypoint_policy(run)
 

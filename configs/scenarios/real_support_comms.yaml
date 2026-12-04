@@ -1,0 +1,30 @@
+# Real-robot scenario for the SUPPORT robot — real_support_drive plus the fleet link: the mesh
+# heartbeat (nodes/fleet_radio.py) and the task auction (nodes/fleet_tasks.py), as the
+# worker's `run_robot.sh --fleet-tasks` does without Nav2 (docs/commsim.md, "Demo"). Its
+# pose for the auction is wheel odometry. Start the mesh relay first
+# (scripts/jetson.sh bridge start BUNDLE) once its router is on.
+name: real_support_comms
+
+title: Support robot — drive + fleet link and auction (comms tests)
+description: >
+  The support robot as a second fleet member for comms tests: it heartbeats on the mesh,
+  shows up alive on the gateway's board and bids in the task auction. Nothing drives a task
+  it wins (no Nav2 without a camera): cancel it on the board. Start the mesh relay first
+  (scripts/jetson.sh bridge start BUNDLE). The pad still drives it.
+
+platform: real
+role: support
+status: ready
+
+run:
+  sensors: none
+  nav: false
+  localize: false
+  resume: false
+  dynamic_seg: "off"
+  odometry: rtabmap
+  fleet: true
+  fleet_tasks: true
+
+capture:
+  bag: false

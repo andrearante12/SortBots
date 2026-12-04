@@ -1463,6 +1463,18 @@ async function main() {
         await page.eval(`(window.__powerPosts || []).length === 1 && /fan stops/.test(document.getElementById('power-msg').textContent) && document.getElementById('power-off').disabled`));
   await page.eval(`document.body.click()`); await sleep(100);
   check('platform: a click elsewhere closes the menu', !(await visible('#platform-pop')));
+  // Two real robots: Workers, then Support, then the sims, whatever order the file lists them in.
+  await page.eval(`window.__fakeConsoles = { platform: 'real', consoles: [
+    { name: 'Workstation', url: 'http://workstation.example:8081/', platform: 'sim' },
+    { name: 'UGV', url: 'http://ugv.example:8081/', platform: 'real', role: 'support' },
+    { name: 'Jetson', url: location.origin + '/', platform: 'real', role: 'worker' }] }; window.__operator.loadConsoles()`);
+  await sleep(200);
+  check('platform: real consoles grouped Workers / Support, then Simulation', await page.eval(`(() => {
+    const items = [...document.querySelectorAll('#platform-list > li')].map((li) =>
+      li.classList.contains('group') ? '#' + li.textContent : li.querySelector('.name').textContent.replace(' (this page)', ''));
+    const ugv = document.querySelector('#platform-list a.console[href="http://ugv.example:8081/"]');
+    return items.join('|') === '#Workers|Jetson|#Support|UGV|#Simulation|Workstation' && ugv && ugv.dataset.role === 'support';
+  })()`));
   await page.eval(`window.__fakeConsoles = null; window.__operator.loadConsoles()`); await sleep(200);
 
   // -- the real base's status: say why the pad doesn't move it --------------------------------------

@@ -16,6 +16,7 @@
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
 #                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
 #                        [--odometry rtabmap|cuvslam] [--fleet] [--fleet-tasks]
+#                        [--sensors camera|none]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -50,6 +51,11 @@
 # fleet auction and the gateway's board shows what it wins, but nothing drives a won
 # task (it stays claimed until cancelled on the board). With --nav it already runs
 # beside task_manager, which drives the task (2026-11-28, docs/commsim.md "Demo").
+# --sensors none is the support robot's camera-less stack (configs/robots.yaml role:
+# support, 2026-12-03): launch/sortbots_support.launch.py instead of the bringup, so no
+# RealSense, RTAB-Map, map or Nav2; the base driver, its wheel odometry as the pose, and
+# --fleet / --fleet-tasks. --nav, --localize, --resume and --map make no sense there and
+# are refused.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,7 +84,7 @@ PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry gpu_odometr
                    depth_colorizer.py feature_overlay.py obstacle_cloud.py \
                    obstacle_detector.py package_detector.py map_handoff.py rtabmap_sync \
                    base_driver.py arm_driver.py \
-                   sortbots_bringup.launch.py)
+                   sortbots_bringup.launch.py sortbots_support.launch.py)
 KEEP_CONSOLE=false
 
 stop_pipeline() {
@@ -118,7 +124,7 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 
 ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
-DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap
+DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap; SENSORS=camera
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -139,7 +145,9 @@ while [[ $# -gt 0 ]]; do
     --nav)      NAV=true; shift;;
     --fleet)    FLEET=true; shift;;
     --fleet-tasks) FLEET_TASKS=true; shift;;
-    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --sensors) [[ "$2" =~ ^(camera|none)$ ]] || { echo "[run_robot] --sensors is camera or none, not: $2"; exit 2; }
+                SENSORS="$2"; shift 2;;
+    -h|--help) sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
   esac
 done
@@ -158,6 +166,48 @@ if ! [[ -f "$ROS_SETUP" ]]; then
   echo "ERROR: $ROS_SETUP not found — run this inside the robot container"
   echo "       (scripts/jetson.sh console / shell), not on the Jetson host."
   exit 1
+fi
+
+if [[ "$SENSORS" == "none" ]]; then
+  if [[ "$NAV" == "true" || "$LOCALIZE" == "true" || "$RESUME" == "true" || -n "$MAP_DB" ]]; then
+    echo "ERROR: --sensors none has no camera, so no map and no Nav2: drop --nav/--localize/--resume/--map."
+    exit 2
+  fi
+  stop_pipeline
+  ROS_ENV="source '$ROS_SETUP'; \
+    export PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin':\"\$PATH\"; \
+    export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=0; \
+    export FASTRTPS_DEFAULT_PROFILES_FILE='$REPO_ROOT/configs/dds/fastdds_large_shm.xml'"
+  FT=false; [[ "$FLEET_TASKS" == "true" ]] && FT=true
+  # "launching RTAB-Map" is the phase line webui/session.py's PHASE_PATTERNS knows for
+  # "starting the ROS 2 stack"; kept word for word so the Scenarios tab follows this too.
+  echo "[run_robot] launching RTAB-Map-free support stack for $ROBOT_ID (no camera)..."
+  setsid bash -c "$ROS_ENV; \
+    exec ros2 launch '$REPO_ROOT/launch/sortbots_support.launch.py' \
+         robot_id:=$ROBOT_ID fleet_radio:=$FLEET fleet_tasks:=$FT" \
+    >"$BRINGUP_LOG" 2>&1 &
+  # The base driver's first status means the stack is up; its board may still be booting
+  # (opening the port resets the ESP32), which the operator view shows from base_status.
+  if bash -c "$ROS_ENV; timeout 30 ros2 topic echo --once /$ROBOT_ID/base_status std_msgs/msg/String" \
+       >/dev/null 2>&1; then
+    echo "[run_robot] base driver publishing on /$ROBOT_ID/base_status."
+  else
+    echo "[run_robot] WARNING: no /$ROBOT_ID/base_status after 30 s — continuing;"
+    echo "            see $BRINGUP_LOG for base_driver's output."
+  fi
+  echo "[run_robot] ROS 2 stack up (see $BRINGUP_LOG)."
+  cat <<EOF
+
+============================================================
+  SortBots robot is UP  ($ROBOT_ID, support: no camera)
+    * Drive pad      : /$ROBOT_ID/cmd_vel -> the UGV base (no strafe)
+    * Pose           : wheel odometry, heading from the IMU (no map: it drifts)
+    * Fleet          : $( [[ "$FT" == "true" ]] && echo "heartbeat + task auction (nothing drives a won task)" || { [[ "$FLEET" == "true" ]] && echo "heartbeat only" || echo "off"; } )
+  Log  : $BRINGUP_LOG
+  Stop : scripts/run_robot.sh stop
+============================================================
+EOF
+  exit 0
 fi
 
 source "$SCRIPT_DIR/_map_db.sh"

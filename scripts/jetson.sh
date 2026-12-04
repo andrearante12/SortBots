@@ -142,6 +142,8 @@ case "${1:-}" in
     #   LAN, which also publishes /robot_0/*, can't cross-talk with the robot.
     # FASTRTPS_DEFAULT_PROFILES_FILE: shared-memory segment big enough for a
     #   whole D435 frame (configs/dds/fastdds_large_shm.xml explains why).
+    # SORTBOTS_HOST: which robot this Jetson is (configs/robots.yaml `hosts:`; the container's
+    #   own hostname is the container's). SORTBOTS_ROBOT_ID set here overrides it.
     # ROS_STATIC_PEERS: the workstation that runs offloaded SLAM
     #   (SORTBOTS_WORKSTATION=<its address> scripts/jetson.sh console), the one
     #   exception to LOCALHOST discovery. Unset = robot stays private.
@@ -162,6 +164,8 @@ case "${1:-}" in
       -e ROS_STATIC_PEERS="${SORTBOTS_WORKSTATION:-}" \
       -e FASTRTPS_DEFAULT_PROFILES_FILE="$REPO_ROOT/configs/dds/fastdds_large_shm.xml" \
       -e SORTBOTS_PLATFORM=real \
+      -e SORTBOTS_HOST="$(hostname)" \
+      -e SORTBOTS_ROBOT_ID="${SORTBOTS_ROBOT_ID:-}" \
       -v "$HOME/.ros:$HOME/.ros" \
       -v "$REPO_ROOT:$REPO_ROOT" \
       "${TAILSCALE_MOUNTS[@]}" \
@@ -171,15 +175,22 @@ case "${1:-}" in
     echo "[jetson] console starting in container '$NAME'."
     echo "         dashboard: $(dashboard_url)   logs: scripts/jetson.sh logs"
     echo "         (from any device signed in to the same Tailscale tailnet)"
-    # At boot (systemd sets INVOCATION_ID), start configs/jetson.yaml's `autostart` scenario
-    # once the console answers, so the robot comes up in the operator view on its own. A manual
-    # `jetson.sh console` leaves the robot stack to the operator, as before.
+    # At boot (systemd sets INVOCATION_ID), start this robot's autostart scenario once the
+    # console answers, so the robot comes up in the operator view on its own. A manual
+    # `jetson.sh console` leaves the robot stack to the operator, as before. Which scenario:
+    # the robot's own `autostart` in configs/robots.yaml (the support robot's camera-less
+    # stack), else configs/jetson.yaml's (the worker's).
     scenario=$(sed -n 's/^autostart:[[:space:]]*\([A-Za-z0-9_-]*\).*/\1/p' "$REPO_ROOT/configs/jetson.yaml" 2>/dev/null)
-    if [[ -n "${INVOCATION_ID:-}" && -n "$scenario" ]]; then
+    if [[ -n "${INVOCATION_ID:-}" ]]; then
       for _ in $(seq 60); do
         curl -fsS -o /dev/null "http://localhost:$PORT/api/session" 2>/dev/null && break
         sleep 1
       done
+      own=$(curl -fsS "http://localhost:$PORT/api/consoles" 2>/dev/null | python3 -c \
+        'import json,re,sys; a=((json.load(sys.stdin).get("robot") or {}).get("autostart") or ""); print(a if re.fullmatch(r"[A-Za-z0-9_-]+", a) else "")' 2>/dev/null)
+      [[ -n "$own" ]] && scenario=$own
+    fi
+    if [[ -n "${INVOCATION_ID:-}" && -n "$scenario" ]]; then
       if curl -fsS -X POST -H 'Content-Type: application/json' -d "{\"scenario\": \"$scenario\"}" \
            "http://localhost:$PORT/api/session/start" -o /dev/null 2>/dev/null; then
         echo "[jetson] boot: robot stack starting ($scenario)"

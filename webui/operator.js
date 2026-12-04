@@ -2369,7 +2369,21 @@
     const here = location.host;
     const list = $("#platform-list");
     list.replaceChildren();
-    for (const c of consoles) {
+    // Grouped since there are two real robots (2026-12-03): Workers (map, navigate, pick) and
+    // Support (configs/robots.yaml role), then the sims. A real console with no role is a worker.
+    const section = (c) => c.platform === "sim" ? "sim" : (c.role === "support" ? "support" : "worker");
+    const GROUPS = [["worker", "Workers"], ["support", "Support"], ["sim", "Simulation"]];
+    const ordered = GROUPS.flatMap(([key]) => consoles.filter((c) => section(c) === key));
+    let lastGroup = null;
+    for (const c of ordered) {
+      if (section(c) !== lastGroup) {
+        lastGroup = section(c);
+        const head = document.createElement("li");
+        head.className = "group";
+        head.dataset.group = lastGroup;
+        head.textContent = GROUPS.find(([key]) => key === lastGroup)[1];
+        list.appendChild(head);
+      }
       const li = document.createElement("li");
       let cur = false;
       try { cur = new URL(c.url, location.href).host === here; } catch (e) { /* bad url: listed, not marked */ }
@@ -2377,6 +2391,7 @@
       if (!cur) a.href = c.url;
       a.className = "console" + (cur ? " here" : "");
       a.dataset.platform = c.platform;
+      if (c.platform === "real") a.dataset.role = section(c);
       a.innerHTML = `<b></b><span class="name"></span><span class="url"></span>`;
       a.querySelector("b").textContent = c.platform === "real" ? "REAL" : "SIM";
       a.querySelector(".name").textContent = c.name + (cur ? " (this page)" : "");

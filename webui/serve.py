@@ -193,7 +193,13 @@ def _load_consoles(path: Path | None = None) -> list[dict]:
         name, url, plat = c.get("name"), c.get("url"), c.get("platform")
         if isinstance(name, str) and isinstance(url, str) and url.startswith(("http://", "https://")) \
                 and plat in session_mod.PLATFORMS:
-            out.append({"name": name, "url": url, "platform": plat})
+            entry = {"name": name, "url": url, "platform": plat}
+            # A real console's robot role: the menu groups Workers and Support (2026-12-03).
+            # Missing or unknown on a real one = worker, what the only robot was before.
+            if plat == "real":
+                role = c.get("role")
+                entry["role"] = role if role in session_mod.ROLES else "worker"
+            out.append(entry)
     return out
 
 
@@ -286,7 +292,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         elif route == "/api/comms_gateway":
             self._serve_json(_load_comms_gateway())
         elif route == "/api/consoles":
-            self._serve_json({"platform": PLATFORM, "consoles": _load_consoles()})
+            # `robot`: which robot this console drives (real only). scripts/jetson.sh reads its
+            # `autostart` at boot, and the page could say which robot it is on.
+            self._serve_json({"platform": PLATFORM, "consoles": _load_consoles(),
+                              "robot": session_mod.console_robot() if PLATFORM == "real" else None})
         elif route == "/api/packages":
             self._serve_json(_load_packages())
         elif route == "/api/version":
@@ -463,7 +472,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         is down.
         """
         roster = ["robot_0"]
-        if ROBOTS_CONFIG.exists():
+        if PLATFORM == "real":
+            roster = [session_mod.console_robot()["id"]]
+        elif ROBOTS_CONFIG.exists():
             with open(ROBOTS_CONFIG) as f:
                 roster = [r["id"] for r in yaml.safe_load(f)["robots"]]
         maps = []
@@ -660,8 +671,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             # On the robot, only ids with a `real` spawn entry exist in
             # hardware; listing the sim-only ones would offer a switcher
             # entry whose topics nothing publishes.
+            # Two real robots since 2026-12-03, each with its own Jetson and console: a robot's
+            # console lists only itself (session.console_robot), not every robot with a `real`
+            # entry, or the worker's page would offer the support robot's dead topics.
+            mine = session_mod.console_robot()["id"] if PLATFORM == "real" else None
             if PLATFORM == "real":
-                robots = [r for r in robots if "real" in (r.get("spawn") or {})]
+                robots = [r for r in robots if r.get("id") == mine]
             ids = [r["id"] for r in robots]
             # The roster is every robot this CONFIG knows; a running session
             # may use fewer. Listing the roster made a 1-robot run offer
@@ -678,7 +693,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if not live and PLATFORM != "real":
                 live = ids[:int(raw.get("default_robots") or len(ids))]
             data = {
-                "default": raw["default"],
+                "default": mine or raw["default"],
                 "robots": live or ids,
                 "configured": ids,
             }
@@ -696,6 +711,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         # on both — a scenario that won't load should say why wherever you look.
         scenarios = [s for s in session_mod.load_scenarios()
                      if s["platform"] in (PLATFORM, None)]
+        # And on a robot, only its role's: the support robot can't run the camera stack, and
+        # the worker has no use for the camera-less one.
+        if PLATFORM == "real":
+            role = session_mod.console_robot()["role"]
+            scenarios = [s for s in scenarios if s["platform"] is None or s.get("role") == role]
         self._serve_json({
             "control": SESSIONS is not None,
             "platform": PLATFORM,
