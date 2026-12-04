@@ -16,7 +16,7 @@
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
 #                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
 #                        [--odometry rtabmap|cuvslam] [--fleet] [--fleet-tasks]
-#                        [--sensors camera|none]
+#                        [--sensors camera|color|none]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -55,7 +55,8 @@
 # support, 2026-12-03): launch/sortbots_support.launch.py instead of the bringup, so no
 # RealSense, RTAB-Map, map or Nav2; the base driver, its wheel odometry as the pose, and
 # --fleet / --fleet-tasks. --nav, --localize, --resume and --map make no sense there and
-# are refused.
+# are refused. --sensors color is the same plus its CSI colour camera (nodes/csi_camera.py,
+# reading the host's `scripts/jetson.sh cam` stream) on /<id>/camera/rgb: a drive view.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,7 +84,7 @@ PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry gpu_odometr
                    fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py dynamic_segment.py recon_cloud_merge.py \
                    depth_colorizer.py feature_overlay.py obstacle_cloud.py \
                    obstacle_detector.py package_detector.py map_handoff.py rtabmap_sync \
-                   base_driver.py arm_driver.py \
+                   base_driver.py arm_driver.py csi_camera.py \
                    sortbots_bringup.launch.py sortbots_support.launch.py)
 KEEP_CONSOLE=false
 
@@ -145,7 +146,7 @@ while [[ $# -gt 0 ]]; do
     --nav)      NAV=true; shift;;
     --fleet)    FLEET=true; shift;;
     --fleet-tasks) FLEET_TASKS=true; shift;;
-    --sensors) [[ "$2" =~ ^(camera|none)$ ]] || { echo "[run_robot] --sensors is camera or none, not: $2"; exit 2; }
+    --sensors) [[ "$2" =~ ^(camera|color|none)$ ]] || { echo "[run_robot] --sensors is camera, color or none, not: $2"; exit 2; }
                 SENSORS="$2"; shift 2;;
     -h|--help) sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
@@ -168,9 +169,9 @@ if ! [[ -f "$ROS_SETUP" ]]; then
   exit 1
 fi
 
-if [[ "$SENSORS" == "none" ]]; then
+if [[ "$SENSORS" != "camera" ]]; then
   if [[ "$NAV" == "true" || "$LOCALIZE" == "true" || "$RESUME" == "true" || -n "$MAP_DB" ]]; then
-    echo "ERROR: --sensors none has no camera, so no map and no Nav2: drop --nav/--localize/--resume/--map."
+    echo "ERROR: --sensors $SENSORS has no depth camera, so no map and no Nav2: drop --nav/--localize/--resume/--map."
     exit 2
   fi
   stop_pipeline
@@ -179,12 +180,17 @@ if [[ "$SENSORS" == "none" ]]; then
     export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=0; \
     export FASTRTPS_DEFAULT_PROFILES_FILE='$REPO_ROOT/configs/dds/fastdds_large_shm.xml'"
   FT=false; [[ "$FLEET_TASKS" == "true" ]] && FT=true
+  CAM=false; [[ "$SENSORS" == "color" ]] && CAM=true
+  if [[ "$CAM" == "true" ]] && ! (exec 3<>/dev/tcp/127.0.0.1/7330) 2>/dev/null; then
+    echo "[run_robot] WARNING: --sensors color but no camera stream on 127.0.0.1:7330;"
+    echo "            start it on the HOST: scripts/jetson.sh cam start (csi_camera.py keeps retrying)"
+  fi
   # "launching RTAB-Map" is the phase line webui/session.py's PHASE_PATTERNS knows for
   # "starting the ROS 2 stack"; kept word for word so the Scenarios tab follows this too.
-  echo "[run_robot] launching RTAB-Map-free support stack for $ROBOT_ID (no camera)..."
+  echo "[run_robot] launching RTAB-Map-free support stack for $ROBOT_ID ($( [[ "$CAM" == "true" ]] && echo "colour camera, no depth" || echo "no camera" ))..."
   setsid bash -c "$ROS_ENV; \
     exec ros2 launch '$REPO_ROOT/launch/sortbots_support.launch.py' \
-         robot_id:=$ROBOT_ID fleet_radio:=$FLEET fleet_tasks:=$FT" \
+         robot_id:=$ROBOT_ID fleet_radio:=$FLEET fleet_tasks:=$FT camera:=$CAM" \
     >"$BRINGUP_LOG" 2>&1 &
   # The base driver's first status means the stack is up; its board may still be booting
   # (opening the port resets the ESP32), which the operator view shows from base_status.
@@ -199,7 +205,7 @@ if [[ "$SENSORS" == "none" ]]; then
   cat <<EOF
 
 ============================================================
-  SortBots robot is UP  ($ROBOT_ID, support: no camera)
+  SortBots robot is UP  ($ROBOT_ID, support: $( [[ "$CAM" == "true" ]] && echo "colour camera, no depth" || echo "no camera" ))
     * Drive pad      : /$ROBOT_ID/cmd_vel -> the UGV base (no strafe)
     * Pose           : wheel odometry, heading from the IMU (no map: it drifts)
     * Fleet          : $( [[ "$FT" == "true" ]] && echo "heartbeat + task auction (nothing drives a won task)" || { [[ "$FLEET" == "true" ]] && echo "heartbeat only" || echo "off"; } )

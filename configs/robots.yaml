@@ -50,6 +50,9 @@ robots:
     role: support
     hosts: [orin3, ugv-orin]
     base_config: configs/drive_base_ugv.yaml
+    # A CSI colour camera (IMX219 on CAM0, jetson-io overlay imx219-A, 2026-12-04): served by
+    # the host's `scripts/jetson.sh cam`, published by nodes/csi_camera.py. Colour only, no depth.
+    camera: csi
     # Its own boot scenario, in place of configs/jetson.yaml's (the worker's).
     autostart: real_support_drive
     spawn:

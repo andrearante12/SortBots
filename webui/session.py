@@ -405,9 +405,11 @@ REAL_RUN_FLAGS = {
     # fleet_tasks anyway, beside task_manager.
     "fleet_tasks": _switch("--fleet-tasks", when=True),
     # camera = the D435 stack (RTAB-Map, obstacles, Nav2 if asked); none = the support
-    # robot's camera-less one (launch/sortbots_support.launch.py): base driver, wheel
-    # odometry as the pose, IMU, fleet link. run_robot.sh rejects nav/localize with none.
-    "sensors": _omit_at("camera", _choice("--sensors", {"camera", "none"})),
+    # robot's depth-less one (launch/sortbots_support.launch.py): base driver, wheel
+    # odometry as the pose, IMU, fleet link; color = that plus its CSI colour camera on
+    # /<id>/camera/rgb (nodes/csi_camera.py, 2026-12-04). run_robot.sh rejects nav/localize
+    # without the D435.
+    "sensors": _omit_at("camera", _choice("--sensors", {"camera", "color", "none"})),
     # The mesh heartbeat (nodes/fleet_radio.py) without the auction: a robot other robots
     # can see, for comms tests. --fleet-tasks brings it anyway.
     "fleet": _switch("--fleet", when=True),
@@ -556,15 +558,15 @@ def _validate(path: Path, raw: dict) -> dict:
     if platform != "real" and "role" in raw:
         raise ScenarioError("role: only real scenarios have one (it picks the robot)")
     if platform == "real":
-        camera_less = merged.get("sensors") == "none"
-        if camera_less and (merged.get("nav") or merged["localize"] or merged["resume"]):
-            raise ScenarioError("run: sensors: none has no map or Nav2 — "
-                                "nav, localize and resume must be false")
-        if camera_less != (role == "support"):
-            # Not a rule of nature, just today's robots: the worker has the camera and the
+        depth_less = merged.get("sensors") in ("none", "color")
+        if depth_less and (merged.get("nav") or merged["localize"] or merged["resume"]):
+            raise ScenarioError(f"run: sensors: {merged.get('sensors')} has no depth camera, so no "
+                                "map or Nav2 — nav, localize and resume must be false")
+        if depth_less != (role == "support"):
+            # Not a rule of nature, just today's robots: the worker has the D435 and the
             # support robot doesn't. Caught here so a card can't offer what can't run.
             raise ScenarioError(f"run: sensors: {merged.get('sensors')} doesn't fit role: {role} "
-                                "(the support robot has no camera yet; the worker has one)")
+                                "(the support robot has no depth camera yet; the worker has one)")
 
     return {
         "name": name,
@@ -1290,7 +1292,7 @@ class SessionManager:
             if config is None:
                 run = apply_overrides(scenario, overrides)
             if self.platform == "real" and config is not None and console_robot()["role"] == "support" \
-                    and run.get("sensors", "camera") != "none":
+                    and run.get("sensors", "camera") == "camera":
                 # The launch form builds the worker's camera stack; the support robot has none.
                 raise ScenarioError("the launch form starts the camera stack, and this robot has no "
                                     "camera: start one of its scenarios instead")

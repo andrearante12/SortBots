@@ -8,6 +8,7 @@
 #   scripts/jetson.sh bridge start BUNDLE   # fleet topics onto the mesh: nodes/fleet_udp.py (docs/commsim.md step 7)
 #   scripts/jetson.sh seg start # dynamic_segment's TensorRT server, on the host (stop | status)
 #   scripts/jetson.sh vo start  # GPU visual odometry (cuVSLAM) server, on the host (stop | status)
+#   scripts/jetson.sh cam start # CSI camera (Argus) as a local JPEG stream, on the host (stop | status)
 #   scripts/jetson.sh logs      # follow the console's output
 #   scripts/jetson.sh stop      # stop the robot pipeline, the console, the container
 #   scripts/jetson.sh status    # container + camera + console at a glance
@@ -120,7 +121,12 @@ print((pick or {}).get("role", "worker"))' "$REPO_ROOT/configs/robots.yaml" 2>/d
       bash "$SCRIPT_DIR/jetson.sh" vo start || \
         echo "[jetson] WARNING: no cuvslam server; odometry: cuvslam runs will have no odometry"
     else
-      echo "[jetson] support robot (no camera): not starting the seg and vo servers"
+      echo "[jetson] support robot (no depth camera): not starting the seg and vo servers"
+      # Its CSI camera, if it has one (configs/robots.yaml camera: csi): the drive view.
+      if [[ -e /dev/video0 ]]; then
+        bash "$SCRIPT_DIR/jetson.sh" cam start || \
+          echo "[jetson] WARNING: no cam server; the camera tile will stay empty"
+      fi
     fi
     if running; then
       echo "[jetson] container '$NAME' is already running:  scripts/jetson.sh logs"
@@ -269,6 +275,43 @@ print((pick or {}).get("role", "worker"))' "$REPO_ROOT/configs/robots.yaml" 2>/d
         seg_up && echo "[jetson] seg server running (pid $(cat "$SEG_PID"))" || echo "[jetson] seg server not running"
         [[ -f "$SEG_LOG" ]] && tail -5 "$SEG_LOG" ;;
       *) echo "usage: scripts/jetson.sh seg start | stop | status"; exit 2 ;;
+    esac
+    ;;
+
+  cam)
+    # A CSI ribbon camera (the support robot's IMX219, 2026-12-04), on the HOST: it goes through
+    # NVIDIA's Argus (nvarguscamerasrc + nvargus-daemon + the ISP), which the Jazzy container
+    # doesn't have. Served as multipart JPEG on 127.0.0.1:$CAM_PORT; nodes/csi_camera.py in the
+    # container publishes it on /<id>/camera/rgb. Localhost only: the operator view gets frames
+    # through ROS and serve.py's snapshot proxy, never from here.
+    CAM_PID=/tmp/sortbots_cam_server.pid CAM_LOG=/tmp/sortbots_cam_server.log
+    CAM_PORT="${SORTBOTS_CAM_PORT:-7330}"
+    # 1640x1232 is the IMX219's full-FOV 30 fps mode; scaled to 640x480 (same 4:3) and 15 fps,
+    # which is plenty for a drive view and keeps the JPEG/ROS cost small on the Orin.
+    # flip-method: 0 as mounted 2026-12-04 (the test frame was upright); 2 = rotate 180.
+    CAM_FLIP="${SORTBOTS_CAM_FLIP:-0}"
+    cam_up() { [[ -f "$CAM_PID" ]] && kill -0 "$(cat "$CAM_PID")" 2>/dev/null; }
+    case "${2:-status}" in
+      start)
+        cam_up && { echo "[jetson] cam server already running (pid $(cat "$CAM_PID"))"; exit 0; }
+        [[ -e /dev/video0 ]] || { echo "[jetson] no /dev/video0: is the CSI camera's overlay enabled (jetson-io) and the ribbon in?"; exit 1; }
+        setsid gst-launch-1.0 -q nvarguscamerasrc sensor-id=0 \
+          ! "video/x-raw(memory:NVMM),width=1640,height=1232,framerate=30/1" \
+          ! nvvidconv flip-method="$CAM_FLIP" ! "video/x-raw(memory:NVMM),width=640,height=480" \
+          ! nvjpegenc quality=80 ! videorate drop-only=true ! "image/jpeg,framerate=15/1" \
+          ! multipartmux boundary=sortbotsframe ! tcpserversink host=127.0.0.1 port="$CAM_PORT" sync=false \
+          >"$CAM_LOG" 2>&1 < /dev/null &
+        echo $! > "$CAM_PID"
+        sleep 3
+        cam_up && echo "[jetson] cam server up (pid $(cat "$CAM_PID")) on 127.0.0.1:$CAM_PORT, log $CAM_LOG" \
+               || { echo "[jetson] cam server died:"; tail -20 "$CAM_LOG"; exit 1; } ;;
+      stop)
+        cam_up && kill "$(cat "$CAM_PID")" && echo "[jetson] cam server stopped" || echo "[jetson] cam server not running"
+        rm -f "$CAM_PID" ;;
+      status)
+        cam_up && echo "[jetson] cam server running (pid $(cat "$CAM_PID"))" || echo "[jetson] cam server not running"
+        [[ -f "$CAM_LOG" ]] && tail -5 "$CAM_LOG" ;;
+      *) echo "usage: scripts/jetson.sh cam start | stop | status"; exit 2 ;;
     esac
     ;;
 

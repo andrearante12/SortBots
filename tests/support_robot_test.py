@@ -71,6 +71,16 @@ def _validate(tmp_path, raw):
 SUPPORT_RUN = {"sensors": "none", "nav": False, "dynamic_seg": "off", "odometry": "rtabmap"}
 
 
+def test_color_is_a_support_sensor_too(tmp_path):
+    s = _validate(tmp_path, {"name": "s", "platform": "real", "role": "support",
+                             "run": {**SUPPORT_RUN, "sensors": "color"}})
+    argv = sm.launcher_argv(s, s["run"])
+    assert argv[argv.index("--sensors") + 1] == "color" and "--nav" not in argv
+    with pytest.raises(sm.ScenarioError, match="doesn't fit role"):
+        _validate(tmp_path, {"name": "s", "platform": "real", "role": "worker",
+                             "run": {**SUPPORT_RUN, "sensors": "color"}})
+
+
 def test_support_scenario_argv_is_the_camera_less_stack(tmp_path):
     s = _validate(tmp_path, {"name": "s", "platform": "real", "role": "support",
                              "run": {**SUPPORT_RUN, "fleet": True, "fleet_tasks": True}})
@@ -90,6 +100,7 @@ def test_worker_scenarios_keep_their_argv():
 
 @pytest.mark.parametrize("raw,match", [
     ({"role": "support", "run": {**SUPPORT_RUN, "nav": True}}, "nav, localize and resume"),
+    ({"role": "support", "run": {**SUPPORT_RUN, "sensors": "color", "localize": True}}, "no depth camera"),
     ({"role": "support", "run": {"nav": False}}, "doesn't fit role"),
     ({"role": "worker", "run": SUPPORT_RUN}, "doesn't fit role"),
     ({"role": "helper", "run": SUPPORT_RUN}, "role: expected"),
@@ -108,7 +119,7 @@ def test_committed_support_scenarios():
     by_name = {s["name"]: s for s in sm.load_scenarios()}
     for name in ("real_support_drive", "real_support_comms"):
         s = by_name[name]
-        assert s["status"] == "ready" and s["role"] == "support" and s["run"]["sensors"] == "none"
+        assert s["status"] == "ready" and s["role"] == "support" and s["run"]["sensors"] == "color"
     assert by_name["real_map_fresh"]["role"] == "worker"
     assert by_name["explore_fresh"]["role"] is None
 
@@ -141,7 +152,7 @@ def test_repo_consoles_list_the_support_robot():
     assert {c["role"] for c in real} == {"worker", "support"}
 
 
-def test_webui_launch_skips_the_camera_watchdog_on_the_support_robot(monkeypatch):
+def test_webui_launch_video_follows_the_consoles_robot(monkeypatch, tmp_path):
     pytest.importorskip("launch.actions")   # ROS 2 launch; the repo's own launch/ dir shadows a bare "launch"
     import importlib.util
     spec = importlib.util.spec_from_file_location("webui_launch", REPO / "launch" / "sortbots_webui.launch.py")
@@ -149,10 +160,18 @@ def test_webui_launch_skips_the_camera_watchdog_on_the_support_robot(monkeypatch
     spec.loader.exec_module(mod)
     monkeypatch.delenv("SORTBOTS_ROBOT_ID", raising=False)
     monkeypatch.setenv("SORTBOTS_PLATFORM", "real")
-    monkeypatch.setenv("SORTBOTS_HOST", "orin3")
-    assert mod._camera_less_robot()
+    monkeypatch.setenv("SORTBOTS_HOST", "orin3")          # the UGV: support, with its CSI camera
+    assert mod._video_settings() == (True, "/robot_1/camera/rgb")
     monkeypatch.setenv("SORTBOTS_HOST", "jetson-orin")
-    assert not mod._camera_less_robot()
+    assert mod._video_settings() == (True, "/robot_0/camera/rgb")
     monkeypatch.setenv("SORTBOTS_PLATFORM", "sim")
+    assert mod._video_settings() == (True, "/robot_0/camera/rgb")
+    # A support robot without a camera serves no video (the watchdog would only ever fail).
+    roster = tmp_path / "robots.yaml"
+    roster.write_text(ROSTER)
+    monkeypatch.setattr(mod, "REPO_ROOT", str(tmp_path))
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "robots.yaml").write_text(ROSTER)
+    monkeypatch.setenv("SORTBOTS_PLATFORM", "real")
     monkeypatch.setenv("SORTBOTS_HOST", "orin3")
-    assert not mod._camera_less_robot()
+    assert mod._video_settings() == (False, "")

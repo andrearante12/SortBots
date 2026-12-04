@@ -17,7 +17,7 @@ role: support
 status: ready
 
 run:
-  sensors: none
+  sensors: color         # its CSI camera on /<id>/camera/rgb (none: without it)
   nav: false
   localize: false
   resume: false

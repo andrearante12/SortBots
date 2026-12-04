@@ -2,14 +2,15 @@
 # format. The camera-less stack (scripts/run_robot.sh --sensors none ->
 # launch/sortbots_support.launch.py): the UGV's base driver on /<id>/cmd_vel, its wheel
 # odometry as the robot's pose (map -> <id>/map -> <id>/odom are fixed), the board's IMU on
-# /<id>/imu. No map, no Nav2: it has no camera yet. This is its boot scenario
+# /<id>/imu, its CSI colour camera on /<id>/camera/rgb. No map, no Nav2: no depth camera yet. This is its boot scenario
 # (configs/robots.yaml autostart), so it is in the operator view with nobody pressing Start.
 name: real_support_drive
 
 title: Support robot — drive and telemetry
 description: >
-  The UGV support robot with no camera: drive it from the operator view's pad (it can't
-  strafe: sideways is ignored), and watch its wheel odometry, IMU and board status. Its
+  The UGV support robot: drive it from the operator view's pad with its colour camera in the
+  camera tile (it can't strafe: sideways is ignored), and watch its wheel odometry, IMU and
+  board status. Its
   pose is wheel odometry alone, so it drifts; there is no map to correct it. Keep the
   E-STOP in reach the first time, wheels off the ground.
 
@@ -18,7 +19,7 @@ role: support
 status: ready
 
 run:
-  sensors: none
+  sensors: color         # its CSI camera on /<id>/camera/rgb (none: without it)
   nav: false
   localize: false
   resume: false
