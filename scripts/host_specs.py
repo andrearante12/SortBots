@@ -43,9 +43,12 @@ def run(argv: list[str], timeout: float = 5.0) -> str | None:
 def read(path: str | Path, limit: int = 65536) -> str | None:
     try:
         with open(path, "rb") as f:
-            return f.read(limit).decode("utf-8", "replace").replace("\x00", "").strip()
+            data = f.read(limit)
     except OSError:
         return None
+    # Some Jetson sysfs nodes (a thermal zone's temp) read as None rather than raising
+    # (2026-12-04: crashed the recorder's first sample on the Orin)
+    return data.decode("utf-8", "replace").replace("\x00", "").strip() if data is not None else None
 
 
 def os_release() -> dict:

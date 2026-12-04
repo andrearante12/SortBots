@@ -861,13 +861,20 @@ def cmd_record(a) -> int:
         gth.start()
 
     sampler = Sampler(out)
-    sampler.sample()  # primes the CPU counters
+    try:
+        sampler.sample()  # primes the CPU counters
+    except Exception as e:  # noqa: BLE001
+        say(f"system sample failed: {e!r}")
     last_note = time.monotonic()
     with open(out / "system.jsonl", "a", buffering=1) as sysf:
         while not stop.is_set():
             if stop.wait(a.sample_s):
                 break
-            row = sampler.sample(bag_dir)
+            try:
+                row = sampler.sample(bag_dir)
+            except Exception as e:  # noqa: BLE001 - a bad probe skips a sample, never the recording
+                say(f"system sample failed: {e!r}")
+                continue
             sysf.write(json.dumps(row, separators=(",", ":")) + "\n")
             code = proc.poll()
             if code is not None:
