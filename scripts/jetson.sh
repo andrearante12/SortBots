@@ -127,6 +127,12 @@ print((pick or {}).get("role", "worker"))' "$REPO_ROOT/configs/robots.yaml" 2>/d
         bash "$SCRIPT_DIR/jetson.sh" cam start || \
           echo "[jetson] WARNING: no cam server; the camera tile will stay empty"
       fi
+      # The engine server, for the monocular mapping prototype's depth model, once its
+      # engine is built (scripts/dynamic_seg_models.sh engines). Idle it holds a CUDA context.
+      if [[ -f "$REPO_ROOT/models/mono_depth.engine" ]]; then
+        bash "$SCRIPT_DIR/jetson.sh" seg start || \
+          echo "[jetson] WARNING: no engine server; real_support_map will have no depth"
+      fi
     fi
     if running; then
       echo "[jetson] container '$NAME' is already running:  scripts/jetson.sh logs"

@@ -1,0 +1,45 @@
+# The support robot's estimated depth (nodes/mono_depth.py): its one colour camera through a
+# monocular metric depth network, so RTAB-Map can build an occupancy grid without a depth
+# camera (prototype, 2026-12-04; docs/real-robot.md "Support robot: mapping from one camera").
+#
+# The model: Depth Anything V2 Small, fine-tuned for metric indoor depth on Hypersim
+# (scripts/dynamic_seg_models.sh depth -> models/mono_depth.onnx, engines -> .engine on the
+# Jetson). It runs on the host's TensorRT through scripts/dynamic_seg_server.py, the same
+# server dynamic_segment uses, asked for the engine by its stem.
+model: mono_depth
+input_w: 448            # what the ONNX was exported at (both divisible by the ViT's 14 px patch)
+input_h: 336
+server_port: 7311
+rate_hz: 5              # RTAB-Map adds a node every few cm at walking pace; 5 Hz is plenty
+
+# Range kept. "Metric" monocular depth is right in shape and only roughly in scale, and its
+# error grows with distance: past ~3 m the grid would be painting guesses.
+min_range_m: 0.3
+max_range_m: 3.0
+
+# Scale correction. The network's metres are off by a frame-to-frame factor (the first test
+# frame put a person ~1.5 m away at 2.8 m). The camera sits at a FIXED height above a flat
+# floor, so wherever the floor is in view, the floor's apparent distance below the camera
+# gives the true scale: scale = mount.z / (median floor height the network implies).
+#   floor  = that, smoothed; falls back to the last good scale when the floor isn't seen
+#   fixed  = multiply by fixed_scale (measure it against a tape once)
+#   none   = the network's metres as they are
+scale_mode: floor
+fixed_scale: 1.0
+scale_smoothing: 0.2     # EMA weight of each new floor estimate
+scale_limits: [0.3, 3.0] # a floor estimate outside this is rejected as a bad fit
+floor_band: [0.65, 0.95] # rows (fraction of the image height) searched for floor
+floor_max_spread: 0.25   # reject when the band's heights disagree (MAD / median) more than this
+
+# Where the camera is on the robot, in base_link (x forward, y left, z up), metres and
+# degrees. MEASURE THESE: they set both the camera TF RTAB-Map projects depth with and the
+# floor height the scale comes from. pitch_deg > 0 tilts the camera down toward the floor.
+mount:
+  x: 0.10
+  y: 0.0
+  z: 0.15
+  pitch_deg: 15.0
+
+# The camera's calibration (scripts/calibrate_camera.py writes it), at the 640x480 the
+# host serves. Missing = csi_camera.py's nominal intrinsics, which are not good enough here.
+calibration: configs/calibration/ugv_imx219_640x480.yaml

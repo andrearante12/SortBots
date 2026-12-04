@@ -366,6 +366,52 @@ There is no map or Nav2 without a depth camera. The pad drives it, and its straf
   published SIGKILLed the server every 25 s, and the leaked Fast DDS participants broke
   discovery (2026-12-04).
 
+**Mapping from one camera (prototype, `real_support_map`).** The UGV has no depth camera.
+It gets a grid from estimated depth instead, so it can map alongside the worker:
+
+```
+CSI camera ─ jetson.sh cam ─► csi_camera.py ─► /robot_1/camera/rgb(/compressed)
+                                                  │
+           dynamic_seg_server.py (host TensorRT) ◄┤ mono_depth.py: Depth Anything V2 Small,
+                                                  │ metric indoor; scaled from the floor;
+                                                  ▼ clipped to 0.3–3 m
+                                       /robot_1/camera/depth ─► RTAB-Map ─► /robot_1/map ─► map_merge ─► /map
+wheels + gyro (ugv_base.py) ─► TF odom → base_link ─────────────────┘
+```
+
+- **Motion comes from the wheels and gyro, never from the estimated depth.** Visual
+  odometry on estimated depth drifts. RTAB-Map uses the depth only for the grid and to
+  check its loop closures.
+- **Scale comes from the floor.** The network's metres have the right shape but an unknown
+  scale per frame. The first test frame put a person about 1.5 m away at 2.8 m. The camera
+  sits at a known height (`configs/mono_depth.yaml` `mount.z`), so the floor's apparent height
+  in the lower rows rescales each frame. A frame whose lower rows aren't floor keeps the last
+  good scale. `/robot_1/mono_depth/status` shows the scale in use, whether the floor was
+  seen, the fps and the latency.
+- **Range is clipped to 3 m,** because the estimate's error grows with distance.
+  `sortbots_support.launch.py` `MONO_GRID_ARGS` matches it on RTAB-Map's side. Expect walls
+  and large furniture, not thin legs or shiny floors.
+
+Setup, once per Jetson:
+1. **Export the model.** `scripts/dynamic_seg_models.sh depth` exports `models/mono_depth.onnx`
+   on any machine with `uv`.
+2. **Build the engine on the robot.** `scripts/dynamic_seg_models.sh engines` builds
+   `mono_depth.engine` there. `jetson.sh console` then starts the engine server for it.
+3. **Measure the camera mount.** Fill in `mount`: height above the floor, forward offset,
+   and downward tilt. The floor scale depends on the height.
+4. **Calibrate.** In `jetson.sh shell`, run `python3 scripts/calibrate_camera.py` with a
+   printed 9×6 inner-corner checkerboard. It writes
+   `configs/calibration/ugv_imx219_640x480.yaml`, which `csi_camera.py` and `mono_depth.py`
+   load. Commit it.
+
+Not yet verified on the robot:
+- the depth fps on the Orin
+- the floor scale on real frames
+- the grid against a tape-measured room
+
+Merging with the worker's grid needs the two robots' grids in one place: the workstation,
+from known start poses (see the commsim and SLAM offload sections).
+
 **The base** (`nodes/ugv_base.py`, picked by `base_driver.py` from the config's `type`):
 
 - **Port:** the driver board is on its own USB port, a CH343 at `/dev/ttyACM0` (by-id in

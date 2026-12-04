@@ -413,6 +413,9 @@ REAL_RUN_FLAGS = {
     # The mesh heartbeat (nodes/fleet_radio.py) without the auction: a robot other robots
     # can see, for comms tests. --fleet-tasks brings it anyway.
     "fleet": _switch("--fleet", when=True),
+    # The support robot's monocular mapping prototype (sensors: color only): estimated depth
+    # from its colour camera (nodes/mono_depth.py) into RTAB-Map, motion from the wheels.
+    "mono_map": _switch("--mono-map", when=True),
 }
 
 # dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
@@ -440,7 +443,7 @@ REAL_RUN_FLAGS = {
 # is down, so a missing server costs the GPU, not the odometry.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
     "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False,
-    "sensors": "camera", "fleet": False}
+    "sensors": "camera", "fleet": False, "mono_map": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
@@ -562,6 +565,8 @@ def _validate(path: Path, raw: dict) -> dict:
         if depth_less and (merged.get("nav") or merged["localize"] or merged["resume"]):
             raise ScenarioError(f"run: sensors: {merged.get('sensors')} has no depth camera, so no "
                                 "map or Nav2 — nav, localize and resume must be false")
+        if merged.get("mono_map") and merged.get("sensors") != "color":
+            raise ScenarioError("run: mono_map maps from the colour camera: it needs sensors: color")
         if depth_less != (role == "support"):
             # Not a rule of nature, just today's robots: the worker has the D435 and the
             # support robot doesn't. Caught here so a card can't offer what can't run.

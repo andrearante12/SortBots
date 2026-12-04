@@ -5,6 +5,9 @@
 #                                           # configs/dynamic_segment.yaml's vocabulary
 #                                           # baked in -> models/yolo_world.onnx
 #   scripts/dynamic_seg_models.sh sam       # check NanoSAM's two ONNX files are in models/
+#   scripts/dynamic_seg_models.sh depth     # any machine with uv: Depth Anything V2 Small,
+#                                           # metric indoor -> models/mono_depth.onnx (the
+#                                           # support robot's estimated depth, nodes/mono_depth.py)
 #   scripts/dynamic_seg_models.sh engines   # Jetson: TensorRT FP16 .engine next to each .onnx
 #   scripts/dynamic_seg_models.sh check     # Jetson: can THIS environment run TensorRT?
 #   scripts/dynamic_seg_models.sh bench [--backend ort|trt]
@@ -20,7 +23,8 @@
 # name a class the export doesn't have.
 #
 # Licences: YOLO-World weights are GPL-3.0 (Tencent) / AGPL-3.0 (Ultralytics),
-# accepted for this project 2026-11-20. NanoSAM is Apache-2.0.
+# accepted for this project 2026-11-20. NanoSAM is Apache-2.0. Depth Anything V2 Small is
+# Apache-2.0 (its metric fine-tune's card states no other licence; the Base/Large are CC-BY-NC).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,6 +80,33 @@ EOF
   fi
 }
 
+cmd_depth() {
+  command -v uv >/dev/null || { echo "ERROR: needs uv (https://docs.astral.sh/uv/)"; exit 1; }
+  echo "[models] exporting Depth Anything V2 Small (metric indoor, Hypersim) at 448x336"
+  echo "[models] (downloads ~100 MB of safetensors weights and a CPU torch into a throwaway uv env)"
+  # Fixed 448x336: the camera's 4:3, both sides divisible by the ViT's 14 px patch, small
+  # enough for the Orin Nano. Output is metres (the fine-tune's head, max_depth 20).
+  ( cd "$MODELS" && uv run --no-project \
+      --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
+      --with torch --with transformers --with safetensors --with onnx \
+      python - <<'EOF'
+import torch
+from transformers import AutoModelForDepthEstimation
+H, W = 336, 448
+m = AutoModelForDepthEstimation.from_pretrained(
+    "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf", use_safetensors=True).eval()
+class Wrap(torch.nn.Module):
+    def __init__(self, m):
+        super().__init__(); self.m = m
+    def forward(self, pixel_values):
+        return self.m(pixel_values=pixel_values).predicted_depth
+torch.onnx.export(Wrap(m), (torch.randn(1, 3, H, W),), "mono_depth.onnx", input_names=["pixel_values"],
+                  output_names=["depth"], opset_version=17, dynamo=False)
+print("[models] models/mono_depth.onnx (pixel_values 1x3x336x448 -> depth 1x336x448, metres)")
+EOF
+  )
+}
+
 cmd_engines() {
   [[ -x "$TRTEXEC" ]] || { echo "ERROR: no trtexec at $TRTEXEC (set TRTEXEC=...); build engines where TensorRT is installed"; exit 1; }
   # Build with the SAME TensorRT that will run them: an engine from the host's
@@ -90,6 +121,7 @@ cmd_engines() {
       || { echo "[models] FAILED, see models/${onnx%.onnx}.trtexec.log"; return 1; }
   }
   build yolo_world.onnx
+  build mono_depth.onnx
   build nanosam_encoder.onnx
   # The decoder's point count varies per prompt: box corners (2) plus an
   # optional blob centroid (3). Bounds leave room for a few more.
@@ -127,8 +159,9 @@ cmd_bench() {
 case "${1:-}" in
   export)  cmd_export;;
   sam)     cmd_sam;;
+  depth)   cmd_depth;;
   engines) cmd_engines;;
   check)   cmd_check;;
   bench)   shift; cmd_bench "$@";;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2;;
+  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2;;
 esac

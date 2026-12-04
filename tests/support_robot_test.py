@@ -175,3 +175,20 @@ def test_webui_launch_video_follows_the_consoles_robot(monkeypatch, tmp_path):
     monkeypatch.setenv("SORTBOTS_PLATFORM", "real")
     monkeypatch.setenv("SORTBOTS_HOST", "orin3")
     assert mod._video_settings() == (False, "")
+
+
+def test_mono_map_needs_the_colour_camera(tmp_path):
+    s = _validate(tmp_path, {"name": "s", "platform": "real", "role": "support",
+                             "run": {**SUPPORT_RUN, "sensors": "color", "mono_map": True}})
+    assert "--mono-map" in sm.launcher_argv(s, s["run"])
+    with pytest.raises(sm.ScenarioError, match="needs sensors: color"):
+        _validate(tmp_path, {"name": "s", "platform": "real", "role": "support",
+                             "run": {**SUPPORT_RUN, "mono_map": True}})
+    # Off by default: no existing scenario's argv changes.
+    assert sm.build_argv({"mono_map": False}, "real") == []
+
+
+def test_committed_mono_map_scenario():
+    s = {x["name"]: x for x in sm.load_scenarios()}["real_support_map"]
+    assert s["status"] == "ready" and s["role"] == "support"
+    assert s["run"]["mono_map"] is True and s["run"]["sensors"] == "color" and s["run"]["nav"] is False

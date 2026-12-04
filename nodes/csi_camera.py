@@ -7,8 +7,12 @@ in the container, republishes each frame as:
     /<id>/camera/rgb             sensor_msgs/Image (bgr8): what the operator view's camera
                                  tile asks web_video_server for, the worker's D435 topic name
     /<id>/camera/rgb/compressed  sensor_msgs/CompressedImage (jpeg), as served, no re-encode
-    /<id>/camera/camera_info     sensor_msgs/CameraInfo: NOMINAL intrinsics (below), not a
-                                 calibration
+    /<id>/camera/camera_info     sensor_msgs/CameraInfo: scripts/calibrate_camera.py's
+                                 calibration when it exists, else NOMINAL intrinsics (below)
+
+Frames are in <id>/camera_optical_frame (x right, y down, z forward), which
+launch/sortbots_support.launch.py hangs off base_link from configs/mono_depth.yaml's mount:
+RTAB-Map projects the estimated depth (nodes/mono_depth.py) through it.
 
     python3 nodes/csi_camera.py --robot-id robot_1 [--port 7330]
 
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import socket
+from pathlib import Path
 import sys
 import time
 
@@ -33,6 +38,25 @@ MAX_BUF = 4 * 1024 * 1024     # a frame is ~30-60 KB; more than this buffered = 
 # Waveshare sells this sensor with 77-200 deg lenses too, where this is wrong; calibrate
 # before anything measures with it.
 WIDTH, HEIGHT, FX = 640, 480, 532.0
+REPO = Path(__file__).resolve().parents[1]
+CALIBRATION = REPO / "configs" / "calibration" / "ugv_imx219_640x480.yaml"
+
+
+def calibration(path: Path) -> dict | None:
+    """K, D, R, P from a ROS camera_info YAML (what scripts/calibrate_camera.py writes), or
+    None if there is no file or it is for another resolution."""
+    try:
+        import yaml
+        d = yaml.safe_load(Path(path).read_text())
+        if int(d["image_width"]) != WIDTH or int(d["image_height"]) != HEIGHT:
+            return None
+        return {"k": [float(v) for v in d["camera_matrix"]["data"]],
+                "d": [float(v) for v in d["distortion_coefficients"]["data"]],
+                "r": [float(v) for v in d["rectification_matrix"]["data"]],
+                "p": [float(v) for v in d["projection_matrix"]["data"]],
+                "model": d.get("distortion_model", "plumb_bob")}
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
 
 
 def split_jpegs(buf: bytes) -> tuple[list[bytes], bytes]:
@@ -57,6 +81,7 @@ def main(argv=None) -> int:
     p.add_argument("--robot-id", default="robot_1")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7330)
+    p.add_argument("--calibration", type=Path, default=CALIBRATION)
     args = p.parse_args(argv)
 
     import cv2
@@ -69,7 +94,7 @@ def main(argv=None) -> int:
     node = rclpy.create_node(f"csi_camera_{args.robot_id}")
     log = node.get_logger()
     base = f"/{args.robot_id}/camera"
-    frame_id = f"{args.robot_id}/camera_link"
+    frame_id = f"{args.robot_id}/camera_optical_frame"
     pub_img = node.create_publisher(Image, f"{base}/rgb", qos_profile_sensor_data)
     pub_jpg = node.create_publisher(CompressedImage, f"{base}/rgb/compressed", qos_profile_sensor_data)
     pub_info = node.create_publisher(CameraInfo, f"{base}/camera_info", qos_profile_sensor_data)
@@ -80,6 +105,13 @@ def main(argv=None) -> int:
     info.k = [FX, 0.0, WIDTH / 2, 0.0, FX, HEIGHT / 2, 0.0, 0.0, 1.0]
     info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     info.p = [FX, 0.0, WIDTH / 2, 0.0, 0.0, FX, HEIGHT / 2, 0.0, 0.0, 0.0, 1.0, 0.0]
+    cal = calibration(args.calibration)
+    if cal is not None:
+        info.k, info.d, info.r, info.p, info.distortion_model = cal["k"], cal["d"], cal["r"], cal["p"], cal["model"]
+        log.info(f"camera_info from {args.calibration}")
+    else:
+        log.warning(f"no calibration at {args.calibration}: nominal intrinsics "
+                    "(scripts/calibrate_camera.py)")
 
     def publish(jpeg: bytes):
         stamp = node.get_clock().now().to_msg()
