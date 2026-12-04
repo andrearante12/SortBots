@@ -23,10 +23,12 @@ def test_record_argv_records_everything_but_duplicates():
     rx = argv[argv.index("--exclude-regex") + 1]
     import re
     for gone in ("/robot_0/camera/rgb/compressed", "/robot_0/camera/depth/compressedDepth",
-                 "/robot_0/cloud_map", "/robot_0/octomap_full"):
+                 "/robot_0/cloud_map", "/robot_0/octomap_full", "/robot_0/camera/depth/image_rect_raw",
+                 "/robot_0/camera/depth_static", "/robot_0/camera/depth_color"):
         assert re.fullmatch(rx, gone), gone
     for kept in ("/robot_0/camera/rgb", "/robot_0/camera/depth", "/robot_0/mapData",
-                 "/tf", "/rosout", "/robot_0/arm_state", "/robot_0/odom"):
+                 "/tf", "/rosout", "/robot_0/arm_state", "/robot_0/odom",
+                 "/robot_0/camera/dynamic_seg", "/robot_0/camera/camera_info"):
         assert not re.fullmatch(rx, kept), kept
 
 

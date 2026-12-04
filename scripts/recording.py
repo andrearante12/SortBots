@@ -68,8 +68,13 @@ BRINGUP_LOG = Path("/tmp/sortbots_robot_bringup.log")
 # accumulated clouds (cloud_map, octomap_*), which grow to tens of MB per message over a
 # long run and are rebuilt exactly from rtabmap.db or by replaying the sensors. Everything
 # else is in: mapData, the costmaps, /rosout, /parameter_events. --everything drops this.
+# Also the depth streams that aren't the one everything consumes (camera/depth, aligned to
+# color): the driver's unaligned image_rect_raw, the filter's depth_static and the
+# colorized depth_color. Full-size images all three; with them a run was 1.5 GB a minute on
+# the Orin (2026-12-04), and each is rebuilt by replaying camera/depth through its node.
 EXCLUDE = (r"(.*/(compressed|compressedDepth|theora|zstd|ffmpeg)$)"
-           r"|(.*/cloud_map$)|(.*/octomap_[a-z_]+$)")
+           r"|(.*/cloud_map$)|(.*/octomap_[a-z_]+$)"
+           r"|(.*/camera/(depth/image_rect_raw|depth_static|depth_color)$)")
 NO_IMAGES = r"|(.*/camera/(rgb|depth)$)"
 
 # Raw sensors and what the drivers report: what a replay feeds so the rest of the stack can
