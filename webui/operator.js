@@ -2516,6 +2516,14 @@
     nameOf,
     colorOf: (id) => (robots.get(id) || {}).color,
     surfaceClasses: () => surfaceClasses,
+    // Waypoints in 3D: the same list as the map's chips (serve.py /api/nav_waypoints).
+    waypoints: () => waypoints,
+    nextWaypointName,
+    saveWaypoint(wp, prev) {
+      const rest = waypoints.filter((w) => w.name !== (prev || wp.name));
+      saveWaypoints(prev ? waypoints.map((w) => (w.name === prev ? wp : w)) : rest.concat([wp]));
+      toast(prev ? `Saved ${wp.name}` : `Added waypoint ${wp.name}${wp.place ? ", with a place" : ""}`);
+    },
     queueDrop(drop) {
       const who = queueTask({ drop }, selected);
       renderTasks();
@@ -2581,6 +2589,8 @@
   let renaming = null; // name of the chip being edited; refreshes leave #wps alone meanwhile
   function renderWaypoints() {
     renderTaskOptions();
+    const cloud = window.sortbotsCloud;
+    if (cloud && cloud.drop) cloud.drop.setWaypoints(waypoints); // the 3D view draws them too
     if (renaming) return; // the 10 s poll would otherwise wipe the input mid-word
     $("#wps").innerHTML = waypoints.length ? waypoints.map((w) =>
       `<span class="wp" data-wp="${esc(w.name)}"><button class="go" data-go="${esc(w.name)}" title="Send the selected robot here">${esc(w.name)}</button><button class="ren" data-ren="${esc(w.name)}" title="Rename ${esc(w.name)}" aria-label="Rename ${esc(w.name)}">&#9998;</button><button class="del" data-del="${esc(w.name)}" title="Delete ${esc(w.name)}" aria-label="Delete ${esc(w.name)}">&times;</button></span>`

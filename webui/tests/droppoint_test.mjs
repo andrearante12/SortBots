@@ -13,8 +13,11 @@
  *      orbit point kept over the floor plan), a REAL click on the table (projected to the
  *      screen, pointer events on the canvas) opens the confirm, no robot selected means no
  *      Drop, a selected robot gets {drop: {x, y, cls, z, surface}} on its dispatch_task, a
- *      click off every surface does nothing, Build posts kind "drop" and the finished model
- *      loads by itself, and leaving the mode puts the orbit limits and the live cloud back.
+ *      click off every surface does nothing, waypoints show with their heading and place, a
+ *      drag on the floor in the waypoint tool adds one with a nearby surface to place on (saved
+ *      through the real serve.py), a click on one opens it, Build posts kind "drop" and the
+ *      finished model loads by itself, and leaving the mode puts the orbit limits and the
+ *      live cloud back.
  * Zero npm dependencies, like the other webui tests: node's WebSocket/fetch drive CDP.
  */
 import { spawn } from 'node:child_process';
@@ -75,6 +78,14 @@ const MODEL = makeModel();
 const tmpDirs = [];
 const tmpDir = (prefix) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
 
+// One waypoint beside the table, facing +y, placing on it.
+const SEED_WP = { name: 'A', x: 1.5, y: 0.2, yaw: 1.571, place: { x: 1.525, y: 0.525, z: 0.75, cls: 'table', height: 0.7 } };
+function seedWaypoints() {
+  const f = path.join(tmpDir('sortbots-wps-'), 'nav_waypoints.json');
+  fs.writeFileSync(f, JSON.stringify({ sim: [SEED_WP] }));
+  return f;
+}
+
 function seedMapLibrary() {
   const dir = tmpDir('sortbots-maps-');
   const entry = path.join(dir, MAP);
@@ -112,6 +123,10 @@ function pureChecks() {
   try { mod.parseModel({ ...MODEL.meta, count: MODEL.meta.count + 1 }, ab); } catch (e) { threw = true; }
   check('parseModel: a .bin that disagrees with drop.json is refused', threw);
   const tri = mod.surfaceGeometry(MODEL.meta.surfaces[0], V);
+  const near = mod.nearbySurfaces(MODEL.meta.surfaces, V, 1.5, 0.2);
+  check('nearbySurfaces: the table beside a waypoint, at its nearest cell',
+        near.length === 1 && Math.abs(near[0].dist - Math.hypot(0.025, 0.325)) < 1e-6 && Math.abs(near[0].y - 0.525) < 1e-6, JSON.stringify(near.map((n) => [n.dist, n.x, n.y])));
+  check('nearbySurfaces: nothing past maxDist', mod.nearbySurfaces(MODEL.meta.surfaces, V, 0.1, 1.9, 0.5).length === 0);
   check('surfaceGeometry: two triangles per cell, just over the top',
         tri.length === MODEL.meta.surfaces[0].cells.length * 18 && Math.abs(tri[2] - 0.76) < 1e-6, `${tri.length} floats, z ${tri[2]}`);
 }
@@ -256,8 +271,10 @@ const TABLE_ON_SCREEN = `(() => { const c = document.querySelector('#cloud canva
 
 async function browserChecks() {
   const mapsDir = seedMapLibrary();
+  const wpFile = seedWaypoints();
   spawnTracked('python3', [path.join(WEBUI_DIR, 'serve.py'), '--platform', 'sim', '--port', String(HTTP_PORT), '--host', '127.0.0.1'],
-               { cwd: REPO_ROOT, env: { ...process.env, SORTBOTS_MAPS_DIR: mapsDir, SORTBOTS_SESSIONS_DIR: tmpDir('sortbots-sessions-') } });
+               { cwd: REPO_ROOT, env: { ...process.env, SORTBOTS_MAPS_DIR: mapsDir, SORTBOTS_SESSIONS_DIR: tmpDir('sortbots-sessions-'),
+                                        SORTBOTS_NAV_WAYPOINTS: wpFile } });
   const fake = await startFakeWorker();
   await waitFor(async () => { const r = await fetch(`http://127.0.0.1:${HTTP_PORT}/operator.html`); await r.arrayBuffer(); return r.ok; },
                 { what: `webui/serve.py on :${HTTP_PORT}` });
@@ -375,7 +392,61 @@ async function browserChecks() {
     fs.writeFileSync(path.join(SCREENSHOT_DIR, 'droppoint.png'), Buffer.from(shot.result.data, 'base64'));
   }
 
-  // E. Build posts a drop job; the finished model is picked and loaded by itself.
+  // E. Waypoints: shown with heading and place; added by a drag in the waypoint tool; edited by a click.
+  const screenOf = async (x, y, z) => page.eval(`(() => { const c = document.querySelector('#cloud canvas:not(.splat-canvas)'); const r = c.getBoundingClientRect();
+    const v = new THREE.Vector3(${x}, ${y}, ${z}).project(window.__dropCam); return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height }; })()`);
+  await waitFor(() => page.eval(`window.sortbotsCloud.drop.waypointObjects.length === 1`), { what: 'seeded waypoint in 3D' });
+  const seeded = await page.eval(`(() => { const g = window.sortbotsCloud.drop.waypointObjects[0];
+    return { name: g.userData.wp.name, lines: g.children.filter((o) => o.type === 'Line').length, sprite: g.children.some((o) => o.type === 'Sprite') }; })()`);
+  check('a waypoint shows in 3D with its name, and a line to its place', seeded.name === 'A' && seeded.lines === 1 && seeded.sprite, JSON.stringify(seeded));
+  const yawShown = await page.eval(`(() => { const g = window.sortbotsCloud.drop.waypointObjects[0]; return g.children.find((o) => o.geometry && o.geometry.type === 'ShapeGeometry').rotation.z; })()`);
+  check('its arrow points along its heading', Math.abs(yawShown - 1.571) < 1e-3, yawShown);
+
+  await page.eval(`document.getElementById('drop3d-wp').click()`);
+  check('+ Waypoint switches the tool', (await page.eval(`window.sortbotsCloud.drop.tool`)) === 'wp');
+  const a = await screenOf(0.4, 1.4, 0.05), b = await screenOf(0.4, 1.9, 0.05);
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y, button: 'none' });
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: 1, clickCount: 1 });
+  for (let i = 1; i <= 5; i++) {
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x + (b.x - a.x) * i / 5, y: a.y + (b.y - a.y) * i / 5, button: 'left', buttons: 1 });
+  }
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
+  await sleep(200);
+  let wp = await page.eval(`(() => { const q = (s) => document.querySelector(s);
+    return { open: !q('#drop3d-wpop').hidden, title: q('#drop3d-wp-title').textContent, name: q('#drop3d-wp-name').value,
+      head: q('#drop3d-wp-head').textContent, places: [...q('#drop3d-wp-place').options].map((o) => o.value + ':' + o.textContent),
+      orbit: window.__dropControls.enabled }; })()`);
+  check('a drag on the floor opens a new waypoint, named after the last one', wp.open && wp.title === 'New waypoint' && wp.name === 'B', JSON.stringify(wp));
+  check('the drag sets its heading (toward +y: 90°)', /heading 90°/.test(wp.head), wp.head);
+  check('the drag did not leave the camera stuck', wp.orbit === true);
+  check('the nearby table is offered as its place, with height and distance',
+        wp.places.length === 2 && wp.places[0].startsWith(':None') && /^0:0\.70 m high · 0\.\d\d m away$/.test(wp.places[1]), wp.places.join(' | '));
+  await page.eval(`(() => { const s = document.getElementById('drop3d-wp-place'); s.value = '0'; s.dispatchEvent(new Event('change')); })()`);
+  await page.eval(`document.getElementById('drop3d-wp-save').click()`);
+  await waitFor(async () => (await (await fetch(`http://127.0.0.1:${HTTP_PORT}/api/nav_waypoints`)).json()).waypoints.length === 2, { what: 'waypoint saved' });
+  const saved = (await (await fetch(`http://127.0.0.1:${HTTP_PORT}/api/nav_waypoints`)).json()).waypoints.find((w) => w.name === 'B');
+  check('Save stores it through serve.py with its heading and place on the table',
+        saved && Math.abs(saved.x - 0.4) < 0.06 && Math.abs(saved.yaw - Math.PI / 2) < 0.1 && saved.place && saved.place.z === 0.75 && saved.place.cls === 'table',
+        JSON.stringify(saved));
+  await sleep(200);
+  check('after Save: two waypoints in 3D, back to the drop tool',
+        (await page.eval(`window.sortbotsCloud.drop.waypointObjects.length`)) === 2 && (await page.eval(`window.sortbotsCloud.drop.tool`)) === 'drop');
+  check('the map\'s waypoint chips have it too', (await page.eval(`window.__operator.waypoints.map((w) => w.name).join(',')`)) === 'A,B');
+
+  const wa = await screenOf(1.5, 0.2, 0.06);
+  await click(wa.x, wa.y);
+  await sleep(200);
+  wp = await page.eval(`(() => { const q = (s) => document.querySelector(s);
+    return { open: !q('#drop3d-wpop').hidden, title: q('#drop3d-wp-title').textContent, nameLocked: q('#drop3d-wp-name').disabled,
+      place: q('#drop3d-wp-place').value, drop: !q('#drop3d-pop').hidden }; })()`);
+  check('a click on a waypoint opens it, with its place selected', wp.open && wp.title === 'Waypoint A' && wp.nameLocked && wp.place === '0' && !wp.drop, JSON.stringify(wp));
+  if (SCREENSHOT_DIR) {
+    const shot = await page.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(SCREENSHOT_DIR, 'waypoints.png'), Buffer.from(shot.result.data, 'base64'));
+  }
+  await page.eval(`document.getElementById('drop3d-wp-cancel').click()`);
+
+  // F. Build posts a drop job; the finished model is picked and loaded by itself.
   const reqsBefore = worker.dropRequests.length;
   await page.eval(`document.getElementById('drop3d-build').click()`);
   await waitFor(() => worker.posts.length === 1, { what: 'build POST' });
@@ -385,7 +456,7 @@ async function browserChecks() {
   s = await page.eval(STATE);
   check('a finished drop job is picked and loaded automatically', s.picks.length === 3 && worker.dropRequests.at(-1).includes('20261010T000000Z'), worker.dropRequests.slice(-2).join(','));
 
-  // F. Back to the point cloud: limits back, polls stop, the cloud subscribed again.
+  // G. Back to the point cloud: limits back, polls stop, the cloud subscribed again.
   await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
   await sleep(300);
   const p0 = worker.polls; await sleep(3500);

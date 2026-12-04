@@ -499,6 +499,16 @@
   #drop3d-pop select { flex: 1; min-width: 0; padding: 3px 6px; }
   #drop3d-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
   #drop3d-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+  #drop3d-wp.active { background: var(--accent, #f5a524); color: #111; border-color: transparent; }
+  #drop3d-wpop { position: absolute; z-index: 4; width: 280px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+                 box-shadow: 0 6px 24px var(--shadow); padding: 10px 12px; display: grid; gap: 8px; }
+  #drop3d-wpop[hidden] { display: none; }
+  #drop3d-wpop h3 { margin: 0; font-size: .9rem; }
+  #drop3d-wpop .muted { display: block; font-weight: 400; color: var(--muted); font-size: .78rem; margin-top: 2px; }
+  #drop3d-wpop label { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop3d-wpop label > span { width: 64px; flex: none; color: var(--muted); }
+  #drop3d-wpop input, #drop3d-wpop select { flex: 1; min-width: 0; padding: 3px 6px; }
+  #drop3d-wpop .row { display: flex; gap: 8px; justify-content: flex-end; }
   #comms { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   /* An on/off switch, not a button: it layers the model over the map, it doesn't
      change view, so it must not read as a third tab next to Map / 3D cloud. */
@@ -985,6 +995,8 @@
         <span class="sep" aria-hidden="true"></span>
         <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a drop model from"></select>
         <button type="button" class="btn small" id="drop3d-build" title="Build a drop model from this saved map on the splat worker (about a minute, no GPU)">Build</button>
+        <span class="sep" aria-hidden="true"></span>
+        <button type="button" class="btn small" id="drop3d-wp" aria-pressed="false" title="Add a waypoint: click the floor where the robot should stand, drag to set its heading, then pick a nearby surface for it to place on">+ Waypoint</button>
         <span id="drop3d-status"></span>
       </span>
       <span id="splat-ctl" hidden>
@@ -1000,6 +1012,15 @@
     <div id="drop3d-hint" hidden>Click a highlighted surface to drop there · drag to orbit · right-drag to slide · scroll to zoom</div>
     <!-- Drop point confirm (operator_droppoint.js): opens at the clicked surface. Same task
          as the 2D map's Drop tool, so the same choice: which surface class to look for. -->
+    <!-- Waypoint in 3D (operator_droppoint.js): the same waypoint list as the map's, plus an
+         optional place on a nearby surface (maps_lib.validate_waypoints `place`). -->
+    <div id="drop3d-wpop" hidden role="dialog" aria-label="Waypoint">
+      <h3><span id="drop3d-wp-title">New waypoint</span> <span id="drop3d-wp-head" class="muted"></span></h3>
+      <label><span>Name</span><input id="drop3d-wp-name" maxlength="32" aria-label="Waypoint name"></label>
+      <label><span>Place on</span><select id="drop3d-wp-place" aria-label="Nearby surface to place on" title="Surfaces near the waypoint, nearest first: where the arm sets a package down from here"></select></label>
+      <label><span>Class</span><select id="drop3d-wp-cls" aria-label="Surface class to look for"></select></label>
+      <div class="row"><button class="btn small" type="button" id="drop3d-wp-cancel">Cancel</button><button class="btn small primary" type="button" id="drop3d-wp-save">Save</button></div>
+    </div>
     <div id="drop3d-pop" hidden role="dialog" aria-label="Drop the package here">
       <h3>Drop here <span id="drop3d-at" class="muted"></span></h3>
       <label>On <select id="drop3d-cls" aria-label="Surface to set it down on"></select></label>

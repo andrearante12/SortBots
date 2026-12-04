@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -640,7 +641,34 @@ def validate_waypoints(raw) -> list[dict]:
             x, y, yaw = (float(w.get(k, 0.0)) for k in ("x", "y", "yaw"))
         except (TypeError, ValueError):
             raise MapError(f"waypoint {name}: x, y, yaw must be numbers") from None
-        out.append({"name": name, "x": round(x, 3), "y": round(y, 3), "yaw": round(yaw, 3)})
+        wp = {"name": name, "x": round(x, 3), "y": round(y, 3), "yaw": round(yaw, 3)}
+        if w.get("place") is not None:
+            wp["place"] = _validate_place(name, w["place"], x, y)
+        out.append(wp)
+    return out
+
+
+# A waypoint's optional `place`: the spot on a nearby surface where the arm sets a package
+# down from that pose (the operator view's 3D Drop point mode, operator_droppoint.js). The
+# pose is where the base stands; place is {x, y, z} on the surface (map frame) plus the
+# surface class to look for there. Only "nearby": the arm reaches well under a metre, and a
+# place across the room is a click on the wrong shelf.
+PLACE_MAX_DIST_M = 2.0
+
+
+def _validate_place(name: str, raw, x: float, y: float) -> dict:
+    if not isinstance(raw, dict):
+        raise MapError(f"waypoint {name}: place must be an object")
+    try:
+        px, py, pz = (float(raw[k]) for k in ("x", "y", "z"))
+    except (KeyError, TypeError, ValueError):
+        raise MapError(f"waypoint {name}: place needs numeric x, y, z") from None
+    if math.hypot(px - x, py - y) > PLACE_MAX_DIST_M:
+        raise MapError(f"waypoint {name}: place is more than {PLACE_MAX_DIST_M} m from the waypoint")
+    cls = str(raw.get("cls") or "table").strip()[:32] or "table"
+    out = {"x": round(px, 3), "y": round(py, 3), "z": round(pz, 3), "cls": cls}
+    if isinstance(raw.get("height"), (int, float)):
+        out["height"] = round(float(raw["height"]), 3)
     return out
 
 

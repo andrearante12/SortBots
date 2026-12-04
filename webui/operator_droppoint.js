@@ -16,7 +16,13 @@
 // A confirmed click becomes the same task as the 2D map's Drop tool (task_manager's drop
 // task, {drop: {x, y, cls}}), plus the surface's height and id for the operator's record.
 //
-// window.sortbotsDrop = { createPanel(ctx, ui, hooks), parseModel(meta, buffer), surfaceGeometry, BIN_STRIDE }
+// The waypoints are here too (2026-12-04): each one an arrow on the floor pointing along its
+// heading, with its name. "+ Waypoint" adds one (click the floor, drag for the heading), and
+// a waypoint can take a `place`: the spot on a NEARBY surface the arm sets a package down
+// on from there (maps_lib.validate_waypoints), drawn as a dashed line to a ring on that top.
+//
+// window.sortbotsDrop = { createPanel(ctx, ui, hooks), parseModel(meta, buffer), surfaceGeometry,
+//                        nearbySurfaces(surfaces, voxel, x, y, maxDist), BIN_STRIDE }
 
 (() => {
   "use strict";
@@ -27,6 +33,9 @@
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
   const SURF = 0x2bb3a3, SURF_HOVER = 0x6ff2df; // teal on the dark scene, brighter under the pointer
   const CLICK_PX = 5;              // a press that moves more than this was an orbit, not a click
+  const WP = 0xf5a524, WP_SEL = 0xffd27a; // waypoint amber, brighter when open
+  const NEAR_M = 1.5;              // surfaces this close to a waypoint are offered as its place
+  const MIN_DRAG_M = 0.15;         // a shorter drag sets no heading (0 = map +x)
   const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
 
   // drop.json + drop.bin -> {meta, positions Float32Array (cube centres), colors Float32Array}.
@@ -64,6 +73,24 @@
     return out;
   }
 
+  // Surfaces within maxDist of (x, y), nearest first, each with the point on it nearest to
+  // (x, y): [{s, dist, x, y}]. The distance is to the nearest CELL, not the centre, so a long
+  // shelf beside the waypoint is near even when its middle is metres away. Pure.
+  function nearbySurfaces(surfaces, voxel, x, y, maxDist = NEAR_M) {
+    const out = [];
+    for (const s of surfaces) {
+      const [x0, y0, x1, y1] = s.bbox || [-Infinity, -Infinity, Infinity, Infinity];
+      if (x < x0 - maxDist || x > x1 + maxDist || y < y0 - maxDist || y > y1 + maxDist) continue;
+      let best = Infinity, bx = 0, by = 0;
+      for (const [i, j] of s.cells) {
+        const cx = (i + 0.5) * voxel, cy = (j + 0.5) * voxel, d = Math.hypot(cx - x, cy - y);
+        if (d < best) { best = d; bx = cx; by = cy; }
+      }
+      if (best <= maxDist) out.push({ s, dist: best, x: bx, y: by });
+    }
+    return out.sort((a, b) => a.dist - b.dist);
+  }
+
   // Square points sized in metres, but never under minPx: a voxel model framed from far out
   // otherwise falls below a pixel and the map reads as empty (operator_cloud.js, same trap).
   const VERT = `
@@ -81,9 +108,11 @@
     void main() { gl_FragColor = vec4(vColor, 1.0); }`;
 
   // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, mapSel, build,
-  // status, msg, pop, popAt, popCls, popWho, popGo, popCancel, hint}; hooks: {requestRender(),
-  // setInfo(t), workerUrl() -> Promise<string|null>, sourceFor(base), ops} where ops is the
-  // operator view's {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop)}.
+  // status, msg, pop, popAt, popCls, popWho, popGo, popCancel, hint, wpAdd, wpop, wpTitle,
+  // wpName, wpHead, wpPlace, wpCls, wpSave, wpCancel}; hooks: {requestRender(), setInfo(t),
+  // workerUrl() -> Promise<string|null>, sourceFor(base), ops} where ops is the operator view's
+  // {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop), waypoints(),
+  // nextWaypointName(), saveWaypoint(wp, prevName)}.
   function createPanel(ctx, ui, hooks) {
     const { THREE, scene, camera, controls, canvas } = ctx;
     const root = new THREE.Group();
@@ -96,6 +125,12 @@
     const ray = new THREE.Raycaster();
     const pin = makePin();
     root.add(pin);
+    const wpGroup = new THREE.Group();
+    root.add(wpGroup);
+    let tool = "drop";            // "drop": click a surface | "wp": click + drag the floor for a waypoint
+    let wpDraft = null;           // {name, x, y, yaw, place, prev}: the waypoint the popover edits
+    let wpDrag = null;            // {x, y}: the press point while dragging a new waypoint's heading
+    let wpList = [];
 
     const status = (text, title) => { ui.status.textContent = text || ""; ui.status.title = title || ""; ui.status.hidden = !text; };
     const message = (text) => { ui.msg.textContent = text || ""; ui.msg.hidden = !text; };
@@ -223,11 +258,12 @@
       }
       hooks.setInfo(`drop model · ${plural(m.count, "voxel")} · ${plural(m.meta.surfaces.length, "surface")}`);
       applyLimits(); frame(); scaleUniform();
+      drawWaypoints();
       hooks.requestRender();
     }
 
     function clearModel() {
-      closePop();
+      closePop(); closeWpPop();
       if (points) { root.remove(points); points.geometry.dispose(); points.material.dispose(); points = null; }
       for (const m of surfMeshes) { root.remove(m); m.geometry.dispose(); m.material.dispose(); }
       surfMeshes.length = 0;
@@ -302,22 +338,253 @@
     }
     function onMove(ev) {
       if (!active || !model) return;
+      if (wpDrag) { dragHeading(ev); return; }
       if (press) { if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > CLICK_PX) press.moved = true; return; }
+      if (tool === "wp") { canvas.style.cursor = floorAt(ev) ? "crosshair" : ""; return; }
+      const w = wpAt(ev);
+      if (w) { setHover(null); canvas.style.cursor = "pointer"; return; }
       const h = hitAt(ev);
       setHover(h ? h.mesh : null);
     }
-    function onDown(ev) { if (active && ev.button === 0) press = { x: ev.clientX, y: ev.clientY, moved: false }; }
+    // Capture phase: this runs before OrbitControls' own pointerdown, so a heading drag in the
+    // waypoint tool never also orbits the camera.
+    function onDownCapture(ev) {
+      if (!active || !model || ev.button !== 0 || tool !== "wp") return;
+      const f = floorAt(ev);
+      if (!f) return;
+      controls.enabled = false;
+      wpDrag = { x: f.x, y: f.y };
+      closePop(); closeWpPop();
+      wpDraft = { name: (hooks.ops && hooks.ops.nextWaypointName && hooks.ops.nextWaypointName()) || "A",
+        x: f.x, y: f.y, yaw: 0, place: null, prev: null };
+      drawDraft();
+    }
+    function onDown(ev) { if (active && ev.button === 0 && !wpDrag) press = { x: ev.clientX, y: ev.clientY, moved: false }; }
     function onUp(ev) {
+      if (wpDrag) { wpDrag = null; controls.enabled = true; openWpPop(ev); return; }
       const p = press; press = null;
       if (!active || !p || p.moved || ev.button !== 0) return;
+      const w = wpAt(ev);
+      if (w) { closePop(); editWaypoint(w, ev); return; }
       const h = hitAt(ev);
       if (!h) { closePop(); return; }
+      closeWpPop();
       openPop(h.mesh, h.point, ev);
     }
     canvas.addEventListener("pointermove", onMove);
+    canvas.addEventListener("pointerdown", onDownCapture, true);
     canvas.addEventListener("pointerdown", onDown);
     canvas.addEventListener("pointerup", onUp);
     canvas.addEventListener("pointerleave", () => { if (active) setHover(null); });
+
+    // -- waypoints -------------------------------------------------------------------------
+    const ndcOf = (ev) => {
+      const r = canvas.getBoundingClientRect();
+      return new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+    };
+    // The floor point under the pointer, inside the model's floor plan; null off it.
+    function floorAt(ev) {
+      const b = box();
+      if (!b) return null;
+      ray.setFromCamera(ndcOf(ev), camera);
+      const p = new THREE.Vector3();
+      if (!ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), -model.meta.floor_z), p)) return null;
+      if (p.x < b.min[0] || p.x > b.max[0] || p.y < b.min[1] || p.y > b.max[1]) return null;
+      return p;
+    }
+    function wpAt(ev) {
+      const hit = [];
+      for (const g of wpGroup.children) if (g.userData.wp && g.userData.pick) hit.push(g.userData.pick);
+      if (!hit.length) return null;
+      ray.setFromCamera(ndcOf(ev), camera);
+      const h = ray.intersectObjects(hit, false);
+      return h.length ? h[0].object.userData.wp : null;
+    }
+    function label(text) {
+      const c = document.createElement("canvas"), g = c.getContext("2d");
+      g.font = "600 30px system-ui, sans-serif";
+      const w = Math.ceil(g.measureText(text).width) + 24;
+      c.width = w; c.height = 44;
+      g.font = "600 30px system-ui, sans-serif";
+      g.fillStyle = "rgba(10,12,16,.75)"; g.fillRect(0, 0, w, 44);
+      g.fillStyle = "#f5c46b"; g.textBaseline = "middle"; g.fillText(text, 12, 23);
+      const tex = new THREE.CanvasTexture(c);
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+      sp.scale.set(0.0085 * w, 0.0085 * 44, 1);
+      sp.renderOrder = 3;
+      return sp;
+    }
+    // An arrow on the floor along the heading (the robot's footprint, ~0.4 m), a post with the
+    // name over it, and, with a place, a dashed line up to a ring on that surface.
+    function waypointObject(w, color) {
+      const g = new THREE.Group();
+      const f = model.meta.floor_z + 0.01;
+      const shape = new THREE.Shape();
+      shape.moveTo(0.32, 0); shape.lineTo(-0.16, 0.2); shape.lineTo(-0.06, 0); shape.lineTo(-0.16, -0.2); shape.closePath();
+      const arrow = new THREE.Mesh(new THREE.ShapeGeometry(shape),
+        new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.95, depthTest: false }));
+      arrow.position.set(w.x, w.y, f); arrow.rotation.z = w.yaw || 0; arrow.renderOrder = 2;
+      const disc = new THREE.Mesh(new THREE.CircleGeometry(0.22, 32),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.18, depthTest: false }));
+      disc.position.set(w.x, w.y, f - 0.002); disc.renderOrder = 2;
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.5, 6), new THREE.MeshBasicMaterial({ color }));
+      post.rotation.x = Math.PI / 2; post.position.set(w.x, w.y, f + 0.25);
+      const tag = label(w.name);
+      tag.position.set(w.x, w.y, f + 0.62);
+      g.add(disc, arrow, post, tag);
+      if (w.place) {
+        const pts = [new THREE.Vector3(w.x, w.y, f + 0.5), new THREE.Vector3(w.place.x, w.place.y, w.place.z + 0.02)];
+        const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
+          new THREE.LineDashedMaterial({ color, dashSize: 0.06, gapSize: 0.04, depthTest: false }));
+        line.computeLineDistances(); line.renderOrder = 2;
+        const ring = new THREE.Mesh(new THREE.RingGeometry(0.05, 0.08, 32),
+          new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, depthTest: false }));
+        ring.position.set(w.place.x, w.place.y, w.place.z + 0.015); ring.renderOrder = 2;
+        g.add(line, ring);
+      }
+      // What a click hits: the disc (big enough to find from far out) and the label.
+      g.userData = { wp: w, pick: disc };
+      disc.userData.wp = w;
+      return g;
+    }
+    function disposeGroup(g) {
+      g.traverse((o) => {
+        if (o.geometry) o.geometry.dispose();
+        if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
+      });
+    }
+    function drawWaypoints() {
+      for (const g of [...wpGroup.children]) { wpGroup.remove(g); disposeGroup(g); }
+      if (!model) return;
+      for (const w of wpList) {
+        if (wpDraft && wpDraft.prev === w.name) continue;   // drawn as the draft instead
+        wpGroup.add(waypointObject(w, WP));
+      }
+      if (wpDraft) {
+        const g = waypointObject(wpDraft, WP_SEL);
+        g.userData.pick = null;                              // the draft isn't a click target
+        wpGroup.add(g);
+      }
+      hooks.requestRender();
+    }
+    const drawDraft = drawWaypoints;
+    function setWaypoints(list) {
+      wpList = Array.isArray(list) ? list.map((w) => ({ ...w })) : [];
+      drawWaypoints();
+    }
+    function dragHeading(ev) {
+      const f = floorAt(ev);
+      if (!f || !wpDraft) return;
+      const dx = f.x - wpDrag.x, dy = f.y - wpDrag.y;
+      if (Math.hypot(dx, dy) >= MIN_DRAG_M) { wpDraft.yaw = Math.atan2(dy, dx); drawDraft(); }
+    }
+    const deg = (r) => Math.round(((r * 180) / Math.PI + 360) % 360);
+    function fillPlaces() {
+      const near = nearbySurfaces(model.meta.surfaces, model.meta.voxel, wpDraft.x, wpDraft.y);
+      ui.wpPlace.innerHTML = "";
+      const none = document.createElement("option");
+      none.value = ""; none.textContent = near.length ? "None" : `None (no surface within ${NEAR_M} m)`;
+      ui.wpPlace.appendChild(none);
+      for (const n of near) {
+        const o = document.createElement("option");
+        o.value = String(n.s.id);
+        o.textContent = `${n.s.height.toFixed(2)} m high · ${n.dist.toFixed(2)} m away`;
+        ui.wpPlace.appendChild(o);
+      }
+      ui.wpPlace.disabled = !near.length;
+      // Keep the place it had if that surface is still near; a new place lands on the
+      // surface's nearest point to the waypoint.
+      const cur = wpDraft.place && near.find((n) => Math.abs(n.s.z - wpDraft.place.z) < 0.03
+        && n.s.cells.some(([i, j]) => Math.abs((i + 0.5) * model.meta.voxel - wpDraft.place.x) < model.meta.voxel
+          && Math.abs((j + 0.5) * model.meta.voxel - wpDraft.place.y) < model.meta.voxel));
+      ui.wpPlace.value = cur ? String(cur.s.id) : "";
+      wpDraft._near = near;
+      highlightPlace();
+    }
+    function highlightPlace() {
+      for (const m of surfMeshes) if (m !== hover) m.material.color.setHex(SURF);
+      const id = ui.wpPlace.value;
+      const m = id !== "" && surfMeshes.find((x) => String(x.userData.surface.id) === id);
+      if (m) m.material.color.setHex(SURF_HOVER);
+      hooks.requestRender();
+    }
+    ui.wpPlace.addEventListener("change", () => {
+      if (!wpDraft) return;
+      const n = wpDraft._near.find((x) => String(x.s.id) === ui.wpPlace.value);
+      wpDraft.place = n ? { x: +n.x.toFixed(3), y: +n.y.toFixed(3), z: n.s.z, height: n.s.height,
+        cls: ui.wpCls.value || "table" } : null;
+      drawDraft(); highlightPlace();
+    });
+    ui.wpCls.addEventListener("change", () => { if (wpDraft && wpDraft.place) wpDraft.place.cls = ui.wpCls.value; });
+    function placePop(el, ev) {
+      const host = el.offsetParent || canvas.parentElement, hr = host.getBoundingClientRect();
+      const px = ev.clientX - hr.left, py = ev.clientY - hr.top;
+      el.style.left = `${Math.max(8, Math.min(hr.width - el.offsetWidth - 8, px + 14))}px`;
+      el.style.top = `${Math.max(8, Math.min(hr.height - el.offsetHeight - 8, py + 14))}px`;
+    }
+    function openWpPop(ev) {
+      if (!wpDraft) return;
+      ui.wpTitle.textContent = wpDraft.prev ? `Waypoint ${wpDraft.prev}` : "New waypoint";
+      ui.wpName.value = wpDraft.name; ui.wpName.disabled = !!wpDraft.prev;
+      ui.wpHead.textContent = `(${wpDraft.x.toFixed(2)}, ${wpDraft.y.toFixed(2)}) · heading ${deg(wpDraft.yaw)}°`;
+      const classes = (hooks.ops && hooks.ops.surfaceClasses && hooks.ops.surfaceClasses()) || ["table"];
+      ui.wpCls.innerHTML = "";
+      for (const c of classes) { const o = document.createElement("option"); o.textContent = c; ui.wpCls.appendChild(o); }
+      if (wpDraft.place && classes.includes(wpDraft.place.cls)) ui.wpCls.value = wpDraft.place.cls;
+      fillPlaces();
+      ui.wpop.hidden = false;
+      placePop(ui.wpop, ev);
+      (wpDraft.prev ? ui.wpPlace : ui.wpName).focus();
+      hooks.requestRender();
+    }
+    function editWaypoint(w, ev) {
+      closeWpPop();
+      wpDraft = { name: w.name, x: w.x, y: w.y, yaw: w.yaw || 0, place: w.place ? { ...w.place } : null, prev: w.name };
+      drawDraft();
+      openWpPop(ev);
+    }
+    function closeWpPop() {
+      ui.wpop.hidden = true;
+      if (wpDraft) { wpDraft = null; drawWaypoints(); }
+      for (const m of surfMeshes) if (m !== hover && m !== (picked && picked.mesh)) m.material.color.setHex(SURF);
+      hooks.requestRender();
+    }
+    ui.wpCancel.addEventListener("click", closeWpPop);
+    ui.wpSave.addEventListener("click", () => {
+      if (!wpDraft || !hooks.ops || !hooks.ops.saveWaypoint) return;
+      const name = ui.wpName.value.trim();
+      const taken = wpList.some((w) => w.name === name && w.name !== wpDraft.prev);
+      if (!name || name.length > 32 || taken) {
+        ui.wpHead.textContent = !name ? "A waypoint needs a name." : taken ? `There is already a waypoint called ${name}.`
+          : "Waypoint names are at most 32 characters.";
+        return;
+      }
+      const wp = { name, x: +wpDraft.x.toFixed(3), y: +wpDraft.y.toFixed(3), yaw: +wpDraft.yaw.toFixed(3) };
+      if (wpDraft.place) wp.place = { ...wpDraft.place, cls: ui.wpCls.value || wpDraft.place.cls || "table" };
+      hooks.ops.saveWaypoint(wp, wpDraft.prev);
+      // Shown at once; the operator view's save sends the list back through setWaypoints.
+      wpList = wpList.filter((w) => w.name !== (wpDraft.prev || name)).concat([wp]);
+      closeWpPop();
+      setTool("drop");
+    });
+    ui.wpop.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target !== ui.wpCancel) { e.preventDefault(); ui.wpSave.click(); }
+      if (e.key === "Escape") { e.stopPropagation(); closeWpPop(); }
+    });
+    function setTool(t) {
+      tool = t;
+      ui.wpAdd.classList.toggle("active", t === "wp");
+      ui.wpAdd.setAttribute("aria-pressed", String(t === "wp"));
+      ui.hint.textContent = t === "wp"
+        ? "Click the floor where the robot should stand · drag to set its heading · Esc to cancel"
+        : "Click a highlighted surface to drop there · a waypoint to edit it · drag to orbit · right-drag to slide · scroll to zoom";
+      if (t === "wp") { closePop(); setHover(null); }
+      canvas.style.cursor = "";
+    }
+    ui.wpAdd.addEventListener("click", () => setTool(tool === "wp" ? "drop" : "wp"));
+    document.addEventListener("keydown", (e) => {
+      if (active && e.key === "Escape" && tool === "wp" && ui.wpop.hidden) { setTool("drop"); }
+    });
 
     function makePin() {
       const g = new THREE.Group();
@@ -435,6 +702,8 @@
       active = true;
       root.visible = true;
       ui.ctl.hidden = false; ui.hint.hidden = false;
+      if (hooks.ops && hooks.ops.waypoints) setWaypoints(hooks.ops.waypoints());
+      setTool("drop");
       if (model) { applyLimits(); frame(); hooks.setInfo(`drop model · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
       else hooks.setInfo("drop model");
       if (!timer) {
@@ -448,14 +717,17 @@
       active = false;
       root.visible = false;
       ui.ctl.hidden = true; ui.hint.hidden = true;
-      closePop(); setHover(null);
+      closePop(); closeWpPop(); setHover(null);
+      wpDrag = null; controls.enabled = true;
       restoreLimits();
       if (timer) { clearInterval(timer); timer = null; }
       message("");
     }
 
     return {
-      show, hide, resize: scaleUniform,
+      show, hide, resize: scaleUniform, setWaypoints,
+      get waypointObjects() { return wpGroup.children; },
+      get tool() { return tool; },
       get model() { return model; },
       get surfaces() { return surfMeshes; },
       get picked() { return picked; },
@@ -471,5 +743,5 @@
     };
   }
 
-  window.sortbotsDrop = { createPanel, parseModel, surfaceGeometry, BIN_STRIDE };
+  window.sortbotsDrop = { createPanel, parseModel, surfaceGeometry, nearbySurfaces, BIN_STRIDE };
 })();
