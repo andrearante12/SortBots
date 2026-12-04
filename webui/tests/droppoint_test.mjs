@@ -420,6 +420,7 @@ async function browserChecks() {
   check('a drag on the floor opens a new waypoint, named after the last one', wp.open && wp.title === 'New waypoint' && wp.name === 'B', JSON.stringify(wp));
   check('the drag sets its heading (toward +y: 90°)', /heading 90°/.test(wp.head), wp.head);
   check('the drag did not leave the camera stuck', wp.orbit === true);
+  check('one surface class: the Class row is hidden', await page.eval(`document.getElementById('drop3d-wp-cls').closest('label').hidden`));
   check('a new waypoint has no place yet: it asks for a click, no Clear, no Drop here',
         wp.place === 'Click a surface in the view' && !wp.clear && !wp.dropBtn, JSON.stringify(wp));
   // A spot on the table near the waypoint: that exact spot becomes its place.

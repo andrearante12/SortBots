@@ -605,6 +605,9 @@
       ui.wpCls.innerHTML = "";
       for (const c of classes) { const o = document.createElement("option"); o.textContent = c; ui.wpCls.appendChild(o); }
       if (wpDraft.place && classes.includes(wpDraft.place.cls)) ui.wpCls.value = wpDraft.place.cls;
+      // One class is no choice (configs/dynamic_segment.yaml surface_classes): the row hides,
+      // its one value still goes with the place.
+      ui.wpCls.closest("label").hidden = classes.length < 2;
       const on = wpDraft.place && surfaceOf(wpDraft.place);
       wpDraft.placeSurface = on ? on.id : null;
       ui.wpop.hidden = false;
@@ -718,6 +721,7 @@
       ui.popCls.innerHTML = "";
       for (const c of classes) { const o = document.createElement("option"); o.textContent = c; ui.popCls.appendChild(o); }
       if (classes.includes(keep)) ui.popCls.value = keep;
+      ui.popCls.closest("label").hidden = classes.length < 2;
       ui.popWho.textContent = who
         ? `${ops.nameOf(who)} drives beside this surface and sets its package down on a free spot near the pin.`
         : "Select the robot carrying the package first (Robots list), then confirm.";

@@ -2481,6 +2481,8 @@
     const keep = $("#drop-cls").value;
     $("#drop-cls").innerHTML = surfaceClasses.map((c) => `<option>${esc(c)}</option>`).join("");
     if (surfaceClasses.includes(keep)) $("#drop-cls").value = keep;
+    // One class is no choice: keep the select (its value goes in the task), hide the row.
+    $("#drop-cls").closest("label").hidden = surfaceClasses.length < 2;
   }
   function openDropPop(x, y, px, py) {
     if (!selected) return toast("Select the robot carrying the package first, then click where to drop it");
