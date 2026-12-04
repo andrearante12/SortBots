@@ -37,7 +37,8 @@
   const NEAR_M = 1.5;              // nearbySurfaces' default reach
   const PLACE_MAX_M = 2.0;         // a place further from its waypoint is refused (maps_lib.PLACE_MAX_DIST_M)
   const MIN_DRAG_M = 0.15;         // a shorter drag sets no heading (0 = map +x)
-  const ROT_R = 0.42;              // the open waypoint's rotation ring, just outside its arrow (m)
+  const ROT_R = 0.46;              // the open waypoint's rotation ring, just outside the robot (m)
+  const ROBOT_URL = "vendor/xlerobot.bin"; // scripts/bake_robot_model.py: the URDF's meshes, base_link frame
   const ROT_SNAP = Math.PI / 12;   // Shift while turning: 15° steps
   const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
 
@@ -60,6 +61,25 @@
       col[i * 3 + 2] = dv.getUint8(b + 8) / 255 * 0.8;
     }
     return { meta, positions: pos, colors: col, count: n };
+  }
+
+  // vendor/xlerobot.bin -> {positions Float32Array (m), colors Float32Array, index Uint32Array}.
+  // Pure, for the tests. Layout: scripts/bake_robot_model.py.
+  function parseRobot(buffer) {
+    const dv = new DataView(buffer);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== "SBRM" || dv.getUint32(4, true) !== 1) throw new Error("not a robot model (SBRM v1)");
+    const nv = dv.getUint32(8, true), nt = dv.getUint32(12, true);
+    const want = 16 + nv * 6 + nv * 4 + nt * 12;
+    if (buffer.byteLength !== want) throw new Error(`robot model is ${buffer.byteLength} bytes, header says ${want}`);
+    const positions = new Float32Array(nv * 3), colors = new Float32Array(nv * 3);
+    let o = 16;
+    for (let i = 0; i < nv * 3; i++, o += 2) positions[i] = dv.getInt16(o, true) / 1000;
+    for (let i = 0; i < nv; i++, o += 4) {
+      colors[i * 3] = dv.getUint8(o) / 255; colors[i * 3 + 1] = dv.getUint8(o + 1) / 255; colors[i * 3 + 2] = dv.getUint8(o + 2) / 255;
+    }
+    const index = new Uint32Array(buffer.slice(o, o + nt * 12));
+    return { positions, colors, index, count: nv, triangles: nt };
   }
 
   // One surface's cells -> triangle positions (two per cell) just over its top. Pure.
@@ -130,6 +150,27 @@
     root.add(pin);
     const wpGroup = new THREE.Group();
     root.add(wpGroup);
+    // The robot drawn at each waypoint: one shared geometry, loaded once; null until then
+    // (or for good, if the file is missing), when a waypoint is drawn without it.
+    let robotGeo = null, robotMat = null, robotLoading = null;
+    const lights = [new THREE.HemisphereLight(0xffffff, 0x404040, 0.9), new THREE.DirectionalLight(0xffffff, 0.6)];
+    lights[1].position.set(2, -3, 5);
+    root.add(...lights);
+    function loadRobot() {
+      if (robotLoading) return robotLoading;
+      robotLoading = fetch(ROBOT_URL).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status)))).then((buf) => {
+        const m = parseRobot(buf);
+        robotGeo = new THREE.BufferGeometry();
+        robotGeo.setAttribute("position", new THREE.BufferAttribute(m.positions, 3));
+        robotGeo.setAttribute("color", new THREE.BufferAttribute(m.colors, 3));
+        robotGeo.setIndex(new THREE.BufferAttribute(m.index, 1));
+        robotGeo.computeVertexNormals();
+        robotGeo.computeBoundingSphere();
+        robotMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+        drawWaypoints();
+      }).catch(() => { /* no model: waypoints keep the disc and chevron */ });
+      return robotLoading;
+    }
     let tool = "drop";            // "drop": click a surface | "wp": click + drag the floor for a waypoint
     let wpDraft = null;           // {name, x, y, yaw, place, prev}: the waypoint the popover edits
     let wpDrag = null;            // {x, y}: the press point while dragging a new waypoint's heading
@@ -416,7 +457,7 @@
     }
     function wpAt(ev) {
       const hit = [];
-      for (const g of wpGroup.children) if (g.userData.wp && g.userData.pick) hit.push(g.userData.pick);
+      for (const g of wpGroup.children) if (g.userData.wp && g.userData.pick) hit.push(...g.userData.pick);
       if (!hit.length) return null;
       ray.setFromCamera(ndcOf(ev), camera);
       const h = ray.intersectObjects(hit, false);
@@ -432,7 +473,7 @@
       g.fillStyle = "#f5c46b"; g.textBaseline = "middle"; g.fillText(text, 12, 23);
       const tex = new THREE.CanvasTexture(c);
       const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
-      sp.scale.set(0.0085 * w, 0.0085 * 44, 1);
+      sp.scale.set(0.0055 * w, 0.0055 * 44, 1);
       sp.renderOrder = 3;
       return sp;
     }
@@ -441,21 +482,36 @@
     function waypointObject(w, color) {
       const g = new THREE.Group();
       const f = model.meta.floor_z + 0.01;
+      const yaw = w.yaw || 0;
+      // A chevron on the floor just ahead of the robot: its heading, readable from straight
+      // above, where the robot's own shape says little.
       const shape = new THREE.Shape();
-      shape.moveTo(0.32, 0); shape.lineTo(-0.16, 0.2); shape.lineTo(-0.06, 0); shape.lineTo(-0.16, -0.2); shape.closePath();
+      shape.moveTo(0.1, 0); shape.lineTo(-0.04, 0.09); shape.lineTo(0, 0); shape.lineTo(-0.04, -0.09); shape.closePath();
       const arrow = new THREE.Mesh(new THREE.ShapeGeometry(shape),
         new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.95, depthTest: false }));
-      arrow.position.set(w.x, w.y, f); arrow.rotation.z = w.yaw || 0; arrow.renderOrder = 2;
-      const disc = new THREE.Mesh(new THREE.CircleGeometry(0.22, 32),
+      arrow.geometry.translate(0.3, 0, 0);
+      arrow.position.set(w.x, w.y, f); arrow.rotation.z = yaw; arrow.renderOrder = 2;
+      const disc = new THREE.Mesh(new THREE.CircleGeometry(0.3, 40),
         new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.18, depthTest: false }));
       disc.position.set(w.x, w.y, f - 0.002); disc.renderOrder = 2;
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.5, 6), new THREE.MeshBasicMaterial({ color }));
-      post.rotation.x = Math.PI / 2; post.position.set(w.x, w.y, f + 0.25);
       const tag = label(w.name);
-      tag.position.set(w.x, w.y, f + 0.62);
-      g.add(disc, arrow, post, tag);
+      tag.position.set(w.x, w.y, f + 1.4);
+      g.add(disc, arrow, tag);
+      const picks = [disc];
+      if (robotGeo) {
+        // The robot as it will park: base_link on the floor, facing the heading.
+        const bot = new THREE.Mesh(robotGeo, robotMat);
+        bot.position.set(w.x, w.y, model.meta.floor_z); bot.rotation.z = yaw;
+        bot.userData = { shared: true, wp: w, robot: true };
+        g.add(bot);
+        picks.push(bot);
+      } else {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.5, 6), new THREE.MeshBasicMaterial({ color }));
+        post.rotation.x = Math.PI / 2; post.position.set(w.x, w.y, f + 0.25);
+        g.add(post);
+      }
       if (w.place) {
-        const pts = [new THREE.Vector3(w.x, w.y, f + 0.5), new THREE.Vector3(w.place.x, w.place.y, w.place.z + 0.02)];
+        const pts = [new THREE.Vector3(w.x, w.y, f + 0.76), new THREE.Vector3(w.place.x, w.place.y, w.place.z + 0.02)];
         const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
           new THREE.LineDashedMaterial({ color, dashSize: 0.06, gapSize: 0.04, depthTest: false }));
         line.computeLineDistances(); line.renderOrder = 2;
@@ -464,13 +520,14 @@
         ring.position.set(w.place.x, w.place.y, w.place.z + 0.015); ring.renderOrder = 2;
         g.add(line, ring);
       }
-      // What a click hits: the disc (big enough to find from far out) and the label.
-      g.userData = { wp: w, pick: disc };
+      // What a click hits: the disc (big enough to find from far out) and the robot.
+      g.userData = { wp: w, pick: picks };
       disc.userData.wp = w;
       return g;
     }
     function disposeGroup(g) {
       g.traverse((o) => {
+        if (o.userData && o.userData.shared) return;     // the robot's geometry outlives its waypoint
         if (o.geometry) o.geometry.dispose();
         if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
       });
@@ -486,7 +543,12 @@
       if (wpDraft) {
         const g = waypointObject(wpDraft, WP_SEL);
         g.userData.pick = null;                              // the draft isn't a click target
-        if (!wpDrag) g.add(rotationRing(wpDraft));
+        if (!wpDrag) {
+          g.add(rotationRing(wpDraft));
+          // the ring's arrow says the heading now; two arrows a few cm apart read as noise
+          const chev = g.children.find((o) => o.geometry && o.geometry.type === "ShapeGeometry");
+          if (chev) chev.visible = false;
+        }
         wpGroup.add(g);
       }
       hooks.requestRender();
@@ -508,8 +570,12 @@
         t.rotation.z = a; t.renderOrder = 2;
         ticks.push(t);
       }
-      const knob = new THREE.Mesh(new THREE.CircleGeometry(0.07, 24), mat(1));
-      knob.position.set(w.x + Math.cos(w.yaw) * ROT_R, w.y + Math.sin(w.yaw) * ROT_R, f + 0.001); knob.renderOrder = 4;   // over the name label, which can sit on it
+      // The forward arrow, on the ring where the robot faces: the handle to turn it by.
+      const head = new THREE.Shape();
+      head.moveTo(0.11, 0); head.lineTo(-0.05, 0.085); head.lineTo(-0.02, 0); head.lineTo(-0.05, -0.085); head.closePath();
+      const knob = new THREE.Mesh(new THREE.ShapeGeometry(head), mat(1));
+      knob.geometry.translate(ROT_R, 0, 0);
+      knob.position.set(w.x, w.y, f + 0.001); knob.rotation.z = w.yaw; knob.renderOrder = 4;
       const pick = new THREE.Mesh(new THREE.RingGeometry(ROT_R - 0.12, ROT_R + 0.14, 48),
         new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
       pick.position.set(w.x, w.y, f);
@@ -805,6 +871,7 @@
       active = true;
       root.visible = true;
       ui.ctl.hidden = false; ui.hint.hidden = false;
+      loadRobot();
       if (hooks.ops && hooks.ops.waypoints) setWaypoints(hooks.ops.waypoints());
       setTool("drop");
       if (model) { applyLimits(); frame(); hooks.setInfo(`drop model · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
@@ -846,5 +913,5 @@
     };
   }
 
-  window.sortbotsDrop = { createPanel, parseModel, surfaceGeometry, nearbySurfaces, BIN_STRIDE };
+  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, BIN_STRIDE };
 })();

@@ -129,6 +129,17 @@ function pureChecks() {
   check('nearbySurfaces: nothing past maxDist', mod.nearbySurfaces(MODEL.meta.surfaces, V, 0.1, 1.9, 0.5).length === 0);
   check('surfaceGeometry: two triangles per cell, just over the top',
         tri.length === MODEL.meta.surfaces[0].cells.length * 18 && Math.abs(tri[2] - 0.76) < 1e-6, `${tri.length} floats, z ${tri[2]}`);
+  // The baked robot (scripts/bake_robot_model.py), as committed.
+  const rb = fs.readFileSync(path.join(WEBUI_DIR, 'vendor', 'xlerobot.bin'));
+  const robot = mod.parseRobot(rb.buffer.slice(rb.byteOffset, rb.byteOffset + rb.byteLength));
+  let zmin = Infinity, zmax = -Infinity, imax = 0;
+  for (let i = 2; i < robot.positions.length; i += 3) { zmin = Math.min(zmin, robot.positions[i]); zmax = Math.max(zmax, robot.positions[i]); }
+  for (const k of robot.index) imax = Math.max(imax, k);
+  check('parseRobot: the baked XLeRobot stands on the floor, about 1.2 m tall, indices in range',
+        Math.abs(zmin) < 0.01 && zmax > 1.0 && zmax < 1.5 && imax < robot.count && robot.triangles > 1000, JSON.stringify({ zmin, zmax, imax, n: robot.count }));
+  threw = false;
+  try { mod.parseRobot(rb.buffer.slice(rb.byteOffset, rb.byteOffset + rb.byteLength - 4)); } catch (e) { threw = true; }
+  check('parseRobot: a truncated file is refused', threw);
 }
 
 // ---------------------------------------------------------------- fake worker
@@ -401,6 +412,10 @@ async function browserChecks() {
   check('a waypoint shows in 3D with its name, and a line to its place', seeded.name === 'A' && seeded.lines === 1 && seeded.sprite, JSON.stringify(seeded));
   const yawShown = await page.eval(`(() => { const g = window.sortbotsCloud.drop.waypointObjects[0]; return g.children.find((o) => o.geometry && o.geometry.type === 'ShapeGeometry').rotation.z; })()`);
   check('its arrow points along its heading', Math.abs(yawShown - 1.571) < 1e-3, yawShown);
+  await waitFor(() => page.eval(`window.sortbotsCloud.drop.waypointObjects[0].children.some((o) => o.userData && o.userData.robot)`), { what: 'robot model at the waypoint' });
+  const bot = await page.eval(`(() => { const r = window.sortbotsCloud.drop.waypointObjects[0].children.find((o) => o.userData && o.userData.robot);
+    return { x: r.position.x, y: r.position.y, yaw: r.rotation.z }; })()`);
+  check('the robot stands at the waypoint, facing its heading', Math.abs(bot.x - 1.5) < 1e-6 && Math.abs(bot.y - 0.2) < 1e-6 && Math.abs(bot.yaw - 1.571) < 1e-3, JSON.stringify(bot));
 
   await page.eval(`document.getElementById('drop3d-wp').click()`);
   check('+ Waypoint switches the tool', (await page.eval(`window.sortbotsCloud.drop.tool`)) === 'wp');
