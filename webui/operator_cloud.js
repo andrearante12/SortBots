@@ -120,7 +120,7 @@
           pop: $("#drop3d-pop"), popAt: $("#drop3d-at"), popCls: $("#drop3d-cls"), popWho: $("#drop3d-who"),
           popGo: $("#drop3d-go"), popCancel: $("#drop3d-cancel"),
           wpAdd: $("#drop3d-wp"), wpop: $("#drop3d-wpop"), wpTitle: $("#drop3d-wp-title"), wpName: $("#drop3d-wp-name"),
-          wpHead: $("#drop3d-wp-head"), wpPlace: $("#drop3d-wp-place"), wpCls: $("#drop3d-wp-cls"),
+          wpHead: $("#drop3d-wp-head"), wpPlace: $("#drop3d-wp-place"), wpClear: $("#drop3d-wp-clear"), wpCls: $("#drop3d-wp-cls"),
           wpSave: $("#drop3d-wp-save"), wpCancel: $("#drop3d-wp-cancel"), wpDrop: $("#drop3d-wp-drop") },
         {
           requestRender: () => { needsRender = true; },

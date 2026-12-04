@@ -414,19 +414,33 @@ async function browserChecks() {
   await sleep(200);
   let wp = await page.eval(`(() => { const q = (s) => document.querySelector(s);
     return { open: !q('#drop3d-wpop').hidden, title: q('#drop3d-wp-title').textContent, name: q('#drop3d-wp-name').value,
-      head: q('#drop3d-wp-head').textContent, places: [...q('#drop3d-wp-place').options].map((o) => o.value + ':' + o.textContent),
+      head: q('#drop3d-wp-head').textContent, place: q('#drop3d-wp-place').textContent, clear: !q('#drop3d-wp-clear').hidden,
+      dropBtn: !q('#drop3d-wp-drop').hidden,
       orbit: window.__dropControls.enabled }; })()`);
   check('a drag on the floor opens a new waypoint, named after the last one', wp.open && wp.title === 'New waypoint' && wp.name === 'B', JSON.stringify(wp));
   check('the drag sets its heading (toward +y: 90°)', /heading 90°/.test(wp.head), wp.head);
   check('the drag did not leave the camera stuck', wp.orbit === true);
-  check('the nearby table is offered as its place, with height and distance',
-        wp.places.length === 2 && wp.places[0].startsWith(':None') && /^0:0\.70 m high · 0\.\d\d m away$/.test(wp.places[1]), wp.places.join(' | '));
-  await page.eval(`(() => { const s = document.getElementById('drop3d-wp-place'); s.value = '0'; s.dispatchEvent(new Event('change')); })()`);
+  check('a new waypoint has no place yet: it asks for a click, no Clear, no Drop here',
+        wp.place === 'Click a surface in the view' && !wp.clear && !wp.dropBtn, JSON.stringify(wp));
+  // A spot on the table near the waypoint: that exact spot becomes its place.
+  const spot = await screenOf(1.1, 1.1, 0.75);
+  await click(spot.x, spot.y);
+  await sleep(150);
+  wp = await page.eval(`(() => { const q = (s) => document.querySelector(s);
+    return { open: !q('#drop3d-wpop').hidden, place: q('#drop3d-wp-place').textContent, clear: !q('#drop3d-wp-clear').hidden,
+      dropBtn: !q('#drop3d-wp-drop').hidden, drop: !q('#drop3d-pop').hidden, tool: window.sortbotsCloud.drop.tool }; })()`);
+  check('a click on the table sets the place, keeps the popover open, opens no drop confirm',
+        wp.open && /^0\.70 m high · 0\.\d\d m away$/.test(wp.place) && wp.clear && wp.dropBtn && !wp.drop && wp.tool === 'wp', JSON.stringify(wp));
+  await page.eval(`document.getElementById('drop3d-wp-clear').click()`);
+  check('Clear takes the place away', (await page.eval(`document.getElementById('drop3d-wp-place').textContent`)) === 'Click a surface in the view');
+  await click(spot.x, spot.y);
+  await sleep(150);
   await page.eval(`document.getElementById('drop3d-wp-save').click()`);
   await waitFor(async () => (await (await fetch(`http://127.0.0.1:${HTTP_PORT}/api/nav_waypoints`)).json()).waypoints.length === 2, { what: 'waypoint saved' });
   const saved = (await (await fetch(`http://127.0.0.1:${HTTP_PORT}/api/nav_waypoints`)).json()).waypoints.find((w) => w.name === 'B');
   check('Save stores it through serve.py with its heading and place on the table',
-        saved && Math.abs(saved.x - 0.4) < 0.06 && Math.abs(saved.yaw - Math.PI / 2) < 0.1 && saved.place && saved.place.z === 0.75 && saved.place.cls === 'table',
+        saved && Math.abs(saved.x - 0.4) < 0.06 && Math.abs(saved.yaw - Math.PI / 2) < 0.1 && saved.place && saved.place.z === 0.75 && saved.place.cls === 'table'
+          && Math.abs(saved.place.x - 1.1) < 0.06 && Math.abs(saved.place.y - 1.1) < 0.06 && saved.placeSurface === undefined,
         JSON.stringify(saved));
   await sleep(200);
   check('after Save: two waypoints in 3D, back to the drop tool',
@@ -438,8 +452,8 @@ async function browserChecks() {
   await sleep(200);
   wp = await page.eval(`(() => { const q = (s) => document.querySelector(s);
     return { open: !q('#drop3d-wpop').hidden, title: q('#drop3d-wp-title').textContent, nameLocked: q('#drop3d-wp-name').disabled,
-      place: q('#drop3d-wp-place').value, drop: !q('#drop3d-pop').hidden }; })()`);
-  check('a click on a waypoint opens it, with its place selected', wp.open && wp.title === 'Waypoint A' && wp.nameLocked && wp.place === '0' && !wp.drop, JSON.stringify(wp));
+      place: q('#drop3d-wp-place').textContent, drop: !q('#drop3d-pop').hidden }; })()`);
+  check('a click on a waypoint opens it, with its place shown', wp.open && wp.title === 'Waypoint A' && wp.nameLocked && /m high/.test(wp.place) && !wp.drop, JSON.stringify(wp));
   if (SCREENSHOT_DIR) {
     const shot = await page.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(path.join(SCREENSHOT_DIR, 'waypoints.png'), Buffer.from(shot.result.data, 'base64'));

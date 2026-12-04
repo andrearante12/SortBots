@@ -169,7 +169,7 @@ Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"
    `{"task_id", "result", "note"}`.
 
 **From a waypoint.** In Drop point mode, a waypoint can have a place on a nearby surface
-(**+ Waypoint**, drag for the heading, choose **Place on**). **Drop here** in its popover
+(**+ Waypoint**, drag for the heading, then click the spot on a surface in the model, within 2 m). **Drop here** in its popover
 saves it and sends the drop with the waypoint's pose as `park`:
 `{"drop": {"x", "y", "cls"}, "park": {"name", "x", "y", "yaw"}}`. Step 1 is then skipped:
 Nav2 drives to that pose, heading included, and no `/map` is needed. The pose travels in the

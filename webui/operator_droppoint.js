@@ -34,7 +34,8 @@
   const SURF = 0x2bb3a3, SURF_HOVER = 0x6ff2df; // teal on the dark scene, brighter under the pointer
   const CLICK_PX = 5;              // a press that moves more than this was an orbit, not a click
   const WP = 0xf5a524, WP_SEL = 0xffd27a; // waypoint amber, brighter when open
-  const NEAR_M = 1.5;              // surfaces this close to a waypoint are offered as its place
+  const NEAR_M = 1.5;              // nearbySurfaces' default reach
+  const PLACE_MAX_M = 2.0;         // a place further from its waypoint is refused (maps_lib.PLACE_MAX_DIST_M)
   const MIN_DRAG_M = 0.15;         // a shorter drag sets no heading (0 = map +x)
   const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
 
@@ -109,7 +110,7 @@
 
   // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, mapSel, build,
   // status, msg, pop, popAt, popCls, popWho, popGo, popCancel, hint, wpAdd, wpop, wpTitle,
-  // wpName, wpHead, wpPlace, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t),
+  // wpName, wpHead, wpPlace, wpClear, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t),
   // workerUrl() -> Promise<string|null>, sourceFor(base), ops} where ops is the operator view's
   // {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop, park?), waypoints(),
   // nextWaypointName(), saveWaypoint(wp, prevName)}.
@@ -340,6 +341,7 @@
       if (!active || !model) return;
       if (wpDrag) { dragHeading(ev); return; }
       if (press) { if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > CLICK_PX) press.moved = true; return; }
+      if (placing()) { const h = hitAt(ev); setHover(h ? h.mesh : null); if (h) return; }
       if (tool === "wp") { canvas.style.cursor = floorAt(ev) ? "crosshair" : ""; return; }
       const w = wpAt(ev);
       if (w) { setHover(null); canvas.style.cursor = "pointer"; return; }
@@ -350,6 +352,7 @@
     // waypoint tool never also orbits the camera.
     function onDownCapture(ev) {
       if (!active || !model || ev.button !== 0 || tool !== "wp") return;
+      if (placing() && hitAt(ev)) return;      // a click on a surface sets the open waypoint's place
       const f = floorAt(ev);
       if (!f) return;
       controls.enabled = false;
@@ -364,6 +367,10 @@
       if (wpDrag) { wpDrag = null; controls.enabled = true; openWpPop(ev); return; }
       const p = press; press = null;
       if (!active || !p || p.moved || ev.button !== 0) return;
+      if (placing()) {
+        const h = hitAt(ev);
+        if (h) { setPlace(h.mesh, h.point); return; }
+      }
       const w = wpAt(ev);
       if (w) { closePop(); editWaypoint(w, ev); return; }
       const h = hitAt(ev);
@@ -479,52 +486,49 @@
       if (Math.hypot(dx, dy) >= MIN_DRAG_M) { wpDraft.yaw = Math.atan2(dy, dx); drawDraft(); }
     }
     const deg = (r) => Math.round(((r * 180) / Math.PI + 360) % 360);
-    function fillPlaces() {
-      const near = nearbySurfaces(model.meta.surfaces, model.meta.voxel, wpDraft.x, wpDraft.y);
-      ui.wpPlace.innerHTML = "";
-      const none = document.createElement("option");
-      none.value = ""; none.textContent = near.length ? "None" : `None (no surface within ${NEAR_M} m)`;
-      ui.wpPlace.appendChild(none);
-      for (const n of near) {
-        const o = document.createElement("option");
-        o.value = String(n.s.id);
-        o.textContent = `${n.s.height.toFixed(2)} m high · ${n.dist.toFixed(2)} m away`;
-        ui.wpPlace.appendChild(o);
-      }
-      ui.wpPlace.disabled = !near.length;
-      // Keep the place it had if that surface is still near; a new place lands on the
-      // surface's nearest point to the waypoint.
-      const cur = wpDraft.place && near.find((n) => Math.abs(n.s.z - wpDraft.place.z) < 0.03
-        && n.s.cells.some(([i, j]) => Math.abs((i + 0.5) * model.meta.voxel - wpDraft.place.x) < model.meta.voxel
-          && Math.abs((j + 0.5) * model.meta.voxel - wpDraft.place.y) < model.meta.voxel));
-      ui.wpPlace.value = cur ? String(cur.s.id) : "";
-      wpDraft._near = near;
+    // The waypoint popover is open: a click on a surface is its place, not a drop.
+    const placing = () => !!wpDraft && !ui.wpop.hidden;
+    // Which surface a saved place is on (same height, over one of its cells), or null.
+    function surfaceOf(place) {
+      const v = model.meta.voxel;
+      return model.meta.surfaces.find((s) => Math.abs(s.z - place.z) < 0.03
+        && s.cells.some(([i, j]) => Math.abs((i + 0.5) * v - place.x) < v && Math.abs((j + 0.5) * v - place.y) < v)) || null;
+    }
+    function renderPlace(note) {
+      const pl = wpDraft.place;
+      ui.wpPlace.textContent = note || (pl
+        ? `${(pl.height != null ? pl.height : pl.z - model.meta.floor_z).toFixed(2)} m high · ${Math.hypot(pl.x - wpDraft.x, pl.y - wpDraft.y).toFixed(2)} m away`
+        : "Click a surface in the view");
+      ui.wpPlace.classList.toggle("set", !!pl && !note);
+      if (ui.wpClear) ui.wpClear.hidden = !pl;
       showDrop();
       highlightPlace();
     }
     function highlightPlace() {
       for (const m of surfMeshes) if (m !== hover) m.material.color.setHex(SURF);
-      const id = ui.wpPlace.value;
-      const m = id !== "" && surfMeshes.find((x) => String(x.userData.surface.id) === id);
+      const sid = wpDraft && wpDraft.placeSurface;
+      const m = sid != null && surfMeshes.find((x) => x.userData.surface.id === sid);
       if (m) m.material.color.setHex(SURF_HOVER);
       hooks.requestRender();
     }
-    ui.wpPlace.addEventListener("change", () => {
+    // The exact spot clicked, on the surface's top; refused past PLACE_MAX_M, which the
+    // server would refuse anyway.
+    function setPlace(mesh, point) {
+      const s = mesh.userData.surface;
+      const d = Math.hypot(point.x - wpDraft.x, point.y - wpDraft.y);
+      if (d > PLACE_MAX_M) { renderPlace(`That spot is ${d.toFixed(1)} m away; the most is ${PLACE_MAX_M} m.`); return; }
+      wpDraft.place = { x: +point.x.toFixed(3), y: +point.y.toFixed(3), z: s.z, height: s.height, cls: ui.wpCls.value || "table" };
+      wpDraft.placeSurface = s.id;
+      drawDraft(); renderPlace();
+    }
+    if (ui.wpClear) ui.wpClear.addEventListener("click", () => {
       if (!wpDraft) return;
-      const n = wpDraft._near.find((x) => String(x.s.id) === ui.wpPlace.value);
-      wpDraft.place = n ? { x: +n.x.toFixed(3), y: +n.y.toFixed(3), z: n.s.z, height: n.s.height,
-        cls: ui.wpCls.value || "table" } : null;
-      drawDraft(); showDrop(); highlightPlace();
+      wpDraft.place = null; wpDraft.placeSurface = null;
+      drawDraft(); renderPlace();
     });
     // "Drop here" needs a place to drop on; without one the waypoint is only a pose.
     function showDrop() { if (ui.wpDrop) ui.wpDrop.hidden = !(wpDraft && wpDraft.place); }
     ui.wpCls.addEventListener("change", () => { if (wpDraft && wpDraft.place) wpDraft.place.cls = ui.wpCls.value; });
-    function placePop(el, ev) {
-      const host = el.offsetParent || canvas.parentElement, hr = host.getBoundingClientRect();
-      const px = ev.clientX - hr.left, py = ev.clientY - hr.top;
-      el.style.left = `${Math.max(8, Math.min(hr.width - el.offsetWidth - 8, px + 14))}px`;
-      el.style.top = `${Math.max(8, Math.min(hr.height - el.offsetHeight - 8, py + 14))}px`;
-    }
     function openWpPop(ev) {
       if (!wpDraft) return;
       ui.wpTitle.textContent = wpDraft.prev ? `Waypoint ${wpDraft.prev}` : "New waypoint";
@@ -534,10 +538,12 @@
       ui.wpCls.innerHTML = "";
       for (const c of classes) { const o = document.createElement("option"); o.textContent = c; ui.wpCls.appendChild(o); }
       if (wpDraft.place && classes.includes(wpDraft.place.cls)) ui.wpCls.value = wpDraft.place.cls;
-      fillPlaces();
+      const on = wpDraft.place && surfaceOf(wpDraft.place);
+      wpDraft.placeSurface = on ? on.id : null;
       ui.wpop.hidden = false;
-      placePop(ui.wpop, ev);
-      (wpDraft.prev ? ui.wpPlace : ui.wpName).focus();
+      ui.hint.textContent = "Click a surface for the waypoint's place, within 2 m · drag to orbit · scroll to zoom";
+      renderPlace();
+      if (!wpDraft.prev) ui.wpName.focus();
       hooks.requestRender();
     }
     function editWaypoint(w, ev) {
@@ -547,7 +553,9 @@
       openWpPop(ev);
     }
     function closeWpPop() {
+      const was = !ui.wpop.hidden;
       ui.wpop.hidden = true;
+      if (was) setTool(tool);                 // its hint back
       if (wpDraft) { wpDraft = null; drawWaypoints(); }
       for (const m of surfMeshes) if (m !== hover && m !== (picked && picked.mesh)) m.material.color.setHex(SURF);
       hooks.requestRender();

@@ -500,15 +500,21 @@
   #drop3d-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
   #drop3d-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
   #drop3d-wp.active { background: var(--accent, #f5a524); color: #111; border-color: transparent; }
-  #drop3d-wpop { position: absolute; z-index: 4; width: 280px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  /* Docked top right, not at the pointer: open, it waits for a click on a surface near the
+     waypoint, and beside the pointer it covered exactly that surface. */
+  #drop3d-wpop { position: absolute; top: 64px; right: 14px; z-index: 4; width: 280px; max-width: calc(100% - 28px); box-sizing: border-box; grid-template-columns: minmax(0, 1fr); background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
                  box-shadow: 0 6px 24px var(--shadow); padding: 10px 12px; display: grid; gap: 8px; }
   #drop3d-wpop[hidden] { display: none; }
   #drop3d-wpop h3 { margin: 0; font-size: .9rem; }
   #drop3d-wpop .muted { display: block; font-weight: 400; color: var(--muted); font-size: .78rem; margin-top: 2px; }
   #drop3d-wpop label { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
   #drop3d-wpop label > span { width: 64px; flex: none; color: var(--muted); }
-  #drop3d-wpop input, #drop3d-wpop select { flex: 1; min-width: 0; padding: 3px 6px; }
+  #drop3d-wpop input, #drop3d-wpop select { flex: 1; min-width: 0; width: 0; box-sizing: border-box; padding: 3px 6px; }
   #drop3d-wpop .row { display: flex; gap: 8px; justify-content: flex-end; }
+  #drop3d-wpop .place { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop3d-wpop .place .k { width: 64px; flex: none; color: var(--muted); }
+  #drop3d-wpop #drop3d-wp-place { flex: 1; min-width: 0; color: var(--muted); font-style: italic; }
+  #drop3d-wpop #drop3d-wp-place.set { color: var(--ink); font-style: normal; }
   #comms { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   /* An on/off switch, not a button: it layers the model over the map, it doesn't
      change view, so it must not read as a third tab next to Map / 3D cloud. */
@@ -1017,7 +1023,7 @@
     <div id="drop3d-wpop" hidden role="dialog" aria-label="Waypoint">
       <h3><span id="drop3d-wp-title">New waypoint</span> <span id="drop3d-wp-head" class="muted"></span></h3>
       <label><span>Name</span><input id="drop3d-wp-name" maxlength="32" aria-label="Waypoint name"></label>
-      <label><span>Place on</span><select id="drop3d-wp-place" aria-label="Nearby surface to place on" title="Surfaces near the waypoint, nearest first: where the arm sets a package down from here"></select></label>
+      <div class="place"><span class="k">Place on</span><span id="drop3d-wp-place" aria-live="polite" title="Click a surface in the view, within 2 m: where the arm sets a package down from here">Click a surface in the view</span><button class="btn small" type="button" id="drop3d-wp-clear" hidden title="No place: the waypoint is only a pose">Clear</button></div>
       <label><span>Class</span><select id="drop3d-wp-cls" aria-label="Surface class to look for"></select></label>
       <div class="row"><button class="btn small" type="button" id="drop3d-wp-cancel">Cancel</button><button class="btn small" type="button" id="drop3d-wp-drop" hidden title="Save the waypoint, then send the selected robot: it parks here, facing this way, and sets its package down on the chosen surface">Drop here</button><button class="btn small primary" type="button" id="drop3d-wp-save">Save</button></div>
     </div>
