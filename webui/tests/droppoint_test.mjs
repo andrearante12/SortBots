@@ -444,7 +444,17 @@ async function browserChecks() {
     const shot = await page.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(path.join(SCREENSHOT_DIR, 'waypoints.png'), Buffer.from(shot.result.data, 'base64'));
   }
-  await page.eval(`document.getElementById('drop3d-wp-cancel').click()`);
+  check('a waypoint with a place offers Drop here', !(await page.eval(`document.getElementById('drop3d-wp-drop').hidden`)));
+  await page.eval(`document.getElementById('drop3d-wp-drop').click()`);
+  await sleep(200);
+  const parked = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/robot_0/dispatch_task').map((x) => JSON.parse(x.msg.data)))`)).at(-1);
+  check('Drop here sends a drop on its place, parked at the waypoint\'s pose',
+        parked && parked.park && parked.park.name === 'A' && Math.abs(parked.park.yaw - 1.571) < 1e-3
+          && parked.drop && parked.drop.cls === 'table' && parked.drop.z === 0.75, JSON.stringify(parked));
+  check('after Drop here the popover closes', await page.eval(`document.getElementById('drop3d-wpop').hidden`));
+  const prow = await page.eval(`(() => { const t = window.__operator.tasks.filter((x) => x.kind === 'drop').at(-1); return t && t.park ? t.park.name : null; })()`);
+  check('the task list has it, from waypoint A', prow === 'A', prow);
+  await page.eval(`(() => { const b = document.getElementById('drop3d-wp'); b.click(); b.click(); })()`); // drop tool, as after a Save
 
   // F. Build posts a drop job; the finished model is picked and loaded by itself.
   const reqsBefore = worker.dropRequests.length;

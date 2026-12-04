@@ -1019,7 +1019,7 @@
       <label><span>Name</span><input id="drop3d-wp-name" maxlength="32" aria-label="Waypoint name"></label>
       <label><span>Place on</span><select id="drop3d-wp-place" aria-label="Nearby surface to place on" title="Surfaces near the waypoint, nearest first: where the arm sets a package down from here"></select></label>
       <label><span>Class</span><select id="drop3d-wp-cls" aria-label="Surface class to look for"></select></label>
-      <div class="row"><button class="btn small" type="button" id="drop3d-wp-cancel">Cancel</button><button class="btn small primary" type="button" id="drop3d-wp-save">Save</button></div>
+      <div class="row"><button class="btn small" type="button" id="drop3d-wp-cancel">Cancel</button><button class="btn small" type="button" id="drop3d-wp-drop" hidden title="Save the waypoint, then send the selected robot: it parks here, facing this way, and sets its package down on the chosen surface">Drop here</button><button class="btn small primary" type="button" id="drop3d-wp-save">Save</button></div>
     </div>
     <div id="drop3d-pop" hidden role="dialog" aria-label="Drop the package here">
       <h3>Drop here <span id="drop3d-at" class="muted"></span></h3>

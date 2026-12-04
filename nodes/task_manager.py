@@ -45,6 +45,13 @@ drives there, then the arm finds a free spot on the table and places it (nodes/a
     task_manager --[[/<robot>/arm_task: {"cmd": "drop", "task_id", "x", "y", "cls"}]]--> arm_driver
     arm_driver   --[[/<robot>/pick_result: {"task_id", "result"}]]--> task_manager
 
+A drop task can also say where to park: `{"drop": {...}, "park": {"name", "x", "y", "yaw"}}`,
+a waypoint with a place on a nearby surface (the 3D view's Drop point mode,
+maps_lib.validate_waypoints `place`). Then Nav2 drives to that pose as the operator set it,
+heading included, and drop_approach is not asked: the operator already chose the side of the
+table to work from. The pose comes in the dispatch, not by name, so a waypoint saved a moment
+before (its POST still in flight) can't race the file read.
+
 Its own topic, not pick_request: there arm_driver takes {"cmd": "cancel"} from anyone and the
 operator's own picks share it, so a task's cancel aborted whatever the arm was doing. On
 arm_task a cancel names its task, and arm_driver stops only that one.
@@ -132,6 +139,9 @@ NAV_RETRY_SEC = 3.0
 # what normally end a stuck pick, long before this does.
 PICK_TIMEOUT_SEC = 300.0
 
+# A drop task's park pose and its drop point: at most this far apart (maps_lib.PLACE_MAX_DIST_M).
+PARK_MAX_DIST_M = 2.0
+
 
 class Task:
     """One queued job, its waypoints resolved to poses AT DISPATCH.
@@ -156,6 +166,8 @@ class Task:
         self.drop = drop if kind == "drop" else None
         self.kind = kind
         self.stops = stops
+        # a drop task given its parking pose (a waypoint with a place): drive there, no approach search
+        self.parked = kind == "drop" and stops[0] is not None
         # The load is already on board (nodes/fleet_tasks.py re-dispatches a
         # fleet task whose dropoff leg failed): skip the pickup leg and its
         # dwell, drive straight to the dropoff.
@@ -172,7 +184,9 @@ class Task:
 
     def summary(self) -> dict:
         if self.kind == "drop":
-            return {"task_id": self.task_id, "kind": "drop", "drop": dict(self.drop)}
+            park = self.stops[0] if self.parked else None
+            return {"task_id": self.task_id, "kind": "drop", "drop": dict(self.drop),
+                    **({"at": park.name} if park else {})}
         if self.kind == "goto":
             return {"task_id": self.task_id, "kind": "goto", "goto": self.stops[0].name}
         name = lambda s: s.name if s is not None else "here"  # noqa: E731
@@ -297,7 +311,22 @@ class TaskManager(Node):
                         and isinstance(d.get("cls", "table"), str)):
                     self._reject(task_id, "a drop task needs drop {x, y, cls}: the pin on the map")
                     return
-                task = Task("drop", [None], task_id=task_id,
+                park = payload.get("park")
+                if park is not None:
+                    try:
+                        park = Waypoint({"name": str(park.get("name", "park")), "x": park["x"],
+                                         "y": park["y"], "yaw": park.get("yaw", 0.0)})
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        self._reject(task_id, f"bad park pose {payload.get('park')!r}: want {{name, x, y, yaw}}")
+                        return
+                    if not all(math.isfinite(v) for v in (park.x, park.y, park.yaw)):
+                        self._reject(task_id, "the park pose must be finite numbers")
+                        return
+                    # the same limit maps_lib puts on a waypoint's place: further is not "nearby"
+                    if math.hypot(d["x"] - park.x, d["y"] - park.y) > PARK_MAX_DIST_M:
+                        self._reject(task_id, f"the drop is more than {PARK_MAX_DIST_M:g} m from {park.name}")
+                        return
+                task = Task("drop", [park], task_id=task_id,
                             drop={"x": float(d["x"]), "y": float(d["y"]), "cls": d.get("cls", "table")})
                 self.queue.append(task)
                 self.get_logger().info(f"queued drop task {task.task_id}: {task.drop} (queue depth {len(self.queue)})")
@@ -542,8 +571,11 @@ class TaskManager(Node):
 
     def _begin_drop(self) -> None:
         """A drop task's start: the approach pose beside the pinned table, from the map now."""
-        import drop_approach   # numpy: only a drop task needs it
         task = self.current_task
+        if task.parked:
+            self.get_logger().info(f"drop {task.task_id}: parking at waypoint {task.stops[0].name}")
+            return self._start_nav(task.stops[0], next_state="NAV_TO_DROPOFF")
+        import drop_approach   # numpy: only a drop task needs it
         m = self._map
         if m is None:
             return self._fail(task, "no /map yet to choose where to park beside the table")

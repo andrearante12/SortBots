@@ -168,6 +168,14 @@ Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"
    segmenter calls `table`. The answer is `/robot_0/pick_result`
    `{"task_id", "result", "note"}`.
 
+**From a waypoint.** In Drop point mode, a waypoint can have a place on a nearby surface
+(**+ Waypoint**, drag for the heading, choose **Place on**). **Drop here** in its popover
+saves it and sends the drop with the waypoint's pose as `park`:
+`{"drop": {"x", "y", "cls"}, "park": {"name", "x", "y", "yaw"}}`. Step 1 is then skipped:
+Nav2 drives to that pose, heading included, and no `/map` is needed. The pose travels in the
+task, not by name, so the save's POST cannot race the file read. task_manager refuses a park
+more than 2 m from the drop, the same limit `maps_lib` puts on a place.
+
 The segmenter runs by default on robot runs (`webui/session.py` REAL_RUN_DEFAULTS, its
 TensorRT server on the host: `scripts/jetson.sh seg start`). For the table mask, **re-export
 the detector once** with `scripts/dynamic_seg_models.sh export`, then rebuild the engines

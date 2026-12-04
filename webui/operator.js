@@ -1150,7 +1150,7 @@
     DONE: ["done", "done"], FAILED: ["failed", "failed"], CANCELLED: ["cancelled", ""],
   }[t.state] || [t.state.toLowerCase(), "active"]);
   const taskTitle = (t) => (t.kind === "goto" && t.goto ? `Go to ${esc(t.goto)}`
-    : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)}${t.drop.height != null ? `, ${(+t.drop.height).toFixed(2)} m up` : ""})`
+    : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)}${t.drop.height != null ? `, ${(+t.drop.height).toFixed(2)} m up` : ""})${t.park ? ` from ${esc(t.park.name)}` : ""}`
     : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}` : `Task ${esc(t.id)}`);
 
   function renderTasks() {
@@ -2524,10 +2524,11 @@
       saveWaypoints(prev ? waypoints.map((w) => (w.name === prev ? wp : w)) : rest.concat([wp]));
       toast(prev ? `Saved ${wp.name}` : `Added waypoint ${wp.name}${wp.place ? ", with a place" : ""}`);
     },
-    queueDrop(drop) {
-      const who = queueTask({ drop }, selected);
+    // park: a waypoint's pose {name, x, y, yaw} to drive to first (task_manager `park`).
+    queueDrop(drop, park) {
+      const who = queueTask(park ? { drop, park } : { drop }, selected);
       renderTasks();
-      toast(`Drop on ${drop.cls} queued for ${nameOf(who)}`);
+      toast(`Drop on ${drop.cls}${park ? ` from ${park.name}` : ""} queued for ${nameOf(who)}`);
       return who;
     },
   };

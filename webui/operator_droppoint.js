@@ -109,9 +109,9 @@
 
   // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, mapSel, build,
   // status, msg, pop, popAt, popCls, popWho, popGo, popCancel, hint, wpAdd, wpop, wpTitle,
-  // wpName, wpHead, wpPlace, wpCls, wpSave, wpCancel}; hooks: {requestRender(), setInfo(t),
+  // wpName, wpHead, wpPlace, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t),
   // workerUrl() -> Promise<string|null>, sourceFor(base), ops} where ops is the operator view's
-  // {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop), waypoints(),
+  // {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop, park?), waypoints(),
   // nextWaypointName(), saveWaypoint(wp, prevName)}.
   function createPanel(ctx, ui, hooks) {
     const { THREE, scene, camera, controls, canvas } = ctx;
@@ -499,6 +499,7 @@
           && Math.abs((j + 0.5) * model.meta.voxel - wpDraft.place.y) < model.meta.voxel));
       ui.wpPlace.value = cur ? String(cur.s.id) : "";
       wpDraft._near = near;
+      showDrop();
       highlightPlace();
     }
     function highlightPlace() {
@@ -513,8 +514,10 @@
       const n = wpDraft._near.find((x) => String(x.s.id) === ui.wpPlace.value);
       wpDraft.place = n ? { x: +n.x.toFixed(3), y: +n.y.toFixed(3), z: n.s.z, height: n.s.height,
         cls: ui.wpCls.value || "table" } : null;
-      drawDraft(); highlightPlace();
+      drawDraft(); showDrop(); highlightPlace();
     });
+    // "Drop here" needs a place to drop on; without one the waypoint is only a pose.
+    function showDrop() { if (ui.wpDrop) ui.wpDrop.hidden = !(wpDraft && wpDraft.place); }
     ui.wpCls.addEventListener("change", () => { if (wpDraft && wpDraft.place) wpDraft.place.cls = ui.wpCls.value; });
     function placePop(el, ev) {
       const host = el.offsetParent || canvas.parentElement, hr = host.getBoundingClientRect();
@@ -550,22 +553,42 @@
       hooks.requestRender();
     }
     ui.wpCancel.addEventListener("click", closeWpPop);
-    ui.wpSave.addEventListener("click", () => {
-      if (!wpDraft || !hooks.ops || !hooks.ops.saveWaypoint) return;
+    // The draft as a waypoint, or null (and why, in the popover) when its name won't do.
+    function draftWaypoint() {
       const name = ui.wpName.value.trim();
       const taken = wpList.some((w) => w.name === name && w.name !== wpDraft.prev);
       if (!name || name.length > 32 || taken) {
         ui.wpHead.textContent = !name ? "A waypoint needs a name." : taken ? `There is already a waypoint called ${name}.`
           : "Waypoint names are at most 32 characters.";
-        return;
+        return null;
       }
       const wp = { name, x: +wpDraft.x.toFixed(3), y: +wpDraft.y.toFixed(3), yaw: +wpDraft.yaw.toFixed(3) };
       if (wpDraft.place) wp.place = { ...wpDraft.place, cls: ui.wpCls.value || wpDraft.place.cls || "table" };
+      return wp;
+    }
+    function saveDraft(wp) {
       hooks.ops.saveWaypoint(wp, wpDraft.prev);
       // Shown at once; the operator view's save sends the list back through setWaypoints.
-      wpList = wpList.filter((w) => w.name !== (wpDraft.prev || name)).concat([wp]);
+      wpList = wpList.filter((w) => w.name !== (wpDraft.prev || wp.name)).concat([wp]);
       closeWpPop();
       setTool("drop");
+    }
+    ui.wpSave.addEventListener("click", () => {
+      if (!wpDraft || !hooks.ops || !hooks.ops.saveWaypoint) return;
+      const wp = draftWaypoint();
+      if (wp) saveDraft(wp);
+    });
+    // Save, then the drop task with the waypoint's pose as where to park (task_manager `park`):
+    // sent in the task, so it doesn't wait on the save reaching the file.
+    if (ui.wpDrop) ui.wpDrop.addEventListener("click", () => {
+      if (!wpDraft || !wpDraft.place || !hooks.ops || !hooks.ops.saveWaypoint || !hooks.ops.queueDrop) return;
+      if (!hooks.ops.selected()) { ui.wpHead.textContent = "Select the robot carrying the package first."; return; }
+      const wp = draftWaypoint();
+      if (!wp) return;
+      const p = wp.place;
+      hooks.ops.queueDrop({ x: p.x, y: p.y, cls: p.cls, z: p.z, ...(p.height != null ? { height: p.height } : {}) },
+        { name: wp.name, x: wp.x, y: wp.y, yaw: wp.yaw });
+      saveDraft(wp);
     });
     ui.wpop.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && e.target !== ui.wpCancel) { e.preventDefault(); ui.wpSave.click(); }
