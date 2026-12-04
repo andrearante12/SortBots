@@ -1,0 +1,46 @@
+# The support robot's base: a Waveshare UGV Rover (6-wheel skid steer) driven by its ESP32
+# driver board, Waveshare's ugv_base_ros firmware (v0.93, rebuilt 2026-12-03 with the IMU's
+# DMP compiled in: docs/real-robot.md, "Support robot"). nodes/base_driver.py picks
+# nodes/ugv_base.py for it from `type`; configs/robots.yaml names this file per robot.
+type: waveshare_ugv
+
+# The board's own USB port (a CH343 USB-serial chip), NOT the /dev/ttyTHS0 UART Waveshare's
+# docs name: that is what the Jetson has wired on this rover (checked 2026-12-03). By id, so
+# another USB serial device can't renumber it.
+port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_58A6068939-if00
+
+# Firmware geometry for main type 2 (UGV Rover): its T:13 command splits X/Z into left/right
+# wheel speeds with this track width, and wheel odometry turns the other way with it. Skid
+# steer slips in a turn, so heading comes from the IMU's gyro when it is live (yaw_source).
+track_width_m: 0.172
+# imu = integrate the gyro's z rate (the wheels' own yaw is badly off on skid steer);
+# wheels = (right - left) / track_width. imu falls back to wheels while the IMU reads zeros.
+yaw_source: imu
+# +1 if the board's IMU z axis points up (counter-clockwise turns read positive). Not yet
+# checked on the robot the right way up: turn it left in place and see base_status odom.yaw.
+imu_yaw_sign: 1
+
+# Opening the port resets the ESP32 (its auto-reset circuit, even with RTS/DTR held low),
+# and its boot takes ~3 s with the wifi in AP mode (it was ~20 s while it still tried to join
+# a saved network). The driver holds the port for its whole life for that reason, and waits
+# this long for the first feedback before calling the board silent.
+boot_timeout_s: 15
+
+# The firmware stops the motors by itself when no command has come for this long
+# ({"T":136}; its default is 3000). The driver resends at 10 Hz, so 500 ms is five misses.
+firmware_heartbeat_ms: 500
+
+speed_levels:
+  - {xy_mps: 0.1, theta_dps: 30}
+  - {xy_mps: 0.2, theta_dps: 60}
+  - {xy_mps: 0.35, theta_dps: 90}
+
+accel_mps2: 0.8
+alpha_dps2: 180
+estop_decel_mps2: 2.5
+watchdog_s: 0.3
+
+ros:
+  # The cap on every cmd_vel (index into speed_levels). L2 = 0.35 m/s.
+  speed_level: 2
+  watchdog_s: 0.5

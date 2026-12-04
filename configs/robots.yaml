@@ -22,6 +22,14 @@ default: robot_0
 default_robots: 2
 robots:
   - id: robot_0
+    # role: worker robots map, navigate and pick (the XLeRobot: D435, omni base, arm).
+    # support robots run the camera-less stack (scripts/run_robot.sh --sensors none):
+    # drive, telemetry and the fleet link. A console on a robot serves only its own robot
+    # and only scenarios with its role (webui/session.py console_robot).
+    role: worker
+    # Which robot a Jetson is: its hostname (scripts/jetson.sh passes it into the
+    # container as SORTBOTS_HOST). SORTBOTS_ROBOT_ID set on the host wins over this.
+    hosts: [jetson-orin]
     spawn:
       # Deep in the western rack aisle (dashboard click ~(-7.15, 11.62) on
       # an explored free cell). Racks run along +y with x-centers ~5 m
@@ -36,6 +44,14 @@ robots:
       # robot; serve.py's /api/robots lists just those on the Jetson.
       real: [0.0, 0.0, 0.0]
   - id: robot_1
+    # The support robot (2026-12-03): a Waveshare UGV Rover on its own Jetson (hostname
+    # orin3, tailnet ugv-orin). No camera yet: comms tests now, multi-robot mapping once it
+    # has one. Its base is the ESP32 driver board (nodes/ugv_base.py).
+    role: support
+    hosts: [orin3, ugv-orin]
+    base_config: configs/drive_base_ugv.yaml
+    # Its own boot scenario, in place of configs/jetson.yaml's (the worker's).
+    autostart: real_support_drive
     spawn:
       # Deep in the eastern rack aisle (dashboard click ~(1.23, 13.69)).
       # Paired with robot_0 at (-7.15, 11.62) — different corridors, similar
@@ -44,6 +60,9 @@ robots:
       nvidia: [1.23, 13.69, 0.05]
       # Primitive scene: east side, clear of shelf_1/shelf_3.
       primitive: [3.0, 1.0, 0.05]
+      # Its own Jetson, its own SLAM origin, the same as robot_0's: two real robots are
+      # not in one frame until multi-robot mapping aligns them.
+      real: [0.0, 0.0, 0.0]
   # robot_2..robot_5 (2026-10-24): for fleets past two, chiefly comms tests
   # (multi-hop needs a relay between two robots out of each other's range).
   # nvidia poses are free cells on an explored grid of the warehouse, at least
