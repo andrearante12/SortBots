@@ -166,7 +166,7 @@
         robotGeo.setIndex(new THREE.BufferAttribute(m.index, 1));
         robotGeo.computeVertexNormals();
         robotGeo.computeBoundingSphere();
-        robotMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+        robotMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }); // the URDF meshes are open shells
         drawWaypoints();
       }).catch(() => { /* no model: waypoints keep the disc and chevron */ });
       return robotLoading;

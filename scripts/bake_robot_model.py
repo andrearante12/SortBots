@@ -35,6 +35,7 @@ URDF_CANDIDATES = [
     Path.home() / "sortbots_ws/third_party/XLeRobot/simulation/Maniskill/assets/xlerobot/xlerobot.urdf",
 ]
 OUT = REPO / "webui" / "vendor" / "xlerobot.bin"
+MIN_AREA = 0.9   # a decimated part keeps at least this much of its surface area
 
 
 def rpy_matrix(r, p, y):
@@ -131,8 +132,17 @@ def main() -> int:
         mesh.merge_vertices()
         share = max(12, int(args.faces * len(mesh.faces) / total))
         v, f = np.asarray(mesh.vertices, np.float32), np.asarray(mesh.faces, np.int64)
-        if len(f) > share:
-            v, f = fast_simplification.simplify(v, f, target_reduction=1 - share / len(f))
+        # A thin, already low-poly part (the head's mast) falls apart under decimation: at its
+        # share it kept 38% of its area and the robot had no neck (2026-12-04). So each part
+        # gets less and less reduction until it keeps MIN_AREA of its surface, or none at all.
+        area = mesh.area
+        keep = share / len(f)
+        while keep < 1:
+            v2, f2 = fast_simplification.simplify(v, f, target_reduction=1 - keep)
+            if trimesh.Trimesh(v2, f2, process=False).area >= MIN_AREA * area:
+                v, f = v2, f2
+                break
+            keep *= 2
         V.append(v)
         C.append(np.tile(np.array([*np.clip(np.array(rgb) * 255, 0, 255), 0], np.uint8), (len(v), 1)))
         F.append(f + n)
