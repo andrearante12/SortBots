@@ -325,8 +325,8 @@ operator view's REAL/SIM menu lists them under Workers and Support (`configs/con
 |---|---|---|
 | Jetson | hostname `jetson-orin` | hostname `orin3`, tailnet `ugv-orin`, user `orin3` |
 | Base | XLeRobot omni, Feetech servos (`drive_base.yaml`) | UGV skid steer, ESP32 driver board (`drive_base_ugv.yaml`) |
-| Sensors | D435 | none yet; the board's IMU (ICM-20948) |
-| Stack | `sortbots_bringup.launch.py` | `sortbots_support.launch.py` (`run_robot.sh --sensors none`) |
+| Sensors | D435 | CSI colour camera (IMX219, CAM0), no depth; the board's IMU (ICM-20948) |
+| Stack | `sortbots_bringup.launch.py` | `sortbots_support.launch.py` (`run_robot.sh --sensors color`) |
 | Boot scenario | `configs/jetson.yaml` (`real_map_fresh`) | `robots.yaml` `autostart: real_support_drive` |
 
 **Which robot a Jetson is.** `scripts/jetson.sh console` passes the host's name into the
@@ -343,7 +343,28 @@ the scenario file says.
   odometry, and nothing drives a task it wins. Start the relay first:
   `scripts/jetson.sh bridge start BUNDLE`.
 
-There is no map or Nav2 without a camera. The pad drives it, and its strafe is ignored.
+There is no map or Nav2 without a depth camera. The pad drives it, and its strafe is ignored.
+
+**The camera** (`robots.yaml` `camera: csi`) is a Waveshare IMX219 on a CSI ribbon, in CAM0.
+
+- **Enabling it (done once on this Jetson):** the jetson-io overlay `Camera IMX219-A`:
+  `sudo /opt/nvidia/jetson-io/config-by-hardware.py -n 2="Camera IMX219-A"`, then a reboot.
+  That gives `/dev/video0`, and the kernel logs `imx219 9-0010 bound`.
+- **Power it off before (re)seating the ribbon,** with the contacts facing down. A reversed
+  cable stopped the Jetson coming back on the network.
+- **Why it runs on the host:** the camera needs NVIDIA's Argus, which the container
+  doesn't have. `scripts/jetson.sh cam start` captures 1640×1232 and serves 640×480 JPEG
+  at 15 fps on `127.0.0.1:7330`. `jetson.sh console` starts it on the support robot.
+- **The ROS side:** `nodes/csi_camera.py` (`sensors: color`) republishes it as
+  `/robot_1/camera/rgb`, `/rgb/compressed` and `camera_info`, so the operator view's camera
+  tile works unchanged.
+- **Intrinsics are nominal:** colour only, so it's a drive view, not a mapping input.
+- **The video server follows this robot:** the console's `web_video_server` and its
+  watchdog run whenever the robot has a camera, and the watchdog probes this robot's
+  topic, not `robot_0`'s.
+- **A support robot with no camera skips both.** The watchdog probing a topic nobody
+  published SIGKILLed the server every 25 s, and the leaked Fast DDS participants broke
+  discovery (2026-12-04).
 
 **The base** (`nodes/ugv_base.py`, picked by `base_driver.py` from the config's `type`):
 
