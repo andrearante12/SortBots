@@ -38,6 +38,10 @@ platform:=real`. Runbook: `docs/real-robot.md`.
   view's **Robot** view, `serve.py --drive` on the machine the robot is plugged
   into (`docs/drive.md`). The arm's own tools (`scripts/arm.sh`, `handeye pick`)
   run in the `lerobot` env; one process owns a servo board or the D435 at a time.
+- A second real robot, the **support** UGV (`robot_1`, its own Jetson `orin3`/`ugv-orin`, no
+  camera yet): `robots.yaml` `role`/`hosts` decide which robot a Jetson's console is, and
+  `run_robot.sh --sensors none` is its camera-less stack. Its base is the Waveshare ESP32
+  board (`nodes/ugv_base.py`). Runbook: `docs/real-robot.md`, "The support robot".
 - The arm's calibration is in the repo (`configs/calibration/`), not only in
   `~/.cache`: `scripts/calibration.sh install` on a new machine, `save` and commit
   after recalibrating. On the Jetson the Robot view runs on the host (miniforge's
