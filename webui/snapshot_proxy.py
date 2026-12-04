@@ -84,7 +84,10 @@ class SnapshotProxy:
         return bool(TOPIC_RE.match(topic or ""))
 
     def url_for(self, topic: str) -> str:
-        q = urllib.parse.urlencode({"topic": topic, "qos_profile": "sensor_data"})
+        # safe="/": web_video_server 3.1.0 closes the connection without an answer when the
+        # topic's slashes come as %2F, so every tile got a 502 (diagnosed on the Jetson
+        # 2026-12-04). valid_topic already limits a topic to plain ROS name characters.
+        q = urllib.parse.urlencode({"topic": topic, "qos_profile": "sensor_data"}, safe="/")
         return f"{self.base}/snapshot?{q}"
 
     def get(self, topic: str) -> bytes | None:

@@ -119,6 +119,8 @@ def test_upstream_url_keeps_sensor_data_qos():
     q = parse_qs(urlsplit(up.urls[0]).query)
     assert urlsplit(up.urls[0]).path == "/snapshot"
     assert q == {"topic": [TOPIC], "qos_profile": ["sensor_data"]}
+    # the slashes go as they are: web_video_server 3.1.0 drops a %2F topic unanswered
+    assert f"topic={TOPIC}&" in urlsplit(up.urls[0]).query
 
 
 def test_only_plain_ros_names_pass():
