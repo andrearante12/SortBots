@@ -2,6 +2,10 @@
 
 ![ci](https://github.com/andrearante12/SortBots/actions/workflows/ci.yml/badge.svg)
 
+<img src="docs/media/demos/package_task_demo.gif" alt="Real robot running a package task, beside the operator dashboard" width="100%">
+
+<sub>A full package task on the real robot (left) and the operator dashboard driving it (right), 6× speed.</sub>
+
 Fully autonomous mobile robots performing collaborative
 indoor logistics, built on
 [XLeRobot](https://github.com/Vector-Wangel/XLeRobot).
@@ -16,9 +20,11 @@ re-allocate tasks when one is blocked or delayed. Applications to autonomous del
 
 ## Warehouse Logistics
 
+<img src="docs/media/demos/pick_and_place.gif" alt="Real robot pick and place" width="220" align="right">
+
 Using a magnetic end effector, the robot picks up a package from a pick location, loads it into its storage basket, then brings it to the dropoff location.
 
-<img src="docs/media/demos/pick_and_place.gif" alt="Real robot pick and place" width="300">
+<br clear="right">
 
 ## Operator dashboard
 
