@@ -139,3 +139,20 @@ def test_consoles_carry_a_role_for_real_ones(tmp_path):
 def test_repo_consoles_list_the_support_robot():
     real = [c for c in serve._load_consoles() if c["platform"] == "real"]
     assert {c["role"] for c in real} == {"worker", "support"}
+
+
+def test_webui_launch_skips_the_camera_watchdog_on_the_support_robot(monkeypatch):
+    pytest.importorskip("launch")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("webui_launch", REPO / "launch" / "sortbots_webui.launch.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.delenv("SORTBOTS_ROBOT_ID", raising=False)
+    monkeypatch.setenv("SORTBOTS_PLATFORM", "real")
+    monkeypatch.setenv("SORTBOTS_HOST", "orin3")
+    assert mod._camera_less_robot()
+    monkeypatch.setenv("SORTBOTS_HOST", "jetson-orin")
+    assert not mod._camera_less_robot()
+    monkeypatch.setenv("SORTBOTS_PLATFORM", "sim")
+    monkeypatch.setenv("SORTBOTS_HOST", "orin3")
+    assert not mod._camera_less_robot()
