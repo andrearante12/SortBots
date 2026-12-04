@@ -209,3 +209,10 @@ def test_serve_route_says_502_when_upstream_is_down(monkeypatch):
         assert e.code == 502
     finally:
         web.shutdown()
+
+
+def test_upstream_url_keeps_the_topics_slashes():
+    # web_video_server 3.1.0 gives an empty reply for topic=%2Frobot_1%2F... (2026-12-04).
+    from snapshot_proxy import SnapshotProxy
+    url = SnapshotProxy("http://127.0.0.1:8080").url_for("/robot_1/camera/rgb")
+    assert url == "http://127.0.0.1:8080/snapshot?topic=/robot_1/camera/rgb&qos_profile=sensor_data"
