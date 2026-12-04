@@ -142,7 +142,7 @@ def test_repo_consoles_list_the_support_robot():
 
 
 def test_webui_launch_skips_the_camera_watchdog_on_the_support_robot(monkeypatch):
-    pytest.importorskip("launch")
+    pytest.importorskip("launch.actions")   # ROS 2 launch; the repo's own launch/ dir shadows a bare "launch"
     import importlib.util
     spec = importlib.util.spec_from_file_location("webui_launch", REPO / "launch" / "sortbots_webui.launch.py")
     mod = importlib.util.module_from_spec(spec)
