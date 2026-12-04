@@ -100,15 +100,28 @@ case "${1:-}" in
     done
     [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]] || \
       echo "[jetson] WARNING: clock still not NTP-synced after 2 min; starting anyway (a later jump can strand rosbridge)"
-    # dynamic_seg is on by default for robot runs (webui/session.py REAL_RUN_DEFAULTS) and its
-    # models run here on the host: bring the server up with the console, boot included. A
-    # failure only warns: runs still start, without the movers masked.
-    bash "$SCRIPT_DIR/jetson.sh" seg start || \
-      echo "[jetson] WARNING: no dynamic_seg server; robot runs will log that they can't reach it"
-    # Same for the GPU odometry server (runs that say odometry: cuvslam). Idle it holds only a
-    # CUDA context; the tracker is made when a run's gpu_odometry.py connects.
-    bash "$SCRIPT_DIR/jetson.sh" vo start || \
-      echo "[jetson] WARNING: no cuvslam server; odometry: cuvslam runs will have no odometry"
+    # The camera's host servers are for a robot with a camera: the support robot
+    # (configs/robots.yaml role: support) has none, so it skips both. Same lookup as the
+    # console's session.console_robot, by this host's name; unknown = worker, as before.
+    ROLE=$(SORTBOTS_HOST="$(hostname)" python3 -c '
+import os, sys, yaml
+want, host = os.environ.get("SORTBOTS_ROBOT_ID"), os.environ["SORTBOTS_HOST"]
+real = [r for r in (yaml.safe_load(open(sys.argv[1])) or {}).get("robots") or [] if "real" in (r.get("spawn") or {})]
+pick = next((r for r in real if want and r.get("id") == want), None) or next((r for r in real if host in (r.get("hosts") or [])), None)
+print((pick or {}).get("role", "worker"))' "$REPO_ROOT/configs/robots.yaml" 2>/dev/null || echo worker)
+    if [[ "$ROLE" != "support" ]]; then
+      # dynamic_seg is on by default for robot runs (webui/session.py REAL_RUN_DEFAULTS) and its
+      # models run here on the host: bring the server up with the console, boot included. A
+      # failure only warns: runs still start, without the movers masked.
+      bash "$SCRIPT_DIR/jetson.sh" seg start || \
+        echo "[jetson] WARNING: no dynamic_seg server; robot runs will log that they can't reach it"
+      # Same for the GPU odometry server (runs that say odometry: cuvslam). Idle it holds only a
+      # CUDA context; the tracker is made when a run's gpu_odometry.py connects.
+      bash "$SCRIPT_DIR/jetson.sh" vo start || \
+        echo "[jetson] WARNING: no cuvslam server; odometry: cuvslam runs will have no odometry"
+    else
+      echo "[jetson] support robot (no camera): not starting the seg and vo servers"
+    fi
     if running; then
       echo "[jetson] container '$NAME' is already running:  scripts/jetson.sh logs"
       exit 0

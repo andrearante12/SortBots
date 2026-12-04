@@ -241,3 +241,14 @@ def test_parse_line_skips_boot_text():
     assert ub.parse_line('{"T":1001,"L":0}') == {"T": 1001, "L": 0}
     assert ub.parse_line('{"T":10') is None
     assert ub.parse_line('{"no_type":1}') is None
+
+
+def test_gyro_bias_is_learned_standing_still_and_subtracted_moving():
+    o = ub.DiffOdom(0.172, "imu", 1.0)
+    for _ in range(500):                                  # 10 s still, gyro reading its bias
+        o.step({"odl": 0.0, "odr": 0.0, "L": 0.0, "R": 0.0, "gz": 0.004, "az": 1.0}, 0.02)
+    assert o.yaw == 0.0                                   # no creep while still
+    assert abs(o.gyro_bias - 0.004) < 1e-4
+    for i in range(1, 51):                                # 1 s straight: gyro still reads the bias
+        o.step({"odl": i * 0.01, "odr": i * 0.01, "L": 0.5, "R": 0.5, "gz": 0.004, "az": 1.0}, 0.02)
+    assert abs(o.yaw) < 1e-4

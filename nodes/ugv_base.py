@@ -49,6 +49,8 @@ RESEND_S = 0.1           # the drive command, unchanged or not: feeds the firmwa
 RETRY_OPEN_S = 2.0       # a missing or busy board is retried this often
 FEEDBACK_STALE_S = 1.0   # no T:1001 for this long = the board stopped talking
 ODOM_RESET_M = 0.05      # both wheel distances back at exactly 0 from past this = a reboot
+STILL_MPS = 0.005        # both wheels slower than this (and no distance) = standing still
+GYRO_BIAS_ALPHA = 0.02   # per standing-still sample: ~1 s to learn a bias at the 50 Hz tick
 G = 9.80665
 STOP_CMD = '{"T":1,"L":0,"R":0}'
 
@@ -165,6 +167,10 @@ class DiffOdom:
         self.vel = (0.0, 0.0, 0.0)
         self._last = None          # (odl, odr) of the previous feedback
         self.gyro_live = False
+        # The gyro's z reading while standing still. The firmware calibrates at boot, yet the
+        # live board still read ~0.004 rad/s at rest, a heading creep of ~17 deg a minute
+        # (2026-12-04). Learned while the wheels say still; subtracted while moving.
+        self.gyro_bias = 0.0
 
     def rebase(self):
         """The next feedback is a new baseline (the port was reopened: the board rebooted)."""
@@ -193,8 +199,14 @@ class DiffOdom:
         else:
             dl, dr = odl - last[0], odr - last[1]
         ds = 0.5 * (dl + dr)
-        if self.yaw_source == "imu" and self.gyro_live:
-            w = self.imu_sign * gz
+        still = abs(vl) < STILL_MPS and abs(vr) < STILL_MPS and dl == 0.0 and dr == 0.0
+        if self.yaw_source == "imu" and self.gyro_live and still:
+            # Standing still: the gyro's reading is its bias, and the heading doesn't move.
+            # (A robot turned by hand with its wheels free is "still" too; so it is to the wheels.)
+            self.gyro_bias += GYRO_BIAS_ALPHA * (gz - self.gyro_bias)
+            w = dyaw = 0.0
+        elif self.yaw_source == "imu" and self.gyro_live:
+            w = self.imu_sign * (gz - self.gyro_bias)
             dyaw = w * dt
         else:
             dyaw = (dr - dl) / self.track
@@ -294,6 +306,7 @@ class UgvDrive:
                          "vel": [round(v, 3) for v in self.odom.vel],
                          "yaw_source": "imu" if (self.odom.yaw_source == "imu" and self.odom.gyro_live)
                          else "wheels",
+                         "gyro_bias": round(self.odom.gyro_bias, 5),
                          "read_errors": self.read_errors}}
 
     # -- internals -------------------------------------------------------------------------
