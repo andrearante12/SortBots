@@ -270,3 +270,30 @@ def test_export_writes_a_tum_sequence(recording, tmp_path):
 
 def test_process_label_survives_rewritten_argv0():
     assert rec.process_label(["/opt/google/chrome/chrome --type=renderer --lang=en-US"]) == "chrome"
+
+
+def test_map_db_is_never_read_while_rtabmap_runs(tmp_path, monkeypatch):
+    import sqlite3
+    import subprocess
+    db = tmp_path / "live.db"
+    with sqlite3.connect(db) as c:
+        c.execute("create table t (x)")
+        c.execute("insert into t values (1)")
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv[0])
+        if argv[0] == "pgrep":
+            return subprocess.CompletedProcess(argv, 0)          # rtabmap is up
+        (tmp_path / "live.db.back").write_bytes(db.read_bytes())  # what its backup service does
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(rec.subprocess, "run", fake_run)
+    monkeypatch.setattr(rec, "backup_sqlite", lambda *a: pytest.fail("read the live DB"))
+    assert rec.copy_map_db(db, tmp_path / "out.db", "robot_0", 10).startswith("ok")
+    assert calls == ["pgrep", "ros2"] and not (tmp_path / "live.db.back").exists()
+    assert sqlite3.connect(tmp_path / "out.db").execute("select x from t").fetchone() == (1,)
+
+    monkeypatch.setattr(rec.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1))
+    monkeypatch.setattr(rec, "backup_sqlite", lambda src, dst, t: "ok")   # rtabmap down
+    assert rec.copy_map_db(db, tmp_path / "o2.db", "robot_0", 10) == "ok"

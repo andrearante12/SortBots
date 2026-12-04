@@ -22,11 +22,12 @@ when the operator view started it). `data/` is gitignored.
 | `jetson_host.json` | the Jetson HOST as the container can't see it: `nvpmodel` power mode, L4T and JetPack, CUDA and TensorRT, NTP sync, a tegrastats line, the docker image id, whether the seg and vo servers were up |
 | `tegrastats.log` | only from `jetson.sh record`: tegrastats once a second on the host (power rails, EMC, GPU) |
 | `configs/`, `git.diff` | the whole `configs/` tree as it was (calibration, D435 profile, tuning), and any uncommitted changes |
-| `rtabmap.db` | a consistent copy of the run's map database (sqlite's backup API, safe while RTAB-Map writes) |
+| `rtabmap.db` | the run's map database. While RTAB-Map runs, it is asked to back the database up itself (as `maps.sh save` does; mapping stalls a few seconds). A reader on the live file made RTAB-Map abort with "database is locked" on 2026-12-04 |
 | `bringup.log`, `session_*.json`, `recorder.log`, `bag.log` | the pipeline's log and the operator-view session at start and end |
 
-Raw RGB-D is about 30 MB/s before compression, and roughly 1 GB a minute after it. Check the
-disk first: `scripts/jetson.sh record status` prints it. The recorder won't start with less
+Measured on the Orin with the full stack up (2026-12-04): about 0.9 GB a minute compressed,
+and 1.9 GB a minute with `--no-compress`. Check the disk first:
+`scripts/jetson.sh record status` prints it. The recorder won't start with less
 than 5 GB free, and stops cleanly if a run gets down to that (`--min-free-gb`).
 
 ## Recording on the robot
@@ -52,8 +53,11 @@ There are three ways to start one. All of them need the container console up (`s
   ```
 
 Options worth knowing:
-- `--no-compress`: no zstd. That saves the CPU it costs, about 15–20 % of a core, for about
-  twice the disk.
+- `--no-compress`: no zstd. Compression cost a full core of the Orin's six with the stack
+  up (2026-12-04), enough to starve rosbridge and drop the robot offline in the operator
+  view; uncompressed it was about two thirds of a core, for twice the disk. Stop
+  `cupsd` first if it's running wild (`sudo snap stop --disable cups`): it took most of
+  a core that day.
 - `--no-images`: no `camera/rgb` and `camera/depth`.
 - `--everything`: also the excluded duplicates and clouds.
 - `--no-db`: skip the map database copy.

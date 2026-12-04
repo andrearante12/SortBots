@@ -754,6 +754,46 @@ def backup_sqlite(src: Path, dst: Path, timeout_s: float) -> str:
     return result["status"]
 
 
+def _stable(path: Path, timeout_s: float, settle_s: float = 2.0) -> bool:
+    end = time.monotonic() + timeout_s
+    last, since = -1, time.monotonic()
+    while time.monotonic() < end:
+        size = path.stat().st_size if path.exists() else -1
+        if size != last:
+            last, since = size, time.monotonic()
+        elif size > 0 and time.monotonic() - since >= settle_s:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def copy_map_db(db: Path, dst: Path, robot_id: str, timeout_s: float) -> str:
+    """The run's map database, copied without ever touching a file RTAB-Map has open.
+
+    While rtabmap runs, its own backup service closes the DB, writes <db>.back and reopens
+    (what scripts/maps.sh save does; mapping stalls a few seconds). Reading the live file
+    instead, even with sqlite's backup API, holds a lock rtabmap's next write fails on, and
+    rtabmap treats that as fatal: "database is locked", abort, map gone (2026-12-04, seh6040).
+    Only a DB no rtabmap has open is copied directly.
+    """
+    live = subprocess.run(["pgrep", "-f", "rtabmap_slam/rtabmap"], capture_output=True).returncode == 0
+    if not live:
+        return backup_sqlite(db, dst, timeout_s)
+    back = Path(f"{db}.back")
+    back.unlink(missing_ok=True)
+    try:
+        r = subprocess.run(["ros2", "service", "call", f"/{robot_id}/rtabmap/backup",
+                            "std_srvs/srv/Empty", "{}"], capture_output=True, timeout=timeout_s)
+    except (OSError, subprocess.TimeoutExpired):
+        r = None
+    if r is None or r.returncode != 0:
+        return "skipped: rtabmap is running and its backup service did not answer"
+    if not _stable(back, timeout_s):
+        return f"skipped: {back} never settled"
+    shutil.move(str(back), str(dst))
+    return "ok (rtabmap backup service)"
+
+
 def _pdeathsig():
     """Child dies with SIGINT if the recorder is SIGKILLed: no orphaned `ros2 bag record`."""
     try:
@@ -924,7 +964,8 @@ def cmd_record(a) -> int:
     if not a.no_db and db.exists():
         say(f"copying the map database {db} ...")
         manifest["rtabmap_db"] = {"source": str(db),
-                                  "status": backup_sqlite(db, out / "rtabmap.db", a.db_timeout_s)}
+                                  "status": copy_map_db(db, out / "rtabmap.db", a.robot_id,
+                                                        a.db_timeout_s)}
     if BRINGUP_LOG.exists():
         shutil.copy2(BRINGUP_LOG, out / "bringup.log")
     if a.session_dir:
