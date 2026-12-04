@@ -37,6 +37,8 @@
   const NEAR_M = 1.5;              // nearbySurfaces' default reach
   const PLACE_MAX_M = 2.0;         // a place further from its waypoint is refused (maps_lib.PLACE_MAX_DIST_M)
   const MIN_DRAG_M = 0.15;         // a shorter drag sets no heading (0 = map +x)
+  const ROT_R = 0.42;              // the open waypoint's rotation ring, just outside its arrow (m)
+  const ROT_SNAP = Math.PI / 12;   // Shift while turning: 15° steps
   const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
 
   // drop.json + drop.bin -> {meta, positions Float32Array (cube centres), colors Float32Array}.
@@ -131,6 +133,8 @@
     let tool = "drop";            // "drop": click a surface | "wp": click + drag the floor for a waypoint
     let wpDraft = null;           // {name, x, y, yaw, place, prev}: the waypoint the popover edits
     let wpDrag = null;            // {x, y}: the press point while dragging a new waypoint's heading
+    let rotDrag = false;          // turning the open waypoint by its ring
+    let rotPick = null;           // the ring's (invisible, wider) click target
     let wpList = [];
 
     const status = (text, title) => { ui.status.textContent = text || ""; ui.status.title = title || ""; ui.status.hidden = !text; };
@@ -340,7 +344,9 @@
     function onMove(ev) {
       if (!active || !model) return;
       if (wpDrag) { dragHeading(ev); return; }
+      if (rotDrag) { turnTo(ev); return; }
       if (press) { if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > CLICK_PX) press.moved = true; return; }
+      if (placing() && ringAt(ev)) { setHover(null); canvas.style.cursor = "grab"; return; }
       if (placing()) { const h = hitAt(ev); setHover(h ? h.mesh : null); if (h) return; }
       if (tool === "wp") { canvas.style.cursor = floorAt(ev) ? "crosshair" : ""; return; }
       const w = wpAt(ev);
@@ -351,7 +357,15 @@
     // Capture phase: this runs before OrbitControls' own pointerdown, so a heading drag in the
     // waypoint tool never also orbits the camera.
     function onDownCapture(ev) {
-      if (!active || !model || ev.button !== 0 || tool !== "wp") return;
+      if (!active || !model || ev.button !== 0) return;
+      // The open waypoint's ring, in either tool: turn it, and never orbit while doing so.
+      if (placing() && ringAt(ev)) {
+        controls.enabled = false;
+        rotDrag = true; canvas.style.cursor = "grabbing";
+        turnTo(ev);
+        return;
+      }
+      if (tool !== "wp") return;
       if (placing() && hitAt(ev)) return;      // a click on a surface sets the open waypoint's place
       const f = floorAt(ev);
       if (!f) return;
@@ -362,9 +376,10 @@
         x: f.x, y: f.y, yaw: 0, place: null, prev: null };
       drawDraft();
     }
-    function onDown(ev) { if (active && ev.button === 0 && !wpDrag) press = { x: ev.clientX, y: ev.clientY, moved: false }; }
+    function onDown(ev) { if (active && ev.button === 0 && !wpDrag && !rotDrag) press = { x: ev.clientX, y: ev.clientY, moved: false }; }
     function onUp(ev) {
       if (wpDrag) { wpDrag = null; controls.enabled = true; openWpPop(ev); return; }
+      if (rotDrag) { rotDrag = false; controls.enabled = true; canvas.style.cursor = "grab"; return; }
       const p = press; press = null;
       if (!active || !p || p.moved || ev.button !== 0) return;
       if (placing()) {
@@ -467,12 +482,64 @@
         if (wpDraft && wpDraft.prev === w.name) continue;   // drawn as the draft instead
         wpGroup.add(waypointObject(w, WP));
       }
+      rotPick = null;
       if (wpDraft) {
         const g = waypointObject(wpDraft, WP_SEL);
         g.userData.pick = null;                              // the draft isn't a click target
+        if (!wpDrag) g.add(rotationRing(wpDraft));
         wpGroup.add(g);
       }
       hooks.requestRender();
+    }
+    // A ring on the floor round the open waypoint, a knob on it where the arrow points:
+    // grab anywhere on the ring and turn. The click target is wider than what is drawn, so
+    // it is easy to catch from far out.
+    function rotationRing(w) {
+      const f = model.meta.floor_z + 0.012;
+      const g = new THREE.Group();
+      const mat = (opacity) => new THREE.MeshBasicMaterial({ color: WP_SEL, side: THREE.DoubleSide, transparent: true, opacity, depthTest: false });
+      const ring = new THREE.Mesh(new THREE.RingGeometry(ROT_R - 0.018, ROT_R + 0.018, 72), mat(0.7));
+      ring.position.set(w.x, w.y, f); ring.renderOrder = 2;
+      const ticks = [];
+      for (let k = 0; k < 4; k++) {            // map +x, +y, -x, -y: something to line up against
+        const a = (k * Math.PI) / 2;
+        const t = new THREE.Mesh(new THREE.PlaneGeometry(0.06, 0.012), mat(0.5));
+        t.position.set(w.x + Math.cos(a) * (ROT_R + 0.05), w.y + Math.sin(a) * (ROT_R + 0.05), f);
+        t.rotation.z = a; t.renderOrder = 2;
+        ticks.push(t);
+      }
+      const knob = new THREE.Mesh(new THREE.CircleGeometry(0.07, 24), mat(1));
+      knob.position.set(w.x + Math.cos(w.yaw) * ROT_R, w.y + Math.sin(w.yaw) * ROT_R, f + 0.001); knob.renderOrder = 4;   // over the name label, which can sit on it
+      const pick = new THREE.Mesh(new THREE.RingGeometry(ROT_R - 0.12, ROT_R + 0.14, 48),
+        new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+      pick.position.set(w.x, w.y, f);
+      g.add(ring, ...ticks, knob, pick);
+      g.userData.rotation = { ring, knob };
+      rotPick = pick;
+      return g;
+    }
+    function ringAt(ev) {
+      if (!rotPick) return false;
+      ray.setFromCamera(ndcOf(ev), camera);
+      return ray.intersectObject(rotPick, false).length > 0;
+    }
+    // The floor plane under the pointer, unbounded: turning near a wall must not stop.
+    function planeAt(ev) {
+      ray.setFromCamera(ndcOf(ev), camera);
+      const p = new THREE.Vector3();
+      return ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), -model.meta.floor_z), p) ? p : null;
+    }
+    function turnTo(ev) {
+      const p = planeAt(ev);
+      if (!p || !wpDraft) return;
+      let yaw = Math.atan2(p.y - wpDraft.y, p.x - wpDraft.x);
+      if (ev.shiftKey) yaw = Math.round(yaw / ROT_SNAP) * ROT_SNAP;
+      wpDraft.yaw = yaw;
+      headText();
+      drawDraft();
+    }
+    function headText() {
+      ui.wpHead.textContent = `(${wpDraft.x.toFixed(2)}, ${wpDraft.y.toFixed(2)}) · heading ${deg(wpDraft.yaw)}°`;
     }
     const drawDraft = drawWaypoints;
     function setWaypoints(list) {
@@ -533,7 +600,7 @@
       if (!wpDraft) return;
       ui.wpTitle.textContent = wpDraft.prev ? `Waypoint ${wpDraft.prev}` : "New waypoint";
       ui.wpName.value = wpDraft.name; ui.wpName.disabled = !!wpDraft.prev;
-      ui.wpHead.textContent = `(${wpDraft.x.toFixed(2)}, ${wpDraft.y.toFixed(2)}) · heading ${deg(wpDraft.yaw)}°`;
+      headText();
       const classes = (hooks.ops && hooks.ops.surfaceClasses && hooks.ops.surfaceClasses()) || ["table"];
       ui.wpCls.innerHTML = "";
       for (const c of classes) { const o = document.createElement("option"); o.textContent = c; ui.wpCls.appendChild(o); }
@@ -541,7 +608,8 @@
       const on = wpDraft.place && surfaceOf(wpDraft.place);
       wpDraft.placeSurface = on ? on.id : null;
       ui.wpop.hidden = false;
-      ui.hint.textContent = "Click a surface for the waypoint's place, within 2 m · drag to orbit · scroll to zoom";
+      drawDraft();                            // with its rotation ring, now the drag is over
+      ui.hint.textContent = "Drag the ring to turn the waypoint (Shift: 15° steps) · click a surface for its place, within 2 m";
       renderPlace();
       if (!wpDraft.prev) ui.wpName.focus();
       hooks.requestRender();
@@ -749,7 +817,7 @@
       root.visible = false;
       ui.ctl.hidden = true; ui.hint.hidden = true;
       closePop(); closeWpPop(); setHover(null);
-      wpDrag = null; controls.enabled = true;
+      wpDrag = null; rotDrag = false; controls.enabled = true;
       restoreLimits();
       if (timer) { clearInterval(timer); timer = null; }
       message("");

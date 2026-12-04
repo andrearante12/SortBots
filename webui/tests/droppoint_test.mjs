@@ -458,12 +458,31 @@ async function browserChecks() {
     const shot = await page.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(path.join(SCREENSHOT_DIR, 'waypoints.png'), Buffer.from(shot.result.data, 'base64'));
   }
+  // The rotation ring round the open waypoint: grab it on the west side, turn through south to east.
+  const ringN = await page.eval(`window.sortbotsCloud.drop.waypointObjects.filter((g) => g.children.some((o) => o.userData && o.userData.rotation)).length`);
+  check('the open waypoint has a rotation ring', ringN === 1, ringN);
+  const cam0 = await page.eval(`window.__dropCam.position.toArray().map((v) => v.toFixed(4)).join(',')`);
+  const path3 = [];
+  for (let i = 0; i <= 8; i++) { const a = Math.PI + (i / 8) * Math.PI; path3.push(await screenOf(1.5 + 0.42 * Math.cos(a), 0.2 + 0.42 * Math.sin(a), 0)); }
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: path3[0].x, y: path3[0].y, button: 'none' });
+  const grabCur = await page.eval(`document.querySelector('#cloud canvas:not(.splat-canvas)').style.cursor`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: path3[0].x, y: path3[0].y, button: 'left', buttons: 1, clickCount: 1 });
+  for (const q of path3.slice(1)) await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: q.x, y: q.y, button: 'left', buttons: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: path3.at(-1).x, y: path3.at(-1).y, button: 'left', buttons: 0, clickCount: 1 });
+  await sleep(150);
+  const turned = await page.eval(`(() => ({ head: document.getElementById('drop3d-wp-head').textContent, open: !document.getElementById('drop3d-wpop').hidden,
+    orbit: window.__dropControls.enabled, cam: window.__dropCam.position.toArray().map((v) => v.toFixed(4)).join(','),
+    yaw: window.sortbotsCloud.drop.waypointObjects.find((g) => g.children.some((o) => o.userData && o.userData.rotation)).children.find((o) => o.geometry && o.geometry.type === 'ShapeGeometry').rotation.z }))()`);
+  check('the ring shows a grab cursor', grabCur === 'grab', grabCur);
+  check('dragging the ring turns the waypoint (to east: 0°) and its arrow',
+        /heading (35[5-9]|[0-5])°/.test(turned.head) && Math.abs(Math.sin(turned.yaw)) < 0.09 && Math.cos(turned.yaw) > 0, JSON.stringify(turned));
+  check('turning keeps the popover open, does not orbit the camera, leaves orbit on', turned.open && turned.cam === cam0 && turned.orbit, JSON.stringify({ cam0, ...turned }));
   check('a waypoint with a place offers Drop here', !(await page.eval(`document.getElementById('drop3d-wp-drop').hidden`)));
   await page.eval(`document.getElementById('drop3d-wp-drop').click()`);
   await sleep(200);
   const parked = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/robot_0/dispatch_task').map((x) => JSON.parse(x.msg.data)))`)).at(-1);
   check('Drop here sends a drop on its place, parked at the waypoint\'s pose',
-        parked && parked.park && parked.park.name === 'A' && Math.abs(parked.park.yaw - 1.571) < 1e-3
+        parked && parked.park && parked.park.name === 'A' && Math.abs(Math.sin(parked.park.yaw)) < 0.09
           && parked.drop && parked.drop.cls === 'table' && parked.drop.z === 0.75, JSON.stringify(parked));
   check('after Drop here the popover closes', await page.eval(`document.getElementById('drop3d-wpop').hidden`));
   const prow = await page.eval(`(() => { const t = window.__operator.tasks.filter((x) => x.kind === 'drop').at(-1); return t && t.park ? t.park.name : null; })()`);
