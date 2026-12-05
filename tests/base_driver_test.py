@@ -228,7 +228,7 @@ def test_wheel_odometry_follows_the_wheels():
 def test_wheel_odometry_turns_and_arcs():
     """A quarter turn in place, then forward: the second leg is along the new heading.
     The turn ramps up and down (alpha_dps2), so it lands within a few degrees, not on 90."""
-    cfg = dict(CFG, ros=dict(CFG["ros"], speed_level=1))
+    cfg = dict(CFG, ros=dict(CFG["ros"], speed_level=1, max_turn_dps=0))  # odometry, not the cap
     d, _ = make(cfg)
     w = math.radians(30)
     t = run(d, 0.0, (math.pi / 2) / w, cmd=(0.0, 0.0, w))
