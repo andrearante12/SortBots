@@ -34,6 +34,7 @@ Safety, in the order it bites:
   republishes at 10 Hz while held, so a closed tab or a dropped link stops the robot.
 - Speed. Every command is clamped to `ros.speed_level` of drive_base.yaml's speed_levels
   (default 0, the slowest), whatever the publisher asked for: the pad sends the sim's 0.5 m/s.
+  Turning is further capped at `ros.max_turn_dps` when set.
 - The board is held ONLY while driving. It is opened on the first non-zero command and
   released (wheels 0, torque off) after `ros.idle_release_s` stopped, so the Robot view's
   drive bridge and `handeye pick` can take it the rest of the time. A board some other
@@ -104,6 +105,10 @@ def ros_settings(cfg: dict) -> dict:
     lvl = max(0, min(len(levels) - 1, int(s["speed_level"])))
     s["max_xy"] = float(levels[lvl]["xy_mps"])
     s["max_w"] = math.radians(float(levels[lvl]["theta_dps"]))
+    # A separate turn cap below the level's: the head camera blurs in a fast turn, and
+    # blurred frames cost odometry, the map's keyframes and a splat trained on them.
+    if s.get("max_turn_dps"):
+        s["max_w"] = min(s["max_w"], math.radians(float(s["max_turn_dps"])))
     s["speed_level"] = lvl
     return s
 
