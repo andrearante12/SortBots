@@ -287,6 +287,23 @@ def connected_component(node_ids, links, seed: int) -> set[int]:
     return keep
 
 
+def largest_component(node_ids, links) -> set[int]:
+    """The biggest connected piece of the graph; the newest one on a tie.
+
+    Not simply the newest node's piece: a robot whose odometry was lost and reset leaves
+    stray nodes, and one RTAB-Map adds as it dies is often the newest. seh6040 (real,
+    2026-12-04) was 186 connected keyframes plus 115 strays, newest among them, and the
+    splat trained on one frame.
+    """
+    left, best = set(node_ids), set()
+    while left:
+        comp = connected_component(left, links, max(left))
+        if len(comp) > len(best):  # max(left) first: the newest piece wins a tie
+            best = comp
+        left -= comp
+    return best
+
+
 def _edge_residuals(Ri, ti, Rj, tj, Zinv_R, Zinv_t):
     """e = [t; log R] of Z^-1 T_i^-1 T_j, batched. Zero when T_j = T_i Z exactly."""
     RiT = np.transpose(Ri, (0, 2, 1))
@@ -584,7 +601,7 @@ def graph_poses(con, log=None, source: str = "auto"):
     if not nodes:
         raise DbError("database has no nodes")
     links = [l for l in read_links(con) if l["from"] in nodes and l["to"] in nodes]
-    keep = connected_component(set(nodes), links, max(nodes))
+    keep = largest_component(set(nodes), links)
     root = min(keep)
     links = [l for l in links if l["from"] in keep and l["to"] in keep]
     n_loop = sum(1 for l in links if l["type"] != NEIGHBOR)

@@ -150,6 +150,16 @@ def test_null_transform_links_are_skipped_and_their_node_dropped(tmp_path):
     assert not (tmp_path / "out" / "robot_0_rgb" / "2.jpg").exists()
 
 
+def test_largest_piece_wins_over_a_newer_stray_node(tmp_path):
+    # seh6040 (2026-12-04): the newest node was a stray rtabmap added as it died
+    odom = {i: pose(0.5 * i, 0, 0) for i in range(1, 8)}
+    links = chain({k: odom[k] for k in range(1, 6)})  # 1..5 connected; 6, 7 strays
+    make_db(tmp_path / "m.db", odom, links)
+    s = R.export(tmp_path / "m.db", tmp_path / "out", "robot_0", log=lambda m: None)
+    assert s["frames"] == 5
+    assert R.largest_component({1, 2, 3, 4}, [{"from": 1, "to": 2}, {"from": 3, "to": 4}]) == {3, 4}
+
+
 def test_loop_closure_removes_odometry_drift(tmp_path):
     # Ground truth: a 4 m square driven twice round (a node every 0.5 m), back to the start.
     gt = {}
