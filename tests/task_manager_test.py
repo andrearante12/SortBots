@@ -134,7 +134,7 @@ def _install_stubs():
     mod("nav2_msgs")
     mod("nav2_msgs.action", NavigateToPose=types.SimpleNamespace(Goal=_Goal))
     mod("nav_msgs")
-    mod("nav_msgs.msg", Odometry=object)
+    mod("nav_msgs.msg", Odometry=object, OccupancyGrid=object)
     mod("std_msgs")
     mod("std_msgs.msg", String=_Msg)
 
@@ -737,3 +737,100 @@ def test_another_box_or_a_stale_pose_is_ignored(real):
     real._fb_pose = (0.0, 0.0, 0.0, real.clock["t"])
     seen(real, 0.5, 0.0, box=4); seen(real, 0.5, 0.0, box=4)
     assert real.state == "NAV_TO_PICKUP"
+
+
+# -- drop tasks: a pinned table, the arm on the robot ----------------------------------------
+
+def _map(res=0.05, n=120, table=(0.0, 1.2, 0.0, 0.8)):
+    """A free 6 x 6 m room round (0, 0) with one table on it, as a nav_msgs/OccupancyGrid."""
+    data = [0] * (n * n)
+    x0, x1, y0, y1 = table
+    for i in range(int((y0 + 3) / res), int((y1 + 3) / res)):
+        for j in range(int((x0 + 3) / res), int((x1 + 3) / res)):
+            data[i * n + j] = 100
+    pos = types.SimpleNamespace(x=-3.0, y=-3.0)
+    return types.SimpleNamespace(data=data, info=types.SimpleNamespace(
+        width=n, height=n, resolution=res, origin=types.SimpleNamespace(position=pos)))
+
+
+def arm_tasks(node):
+    return [json.loads(m) for m in node.pubs["/robot_0/arm_task"].sent]
+
+
+def drop(node, task_id="d1", **pin):
+    dispatch(node, task_id=task_id, drop={"x": 0.6, "y": 0.1, "cls": "table", **pin})
+
+
+def test_drop_parks_beside_the_table_then_asks_the_arm_by_task_id(tm):
+    tm.subs["/map"](_map())
+    drop(tm)
+    assert statuses(tm)[-1]["queue"] == [{"task_id": "d1", "kind": "drop",
+                                          "drop": {"x": 0.6, "y": 0.1, "cls": "table"}}]
+    tm._tick()
+    assert tm.state == "NAV_TO_DROPOFF"
+    goal = tm.nav_client.goals[-1][0].pose.pose.position
+    assert goal.y < -0.1                                   # beside the table's near (south) edge
+    assert arm_tasks(tm) == []
+    answer(tm, succeeded=True)
+    assert tm.state == "PLACING"
+    assert arm_tasks(tm) == [{"cmd": "drop", "task_id": "d1", "x": 0.6, "y": 0.1, "cls": "table"}]
+    assert tm.pubs["/robot_0/pick_request"].sent == []      # never on the operator's pick topic
+    tm.subs["/robot_0/pick_result"](_Msg(json.dumps({"task_id": "other", "result": "placed"})))
+    assert tm.state == "PLACING"                           # someone else's answer
+    tm.subs["/robot_0/pick_result"](_Msg("placed"))        # a bare word is the sim's controller's
+    assert tm.state == "PLACING"
+    tm.subs["/robot_0/pick_result"](_Msg(json.dumps({"task_id": "d1", "result": "placed"})))
+    assert [s["state"] for s in statuses(tm)[-2:]] == ["DONE", "IDLE"]
+
+
+def test_a_refused_drop_fails_with_the_arms_reason(tm):
+    tm.subs["/map"](_map())
+    drop(tm)
+    tm._tick()
+    answer(tm, succeeded=True)
+    tm.subs["/robot_0/pick_result"](_Msg(json.dumps({"task_id": "d1", "result": "failed",
+                                                     "note": "the table is full"})))
+    failed = [s for s in statuses(tm) if s["state"] == "FAILED"]
+    assert failed and "table is full" in failed[-1]["reason"] and failed[-1]["brief"] == "drop failed"
+    assert tm.state == "IDLE"
+
+
+def test_cancelling_a_drop_mid_place_cancels_only_that_task_on_the_arm(tm):
+    tm.subs["/map"](_map())
+    drop(tm)
+    tm._tick()
+    answer(tm, succeeded=True)
+    tm.subs["/robot_0/cancel_task"](_Msg("d1"))
+    assert arm_tasks(tm)[-1] == {"cmd": "cancel", "task_id": "d1"}
+    assert tm.pubs["/robot_0/pick_request"].sent == []
+    assert statuses(tm)[-2]["state"] == "CANCELLED"
+
+
+def test_a_drop_without_a_map_or_a_table_fails_saying_why(tm):
+    drop(tm)
+    tm._tick()
+    assert "no /map" in [s for s in statuses(tm) if s["state"] == "FAILED"][-1]["reason"]
+    tm.subs["/map"](_map(table=(9, 9, 9, 9)))
+    drop(tm, task_id="d2")
+    tm._tick()
+    assert "no obstacle edge" in [s for s in statuses(tm) if s["state"] == "FAILED"][-1]["reason"]
+    assert tm.nav_client.goals == [] and tm.state == "IDLE"
+
+
+def test_a_malformed_drop_is_rejected(tm):
+    dispatch(tm, task_id="bad", drop={"x": "here"})
+    assert statuses(tm)[-1]["rejected"]["task_id"] == "bad"
+
+
+def test_a_real_drop_from_manip_mode_asks_for_nav_first_and_leaves_it_in_nav(real):
+    mode_is(real, "manip")
+    real.subs["/map"](_map())
+    drop(real)
+    real._tick()
+    assert real.nav_client.goals == [] and mode_cmds(real) == [{"mode": "nav"}]
+    mode_is(real, "nav")
+    real._tick()
+    assert real.state == "NAV_TO_DROPOFF"
+    answer(real, succeeded=True)
+    real.subs["/robot_0/pick_result"](_Msg(json.dumps({"task_id": "d1", "result": "placed"})))
+    assert mode_cmds(real)[-1] == {"mode": "nav"} and statuses(real)[-2]["state"] == "DONE"

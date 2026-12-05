@@ -1,0 +1,15 @@
+# nodes/drop_approach.py: where task_manager parks the base for a drop task (the operator
+# view's Drop tool: a pin on a table, the package in the body set down on it). Any key of
+# drop_approach.DEFAULTS may be overridden here.
+
+# The base's footprint as a circle, and the clearance it keeps from obstacles on the map.
+robot_radius_m: 0.24
+clear_m: 0.03
+# The table edge nearest the pin is parked beside so that the edge lands this far out from the
+# arm's pan axis at this bearing (arm frame: 0 ahead, -90 to the right). The taught table pose
+# is ~21 cm to the arm's right (pick_table_pose.json, 2026-11-21): the head and the place's IK
+# are known to work there. 14 cm puts the arm's 10-29 cm flat band over the table.
+bearing_deg: -90.0
+reach_m: 0.14
+# Where the arm sits on base_link (configs/arm_board.yaml pick.arm_xy_m: keep the two equal).
+arm_xy_m: [0.005, -0.146]

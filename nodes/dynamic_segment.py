@@ -351,9 +351,24 @@ class Detector:
 
     def detect(self, rgb: np.ndarray) -> list[dict]:
         blob, meta = yolo_preprocess(rgb, self.size)
-        out = self.s.run({self.s.input_names[0]: blob})
-        return yolo_postprocess(next(iter(out.values())), meta, self.classes,
-                                self.score_min, self.nms_iou)
+        out = next(iter(self.s.run({self.s.input_names[0]: blob}).values()))
+        return yolo_postprocess(out, meta, self.engine_classes(out), self.score_min, self.nms_iou)
+
+    def engine_classes(self, out) -> list[str]:
+        """The config's classes the engine was exported with. An engine from before a class was
+        appended to the config (the surface classes, 2026-11-28) has the first ones only: it is
+        used with those, rather than every frame raising, until it is re-exported."""
+        a = np.asarray(out).shape[1:]
+        nc = min(a) - 4 if len(a) == 2 else len(self.classes)
+        if 0 < nc < len(self.classes):
+            if not getattr(self, "_warned", False):
+                import logging
+                logging.getLogger("dynamic_segment").warning(
+                    "detector has %d classes, the config %d: %s not detected until "
+                    "scripts/dynamic_seg_models.sh export is re-run", nc, len(self.classes), self.classes[nc:])
+                self._warned = True
+            return self.classes[:nc]
+        return self.classes
 
 
 class Segmenter:
@@ -398,6 +413,7 @@ class Pipeline:
         aligned depth image in metres, used to anchor tracks in odom."""
         h, w = rgb.shape[:2]
         dets = self.det.detect(rgb) if self.det is not None else []
+        self.last_dets, self._embedded = dets, False   # query() reuses this frame's detections
         self.tracks.prune(now)
         predicted = {}
         if K is not None and cam_from_odom is not None:
@@ -408,6 +424,7 @@ class Pipeline:
         results, rejected, masked = [], 0, []
         if prompts:
             self.seg.set_image(rgb)
+            self._embedded = True
         for p in prompts:
             m, _score = self.seg.segment(p)
             if not seg_tracks.accept_mask(m, p.bbox, self.cfg):
@@ -430,6 +447,26 @@ class Pipeline:
                         "unsupported_s": round(now - t.support_s, 1)} for t in live],
         }
         return mask, info
+
+
+    def query(self, rgb: np.ndarray, cls: str, max_n: int = 4):
+        """A surface query (the free-spot place asks "where is the table"): the masks of `cls`
+        among the detections step() just made on this same rgb, SAM-prompted by their boxes. The
+        detector doesn't run again and the encoder only if step() had no prompts, so the mover
+        masks keep their rate. -> (bool mask HxW, [{bbox, score}])."""
+        h, w = rgb.shape[:2]
+        mask = np.zeros((h, w), dtype=bool)
+        dets = sorted((d for d in getattr(self, "last_dets", []) if d["cls"] == cls
+                       and d.get("score", 1.0) >= self.cfg.get("score_min", 0.0)), key=lambda d: -d["score"])[:max_n]
+        if dets and not getattr(self, "_embedded", False):
+            self.seg.set_image(rgb)
+            self._embedded = True
+        out = []
+        for d in dets:
+            m, _ = self.seg.segment(seg_tracks.Prompt(list(d["bbox"]), "query", cls, d["score"]))
+            mask |= m
+            out.append({"bbox": [round(float(v), 1) for v in d["bbox"]], "score": round(float(d["score"]), 2)})
+        return mask, out
 
 
 def _anchor(mask, box, depth, K, odom_from_cam) -> dict:
@@ -569,6 +606,7 @@ def main(argv=None):
     rid = a.robot_id
     odom_frame = f"{rid}/odom"
     pipeline = build_pipeline(cfg) if a.mode == "model" else None
+    surface_classes = list(cfg.get("surface_classes", []))
 
     def stamp_s(st) -> float:
         return st.sec + st.nanosec * 1e-9
@@ -599,6 +637,12 @@ def main(argv=None):
             self.info_pub = self.create_publisher(String, f"/{rid}/dynamic_seg/info", 10)
             # The operator view's Seg toggle: built only while someone subscribes.
             self.overlay_pub = self.create_publisher(String, f"/{rid}/dynamic_seg/overlay", 10)
+            # The free-spot place's surface query (pick_ros.SurfaceQuery): {"cls", "id"} in, the
+            # next frame's mask of that class out, with its rgb's header, and a JSON answer
+            self._query = None
+            self.create_subscription(String, f"/{rid}/surface_query", self._on_query, 10)
+            self.query_mask_pub = self.create_publisher(Image, f"{p}/surface_seg", 10)
+            self.query_pub = self.create_publisher(String, f"/{rid}/surface_query/result", 10)
             # Steady clock: under use_sim_time a node timer stretches by the
             # real-time factor (CLAUDE.md), and the model's budget is wall time.
             self.create_timer(1.0 / float(cfg.get("rate_hz", 5.0)), self._tick,
@@ -614,6 +658,33 @@ def main(argv=None):
             for b in d.get("blobs", []):
                 self._blobs.append((float(d.get("stamp", 0.0)), dict(b, source=d.get("source", "motion"))))
             self._blobs = self._blobs[-64:]
+
+        def _on_query(self, msg: String):
+            try:
+                q = json.loads(msg.data)
+            except ValueError:
+                return
+            if not isinstance(q, dict) or not isinstance(q.get("cls"), str):
+                return
+            if a.mode != "model":
+                return self._answer(q, error="the segmenter runs no model here (oracle mode)")
+            if q["cls"] not in surface_classes:
+                return self._answer(q, error=f"{q['cls']!r} is not a surface class ({', '.join(surface_classes)})")
+            self._query = q
+
+        def _answer(self, q, header=None, mask=None, found=(), error=None):
+            if mask is not None:
+                out = Image()
+                out.header = header
+                out.height, out.width = mask.shape
+                out.encoding = "mono8"
+                out.step = mask.shape[1]
+                out.data = (mask.astype(np.uint8) * 255).tobytes()
+                self.query_mask_pub.publish(out)
+            body = {"id": q.get("id"), "cls": q.get("cls"), "n": len(found), "found": list(found),
+                    **({"stamp": stamp_s(header.stamp)} if header is not None else {}),
+                    **({"error": error} if error else {})}
+            self.query_pub.publish(String(data=json.dumps(body)))
 
         def _on_labels(self, msg: String):
             try:
@@ -683,6 +754,10 @@ def main(argv=None):
             mask, info = pipeline.step(rgb, blobs, st, K=K, cam_from_odom=cam_odom,
                                        odom_from_cam=odom_cam, depth=depth)
             self._publish(m.header, mask, info, t0)
+            if self._query is not None:
+                q, self._query = self._query, None
+                qmask, found = pipeline.query(rgb, q["cls"])
+                self._answer(q, m.header, qmask, found)
 
     rclpy.init(args=None)
     node = DynamicSegment()

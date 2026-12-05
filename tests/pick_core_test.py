@@ -496,7 +496,7 @@ def test_a_high_grab_pulls_in_before_the_lift():
 def test_unload_looks_into_the_body_and_places_on_the_table():
     # The operator view's Unload: head aimed at where the place pose leaves the package, the pick's
     # own lock/plan/press, then the table pose, the base never moving.
-    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0), unload_target="table_q")
     core.st["table_q"] = POSES.place_q.copy()   # any reachable drop spot: this tests the flow
     aimed = []
     aim = core.aim_head_at
@@ -564,7 +564,7 @@ def test_unload_all_takes_every_listed_box_out_last_in_first():
 
 def test_unload_steps_the_arm_aside_instead_of_sweeping_the_head():
     # 2026-11-28: the arm at rest hid the box in the body; the head swept for 68 s first
-    core, bus, mag, reports = make_core()
+    core, bus, mag, reports = make_core(unload_target="table_q")
     core.go_rest()
     pan0 = bus.pos["shoulder_pan"]
     target = KIN.tool_point(POSES.place_q, HC.magnet_m)
@@ -580,7 +580,7 @@ def test_unload_steps_the_arm_aside_instead_of_sweeping_the_head():
 
 
 def test_unload_without_a_table_pose_holds_it_for_the_pad():
-    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0), unload_target="table_q")
     core.st["table_q"] = None   # the repo's calibration has one taught (cd03b8f); this tests the untaught path
     core.start()
     core.go_rest()
@@ -1682,6 +1682,253 @@ def test_entries_reads_new_frames_from_the_camera():
     ents = core.entries(10, n=3, timeout=2.0)
     assert len(ents) == 3 and ents[0]["head_deg"] == (9.0, 57.0)
     assert core.entries(11, n=3, timeout=2.0, give_up_s=0.2) == []
+
+
+# ---- the free-spot place: a table top from depth, no markers on it ---------------------------
+import surface_spot  # noqa: E402
+
+SPOT_K = np.array([[615.0, 0, 424.0], [0, 615.0, 240.0], [0, 0, 1]])
+TABLE_Z = -0.14                       # the table top, arm frame (the table pose's box top is -0.056)
+TABLE = (-0.25, 0.25, -0.55, -0.12)   # x0, x1, y0, y1: beside the robot, where the table pose is
+
+
+def render_table(T, table=TABLE, z=TABLE_Z, boxes=(), tilt_deg=0.0, tops=(), W=848, H=480, ids=False):
+    """Depth (m, along the optical axis) a D435 at T sees of: a table top z (tilted tilt_deg
+    about y), box tops (x0, x1, y0, y1, height over the table), other flat tops (x0, x1, y0, y1,
+    z), the floor 0.81 m down. ids: also which was hit per pixel (1 the table, 2 a box, 3 a top)."""
+    vs, us = np.mgrid[0:H, 0:W]
+    d = np.stack([(us - SPOT_K[0, 2]) / SPOT_K[0, 0], (vs - SPOT_K[1, 2]) / SPOT_K[1, 1], np.ones((H, W))], -1)
+    dw, o = d @ T[:3, :3].T, T[:3, 3]
+    best = np.full((H, W), np.inf)
+    which = np.zeros((H, W), int)
+
+    def hit(z0, x0, x1, y0, y1, slope=0.0, k=0):
+        # the plane z = z0 + slope (x - x0): o + t dw on it
+        den = dw[..., 2] - slope * dw[..., 0]
+        t = (z0 + slope * (o[0] - x0) - o[2]) / np.where(np.abs(den) < 1e-9, 1e-9, den)
+        q = o + t[..., None] * dw
+        ok = (t > 0) & (q[..., 0] >= x0) & (q[..., 0] <= x1) & (q[..., 1] >= y0) & (q[..., 1] <= y1) & (t < best)
+        np.copyto(best, np.where(ok, t, best))
+        which[ok] = k
+    hit(z, *table, slope=math.tan(math.radians(tilt_deg)), k=1)
+    for x0, x1, y0, y1, h in boxes:
+        hit(z + h, x0, x1, y0, y1, k=2)
+    for x0, x1, y0, y1, zt in tops:
+        hit(zt, x0, x1, y0, y1, k=3)
+    hit(-0.81, -5, 5, -5, 5)
+    depth = np.where(np.isfinite(best), best, 0.0).astype(np.float32)
+    return (depth, which) if ids else depth
+
+
+class TableCam:
+    """pick_core's Camera on a FakeBus: the table scene, as seen at the head's angle now."""
+
+    def __init__(self, bus, **scene):
+        self.bus, self.scene, self.n, self.memo = bus, scene, 0, {}
+
+    def latest(self):
+        self.n += 1
+        key = (round(self.bus.pos["head_pan"], 3), round(self.bus.pos["head_tilt"], 3))
+        if key not in self.memo:
+            self.memo[key] = render_table(HC.matrix(*key), **self.scene)
+        return {"color": None, "depth": self.memo[key], "K": SPOT_K, "stamp": self.n, "head_deg": key}
+
+
+CLUTTER = (-0.06, 0.04, -0.32, -0.22, 0.10)   # a box already on the table, under the look point
+
+
+def _clear_of(p, box, r):
+    x0, x1, y0, y1, _ = box
+    dx, dy = max(x0 - p[0], 0.0, p[0] - x1), max(y0 - p[1], 0.0, p[1] - y1)
+    return math.hypot(dx, dy) >= r
+
+
+def test_surface_finder_frees_round_clutter_and_inside_the_edge():
+    T = HC.matrix(72.0, 79.0)
+    s, why = surface_spot.find_surface(render_table(T, boxes=[CLUTTER]), SPOT_K, T, near=(0.0, -0.21))
+    assert why is None and s["level"], why
+    assert abs(s["z"] - TABLE_Z) < 0.005 and s["tilt_deg"] < 1.0
+    assert s["occupied"].sum() > 0 and s["free"].sum() > 0
+    c = surface_spot.DEFAULTS
+    for i, j in zip(*np.nonzero(s["free"])):
+        p = surface_spot.cell_xyz(s, i, j)
+        assert _clear_of(p, CLUTTER, c["radius_m"] + c["clutter_m"] - s["cell_m"]), p
+        assert TABLE[0] + c["radius_m"] < p[0] < TABLE[1] - c["radius_m"], p   # the package stays on it
+        assert TABLE[2] + c["radius_m"] < p[1] < TABLE[3] - c["radius_m"], p
+
+
+def test_surface_finder_refuses_a_slope_and_finds_nothing_on_bare_floor():
+    T = HC.matrix(72.0, 79.0)
+    s, why = surface_spot.find_surface(render_table(T, tilt_deg=20.0), SPOT_K, T, near=(0.0, -0.21))
+    assert s is not None and s["level"] is False and "isn't level" in why
+    s, why = surface_spot.find_surface(render_table(T, table=(9, 9, 9, 9)), SPOT_K, T, near=(0.0, -0.21))
+    assert s is None and why
+
+
+def _spot_core(**scene):
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+    core.cam = TableCam(bus, **scene)
+    core.start()
+    core.go_rest()
+    return core, bus, mag, reports
+
+
+def test_survey_picks_a_reachable_spot_clear_of_what_is_on_the_table():
+    core, bus, mag, reports = _spot_core(boxes=[CLUTTER])
+    assert core.survey_surface() == "ok", reports[-2:]
+    spot = core.st["spot"]
+    c = surface_spot.DEFAULTS
+    assert abs(spot[2] - TABLE_Z) < 0.005
+    assert _clear_of(spot, CLUTTER, c["radius_m"] + c["clutter_m"] - 0.02)
+    assert core.spot_path(spot) is not None   # inside the arm's flat-down reach
+
+
+def test_survey_refusals():
+    # every spot taken: boxes 5 cm apart, too close for a package between (a table packed solid with
+    # boxes of one height reads as a table at their tops from depth alone; M3's mask is for that)
+    full = [(x, x + 0.09, y, y + 0.09, 0.06) for x in np.arange(-0.25, 0.25, 0.14) for y in np.arange(-0.55, -0.12, 0.14)]
+    core, *_, reports = _spot_core(boxes=full)
+    assert core.survey_surface() == "refused" and core.st["spot"] is None
+    assert "free" in reports[-1][1] or "clear" in reports[-1][1] or "full" in reports[-1][1], reports[-1]
+    # a table too low for the arm (a chair seat)
+    core, *_, reports = _spot_core(z=-0.45)
+    core.cfg = pc.dataclasses.replace(core.cfg, surface_look_m=(0.0, -0.25, -0.45))
+    assert core.survey_surface() == "refused", reports[-2:]
+    assert "too low" in reports[-1][1] or "reach" in reports[-1][1], reports[-1]
+    # out of reach: the table well beyond the arm
+    core, *_, reports = _spot_core(table=(-0.25, 0.25, -1.1, -0.65))
+    core.cfg = pc.dataclasses.replace(core.cfg, surface_look_m=(0.0, -0.85, TABLE_Z))
+    assert core.survey_surface() == "refused", reports[-2:]
+    assert "reach" in reports[-1][1], reports[-1]
+    # not level
+    core, *_, reports = _spot_core(tilt_deg=20.0)
+    assert core.survey_surface() == "refused" and "isn't level" in reports[-1][1]
+    # no table at all: "none", which Unload may fall back from
+    core, *_, reports = _spot_core(table=(9, 9, 9, 9))
+    assert core.survey_surface() == "none"
+
+
+class TableSeg:
+    """pick_core's SurfaceSeg: the pixels where the rendered table is, legs and edge bleed
+    left out (a real mask takes them in; only the plane's points count anyway)."""
+
+    def __init__(self, cam, found=True):
+        self.cam, self.found, self.asked = cam, found, []
+
+    def mask(self, cls):
+        self.asked.append(cls)
+        if not self.found:
+            return None, "no table detected"
+        key = (round(self.cam.bus.pos["head_pan"], 3), round(self.cam.bus.pos["head_tilt"], 3))
+        return render_table(HC.matrix(*key), ids=True, **self.cam.scene)[1] == 1, ""
+
+
+# A wider top 6 cm higher right behind a small table (a bench): the depth alone takes it for the table
+BENCH = (-0.40, 0.40, -0.85, -0.34, TABLE_Z + 0.06)
+
+
+def test_the_segmenters_table_mask_picks_the_plane_over_a_bigger_one():
+    core, bus, mag, reports = _spot_core(tops=[BENCH], table=(-0.12, 0.12, -0.34, -0.12))
+    core.cfg = pc.dataclasses.replace(core.cfg, surface_look_m=(0.0, -0.30, TABLE_Z))
+    assert core.survey_surface() in ("ok", "refused")
+    assert abs(core.st["surface"]["z"] - BENCH[4]) < 0.01        # depth alone: the bench
+    core.seg = TableSeg(core.cam)
+    assert core.survey_surface(cls="table") == "ok", reports[-2:]
+    assert core.seg.asked == ["table"] and abs(core.st["surface"]["z"] - TABLE_Z) < 0.005
+    assert -0.34 < core.st["spot"][1] < -0.12
+
+
+def test_no_table_from_the_segmenter_falls_back_to_the_depth_and_says_so():
+    core, bus, mag, reports = _spot_core(boxes=[CLUTTER])
+    core.seg = TableSeg(core.cam, found=False)
+    assert core.survey_surface(cls="table") == "ok"
+    assert any("found no table" in note for _, note in reports)
+
+
+def test_a_drop_never_falls_back_to_the_taught_table_pose():
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+    core.cam = TableCam(bus, table=(9, 9, 9, 9))
+    core.st["table_q"] = POSES.place_q.copy()
+    core.start()
+    core.go_rest()
+    assert core.unload(10, look=np.array([0.0, -0.25, TABLE_Z]), want=(0.0, -0.25), cls="table") == "failed"
+    assert not [x for x in bus.log if x[0] == "magnet" and x[1] == "on"]
+
+
+def _unload_onto_table(pkg_h=0.08, **cfg):
+    """Unload with the free-spot place: the box in the body comes out, onto the table, which
+    stops the arm pkg_h above it (the box sat down). -> core, bus, reports, released (q, spot)."""
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0), **cfg)
+    core.cam = TableCam(bus, boxes=[CLUTTER])
+    core.entries = fake_entries(bus, KIN.tool_point(POSES.place_q, HC.magnet_m))
+    core.start()
+    core.go_rest()
+    prev, released = dict(bus.pos), []
+
+    def table(goal):
+        q = np.radians([bus.pos[j] for j in pc.ARM])
+        spot = core.st.get("spot")
+        p = KIN.tool_point(q, HC.magnet_m)
+        if (spot is not None and mag.coil and np.hypot(*(p[:2] - spot[:2])) < 0.03
+                and p[2] < spot[2] + pkg_h):
+            bus.pos.update({j: prev[j] for j in pc.ARM})
+        else:
+            prev.update(bus.pos)
+    bus.on_goal = table
+    magnet_set = core.magnet_set
+    core.magnet_set = lambda on: (released.append(core.arm_q()) if not on else None) or magnet_set(on)
+    return core, bus, reports, released
+
+
+def test_unload_sets_the_box_down_on_a_free_spot_and_lets_go_on_contact():
+    core, bus, reports, released = _unload_onto_table()
+    assert core.unload(10) == "placed", reports[-4:]
+    spot = core.st["spot"]
+    p = KIN.tool_point(released[-1], HC.magnet_m)
+    assert np.hypot(*(p[:2] - spot[:2])) < 0.01
+    assert abs(p[2] - (spot[2] + 0.08)) < 0.012, (p[2], spot[2])   # on contact, not at the floor
+    assert not [x for x in bus.log if x[0] == "base"]                # the base stayed put
+    torques = [x for x in bus.log if x[0] == "torque" and x[1] in pc.PRESS_JOINTS]
+    assert any(v == core.cfg.press_torque for *_, v in torques) and torques[-1][2] == pc.FULL_TORQUE
+
+
+def test_unload_with_nothing_under_it_lets_go_at_the_shortest_package():
+    core, bus, reports, released = _unload_onto_table(pkg_h=0.0)
+    assert core.unload(10) == "placed", reports[-4:]
+    # nothing to feel: it lets go at the lowest the arm reaches over the spot, which is the shortest
+    # package's height where the arm gets that low (said, where it doesn't)
+    p = KIN.tool_point(released[-1], HC.magnet_m)
+    low = core.spot_path(core.st["spot"])[-1][0]
+    assert abs(p[2] - (core.st["spot"][2] + low)) < 0.006 and low >= core.cfg.place_min_pkg_m - 1e-6
+    assert low <= core.cfg.place_min_pkg_m + 1e-6 or any("reaches down only to" in n for _, n in reports)
+
+
+def test_unload_refused_at_the_table_keeps_the_box_in_the_body():
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+    core.cam = TableCam(bus, tilt_deg=20.0)
+    core.start()
+    core.go_rest()
+    assert core.unload(10) == "failed"
+    assert not [x for x in bus.log if x[0] == "magnet" and x[1] == "on"]   # never picked it
+
+
+def test_unload_without_a_table_in_view_falls_back_to_the_table_pose():
+    core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+    core.cam = TableCam(bus, table=(9, 9, 9, 9))
+    core.st["table_q"] = POSES.place_q.copy()
+    core.start()
+    core.go_rest()
+    assert core.unload(10) == "placed", reports[-3:]
+    assert any("taught table pose" in note for _, note in reports)
+
+
+def test_the_wrist_roll_turns_the_marker_away_from_the_robot():
+    core, bus, reports, released = _unload_onto_table(place_marker_up="away")
+    assert core.unload(10) == "placed", reports[-4:]
+    d = KIN.flange(released[-1])[:3, :3] @ core.st["held_up_f"]
+    r = head_cam.arm_radial(core.st["spot"])
+    off = math.degrees(math.atan2(r[0] * d[1] - r[1] * d[0], r @ d[:2]))
+    assert abs(off) < 10.0, off
 
 
 if __name__ == "__main__":  # no pytest: run every test_* and report
