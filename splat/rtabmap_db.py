@@ -27,7 +27,8 @@ What the DB holds, and what it doesn't (checked 2026-11-17 on a 0.22.1 DB):
   * Links with an all-zero transform are RTAB-Map's null Transform (a "bad
     signature" node kept in the graph, weight -9). They constrain nothing and are
     skipped; a node only they connect falls out of the graph, as it does in the export.
-  * Depth is either 16-bit PNG millimetres or, with Mem/SaveDepth16Format false (the
+  * Depth is 16-bit millimetres, as PNG or (a 16UC1 input, 2026-12) RVL-compressed
+    behind a "DEPTHRVL" header (decode_rvl), or, with Mem/SaveDepth16Format false (the
     default), float32 metres bit-cast into an 8-bit 4-channel PNG. cv::imencode
     writes a 4-channel Mat as BGRA, so the float's bytes come back in B,G,R,A order:
     the other order gives depth that looks plausible pixel by pixel (the exponent
@@ -225,8 +226,84 @@ def parse_calibration(blob: bytes) -> dict:
     raise DbError(f"unrecognised calibration blob ({len(blob)} bytes)")
 
 
+def decode_rvl(blob: bytes) -> np.ndarray:
+    """RTAB-Map's "DEPTHRVL" blob -> uint16 (rows, cols), the raw 16-bit depth.
+
+    RTAB-Map stores a 16UC1 depth image this way rather than as PNG (seen first on
+    2026-12-04: real_map_lite runs without the person detector's depth filter, so raw
+    16-bit D435 depth reached RTAB-Map, where the filter had always handed it float32).
+    Layout: "DEPTHRVL", int32 cols, int32 rows, then Wilson's RVL: a stream of
+    variable-length values in 3-bit groups (4-bit nibbles, high bit = more follows),
+    packed eight to a little-endian int32 word from the top nibble down. The values
+    repeat [zero-run length, nonzero-run length, one zigzag delta per nonzero pixel],
+    with the deltas chained across runs. Vectorised: the nibble walk is numpy; only the
+    run headers are a Python loop.
+    """
+    cols, rows = struct.unpack_from("<ii", blob, 8)
+    n = cols * rows
+    words = np.frombuffer(blob, dtype="<u4", offset=16, count=(len(blob) - 16) // 4)
+    shifts = np.arange(28, -4, -4, dtype=np.uint32)
+    nib = ((words[:, None] >> shifts) & 0xF).astype(np.uint8).ravel()
+    ends = (nib & 0x8) == 0
+    group = np.concatenate(([0], np.cumsum(ends)[:-1]))
+    start = np.flatnonzero(np.concatenate(([True], ends[:-1])))
+    pos = np.arange(len(nib)) - start[group]
+    vals = np.bincount(group, weights=(nib & 0x7).astype(np.float64) * (8.0 ** pos)).astype(np.int64)
+    out = np.zeros(n, dtype=np.uint16)
+    nz_pos, deltas = [], []
+    i = p = 0
+    while p < n:
+        zeros = int(vals[i]); nonzeros = int(vals[i + 1]); i += 2
+        p += zeros
+        nz_pos.append(np.arange(p, p + nonzeros))
+        deltas.append(vals[i:i + nonzeros]); i += nonzeros
+        p += nonzeros
+    if p != n:
+        raise DbError(f"RVL depth decoded {p} pixels, expected {n}")
+    z = np.concatenate(deltas) if deltas else np.zeros(0, np.int64)
+    d = (z >> 1) ^ -(z & 1)  # zigzag back to signed
+    out[np.concatenate(nz_pos)] = (np.cumsum(d) & 0xFFFF).astype(np.uint16)
+    return out.reshape(rows, cols)
+
+
+def encode_rvl(depth: np.ndarray) -> bytes:
+    """uint16 (rows, cols) -> "DEPTHRVL" blob, the inverse of decode_rvl (tests use it)."""
+    flat = depth.astype(np.uint16).ravel().tolist()
+    nibbles: list[int] = []
+
+    def vle(v: int) -> None:
+        while True:
+            nb = v & 7
+            v >>= 3
+            nibbles.append(nb | (8 if v else 0))
+            if not v:
+                return
+
+    prev, i, n = 0, 0, len(flat)
+    while i < n:
+        z = i
+        while i < n and flat[i] == 0:
+            i += 1
+        vle(i - z)
+        j = i
+        while j < n and flat[j] != 0:
+            j += 1
+        vle(j - i)
+        for v in flat[i:j]:
+            cur = v - 0x10000 if v > 0x7FFF else v  # RTAB-Map reads the pixels as short
+            dlt = cur - prev
+            vle((dlt << 1) ^ (dlt >> 31))
+            prev = cur
+        i = j
+    nibbles += [0] * (-len(nibbles) % 8)
+    words = [int("".join(f"{x:x}" for x in nibbles[k:k + 8]), 16) for k in range(0, len(nibbles), 8)]
+    return b"DEPTHRVL" + struct.pack("<ii", depth.shape[1], depth.shape[0]) + struct.pack(f"<{len(words)}I", *words)
+
+
 def decode_depth(blob: bytes) -> np.ndarray:
     """Data.depth -> float32 metres (0 where unknown)."""
+    if blob[:8] == b"DEPTHRVL":
+        return decode_rvl(blob).astype(np.float32) * 0.001
     from PIL import Image
     im = Image.open(io.BytesIO(blob))
     a = np.asarray(im)
