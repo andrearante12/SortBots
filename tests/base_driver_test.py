@@ -228,7 +228,7 @@ def test_wheel_odometry_follows_the_wheels():
 def test_wheel_odometry_turns_and_arcs():
     """A quarter turn in place, then forward: the second leg is along the new heading.
     The turn ramps up and down (alpha_dps2), so it lands within a few degrees, not on 90."""
-    cfg = dict(CFG, ros=dict(CFG["ros"], speed_level=1))
+    cfg = dict(CFG, ros=dict(CFG["ros"], speed_level=1, max_turn_dps=0))  # odometry, not the cap
     d, _ = make(cfg)
     w = math.radians(30)
     t = run(d, 0.0, (math.pi / 2) / w, cmd=(0.0, 0.0, w))
@@ -259,3 +259,13 @@ def test_wheel_odometry_is_still_while_released():
     x = d.odom.x
     run(d, t, 1.0)
     assert d.odom.x == x and d.odom.vel == (0.0, 0.0, 0.0)
+
+
+def test_turn_cap_below_the_speed_level():
+    import math
+    cfg = {"speed_levels": [{"xy_mps": 0.1, "theta_dps": 30}, {"xy_mps": 0.3, "theta_dps": 90}],
+           "ros": {"speed_level": 1, "max_turn_dps": 20}}
+    s = bd.ros_settings(cfg)
+    assert math.isclose(math.degrees(s["max_w"]), 20) and s["max_xy"] == 0.3
+    cfg["ros"]["max_turn_dps"] = 0
+    assert math.isclose(math.degrees(bd.ros_settings(cfg)["max_w"]), 90)

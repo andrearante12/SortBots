@@ -8,6 +8,7 @@
 #   scripts/jetson.sh bridge start BUNDLE   # fleet topics onto the mesh: nodes/fleet_udp.py (docs/commsim.md step 7)
 #   scripts/jetson.sh seg start # dynamic_segment's TensorRT server, on the host (stop | status)
 #   scripts/jetson.sh vo start  # GPU visual odometry (cuVSLAM) server, on the host (stop | status)
+#   scripts/jetson.sh record start [NAME]   # full recording for offline work (stop | status), docs/recording.md
 #   scripts/jetson.sh logs      # follow the console's output
 #   scripts/jetson.sh stop      # stop the robot pipeline, the console, the container
 #   scripts/jetson.sh status    # container + camera + console at a glance
@@ -100,6 +101,9 @@ case "${1:-}" in
     done
     [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]] || \
       echo "[jetson] WARNING: clock still not NTP-synced after 2 min; starting anyway (a later jump can strand rosbridge)"
+    # What the host is (power mode, L4T, CUDA/TensorRT, NTP): the container can't see it, so a
+    # recording made from the operator view copies this file in (scripts/recording.py).
+    /usr/bin/python3 "$SCRIPT_DIR/host_specs.py" --out "$REPO_ROOT/data/host/jetson_host.json" || true
     # dynamic_seg is on by default for robot runs (webui/session.py REAL_RUN_DEFAULTS) and its
     # models run here on the host: bring the server up with the console, boot included. A
     # failure only warns: runs still start, without the movers masked.
@@ -286,6 +290,60 @@ case "${1:-}" in
     esac
     ;;
 
+  record)
+    # A full recording (scripts/recording.py) of whatever runs now: a scenario from the
+    # operator view, the Robot view's driving, or nothing but the drivers. The recorder runs
+    # in the container (it needs ROS); tegrastats runs here beside it, since only the host
+    # sees the power rails and EMC load. Stopping sends one SIGINT and waits for the bag,
+    # the end-of-run graph and the map database copy to finish.
+    REC_TS_PID=/tmp/sortbots_tegrastats.pid
+    rec_up() { running && docker exec "$NAME" pgrep -f "scripts/recording.py record" >/dev/null 2>&1; }
+    case "${2:-status}" in
+      start)
+        running || { echo "[jetson] container '$NAME' is not running:  scripts/jetson.sh console"; exit 1; }
+        rec_up && { echo "[jetson] already recording:  scripts/jetson.sh record status"; exit 1; }
+        name="${3:-$(date +%Y%m%d_%H%M%S)}"
+        out="$REPO_ROOT/data/recordings/$name"
+        [[ -e "$out/bag" ]] && { echo "[jetson] $out already holds a recording; pick another NAME"; exit 1; }
+        mkdir -p "$out"
+        /usr/bin/python3 "$SCRIPT_DIR/host_specs.py" --out "$REPO_ROOT/data/host/jetson_host.json" || true
+        docker exec -d -w "$REPO_ROOT" "$NAME" bash -c \
+          "source /opt/ros/jazzy/setup.bash; export RMW_IMPLEMENTATION=rmw_fastrtps_cpp; \
+           exec python3 scripts/recording.py record --output '$out' ${*:4} >>'$out/recorder.out' 2>&1"
+        if command -v tegrastats >/dev/null; then
+          setsid tegrastats --interval 1000 --logfile "$out/tegrastats.log" >/dev/null 2>&1 < /dev/null &
+          echo $! > "$REC_TS_PID"
+        fi
+        sleep 3
+        if rec_up; then
+          echo "[jetson] recording -> $out"
+          echo "         stop: scripts/jetson.sh record stop   (raw RGB-D is ~1 GB a minute)"
+        else
+          echo "[jetson] the recorder did not start:"; tail -20 "$out/recorder.out" 2>/dev/null
+          [[ -f "$REC_TS_PID" ]] && kill "$(cat "$REC_TS_PID")" 2>/dev/null; rm -f "$REC_TS_PID"
+          exit 1
+        fi ;;
+      stop)
+        if rec_up; then
+          docker exec "$NAME" pkill -INT -f "scripts/recording.py record"
+          echo -n "[jetson] finishing the recording"
+          for _ in $(seq 240); do rec_up || break; echo -n .; sleep 1; done; echo
+          rec_up && echo "[jetson] WARNING: the recorder is still finishing after 4 min; see its recorder.log"
+        else
+          echo "[jetson] not recording"
+        fi
+        [[ -f "$REC_TS_PID" ]] && kill "$(cat "$REC_TS_PID")" 2>/dev/null; rm -f "$REC_TS_PID"
+        last=$(ls -1td "$REPO_ROOT"/data/recordings/*/ 2>/dev/null | head -1)
+        [[ -n "$last" ]] && { tail -1 "$last/recorder.log" 2>/dev/null; du -sh "$last"; } ;;
+      status)
+        rec_up && echo "[jetson] recording" || echo "[jetson] not recording"
+        last=$(ls -1td "$REPO_ROOT"/data/recordings/*/ 2>/dev/null | head -1)
+        [[ -n "$last" ]] && { echo "  latest: $last ($(du -sh "$last" | cut -f1))"; tail -2 "$last/recorder.log" 2>/dev/null; }
+        df -h "$REPO_ROOT" | tail -1 | awk '{print "  disk: " $4 " free of " $2}' ;;
+      *) echo "usage: scripts/jetson.sh record start [NAME [recording.py record options]] | stop | status"; exit 2 ;;
+    esac
+    ;;
+
   logs)
     exec docker logs -f "$NAME"
     ;;
@@ -375,7 +433,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
     [[ -z "${1:-}" || "${1:-}" == "-h" || "${1:-}" == "--help" ]] && exit 0
     exit 2
     ;;

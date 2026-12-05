@@ -1,0 +1,36 @@
+# Real-robot scenario — see real_map_fresh.yaml for the format. A fresh camera map with
+# nothing else competing for the Orin: no person detector (dynamic_seg off, so no
+# dynamic_segment.py and no depth filter), no Nav2/explorer/task_manager/fleet_tasks (nav
+# off), GPU odometry on. For maps that have to be geometrically good: the drop-point model
+# and splats. Mapping SEH 6040 with the full real_map_fresh stack plus a recording
+# (2026-12-04) left the CPU 0% idle; GPU odometry got 5-7 of the camera's ~14 frames a second
+# and the keyframes disagreed by a median 12 cm (the sim maps: 0.6 cm), so no classroom table
+# survived as a flat top. The cost here: people who walk through get mapped, and there is no
+# click-to-go; drive with the pad.
+name: real_map_lite
+
+title: Real robot — fresh map, mapping only (light)
+description: >
+  A fresh camera map with person detection and navigation off, so the Orin's
+  CPU goes to the camera, odometry and RTAB-Map. Use it for maps that need to
+  be accurate (drop-point surfaces, splats). Drive with the pad: slowly, close
+  around tables with the head tilted down to see their tops, and finish with
+  a loop back to the start. Keep people out of the room. Save from the Map
+  button before stopping.
+
+platform: real
+status: ready
+
+run:
+  robot_id: robot_0
+  resume: false
+  localize: false
+  map: null
+  nav: false
+  dynamic_seg: "off"
+  odometry: cuvslam
+
+overrides: [resume]
+
+capture:
+  bag: false

@@ -66,6 +66,18 @@ class Player(Node):
         self.pairs = associate(read_list(seq / "rgb.txt"), read_list(seq / "depth.txt"))
         name = seq.name
         self.K = FR1_K if "freiburg1" in name else FR3_K if "freiburg3" in name else FR2_K
+        self.D = [0.0] * 5
+        self.depth_scale = 5000  # TUM's own: 5000 per metre
+        # A sequence exported from one of our recordings (scripts/recording.py export) says
+        # its own D435 intrinsics, distortion and depth units.
+        cam_yaml = seq / "camera.yaml"
+        if cam_yaml.exists():
+            import yaml
+            cam = yaml.safe_load(cam_yaml.read_text())
+            if "fx" in cam:
+                self.K = (cam["fx"], cam["fy"], cam["cx"], cam["cy"])
+                self.D = list(cam.get("d") or self.D)
+            self.depth_scale = int(cam.get("depth_scale", 5000))
         base = f"/{a.robot_id}/camera"
         self.frame = f"{a.robot_id}/camera_color_optical_frame"
         self.p_rgb = self.create_publisher(Image, f"{base}/rgb", qos_profile_sensor_data)
@@ -97,8 +109,8 @@ class Player(Node):
             if delay > 0:
                 time.sleep(delay)
             rgb = cv2.cvtColor(cv2.imread(str(self.seq / frgb), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-            d = cv2.imread(str(self.seq / fdepth), cv2.IMREAD_UNCHANGED)  # uint16, 5000 per metre
-            d_mm = (d.astype(np.uint32) // 5).astype(np.uint16)          # -> D435's 16UC1 mm
+            d = cv2.imread(str(self.seq / fdepth), cv2.IMREAD_UNCHANGED)  # uint16, depth_scale per metre
+            d_mm = (d.astype(np.uint32) * 1000 // self.depth_scale).astype(np.uint16)  # -> D435's 16UC1 mm
             stamp = self.get_clock().now().to_msg()
             self.p_rgb.publish(image(rgb, "rgb8", stamp, self.frame))
             self.p_depth.publish(image(d_mm, "16UC1", stamp, self.frame))
@@ -114,7 +126,7 @@ class Player(Node):
         m.header.stamp, m.header.frame_id = stamp, self.frame
         m.height, m.width = shape[0], shape[1]
         m.distortion_model = "plumb_bob"
-        m.d = [0.0] * 5
+        m.d = [float(v) for v in self.D]
         m.k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
         m.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         m.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]

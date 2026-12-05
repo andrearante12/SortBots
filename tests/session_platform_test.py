@@ -159,3 +159,26 @@ def test_real_odometry_flag():
     assert sm.build_argv({"odometry": "cuvslam"}, "real") == ["--odometry", "cuvslam"]
     with pytest.raises(sm.ScenarioError):
         sm.build_argv({"odometry": "orb"}, "real")
+
+
+@pytest.mark.parametrize("platform, script, extra", [
+    ("real", "scripts/recording.py record --output", "--session-dir"),
+    ("sim", "scripts/record_explore_bag.sh --output", None),
+])
+def test_record_bag_runs_the_full_recording_on_the_robot(tmp_path, monkeypatch, platform, script, extra):
+    started = []
+
+    class FakePopen:
+        def __init__(self, argv, **kw):
+            started.append(argv)
+            self.pid = 1
+
+    monkeypatch.setattr(sm.subprocess, "Popen", FakePopen)
+    mgr = sm.SessionManager(platform)
+    sub = "recording" if platform == "real" else "bag"
+    mgr._session = {"platform": platform, "dir": str(tmp_path), "run": {"robot_id": "robot_0"},
+                    "bag_dir": str(tmp_path / sub)}
+    mgr._start_bag()
+    cmd = started[0][-1]
+    assert script in cmd and str(tmp_path / sub) in cmd
+    assert (extra in cmd) if extra else ("recording.py" not in cmd)

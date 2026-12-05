@@ -115,6 +115,11 @@ it. A 1.2 MB D435 frame doesn't fit Fast DDS's default 512 KB shared-memory segm
 and silently dropped UDP fragments starved odometry. `configs/dds/fastdds_large_shm.xml`
 (set by `jetson.sh`) fixes that.
 
+**Recording a run for offline work:** `scripts/jetson.sh record start NAME` / `record stop`,
+or **record bag** in the launch form. It captures raw RGB-D, every topic, all parameters, system
+load and the host's specs, which `scripts/recording.py` then exports or replays with no robot
+([recording](recording.md)).
+
 **Viewing on the Jetson's own screen:** snap browsers need `SNAP_REEXEC=0`. For WebGL
 without a GPU, add `--disable-gpu --enable-unsafe-swiftshader --ignore-gpu-blocklist`.
 Viewing from another device is better.
