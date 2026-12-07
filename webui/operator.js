@@ -1230,7 +1230,9 @@
   }[t.state] || [t.state.toLowerCase(), "active"]);
   const taskTitle = (t) => (t.kind === "goto" && t.goto ? `Go to ${esc(t.goto)}`
     : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)}${t.drop.height != null ? `, ${(+t.drop.height).toFixed(2)} m up` : ""})${t.park ? ` from ${esc(t.park.name)}` : ""}`
-    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}` : `Task ${esc(t.id)}`);
+    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}`
+    : t.carrying && t.dropoff ? `Basket to ${esc(typeof t.dropoff === "string" ? t.dropoff : t.dropoff.name)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}`
+    : `Task ${esc(t.id)}`);
   const TASK_STEP = { survey: "surveying", pick: "picking", nav_mode: "to nav mode", place: "unloading" };
 
   function renderTasks() {
@@ -3022,17 +3024,22 @@
   // Kept in sync with the map by renderWaypoints().
 
   let moveStops = []; // waypoint names, in order; the route being built
+const FROM_BASKET = "__basket__";
 
   function renderTaskOptions() {
     const keepFrom = $("#nt-from").value, keepTo = $("#nt-to").value;
     const opts = waypoints.map((w) => `<option>${esc(w.name)}</option>`).join("");
-    $("#nt-from").innerHTML = opts || "<option value=''>(no waypoints — place some on the map)</option>";
+    // "From the basket" (2026-12-07): a box already aboard goes straight to the drop-off and is
+    // unloaded there, no pick (task_manager's `carrying`, pickup null).
+    $("#nt-from").innerHTML = opts ? `<option value="${FROM_BASKET}">From the basket (already aboard)</option>` + opts
+      : "<option value=''>(no waypoints — place some on the map)</option>";
     $("#nt-to").innerHTML = opts || "<option value=''>(no waypoints — place some on the map)</option>";
     // Keep the operator's current selections across a refresh where possible.
-    if (waypoints.some((w) => w.name === keepFrom)) $("#nt-from").value = keepFrom;
+    if (keepFrom === FROM_BASKET || waypoints.some((w) => w.name === keepFrom)) $("#nt-from").value = keepFrom;
+    else if (waypoints.length) $("#nt-from").value = waypoints[0].name;
     if (waypoints.some((w) => w.name === keepTo)) $("#nt-to").value = keepTo;
-    // Need at least two distinct waypoints to form a pickup -> dropoff task.
-    $("#nt-add").disabled = waypoints.length < 2;
+    // A pick-up -> drop-off needs two waypoints; a drop-off from the basket needs one.
+    $("#nt-add").disabled = waypoints.length < 1;
     renderMoves();
   }
 
@@ -3098,6 +3105,16 @@
     ev.preventDefault();
     const pickup = $("#nt-from").value, dropoff = $("#nt-to").value;
     if (!pickup || !dropoff) return;
+    if (pickup === FROM_BASKET) {
+      const box = $("#nt-box").value, who = resolveRobot($("#nt-who").value);
+      if (box === "") return toast("Pick the box to drop off: from the basket needs a box.");
+      if (!who) return toast("No robot is free. Pick the robot carrying the box.");
+      const aboard = ((robots.get(who) || {}).pick || {}).cargo;
+      const listed = Array.isArray(aboard) && aboard.some((c) => Number(c.id) === Number(box));
+      queueTask({ pickup: null, dropoff, marker: Number(box), carrying: true }, who);
+      renderTasks();
+      return toast(`Box ${box}: from ${nameOf(who)}'s basket to ${dropoff}${listed ? "" : " (its basket record doesn't list it: it will unload whatever box it finds)"}`);
+    }
     if (pickup === dropoff) return toast("Pick-up and drop-off can't be the same waypoint.");
     // a box: a package task, straight to a robot (the fleet auction prices nav-only tasks)
     const box = $("#nt-box").value;
