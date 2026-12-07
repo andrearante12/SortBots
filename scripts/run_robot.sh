@@ -216,6 +216,10 @@ ROS_ENV="source '$ROS_SETUP'; \
 # auction off under --nav (found merging main, 2026-11-28).
 FLEET_ARG=""
 [[ -n "$FLEET_TASKS" ]] && FLEET_ARG="fleet_tasks:=$FLEET_TASKS"
+# Only when asked: an empty `camera_fps:=` is a malformed launch argument, and ros2 launch
+# refused the whole bringup over it (2026-12-07).
+CAMERA_FPS_ARG=""
+[[ -n "$CAMERA_FPS" ]] && CAMERA_FPS_ARG="camera_fps:=$CAMERA_FPS"
 
 echo "[run_robot] launching RTAB-Map + RealSense D435 for $ROBOT_ID..."
 # use_sim_time:=false — there is no /clock on hardware, and with it true every
@@ -229,7 +233,7 @@ setsid bash -c "$ROS_ENV; \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE \
        dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE \
-       fleet_radio:=$FLEET odometry:=$ODOMETRY camera_fps:='$CAMERA_FPS'" \
+       fleet_radio:=$FLEET odometry:=$ODOMETRY $CAMERA_FPS_ARG" \
   >"$BRINGUP_LOG" 2>&1 &
 
 # Wait for the camera for real rather than sleeping a fixed time: the D435
