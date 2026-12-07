@@ -316,7 +316,32 @@
         m.position.set(r.pose.x, r.pose.y, 0.35);
         if (moved) needsRender = true;
       }
+      syncPath(r);
     }
+  }
+  // Nav2's current plan (/<id>/plan) as a line on the floor, in the robot's colour (2026-12-07):
+  // where it means to go, in the cloud, the splat and the Drop point model alike. Just above the
+  // floor the model was built on (the drop model's floor_z when there is one), drawn over it.
+  const paths = new Map(); // id -> {line, key}
+  function syncPath(r) {
+    let p = paths.get(r.id);
+    const plan = r.plan && r.plan.length > 1 && r.pose ? r.plan : null;
+    const key = plan ? `${plan.length}:${plan[0]}:${plan[plan.length - 1]}` : "";
+    if (p && p.key === key) return;
+    if (!p) {
+      const line = new THREE.Line(new THREE.BufferGeometry(),
+        new THREE.LineBasicMaterial({ color: new THREE.Color(r.color), depthTest: false, transparent: true, opacity: 0.95 }));
+      line.renderOrder = 4; line.frustumCulled = false;
+      scene.add(line); p = { line, key: "" }; paths.set(r.id, p);
+    }
+    p.key = key;
+    p.line.visible = !!plan;
+    if (plan) {
+      const z = ((drop && drop.model && drop.model.meta && drop.model.meta.floor_z) || 0) + 0.04;
+      p.line.geometry.dispose();
+      p.line.geometry = new THREE.BufferGeometry().setFromPoints(plan.map(([x, y]) => new THREE.Vector3(x, y, z)));
+    }
+    needsRender = true;
   }
 
   function subscribe() {
