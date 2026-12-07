@@ -2020,8 +2020,15 @@ class PickCore:
         if not self.move_head(*self.aim_head_at(tool)):
             return None
         self.clock.sleep(0.5)   # the frames from mid-turn carry the old head angle
+        # A frame's head_deg is the head the pick last READ (pick_ros.RosCamera), and move_head
+        # only writes: unread, every sighting and depth point was placed as if the head were
+        # still at the nav pose, and a box in plain view read "spot 1 unread" (2026-12-07).
+        hp = self.head_now()
+        hd = (hp["head_pan"], hp["head_tilt"])
         ents = self.entries((ANY_MARKER,), n=8, timeout=3.0, give_up_s=2.0)
         fr = latest()
+        if fr is not None:
+            fr = dict(fr, head_deg=hd)
         spots = [np.array([dx / 100.0, dy / 100.0]) for dx, dy in (cfg.place_spots_cm or [(0.0, 0.0)])]
         votes = {}
         for e in ents:
@@ -2029,8 +2036,9 @@ class PickCore:
             box = mid if mid in head_cam.PACKAGE_TARGETS_M else head_cam.PACKAGE_LOCATORS.get(mid)
             if box is None or e.get("centre") is None:
                 continue   # the robot's own markers, or a marker of no package
-            hd = e.get("head_deg") or (self.head_now()["head_pan"], self.head_now()["head_tilt"])
             p = (self.hc.matrix(*hd) @ np.append(e["centre"], 1.0))[:3]
+            log.info("basket: marker %d (box %d) at %s cm from the place pose's magnet", mid, box,
+                     np.round((p - tool) * 100, 1).tolist())
             if p[2] > tool[2] + BASKET_UP_M:
                 continue
             d = [float(np.linalg.norm(p[:2] - tool[:2] - c)) for c in spots]
