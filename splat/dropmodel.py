@@ -154,7 +154,7 @@ class _Tally:
     def __init__(self):
         self.keys = np.zeros(0, np.int64)
         self.views = np.zeros(0, np.int64)
-        self.rgb = np.zeros((0, 3), np.float64)
+        self.rgb = np.zeros((0, 4), np.float64)     # colour, and the points' mean z
         self.pend: list[tuple] = []
 
     def add_frame(self, keys: np.ndarray, rgb: np.ndarray) -> None:
@@ -162,7 +162,7 @@ class _Tally:
             return
         u, inv = np.unique(keys, return_inverse=True)
         n = np.bincount(inv, minlength=len(u)).astype(np.float64)
-        s = np.stack([np.bincount(inv, weights=rgb[:, a], minlength=len(u)) for a in range(3)], 1)
+        s = np.stack([np.bincount(inv, weights=rgb[:, a], minlength=len(u)) for a in range(rgb.shape[1])], 1)
         # one VIEW per frame, whatever number of pixels landed in the cube
         self.pend.append((u, np.ones(len(u), np.int64), s / n[:, None]))
         if len(self.pend) >= FRAME_REDUCE:
@@ -177,7 +177,7 @@ class _Tally:
         self.pend = []
         u, inv = np.unique(ks, return_inverse=True)
         self.views = np.bincount(inv, weights=vs, minlength=len(u)).astype(np.int64)
-        tot = np.stack([np.bincount(inv, weights=cs[:, a], minlength=len(u)) for a in range(3)], 1)
+        tot = np.stack([np.bincount(inv, weights=cs[:, a], minlength=len(u)) for a in range(cs.shape[1])], 1)
         self.rgb = tot / np.maximum(self.views, 1)[:, None]
         self.keys = u
 
@@ -193,8 +193,14 @@ def find_floor(iz: np.ndarray) -> int:
     return int(vals[np.argmax(counts)])
 
 
-def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print) -> list[dict]:
-    """Flat horizontal tops over the floor (see the module docstring)."""
+def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print,
+                  zs: np.ndarray | None = None) -> list[dict]:
+    """Flat horizontal tops over the floor (see the module docstring).
+
+    zs: the mean height of the depth points in each cube, when known. A top's z is then
+    the median of those over its cells, the height the camera measured. Without it, it is
+    the top face of the cube layer, which is above every point in it: against the splat
+    the highlighted top floated 3.5 cm over the table (seh6040_4, 2026-12-07)."""
     from scipy import ndimage
 
     if not len(ijk):
@@ -207,6 +213,10 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
     occ = np.zeros(tuple(dims), bool)
     rel = ijk - lo
     occ[rel[:, 0], rel[:, 1], rel[:, 2]] = True
+    zgrid = None
+    if zs is not None:
+        zgrid = np.full(tuple(dims), np.nan, np.float32)
+        zgrid[rel[:, 0], rel[:, 1], rel[:, 2]] = zs
     clear = max(1, int(round(c["clear_m"] / voxel)))
     # above[i, j, k]: any cube in k+1..k+clear. A cumulative sum along z does it in one pass.
     cs = np.concatenate([np.zeros(tuple(dims[:2]) + (1,), np.int32), np.cumsum(occ, axis=2, dtype=np.int32)], axis=2)
@@ -260,11 +270,16 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
                 continue
             ii, jj = np.nonzero(m)
             kk = k0 + np.argmax(slab[sl][ii, jj], axis=1)     # each column's lowest top cube in the band
-            cands.append((int(cells2.sum()), k0, sl, cells2, float(np.median(kk))))
+            zmeas = None
+            if zgrid is not None:
+                zm = zgrid[ii + sl[0].start, jj + sl[1].start, kk]
+                if np.isfinite(zm).any():
+                    zmeas = float(np.nanmedian(zm))
+            cands.append((int(cells2.sum()), k0, sl, cells2, float(np.median(kk)), zmeas))
     cands.sort(key=lambda t: -t[0])
     taken = np.zeros(tuple(dims[:2]), np.int32)     # 1 + the band an accepted top took a cell in
     out = []
-    for _, k0, sl, cells2, top_rel in cands:
+    for _, k0, sl, cells2, top_rel, zmeas in cands:
         prev = taken[sl][cells2]
         # A top already taken at about this height, under or over this one: the same top
         # seen again a layer off, the same top from a second lap a few centimetres higher,
@@ -279,7 +294,7 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
         top_k = top_rel + lo[2]
         ci, cj = np.nonzero(cells2)
         gi, gj = ci + sl[0].start + lo[0], cj + sl[1].start + lo[1]
-        z = (top_k + 1.0) * voxel                        # the top FACE of the cube layer
+        z = zmeas if zmeas is not None else (top_k + 1.0) * voxel   # measured, else the layer's top face
         cx, cy = (gi.mean() + 0.5) * voxel, (gj.mean() + 0.5) * voxel
         out.append({
             "z": round(z, 4),
@@ -376,7 +391,8 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
         except OSError:
             rgb = None
         pts, col = frame_points(d, rgb, f, c)
-        tally.add_frame(_pack(np.floor(pts / voxel)), col.astype(np.float64))
+        # The points' height rides along with their colour: a fourth column, averaged the same way.
+        tally.add_frame(_pack(np.floor(pts / voxel)), np.column_stack([col.astype(np.float64), pts[:, 2]]))
         if n and n % 200 == 0:
             log(f"  {n}/{len(frames)} keyframes")
     tally.reduce()
@@ -406,7 +422,8 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     floor_z = (floor_iz + 1.0) * voxel
     log(f"  floor at z = {floor_z:.2f} m; {len(ijk)} cubes between it and {c['ceiling_m']} m above")
     ijk, rgb = _drop_small_clusters(ijk, rgb, int(c["min_cluster"]), int(c["max_grid_cells"]), log)
-    surfaces = find_surfaces(ijk, voxel, floor_iz, c, log)
+    rgb, zs = rgb[:, :3], rgb[:, 3]
+    surfaces = find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs)
     log(f"  {len(surfaces)} flat tops between {c['min_height']} and {c['max_height']} m"
         + (": " + ", ".join(f"{s['height']:.2f} m / {s['area_m2']:.2f} m2" for s in surfaces[:6]) if surfaces else ""))
     if len(ijk) and (np.abs(ijk).max() >= 32767):

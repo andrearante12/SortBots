@@ -669,7 +669,9 @@
     // Which surface a saved place is on (same height, over one of its cells), or null.
     function surfaceOf(place) {
       const v = model.meta.voxel;
-      return model.meta.surfaces.find((s) => Math.abs(s.z - place.z) < 0.03
+      // 6 cm: a place saved against a model whose tops were a cube layer's top face (before
+      // 2026-12-07) is up to a cube above the measured top it belongs to now.
+      return model.meta.surfaces.find((s) => Math.abs(s.z - place.z) < 0.06
         && s.cells.some(([i, j]) => Math.abs((i + 0.5) * v - place.x) < v && Math.abs((j + 0.5) * v - place.y) < v)) || null;
     }
     function renderPlace(note) {

@@ -118,6 +118,9 @@ def test_the_table_is_one_surface_at_its_height(built):
     assert len(tables) == 1, s["surfaces"]
     t = tables[0]
     assert abs(t["height"] - 0.72) <= 0.06
+    # The height the depth measured (the table's top is at 0.72), not the top face of its cube
+    # layer, which is 0.76: over the splat that floated the highlight above the table.
+    assert abs(t["z"] - 0.72) <= 0.015, t["z"]
     assert 0.6 <= t["area_m2"] <= 1.3, t["area_m2"]          # 1 m^2, voxel-rounded
     assert abs(t["center"][0] - 0.9) < 0.1 and abs(t["center"][1]) < 0.1
     cells = np.array(t["cells"])
