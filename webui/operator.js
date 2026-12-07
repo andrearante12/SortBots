@@ -1437,6 +1437,9 @@
     if (r.mode && r.mode.mode && now - (r.modeAt || 0) < MODE_TTL_MS) {
       out.push({ tone: "info", text: r.mode.mode === "manip" ? "Manip mode" : "Nav mode", tip: r.mode.mode === "manip" ? "Manipulation mode: the arm is in charge, mapping paused" : "Navigation mode: the base drives, mapping runs" });
     }
+    if (r.task && r.task.waiting === "localize" && now - (r.taskAt || 0) < LOC_TTL_MS) {
+      out.push({ tone: "warn", text: "Task waits to localize", tip: "The queue starts once RTAB-Map matches the saved map: turn the robot toward somewhere it mapped (the tables)" });
+    }
     const d = doingOf(r, st);
     if (d) out.push({ tone: "doing", text: d, tip: r.pick && r.pick.note ? r.pick.note : "" });
     return out;

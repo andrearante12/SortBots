@@ -409,6 +409,7 @@ class TaskManager(Node):
         # keeps this verdict and not the page). rtabmap_msgs is optional: without it there
         # is simply no chip.
         self.loc = LocTracker()
+        self._waiting_loc = False
         self._loc_at = 0.0
         self.loc_pub = self.create_publisher(String, f"/{robot_id}/loc_status", 10)
         try:
@@ -611,7 +612,7 @@ class TaskManager(Node):
         # A package task that starts with a pick has no Nav2 leg to wait for (the
         # controller docks on its own), so it runs even when Nav2 is not up at all.
         now = time.monotonic()
-        if self.current_task is not None and now - self._status_at >= STATUS_HEARTBEAT_S:
+        if (self.current_task is not None or self._waiting_loc) and now - self._status_at >= STATUS_HEARTBEAT_S:
             self._publish_status()
         if now - self._loc_at >= STATUS_HEARTBEAT_S:
             self._publish_loc(now)
@@ -632,6 +633,17 @@ class TaskManager(Node):
             self._send(self.survey_pub, {"cmd": "cancel"})
             self._end_task("FAILED", brief="survey timeout",
                            reason=f"no zone survey result in {SURVEY_TIMEOUT_SEC:.0f} s")
+            return
+        # A localize run holds the queue until RTAB-Map has matched the saved map once
+        # (loc_status.LocTracker.waits_for_match); the card says so (status "waiting").
+        waiting = self.state == "IDLE" and bool(self.queue) and self.loc.waits_for_match()
+        if waiting != self._waiting_loc:
+            self._waiting_loc = waiting
+            if waiting:
+                self.get_logger().warning("holding the queue: not localized in the saved map yet "
+                                          "(turn the robot toward somewhere it mapped)")
+            self._publish_status()
+        if waiting:
             return
         if (self.state == "IDLE" and self.queue and self.explorer.may_start_task()
                 and (self.nav_client.server_is_ready() or not self.queue[0].first_leg_needs_nav())
@@ -1063,6 +1075,7 @@ class TaskManager(Node):
                 try:
                     vals = f.result().values
                     self.loc.incremental = incremental_from_param(vals[0].string_value if vals[0].type == 4 else vals[0].bool_value)
+                    self.loc.saw_localizing |= self.loc.incremental is False
                 except Exception:
                     pass
                 self._mem_future = None
@@ -1087,6 +1100,7 @@ class TaskManager(Node):
             **({"step": self.step} if self.current_task and self.step else {}),
             **({"reason": self.reason} if self.reason else {}),
             **({"brief": self.brief} if self.brief else {}),
+            **({"waiting": "localize"} if getattr(self, "_waiting_loc", False) else {}),
             **extra,
         }
         msg = String()
