@@ -20,7 +20,9 @@ the same keyframe set (depth + poses in the fleet `map` frame), numpy + scipy + 
               * in a connected cluster of min_cluster cubes or more.
   surfaces  the flat, horizontal tops the arm could set a package on: top cubes (with
             clear_m of nothing above them) at min_height..max_height over the floor,
-            joined into sheets no thicker than flat_tol, of min_area or more, and STANDING
+            joined, one height band of flat_tol at a time (a table with things on it is
+            still a table), into sheets of min_area or more that survive losing solid_m
+            off every edge (a strip holds no package), the max_surfaces biggest, and STANDING
             on something: min_support cubes between the floor and the top, under it or within
             support_m of its edge (legs, shelf sides). Each one is a footprint of cells at
             one height, what the view highlights and hit-tests.
@@ -59,6 +61,10 @@ DEFAULTS = {
     "clear_m": 0.20,        # nothing this far above a top cube (a package has to fit)
     "flat_tol": 0.06,       # m: a sheet thicker than this is not one flat top
     "min_area": 0.06,       # m^2 (~25 x 25 cm): a smaller top won't hold a package
+    "solid_m": 0.12,        # a top must survive losing this much off every edge (strips don't)
+    # The biggest N. A cluttered room has a hundred small flat things (chair seats, box
+    # lids, the top of a monitor); offered all at once they bury the tables.
+    "max_surfaces": 40,
     # A table or shelf stands on legs or sides; a "ghost floor" stands on nothing. A map
     # recorded in two sessions can hold the floor twice, the second copy offset in z
     # (warehouse, 2026-12-03: an 8.9 m^2 "surface" 0.20 m up, the floor under it and
@@ -208,33 +214,59 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
     kmax = fz + int(math.floor(c["max_height"] / voxel))
     top[:, :, :max(0, kmin)] = False
     top[:, :, max(0, kmax + 1):] = False
-    # 26-connected: a flat top sampled by noisy depth wanders a layer up and down.
-    lab, n = ndimage.label(top, structure=np.ones((3, 3, 3), bool))
-    if not n:
-        return []
+    # A flat top is looked for one height band at a time, not as a connected blob of top
+    # cubes. A real table has things on it, and their tops touch the table's: the blob is
+    # then the table plus every monitor, box and chair back, far too thick to pass as
+    # flat, and the whole table was thrown out (seh6040_4, 2026-12-06: 15 m2 of bench
+    # tops at 0.88-0.96 m in one blob 23 layers tall, no surface found over 0.2 m). A band
+    # is flat_tol thick (a top sampled by noisy depth wanders a layer up and down), bands
+    # overlap, and the bigger candidate wins where two bands see the same top.
     flat_layers = max(1, int(round(c["flat_tol"] / voxel)))
     min_cells = c["min_area"] / (voxel * voxel)
+    solid = max(1, int(round(c["solid_m"] / voxel)))
+    cands = []
+    for k0 in range(max(0, kmin), min(dims[2], kmax + 1)):
+        k1 = min(dims[2], k0 + flat_layers + 1, kmax + 1)
+        slab = top[:, :, k0:k1]
+        flat = slab.any(axis=2)
+        if flat.sum() < min_cells:
+            continue
+        lab, n = ndimage.label(flat, structure=np.ones((3, 3), bool))
+        for li, sl in enumerate(ndimage.find_objects(lab), start=1):
+            m = lab[sl] == li
+            if m.sum() < min_cells / 2:          # closing below can still fill it out
+                continue
+            # Depth leaves pinholes in a top (specular spots, the arm's own shadow): close
+            # them so a click in one still hits the table.
+            cells2 = ndimage.binary_closing(np.pad(m, 1), iterations=1)[1:-1, 1:-1]
+            cells2 = ndimage.binary_fill_holes(cells2)
+            # What is left after shaving solid_m off every edge is the part a package can
+            # sit on. A band cut through anything sloped or cluttered is a strip or a
+            # scatter of them, with plenty of area and nowhere to put a box; opened, it is
+            # gone (seh6040_4 without this: 403 "surfaces").
+            core = ndimage.binary_opening(np.pad(cells2, solid + 1), np.ones((3, 3), bool),
+                                          iterations=solid)[solid + 1:-solid - 1, solid + 1:-solid - 1]
+            if core.sum() < min_cells:
+                continue
+            cells2 = core
+            m = m & core
+            if not m.any():
+                continue
+            ii, jj = np.nonzero(m)
+            kk = k0 + np.argmax(slab[sl][ii, jj], axis=1)     # each column's lowest top cube in the band
+            cands.append((int(cells2.sum()), k0, sl, cells2, float(np.median(kk))))
+    cands.sort(key=lambda t: -t[0])
+    taken = np.zeros(tuple(dims[:2]), np.int32)     # 1 + the band an accepted top took a cell in
     out = []
-    objs = ndimage.find_objects(lab)
-    for li, sl in enumerate(objs, start=1):
-        if sl is None:
+    for _, k0, sl, cells2, top_rel in cands:
+        prev = taken[sl][cells2]
+        same = (prev > 0) & (np.abs(prev - 1 - k0) <= flat_layers + 1)
+        if same.mean() > 0.3:                         # this top, seen again a layer off
             continue
-        m = lab[sl] == li
-        ii, jj, kk = np.nonzero(m)
-        kk = kk + sl[2].start
-        if kk.max() - kk.min() + 1 > flat_layers + 1:
+        if _support(occ, cells2, sl, int(round(top_rel)), fz, c, voxel) < c["min_support"]:
             continue
-        cells2 = np.zeros((sl[0].stop - sl[0].start, sl[1].stop - sl[1].start), bool)
-        cells2[ii, jj] = True
-        # Depth leaves pinholes in a top (specular spots, the arm's own shadow): close them
-        # so a click in one still hits the table.
-        cells2 = ndimage.binary_closing(np.pad(cells2, 1), iterations=1)[1:-1, 1:-1]
-        cells2 = ndimage.binary_fill_holes(cells2)
-        if cells2.sum() < min_cells:
-            continue
-        top_k = float(np.median(kk)) + lo[2]
-        if _support(occ, cells2, sl, int(round(top_k)) - lo[2], fz, c, voxel) < c["min_support"]:
-            continue
+        taken[sl][cells2 & (taken[sl] == 0)] = k0 + 1
+        top_k = top_rel + lo[2]
         ci, cj = np.nonzero(cells2)
         gi, gj = ci + sl[0].start + lo[0], cj + sl[1].start + lo[1]
         z = (top_k + 1.0) * voxel                        # the top FACE of the cube layer
@@ -249,6 +281,7 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
             "cells": np.stack([gi, gj], 1).astype(int).tolist(),
         })
     out.sort(key=lambda s: -s["area_m2"])
+    del out[int(c["max_surfaces"]):]
     for i, s in enumerate(out):
         s["id"] = i
     return out

@@ -206,3 +206,43 @@ def test_should_stop_cancels(tmp_path):
     with pytest.raises(InterruptedError):
         D.build(ds, tmp_path / "out", CFG, log=lambda m: None, should_stop=lambda: True)
     assert not (tmp_path / "out" / "drop.json").exists()
+
+
+def slab(x0, x1, y0, y1, k):
+    ix, iy = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1))
+    return np.stack([ix.ravel(), iy.ravel(), np.full(ix.size, k)], axis=1)
+
+
+def legs(x, y, k):
+    return np.array([(x, y, j) for j in range(1, k)])
+
+
+def cluttered_table():
+    """Floor at layer 0, a 1.2 x 0.8 m table top at layer 20 on four legs, and on it a box
+    whose sides climb 0.4 m from the top in steps: its cubes touch the table's."""
+    parts = [slab(-10, 50, -10, 40, 0), slab(0, 30, 0, 20, 20)]
+    parts += [legs(x, y, 20) for x in (0, 29) for y in (0, 19)]
+    for step in range(10):                              # a pyramid: every layer has top cubes
+        parts.append(slab(10 + step // 2, 20 - step // 2, 5 + step // 2, 15 - step // 2, 21 + step))
+    return np.concatenate(parts)
+
+
+def test_a_table_with_something_on_it_is_still_a_surface():
+    # seh6040_4 (2026-12-06): bench tops joined to the monitors and boxes on them into one
+    # blob 23 layers tall, and no surface over 0.2 m was found in a room full of tables
+    out = D.find_surfaces(cluttered_table(), 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
+    tables = [s for s in out if abs(s["height"] - 0.80) <= 0.05]
+    assert len(tables) == 1, [(s["height"], s["area_m2"]) for s in out]
+    assert 0.6 <= tables[0]["area_m2"] <= 1.0
+    assert sum(s["area_m2"] for s in out if s["height"] > 0.9) < 0.3     # the box's slope is not a table
+
+
+def test_a_strip_is_not_a_surface_and_only_the_biggest_are_kept():
+    floor = slab(-10, 120, -10, 40, 0)
+    strip = np.concatenate([slab(0, 60, 0, 2, 20), legs(0, 0, 20), legs(59, 1, 20)])    # 2.4 m x 8 cm: 0.19 m2
+    assert D.find_surfaces(np.concatenate([floor, strip]), 0.04, 0, {**D.DEFAULTS}, log=lambda m: None) == []
+    tops = [np.concatenate([slab(14 * i, 14 * i + 7 + i, 10, 20, 20), legs(14 * i, 10, 20)]) for i in range(5)]
+    out = D.find_surfaces(np.concatenate([floor, *tops]), 0.04, 0, {**D.DEFAULTS, "max_surfaces": 3},
+                          log=lambda m: None)
+    assert len(out) == 3 and [s["id"] for s in out] == [0, 1, 2]
+    assert out[0]["area_m2"] > out[1]["area_m2"] > out[2]["area_m2"] > 0.13       # 7..11 x 10 cells; corners kept
