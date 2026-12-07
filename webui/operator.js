@@ -1477,7 +1477,7 @@
         <span></span><button type="button" data-drive="fwd" aria-label="Forward">&#9650;</button><span></span>
         <button type="button" data-drive="left" aria-label="Strafe left">&#9664;</button><button type="button" data-drive="stop" aria-label="Stop">&#9632;</button><button type="button" data-drive="right" aria-label="Strafe right">&#9654;</button>
         <button type="button" data-drive="rot-left" aria-label="Rotate left">&#8634;</button><button type="button" data-drive="back" aria-label="Back">&#9660;</button><button type="button" data-drive="rot-right" aria-label="Rotate right">&#8635;</button>
-        <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s, 30 deg/s" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s, 60 deg/s" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s, 90 deg/s" hidden>L3</button>
+        <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L3</button>
       </div>
       <div class="pickline" hidden><b></b><span></span><div class="pboxes" hidden></div><div class="pcargo" hidden></div></div>
       <div class="armpad" role="group" aria-label="Move the arm" hidden>
@@ -1625,6 +1625,8 @@
   // speed_levels and the Robot view's gamepad. base_driver clamps to the top one whatever is sent.
   // Each page starts at L1, so a stray touch after a reload never starts fast. The sim keeps
   // DRIVE_LINEAR_MPS (its base's URDF limit): the levels are a real-robot thing.
+  // The turn rates here are asks: base_driver caps every turn at drive_base.yaml's
+  // ros.max_turn_dps (20 deg/s, the head camera blurs faster), so the L buttons' titles say 20.
   const DRIVE_LEVELS = [[0.1, 30], [0.2, 60], [0.3, 90]];
   function driveScale(id) {
     if (platform !== "real") return [1, 1];
