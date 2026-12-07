@@ -14,7 +14,7 @@ rate_hz: 5              # RTAB-Map adds a node every few cm at walking pace; 5 H
 
 # Range kept. "Metric" monocular depth is right in shape and only roughly in scale, and its
 # error grows with distance: past ~3 m the grid would be painting guesses.
-min_range_m: 0.3
+min_range_m: 0.15      # not the D435's 0.3: the tape measure at 0.24 m was cut off (2026-12-06)
 max_range_m: 3.0
 
 # Scale correction. The network's metres are off by a frame-to-frame factor (the first test
@@ -27,8 +27,16 @@ max_range_m: 3.0
 scale_mode: floor
 fixed_scale: 1.0
 scale_smoothing: 0.2     # EMA weight of each new floor estimate
-scale_limits: [0.3, 3.0] # a floor estimate outside this is rejected as a bad fit
-floor_band: [0.65, 0.95] # rows (fraction of the image height) searched for floor
+# Measured 2026-12-06 against a tape (tape measure 0.24 m, box 0.59 m, chessboard 0.86 m along
+# the axis): on this low, ~95 deg camera the network's raw metres are 5-10x too far, so the
+# floor scale is ~0.15 and the old [0.3, 3.0] rejected every frame. After it: +20% / -24% on the
+# tape and box, +67% on the chessboard (a checker pattern reads as receding floor). An affine
+# fit in inverse depth and centre-cropping to ~60-80 deg did no better. That is this model's
+# ceiling here, not a tuning problem: a camera-aware metric model is the next step.
+scale_limits: [0.05, 3.0] # a floor estimate outside this is rejected as a bad fit
+# Rows searched for floor (fraction of the image height). Level and 0.2 m up, rows below 0.8
+# are ground from ~0.4 m out; the old 0.65 took in boxes and furniture standing on it.
+floor_band: [0.80, 0.98]
 floor_max_spread: 0.25   # reject when the band's heights disagree (MAD / median) more than this
 
 # Where the camera is on the robot, in base_link (x forward, y left, z up), metres and
@@ -36,12 +44,12 @@ floor_max_spread: 0.25   # reject when the band's heights disagree (MAD / median
 # floor height the scale comes from. pitch_deg > 0 tilts the camera down toward the floor;
 # yaw_deg turns it about the vertical: 180 = looking backwards. On the UGV it looks backwards
 # (it faces the end that forward_sign: -1 made the back, 2026-12-06), so x is behind centre.
-# PLACEHOLDERS until measured: x, z and pitch_deg.
+# Measured 2026-12-06: lens 8 in (0.203 m) up, level, 2 in (0.051 m) behind centre.
 mount:
-  x: -0.10
+  x: -0.051
   y: 0.0
-  z: 0.15
-  pitch_deg: 15.0
+  z: 0.203
+  pitch_deg: 0.0
   yaw_deg: 180.0
 
 # The camera's calibration (scripts/calibrate_camera.py writes it), at the 640x480 the
