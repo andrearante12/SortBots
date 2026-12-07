@@ -140,6 +140,13 @@ def _setup(context):
                 "depth_filter": "false", "wait_imu_to_init": "false", "slam_role": "all",
                 "rtabmap_args": _worker_grid_args() + MONO_GRID_ARGS,
             }.items()))
+        # The 3D view's cloud: the RTAB-Map include already relays /<id>/recon_cloud; this fuses
+        # it into /fleet/recon_cloud, the topic the operator view's 3D cloud shows, as the worker's
+        # bringup does. Without it the 3D view stayed empty while the 2D map built (2026-12-06).
+        actions.append(ExecuteProcess(
+            cmd=["python3", os.path.join(REPO_ROOT, "nodes", "recon_cloud_merge.py"), "--robot-ids", rid,
+                 "--ros-args", "-p", "use_sim_time:=false"],
+            output="screen"))
         actions.append(ExecuteProcess(
             cmd=["python3", os.path.join(REPO_ROOT, "nodes", "map_merge.py"), "--robot-ids", rid,
                  f"--keep-in={spawn[0]},{spawn[1]}", "--ros-args", "-p", "use_sim_time:=false"],

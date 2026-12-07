@@ -45,9 +45,12 @@ speed_levels:
   - {xy_mps: 0.5, theta_dps: 90}
   - {xy_mps: 0.8, theta_dps: 120}
 
-accel_mps2: 0.8
-alpha_dps2: 180
-estop_decel_mps2: 2.5
+# The ramp on every speed change. Doubled 2026-12-06 ("the controls lag a bit"): pad commands
+# reached the robot in 0-2 ms, so the lag was this ramp, 1 s to reach L3's 0.8 m/s and 1 s to
+# stop. XLeRobot's slow ramp is about not tipping a tall robot; this rover is low and wide.
+accel_mps2: 1.5
+alpha_dps2: 360
+estop_decel_mps2: 3.0
 watchdog_s: 0.3
 
 ros:
