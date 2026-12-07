@@ -266,6 +266,16 @@ SIDE_RETRACT_M, SIDE_CARRY_DPS = 0.08, 15.0
 # lets go on contact (the arm lagging its goal, as place_hover) or at the floor, the shortest
 # package's height (place_min_pkg_m) over the plane, whichever first.
 SPOT_HOVER_M = 0.04
+# The held box's height known (configs/packages.yaml height_mm): the place comes in this far over
+# it and lowers to this far under it (a ruler reading, and the feel lets go on contact anyway),
+# instead of over the tallest package. Table B, +15 cm in the arm's frame: a 12 cm box's hover
+# was out of reach; the operator set box 10 (~5.5 cm) down there with the magnet at +20 cm,
+# held at the pick's own tilt (guided demo, 2026-12-07).
+KNOWN_HOVER_M = 0.02
+KNOWN_BELOW_M = 0.01
+# ...and a table too high for the flat magnet: these magnet pitches (deg, the pick's convention),
+# least tilt first. The guided place solved only at -24 or more; -33 is as far as it was taken.
+PLACE_TILT_DEGS = (-15.0, -21.0, -27.0, -33.0)
 SPOT_FRAMES = 3                  # depth frames the survey takes the median of (D435 speckle)
 SPOT_LOOK_BELOW_M = 0.08         # no look point given: this far under the table pose's magnet
 SPOT_LOOK_AHEAD_M = (0.30, 0.0, -0.10)   # ...and no table pose either: in front, below the arm
@@ -2018,25 +2028,37 @@ class PickCore:
     def _spot_ik(self, p, seeds, roll):
         """The magnet face on p, pointing down at the pick's taught pitch (the package hangs as
         it was picked), roll fixed; None."""
+        pitch = getattr(self, "place_pitch", None)
         return self._ik(self.kin, p, seeds, self.lo, self.hi, self.hc.magnet_m, roll, tilt_tol_deg=3.0,
-                        pitch_deg=self.cfg.pitch_deg)
+                        pitch_deg=self.cfg.pitch_deg if pitch is None else pitch)
+
+    def place_heights(self):
+        """(hover, contact, floor) heights over a table plane for the box held now: its own
+        height when the registry has one, else the tallest/shortest package bounds."""
+        # the box Unload was asked for (place_box), not marker_id: an Unload of "any box" plans
+        # the table before it knows which box it will take out
+        box = getattr(self, "place_box", None)
+        h = None if box is None else head_cam.PACKAGE_HEIGHTS_M.get(int(box))
+        if h is None:
+            cfg = self.cfg
+            return cfg.place_max_pkg_m + SPOT_HOVER_M, cfg.place_max_pkg_m, cfg.place_min_pkg_m
+        return h + KNOWN_HOVER_M, h, max(0.0, h - KNOWN_BELOW_M)
 
     def spot_path(self, spot, roll=None, seeds=None):
         """The way down onto a table spot: [(height over the plane, q)], from the hover (the
         tallest package's clearance) down 1 cm a step to the shortest package's height, or as far
         as solves. None unless it solves at least down to the tallest package's contact (the
         lowest any package needs it to go is then the shortest's; below what solves it lets go)."""
-        cfg = self.cfg
         roll = float(self.arm_q()[4]) if roll is None else float(roll)
-        top = cfg.place_max_pkg_m + SPOT_HOVER_M
+        top, contact, floor = self.place_heights()
         out, seed = [], list(seeds or (self.seeds + [self.arm_q()]))
-        for h in np.arange(top, cfg.place_min_pkg_m - 1e-9, -0.01):
+        for h in np.arange(top, floor - 1e-9, -0.01):
             r = self._spot_ik(np.asarray(spot, float) + [0.0, 0.0, h], seed, roll)
             if r is None:
                 break
             out.append((float(h), r[0]))
             seed = [r[0]]
-        if not out or out[-1][0] > cfg.place_max_pkg_m + 1e-6:
+        if not out or out[-1][0] > contact + 1e-6:
             return None
         return out
 
@@ -2044,13 +2066,12 @@ class PickCore:
         """(r_min, r_max) from the pan axis, along `bearing` (rad, arm frame), where a table at
         height z can be placed on (hover and the tallest package's contact solve): the cheap
         filter survey_surface runs on every free cell before spot_path on a few. None if none."""
-        cfg = self.cfg
         u = np.array([math.cos(bearing), math.sin(bearing)])
+        top, contact, _ = self.place_heights()
         ok = []
         for r in np.arange(0.10, 0.42, 0.02):
             p = np.array([head_cam.PAN_AXIS_X_M + u[0] * r, u[1] * r, z])
-            if all(self._spot_ik(p + [0, 0, h], self.seeds, roll) is not None
-                   for h in (cfg.place_max_pkg_m + SPOT_HOVER_M, cfg.place_max_pkg_m)):
+            if all(self._spot_ik(p + [0, 0, h], self.seeds, roll) is not None for h in (top, contact)):
                 ok.append(float(r))
         return (min(ok) - 0.01, max(ok) + 0.01) if ok else None
 
@@ -2200,7 +2221,22 @@ class PickCore:
         ii, jj = np.nonzero(free)
         if len(ii):
             c = np.mean([surface_spot.cell_xyz(s, i, j) for i, j in zip(ii, jj)], 0)
-            band = self.place_band(s["z"], math.atan2(c[1], c[0] - head_cam.PAN_AXIS_X_M), roll)
+            brg = math.atan2(c[1], c[0] - head_cam.PAN_AXIS_X_M)
+            self.place_pitch = None
+            band = self.place_band(s["z"], brg, roll)
+            # Too high to set the box down flat, and its height known: tilted, as the operator did
+            # (place_heights). The planner's flat magnet tops out ~16 cm up in the arm's frame;
+            # the guided place on table B (+15 cm) held it ~27 deg nose-down, magnet at +20 cm.
+            # The box's low edge lands first, the feel lets go on contact, and it settles flat.
+            if band is None and getattr(self, "place_box", None) in head_cam.PACKAGE_HEIGHTS_M:
+                for tilt in PLACE_TILT_DEGS:
+                    self.place_pitch = tilt
+                    band = self.place_band(s["z"], brg, roll)
+                    if band is not None:
+                        self.say(f"the table is high: setting the box down tilted {tilt:+.0f} deg", 8.0)
+                        break
+                else:
+                    self.place_pitch = None
         else:
             band = None
 
@@ -2211,7 +2247,7 @@ class PickCore:
         # where it stops higher (a short box would drop the difference)
         def deep(p):
             path = self.spot_path(p, roll)
-            return path is not None and path[-1][0] <= self.cfg.place_min_pkg_m + 1e-6
+            return path is not None and path[-1][0] <= self.place_heights()[2] + 1e-6
         spot, why = surface_spot.choose_spot(s, deep, want=want, in_band=in_band if len(ii) else None)
         if spot is None and len(ii):
             spot, why = surface_spot.choose_spot(s, lambda p: self.spot_path(p, roll) is not None, want=want,
@@ -2251,7 +2287,7 @@ class PickCore:
             goal = math.atan2(r[1], r[0]) + (0.0 if want == "away" else math.pi)
         else:
             goal = math.radians(float(want))
-        p = np.asarray(spot, float) + [0.0, 0.0, self.cfg.place_max_pkg_m + SPOT_HOVER_M]
+        p = np.asarray(spot, float) + [0.0, 0.0, self.place_heights()[0]]
 
         def heading(roll):
             r = self._spot_ik(p, self.seeds + [self.arm_q()], roll)
@@ -2876,6 +2912,8 @@ class PickCore:
             return "failed"
         ids = tuple(head_cam.PACKAGE_TARGETS_M) if marker_id is None else (int(marker_id),)
         self.marker_id, self.find_ids = ids[0], (ids if len(ids) > 1 else None)
+        self.place_box = None if marker_id is None else int(marker_id)
+        self.place_pitch = None
         self.place_after = True
         self.abort.clear()
         st["state"], st["plan"], st["visible"] = "lock", None, {}

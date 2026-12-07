@@ -22,13 +22,14 @@ REGISTRY = REPO / "configs" / "packages.yaml"
 DICT_IDS = range(0, 50)      # cv2.aruco.DICT_4X4_50: every marker the pick can decode
 MAX_MM = 150.0               # the disc and the marker share one face; a box's face is < 30 cm
 MAX_LABEL = 32
+MIN_HEIGHT_MM = 10.0        # a box's height_mm: thinner than this is a typo, not a box
 MAX_LOCATORS = 8
 
 # What configs/packages.yaml held when it was made (2026-11-29), and what the pick uses when the
 # file is missing or invalid, so a bad hand edit never leaves the robot knowing no box at all.
 DEFAULT_BOXES = [
     # measured 2026-11-11: the layout every package had then
-    {"id": 10, "label": "white", "right_mm": 35.68, "above_mm": 47.93, "locators": [0]},
+    {"id": 10, "label": "white", "right_mm": 35.68, "above_mm": 47.93, "locators": [0], "height_mm": 55.0},
     # measured 2026-11-28; 5 is on another side (read beside 4 and 7; unknown, it sent the robot
     # after box 4 once that was in the basket)
     {"id": 4, "label": "brown", "right_mm": 30.95, "above_mm": 44.04, "locators": [7, 5]},
@@ -42,6 +43,7 @@ HEADER = """\
 #   right_mm, above_mm: the midpoint of the marker's TOP black edge is this far right of and
 #     above the magnet disc's centre, in the marker's axes as printed (negative = left / below)
 #   locators: markers on the box's other faces; seen alone they only say where the box is
+#   height_mm (optional): top face to bottom; the table place plans from it (else the tallest box)
 # A running pick re-reads this at the start of each pick (scripts/head_cam.py refresh_packages).
 # If it does not validate, the pick falls back to scripts/box_registry.py DEFAULT_BOXES.
 """
@@ -97,8 +99,18 @@ def validate_box(raw) -> dict:
     locs = [_marker_id(x, f"box {bid}: locator") for x in locs]
     if len(set(locs)) != len(locs):
         raise RegistryError(f"box {bid}: a locator is listed twice")
-    return {"id": bid, "label": label, "right_mm": _mm(raw["right_mm"], f"box {bid}: right_mm"),
-            "above_mm": _mm(raw["above_mm"], f"box {bid}: above_mm"), "locators": locs}
+    out = {"id": bid, "label": label, "right_mm": _mm(raw["right_mm"], f"box {bid}: right_mm"),
+           "above_mm": _mm(raw["above_mm"], f"box {bid}: above_mm"), "locators": locs}
+    # height_mm (optional): top face to bottom. Known, the table place plans from it instead of
+    # the tallest box's clearance (pick_core.place_heights): table B, +15 cm in the arm's frame,
+    # was "out of reach" for a 12 cm box and in reach for box 10 at ~5.5 cm (2026-12-07)
+    h = raw.get("height_mm")
+    if h not in (None, ""):
+        h = _mm(h, f"box {bid}: height_mm")
+        if not MIN_HEIGHT_MM <= h <= MAX_MM:
+            raise RegistryError(f"box {bid}: height_mm must be {MIN_HEIGHT_MM:g}-{MAX_MM:g} mm, not {h:g}")
+        out["height_mm"] = h
+    return out
 
 
 def validate(boxes) -> list[dict]:
@@ -148,6 +160,11 @@ def targets_m(boxes) -> dict:
     return {b["id"]: (round(-b["right_mm"] / 1000.0, 7), round(-b["above_mm"] / 1000.0, 7)) for b in boxes}
 
 
+def heights_m(boxes) -> dict:
+    """{top marker id: height in metres} for the boxes that have one."""
+    return {b["id"]: round(b["height_mm"] / 1000.0, 5) for b in boxes if b.get("height_mm") is not None}
+
+
 def locators(boxes) -> dict:
     """{locator marker id: its box's id}."""
     return {i: b["id"] for b in boxes for i in b["locators"]}
@@ -163,6 +180,8 @@ def dump(boxes) -> str:
             lines.append(f"    label: {_quote(b['label'])}")
         lines.append(f"    right_mm: {b['right_mm']:g}")
         lines.append(f"    above_mm: {b['above_mm']:g}")
+        if b.get("height_mm") is not None:
+            lines.append(f"    height_mm: {b['height_mm']:g}")
         lines.append(f"    locators: [{', '.join(str(i) for i in b['locators'])}]")
     return "\n".join(lines) + "\n"
 

@@ -967,6 +967,7 @@
         <label>Label<input name="label" type="text" maxlength="32" autocomplete="off" placeholder="optional, e.g. white"></label>
         <label>mm right<input name="right_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is right of the magnet disc's centre (negative: left)"></label>
         <label>mm above<input name="above_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is above the magnet disc's centre (negative: below)"></label>
+        <label>Height mm<input name="height_mm" type="number" step="0.5" min="10" max="150" placeholder="optional" title="Top face to bottom. Known, Unload plans the table place from it (and can reach higher tables) instead of the tallest box's clearance"></label>
         <label>Locator ids<input name="locators" type="text" autocomplete="off" placeholder="optional, e.g. 0, 7" title="Markers on the box's other faces: seen alone they bring the robot over to read the top marker"></label>
       </div>
       <p class="hint">Measure from the magnet disc's centre to the midpoint of the marker's top black edge, in the marker's axes as printed. Changes count from the next Pick.</p>

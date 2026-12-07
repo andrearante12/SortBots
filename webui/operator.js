@@ -2695,7 +2695,7 @@
       li.innerHTML = `<span class="nm"><b></b><span></span></span><span class="sub"></span><button class="btn small" type="button" data-box-edit>Edit</button><button class="btn small stop" type="button" data-box-del>Delete</button>`;
       li.querySelector(".nm b").textContent = `box ${b.id}`;
       li.querySelector(".nm span").textContent = b.label || "";
-      li.querySelector(".sub").textContent = `${fmtMm(b.right_mm)} R · ${fmtMm(b.above_mm)} up` + (b.locators.length ? ` · loc ${b.locators.join(", ")}` : "");
+      li.querySelector(".sub").textContent = `${fmtMm(b.right_mm)} R · ${fmtMm(b.above_mm)} up` + (b.height_mm != null ? ` · ${fmtMm(b.height_mm)} tall` : "") + (b.locators.length ? ` · loc ${b.locators.join(", ")}` : "");
       li.querySelector(".sub").title = `marker ${fmtMm(b.right_mm)} mm right of and ${fmtMm(b.above_mm)} mm above the magnet centre` + (b.locators.length ? `; locator markers ${b.locators.join(", ")}` : "");
       return li;
     }));
@@ -2707,6 +2707,7 @@
     f.id.value = b ? b.id : ""; f.label.value = b ? b.label : "";
     f.right_mm.value = b ? fmtMm(b.right_mm) : ""; f.above_mm.value = b ? fmtMm(b.above_mm) : "";
     f.locators.value = b ? b.locators.join(", ") : "";
+    f.height_mm.value = b && b.height_mm != null ? fmtMm(b.height_mm) : "";
     for (const i of boxesForm.querySelectorAll("input")) i.removeAttribute("aria-invalid");
     $("#boxes-save").textContent = b ? `Save box ${b.id}` : "Add box";
     $("#boxes-cancel").hidden = !b;
@@ -2749,7 +2750,9 @@
     const right_mm = mm(f.right_mm, "mm right"), above_mm = mm(f.above_mm, "mm above");
     const locs = f.locators.value.split(/[\s,]+/).filter(Boolean);
     if (locs.some((x) => !/^\d+$/.test(x) || Number(x) > 49)) bad(f.locators, "Locator ids: whole numbers 0-49, comma separated");
-    return { id: Number(id), label: f.label.value.trim(), right_mm, above_mm, locators: locs.map(Number) };
+    const hv = f.height_mm.value.trim();
+    if (hv !== "" && (!Number.isFinite(Number(hv)) || Number(hv) < 10 || Number(hv) > 150)) bad(f.height_mm, "Height: 10-150 mm, or empty");
+    return { id: Number(id), label: f.label.value.trim(), right_mm, above_mm, locators: locs.map(Number), ...(hv !== "" ? { height_mm: Number(hv) } : {}) };
   }
   boxesForm.addEventListener("submit", async (e) => {
     e.preventDefault();
