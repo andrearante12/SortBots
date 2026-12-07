@@ -50,7 +50,6 @@ track_max_age_s: 1.0
 # 0.35 m/s for one frame while turning (live, 2026-10-22); 5 is 0.5 s at 10 Hz,
 # far less than a person takes to cross the view.
 track_min_hits: 5
-velocity_smoothing: 0.4     # EMA weight of each frame's raw velocity
 moving_speed_mps: 0.25      # slow walk is ~1 m/s; well above centroid jitter
 max_moving_extent_m: 1.5    # longer clusters (shelves, walls) never get a velocity
 # Rules for when a centroid's motion counts (can_move in the node has the live
@@ -82,12 +81,19 @@ large_mover_min_z_m: 1.2
 # jitter of one frame; kf_init_vel_sigma how fast a new track might be
 # moving (a brisk walk); kf_gate_chi2 the association gate on the
 # innovation's Mahalanobis distance (9.21 = 99 % for 2 dof), applied with
-# track_gate_m above. velocity_smoothing is no longer used: the filter
-# averages frames itself.
+# track_gate_m above.
 kf_accel_sigma: 1.0
 kf_meas_sigma_m: 0.1
 kf_init_vel_sigma: 1.5
 kf_gate_chi2: 9.21
+
+# Coasting. A moving track that gets no detection is still reported for
+# coast_s under `coasted` in /<id>/obstacle_tracks, predicted forward with a
+# growing covariance: the walker who just stepped behind a rack end. Only
+# nodes/track_share.py reads it (peers can't see that spot at all); it is
+# not in the local predicted cloud. null = track_max_age_s, the longest the
+# tracker keeps an unseen track anyway.
+coast_s: null
 
 # Prediction. pred_horizons_s are the look-ahead points in /<id>/obstacle_tracks
 # (`pred`), drawn by the operator view and scored by the simtest `prediction`

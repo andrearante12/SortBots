@@ -72,7 +72,6 @@ DEFAULTS = {
     "track_gate_m": 0.6,
     "track_max_age_s": 1.0,
     "track_min_hits": 5,
-    "velocity_smoothing": 0.4,
     "moving_speed_mps": 0.25,
     "max_moving_extent_m": 1.5,
     "edge_margin_px": 8,
@@ -88,6 +87,9 @@ DEFAULTS = {
     "kf_meas_sigma_m": 0.1,
     "kf_init_vel_sigma": 1.5,
     "kf_gate_chi2": 9.21,
+    # How long a moving track that has dropped out of view is still reported
+    # (under `coasted`), predict-only. None = track_max_age_s.
+    "coast_s": None,
     "pred_horizons_s": [0.5, 1.0, 1.5],
     "predict_cloud": True,
     "pred_cloud_horizon_s": 1.5,
@@ -349,6 +351,35 @@ def can_move(o: dict, cfg: dict | None = None) -> bool:
             and z_extent >= c["min_moving_z_extent_m"])
 
 
+def cv_predict(x: np.ndarray, P: np.ndarray, dt: float, accel_sigma: float
+               ) -> tuple[np.ndarray, np.ndarray]:
+    """(x, P) of a constant-velocity state [x, y, vx, vy] propagated dt ahead
+    with white acceleration noise of accel_sigma. Shared with
+    nodes/track_share.py, which ages a peer's track with the same model the
+    peer's own filter used."""
+    F = np.eye(4)
+    F[0, 2] = F[1, 3] = dt
+    q = float(accel_sigma) ** 2
+    d4, d3, d2 = dt ** 4 / 4.0, dt ** 3 / 2.0, dt ** 2
+    Q = q * np.array([[d4, 0, d3, 0], [0, d4, 0, d3], [d3, 0, d2, 0], [0, d3, 0, d2]])
+    return F @ x, F @ P @ F.T + Q
+
+
+def tri4(P: np.ndarray) -> list[float]:
+    """Upper triangle of a 4x4 covariance, row-major (10 numbers)."""
+    return [round(float(P[i, j]), 4) for i in range(4) for j in range(i, 4)]
+
+
+def untri4(v) -> np.ndarray:
+    P = np.zeros((4, 4))
+    k = 0
+    for i in range(4):
+        for j in range(i, 4):
+            P[i, j] = P[j, i] = float(v[k])
+            k += 1
+    return P
+
+
 class Tracker:
     """Constant-velocity Kalman tracks on obstacle centroids in a world-fixed frame.
 
@@ -398,12 +429,7 @@ class Tracker:
     def _predict(self, tr: dict, dt: float) -> tuple[np.ndarray, np.ndarray]:
         """(x, P) propagated dt ahead under constant velocity with white
         acceleration noise of kf_accel_sigma."""
-        F = np.eye(4)
-        F[0, 2] = F[1, 3] = dt
-        q = float(self.cfg["kf_accel_sigma"]) ** 2
-        d4, d3, d2 = dt ** 4 / 4.0, dt ** 3 / 2.0, dt ** 2
-        Q = q * np.array([[d4, 0, d3, 0], [0, d4, 0, d3], [d3, 0, d2, 0], [0, d3, 0, d2]])
-        return F @ tr["x"], F @ tr["P"] @ F.T + Q
+        return cv_predict(tr["x"], tr["P"], dt, self.cfg["kf_accel_sigma"])
 
     def _state(self, tid: int, tr: dict, movable: bool) -> dict:
         c = self.cfg
@@ -412,6 +438,15 @@ class Tracker:
         moving = (movable and tr["hits"] >= c["track_min_hits"]
                   and speed >= c["moving_speed_mps"])
         P = tr["P"]
+        # The uncertainty of each look-ahead point: the same propagation the
+        # filter runs between frames, so it grows with the horizon. Peers
+        # that receive this track (nodes/track_share.py) size their costmap
+        # marks from it.
+        pred_cov = []
+        for h in c["pred_horizons_s"]:
+            _, Ph = cv_predict(x, P, float(h), c["kf_accel_sigma"])
+            pred_cov.append([round(float(Ph[0, 0]), 4), round(float(Ph[0, 1]), 4),
+                             round(float(Ph[1, 1]), 4)])
         return {"track_id": tid,
                 "pos_w": [round(float(x[0]), 3), round(float(x[1]), 3)],
                 "vel": [round(float(x[2]), 3), round(float(x[3]), 3)],
@@ -420,8 +455,39 @@ class Tracker:
                         round(float(P[1, 1]), 4)],
                 "pred": [[h, round(float(x[0] + x[2] * h), 3), round(float(x[1] + x[3] * h), 3)]
                          for h in c["pred_horizons_s"]],
+                "pred_cov": pred_cov,
+                "cov4": tri4(P),
                 "moving": bool(moving),
+                "confirmed": bool(tr["hits"] >= c["track_min_hits"]),
                 "hits": tr["hits"]}
+
+    def coasted(self, t: float) -> list[dict]:
+        """Moving tracks that got no detection in the frame at `t`, predicted
+        to `t`. Call after update(t).
+
+        A walker who steps behind a rack end keeps walking: for coast_s the
+        track is still the best guess of where they are, with a covariance
+        that says how much that guess is worth. update() never returns these
+        (it answers one state per detection), and they stay out of the local
+        predicted cloud: this robot's own depth is looking at that spot and
+        sees nothing, which is better evidence than the filter. They exist
+        for peers that can't see the spot at all.
+        """
+        c = self.cfg
+        limit = c["track_max_age_s"] if c.get("coast_s") is None else c["coast_s"]
+        out = []
+        for tid, tr in self.tracks.items():
+            age = t - tr["t"]
+            if age <= 1e-6 or age > limit:
+                continue
+            xp, Pp = self._predict(tr, age)
+            st = self._state(tid, {"x": xp, "P": Pp, "hits": tr["hits"]}, True)
+            if not st["moving"]:
+                continue
+            st["coasting"] = True
+            st["age_s"] = round(float(age), 3)
+            out.append(st)
+        return out
 
     def update(self, positions: list[tuple[float, float]], t: float,
                movable: list[bool] | None = None) -> list[dict]:
@@ -483,7 +549,11 @@ class Tracker:
             S = self._H @ Pp @ self._H.T + self._R
             K = Pp @ self._H.T @ np.linalg.inv(S)
             xn = xp + K @ (z - self._H @ xp)
-            Pn = (np.eye(4) - K @ self._H) @ Pp
+            # Joseph form: stays symmetric and positive definite under
+            # rounding, which matters now that the full matrix is shipped to
+            # peers and propagated again there.
+            A = np.eye(4) - K @ self._H
+            Pn = A @ Pp @ A.T + K @ self._R @ K.T
             if not movable[i]:
                 # A centroid that may be sliding (clipped, long, flat): keep
                 # the position, don't believe the motion, and forget what the
@@ -537,7 +607,7 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
 
 def build_payload(obstacles: list[dict], *, stamp: float, frame: str,
                   floor_z: float, width: int, height: int,
-                  world_frame: str | None) -> dict:
+                  world_frame: str | None, coasted: list[dict] | None = None) -> dict:
     return {
         "stamp": round(float(stamp), 3),
         "frame": frame,
@@ -548,6 +618,10 @@ def build_payload(obstacles: list[dict], *, stamp: float, frame: str,
         "count": len(obstacles),
         "moving": sum(1 for o in obstacles if o.get("moving")),
         "obstacles": obstacles,
+        # Moving tracks with no detection this frame (Tracker.coasted), in
+        # world_frame. Separate from `obstacles` on purpose: everything that
+        # reads that list expects a cluster behind each entry.
+        "coasted": coasted or [],
     }
 
 
@@ -590,6 +664,7 @@ def main(argv=None):
             self._floor = None
             self._last_run = 0.0
             self._tracker = Tracker(cfg)
+            self._extent: dict[int, float] = {}   # track id -> last cluster extent
             self._tf = Buffer()
             self._tf_listener = TransformListener(self._tf, self)
             # sensor_data (BEST_EFFORT) on both camera topics, never RELIABLE:
@@ -681,10 +756,17 @@ def main(argv=None):
                 positions, stamp_s, [can_move(o, cfg) for o in obstacles])
             for o, s in zip(obstacles, states):
                 o.update(s)
+                self._extent[s["track_id"]] = o["extent_m"]
+            self._extent = {k: v for k, v in self._extent.items()
+                            if k in self._tracker.tracks}
+            coasted = self._tracker.coasted(stamp_s)
+            for s in coasted:
+                s["extent_m"] = self._extent.get(s["track_id"], 0.0)
 
             payload = build_payload(obstacles, stamp=stamp_s, frame=base_frame,
                                     floor_z=floor_z, width=msg.width,
-                                    height=msg.height, world_frame=world)
+                                    height=msg.height, world_frame=world,
+                                    coasted=coasted)
             self.json_pub.publish(String(data=json.dumps(payload)))
             self.cloud_pub.publish(self._cloud(msg.header.stamp, pts))
             if self.pred_pub is not None:

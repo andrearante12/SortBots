@@ -6,6 +6,7 @@ the node runs on camera/depth.
 """
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -375,7 +376,83 @@ def test_predicted_cloud_sweeps_moving_tracks_and_is_empty_otherwise():
 def test_payload_carries_prediction_fields():
     tr = od.Tracker()
     s = tr.update([(1.0, 0.0)], 0.0)[0]
-    assert set(s) >= {"track_id", "pos_w", "vel", "speed_mps", "cov", "pred", "moving", "hits"}
+    assert set(s) >= {"track_id", "pos_w", "vel", "speed_mps", "cov", "pred", "moving", "hits",
+                      "pred_cov", "cov4", "confirmed"}
     p = od.build_payload([s], stamp=1.0, frame="robot_0/base_link", floor_z=0.0,
                          width=848, height=480, world_frame="robot_0/odom")
     assert p["obstacles"][0]["pred"][0][0] == 0.5
+    assert p["coasted"] == []
+
+
+# -- what sharing needs: prediction covariance, coasting (2026-12-06) ---------------
+
+def _walker(tr, n=12, dt=0.1, v=1.0):
+    s = None
+    for k in range(n):
+        s = tr.update([(2.0, 1.0 - v * k * dt)], k * dt)[0]
+    return s, (n - 1) * dt
+
+
+def test_pred_cov_is_the_filter_propagation_and_grows_with_horizon():
+    tr = od.Tracker()
+    s, _ = _walker(tr)
+    assert s["confirmed"] and len(s["cov4"]) == 10
+    P = od.untri4(s["cov4"])
+    assert np.allclose(P, P.T) and np.all(np.linalg.eigvalsh(P) > 0)
+    assert s["cov4"][0] == s["cov"][0] and s["cov4"][4] == s["cov"][2]
+    x = np.array(s["pos_w"] + s["vel"])
+    last = s["cov"][0]
+    for h, (pxx, pxy, pyy) in zip(od.DEFAULTS["pred_horizons_s"], s["pred_cov"]):
+        _, Ph = od.cv_predict(x, P, h, od.DEFAULTS["kf_accel_sigma"])
+        assert pxx == pytest.approx(Ph[0, 0], abs=2e-3)
+        assert pyy == pytest.approx(Ph[1, 1], abs=2e-3)
+        assert pxx > last
+        last = pxx
+    # 1 m/s^2 of unknown acceleration over 1.5 s is over a metre of sigma
+    assert math.sqrt(s["pred_cov"][-1][0]) > 1.0
+
+
+def test_new_track_is_not_confirmed():
+    tr = od.Tracker()
+    assert not tr.update([(1.0, 0.0)], 0.0)[0]["confirmed"]
+
+
+def test_unseen_mover_coasts_with_growing_covariance_then_expires():
+    tr = od.Tracker()
+    s, t = _walker(tr)
+    assert tr.coasted(t) == []                      # seen this frame
+    # the walker steps out of view: frames with no detection at all
+    assert tr.update([], t + 0.1) == []
+    c1 = tr.coasted(t + 0.1)
+    assert len(c1) == 1 and c1[0]["track_id"] == s["track_id"] and c1[0]["coasting"]
+    assert c1[0]["pos_w"][1] == pytest.approx(s["pos_w"][1] - 0.1, abs=0.03)
+    assert c1[0]["age_s"] == pytest.approx(0.1)
+    tr.update([], t + 0.6)
+    c2 = tr.coasted(t + 0.6)
+    assert c2[0]["pos_w"][1] == pytest.approx(s["pos_w"][1] - 0.6, abs=0.1)
+    assert c2[0]["cov"][0] > c1[0]["cov"][0] > s["cov"][0]
+    # past track_max_age_s the track is gone, and so is the coast
+    tr.update([], t + 1.2)
+    assert tr.coasted(t + 1.2) == []
+
+
+def test_static_and_unconfirmed_tracks_do_not_coast():
+    tr = od.Tracker()
+    for k in range(8):
+        tr.update([(2.0, 1.0)], k * 0.1)            # a shelf: confirmed, not moving
+    tr.update([], 0.8)
+    assert tr.coasted(0.8) == []
+    tr = od.Tracker()
+    for k in range(3):
+        tr.update([(2.0, 1.0 - k * 0.1)], k * 0.1)  # moving, but only 3 hits
+    tr.update([], 0.3)
+    assert tr.coasted(0.3) == []
+
+
+def test_coast_s_shortens_the_coast():
+    tr = od.Tracker({"coast_s": 0.3})
+    _, t = _walker(tr)
+    tr.update([], t + 0.2)
+    assert len(tr.coasted(t + 0.2)) == 1
+    tr.update([], t + 0.5)
+    assert tr.coasted(t + 0.5) == []
