@@ -1891,6 +1891,22 @@ class PickCore:
                 _FILLED_SPOTS.add(k)
                 placed_spot = k
                 break
+        elif self.unloading:
+            # Onto the taught table pose: felt, at the press torque, stopping at contact, as the basket
+            # and the free spot are. Driven blind at full torque to the pose it pressed the box into
+            # the table (2026-12-07): the pose was taught at the table, the box under the magnet adds
+            # its height, and a stiff joint drives on through it.
+            if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+                return False
+            self.torque_limit(cfg.press_torque)
+            try:
+                if not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", PLACE_FEEL_MPS,
+                                      stop_when=self._contact_watch()):
+                    return False
+            finally:
+                self.torque_limit(FULL_TORQUE)
+            log.info("place: releasing %.1f cm above the table pose",
+                     float(kin.tool_point(self.arm_q(), mm)[2] - tool[2]) * 100)
         elif not self.move_to(path[0][1], "MOVING", dps=carry_dps) or \
                 not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
             return False
