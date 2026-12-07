@@ -150,6 +150,7 @@ def _make_per_robot_actions(
     if head_tf not in ("static", "live"):
         raise ValueError(f"head_tf:={head_tf!r} — expected static or live")
     fleet_radio = context.launch_configurations.get("fleet_radio", "false")
+    share_tracks = context.launch_configurations.get("share_tracks", "true")
     # Real only: what tracks the camera (sortbots_rtabmap_robot.launch.py's odometry).
     odometry = context.launch_configurations.get("odometry", "rtabmap")
     if odometry not in ("rtabmap", "cuvslam"):
@@ -459,6 +460,22 @@ def _make_per_robot_actions(
                 output="screen",
             ))
 
+        # Moving-obstacle tracks to and from peers (issue #62): what lets a
+        # robot slow for a worker round a corner it can't see past. Sim only:
+        # real robots have no map alignment between them yet, and a shared
+        # track in the wrong place is worse than none. With it off, the
+        # costmap's shared_scan source (configs/nav2_params.yaml) simply never
+        # gets a message. Needs fleet_radio above for the peer poses.
+        if platform != "real" and share_tracks == "true":
+            actions.append(ExecuteProcess(
+                cmd=low + [
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "track_share.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+            ))
+
         actions.append(ExecuteProcess(
             cmd=[
                 "python3",
@@ -643,6 +660,14 @@ def generate_launch_description():
     recon_source = LaunchConfiguration("recon_source")
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            "share_tracks",
+            default_value="true",
+            description=(
+                "Sim: start nodes/track_share.py per robot (moving-obstacle tracks shared "
+                "over /fleet/tracks). false is the control arm of the sharing tests."
+            ),
+        ),
         DeclareLaunchArgument(
             "fleet_radio",
             default_value="false",

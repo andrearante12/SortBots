@@ -324,6 +324,10 @@ RUN_FLAGS = {
     # 3D reconstruction from RTAB-Map's OctoMap, which clears space seen through,
     # instead of the ever-growing cloud_map (nodes/recon_cloud_relay.py).
     "recon_source": _omit_at("cloud_map", _choice("--recon-source", {"cloud_map", "octomap"})),
+    # Robots tell each other about the movers they see (nodes/track_share.py,
+    # issue #62). On by default; false is the control arm of the tests that
+    # measure what sharing buys (configs/tests/blind_corner_share.yaml).
+    "share_tracks": _switch("--no-share-tracks", when=False),
 }
 
 RUN_DEFAULTS = {
@@ -347,6 +351,7 @@ RUN_DEFAULTS = {
     "dynamic_seg": "off",
     "seg_policy": "open",
     "recon_source": "cloud_map",
+    "share_tracks": True,
 }
 
 
