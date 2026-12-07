@@ -1722,6 +1722,7 @@ def render_table(T, table=TABLE, z=TABLE_Z, boxes=(), tilt_deg=0.0, tops=(), W=8
 
 class TableCam:
     """pick_core's Camera on a FakeBus: the table scene, as seen at the head's angle now."""
+    dump = False   # survey looks aren't saved to data/surface_looks
 
     def __init__(self, bus, **scene):
         self.bus, self.scene, self.n, self.memo = bus, scene, 0, {}

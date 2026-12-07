@@ -272,6 +272,10 @@ SPOT_LOOK_AHEAD_M = (0.30, 0.0, -0.10)   # ...and no table pose either: in front
 # of head pan misread the table it did see by ~13 cm (2026-12-07); the front looks need the least pan.
 SPOT_SWEEP_DEG = (0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0)
 SPOT_SWEEP_R_M = 0.25
+# Every survey look's depth frame, head angles and look point, for working out offline why a look
+# found no spot (the newest SPOT_DUMP_KEEP; a 7-look sweep is ~5 MB). Off when the dir can't be made.
+SPOT_DUMP_DIR = REPO / "data" / "surface_looks"
+SPOT_DUMP_KEEP = 42
 
 
 @dataclasses.dataclass
@@ -2100,6 +2104,22 @@ class PickCore:
         self.say(f"looked {len(pts)} ways round the arm, no spot: " + "; ".join(why[:3]), 20.0)
         return got
 
+    def _dump_look(self, depth, K, head, T, look):
+        """One survey look to SPOT_DUMP_DIR (npz); never fails the survey."""
+        if self.cam is None or getattr(self.cam, "dump", True) is False:
+            return
+        try:
+            SPOT_DUMP_DIR.mkdir(parents=True, exist_ok=True)
+            name = time.strftime("%Y%m%dT%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.npz"
+            np.savez_compressed(SPOT_DUMP_DIR / name, depth=np.asarray(depth, np.float16), K=K,
+                                head=np.asarray(head, float), T=T, look=np.asarray(look, float),
+                                table_q=np.asarray(self.st["table_q"] if self.st["table_q"] is not None else [], float),
+                                surface=json.dumps(self.cfg.surface or {}))
+            for old in sorted(SPOT_DUMP_DIR.glob("*.npz"))[:-SPOT_DUMP_KEEP]:
+                old.unlink()
+        except Exception as e:   # a full disk or a read-only checkout: the place goes on
+            log.warning("surface: look not saved (%s)", e)
+
     def _survey_at(self, look, want=None, cls=None, fail=None):
         """survey_surface's one look, at `look`. fail(text): where a failure's reason goes (say)."""
         fail = fail or self.say
@@ -2117,6 +2137,7 @@ class PickCore:
             return "none"
         depth, K, head = fr
         T = self.hc.matrix(*head)
+        self._dump_look(depth, K, head, T, look)
         m = None
         if cls is not None:
             m, mwhy = (None, "no segmenter") if self.seg is None else self.seg.mask(cls)
