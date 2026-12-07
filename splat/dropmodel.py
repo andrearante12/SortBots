@@ -194,13 +194,15 @@ def find_floor(iz: np.ndarray) -> int:
 
 
 def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print,
-                  zs: np.ndarray | None = None) -> list[dict]:
+                  zs: np.ndarray | None = None, views: np.ndarray | None = None) -> list[dict]:
     """Flat horizontal tops over the floor (see the module docstring).
 
-    zs: the mean height of the depth points in each cube, when known. A top's z is then
-    the median of those over its cells, the height the camera measured. Without it, it is
-    the top face of the cube layer, which is above every point in it: against the splat
-    the highlighted top floated 3.5 cm over the table (seh6040_4, 2026-12-07)."""
+    zs, views: the mean height of the depth points in each cube and how many keyframes saw
+    it, when known. A top's z is then where most keyframes put it: the view-weighted
+    median of zs over its columns, through the band and flat_tol below it. Without them it
+    is the top face of the cube layer, and that is the upper edge of the depth noise, not
+    the table: against the splat the highlighted top floated 4.5 cm over it (seh6040_4,
+    2026-12-07; the mean height of the top cubes alone still left 3 cm)."""
     from scipy import ndimage
 
     if not len(ijk):
@@ -217,6 +219,8 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
     if zs is not None:
         zgrid = np.full(tuple(dims), np.nan, np.float32)
         zgrid[rel[:, 0], rel[:, 1], rel[:, 2]] = zs
+        wgrid = np.zeros(tuple(dims), np.float32)
+        wgrid[rel[:, 0], rel[:, 1], rel[:, 2]] = 1.0 if views is None else views
     clear = max(1, int(round(c["clear_m"] / voxel)))
     # above[i, j, k]: any cube in k+1..k+clear. A cumulative sum along z does it in one pass.
     cs = np.concatenate([np.zeros(tuple(dims[:2]) + (1,), np.int32), np.cumsum(occ, axis=2, dtype=np.int32)], axis=2)
@@ -272,9 +276,14 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
             kk = k0 + np.argmax(slab[sl][ii, jj], axis=1)     # each column's lowest top cube in the band
             zmeas = None
             if zgrid is not None:
-                zm = zgrid[ii + sl[0].start, jj + sl[1].start, kk]
-                if np.isfinite(zm).any():
-                    zmeas = float(np.nanmedian(zm))
+                ka = max(0, k0 - flat_layers - 1)
+                zm = zgrid[ii + sl[0].start, jj + sl[1].start, ka:k1].ravel()
+                wm = wgrid[ii + sl[0].start, jj + sl[1].start, ka:k1].ravel()
+                ok = np.isfinite(zm) & (wm > 0)
+                if ok.any():
+                    o = np.argsort(zm[ok])
+                    cw = np.cumsum(wm[ok][o])
+                    zmeas = float(zm[ok][o][np.searchsorted(cw, cw[-1] / 2)])
             cands.append((int(cells2.sum()), k0, sl, cells2, float(np.median(kk)), zmeas))
     cands.sort(key=lambda t: -t[0])
     taken = np.zeros(tuple(dims[:2]), np.int32)     # 1 + the band an accepted top took a cell in
@@ -399,8 +408,8 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     total = len(tally.keys)
     keep = tally.views >= int(c["min_views"])
     ijk = _unpack(tally.keys[keep])
-    rgb = tally.rgb[keep]
     views = tally.views[keep]
+    rgb = np.column_stack([tally.rgb[keep], views])   # colour, mean z, views: filtered together below
     log(f"  {total} cubes seen, {int(keep.sum())} seen from {c['min_views']}+ keyframes")
     floor_iz = find_floor(ijk[:, 2])
     # Stricter above the floor. The floor is seen at a grazing angle from far off, by few
@@ -422,8 +431,8 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     floor_z = (floor_iz + 1.0) * voxel
     log(f"  floor at z = {floor_z:.2f} m; {len(ijk)} cubes between it and {c['ceiling_m']} m above")
     ijk, rgb = _drop_small_clusters(ijk, rgb, int(c["min_cluster"]), int(c["max_grid_cells"]), log)
-    rgb, zs = rgb[:, :3], rgb[:, 3]
-    surfaces = find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs)
+    rgb, zs, seen = rgb[:, :3], rgb[:, 3], rgb[:, 4]
+    surfaces = find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=seen)
     log(f"  {len(surfaces)} flat tops between {c['min_height']} and {c['max_height']} m"
         + (": " + ", ".join(f"{s['height']:.2f} m / {s['area_m2']:.2f} m2" for s in surfaces[:6]) if surfaces else ""))
     if len(ijk) and (np.abs(ijk).max() >= 32767):
