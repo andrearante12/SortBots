@@ -2086,7 +2086,7 @@ class PickCore:
         pts = self.sweep_points() if look is None else []
         if not pts:
             return self._survey_at(self.look_point() if look is None else np.asarray(look, float), want, cls)
-        whys, got = [], "none"
+        whys, got, reach = [], "none", False
         for i, p in enumerate(pts):
             bear = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M))
             r = self._survey_at(p, want, cls, fail=lambda text, secs=20.0, b=bear: whys.append((b, text)))
@@ -2097,6 +2097,7 @@ class PickCore:
             log.info("surface: look %d/%d at %+.0f deg: %s (%s)", i + 1, len(pts), bear, r, whys[-1][1] if whys else "")
             if r == "refused":
                 got = "refused"
+                reach = reach or self.st["survey_reach"]
         # the refusals say more than "no table here" does; the same reason once
         seen, why = set(), []
         for b, text in whys:
@@ -2104,6 +2105,7 @@ class PickCore:
                 seen.add(text)
                 why.append(f"{text} ({b:+.0f} deg)")
         self.say(f"looked {len(pts)} ways round the arm, no spot: " + "; ".join(why[:3]), 20.0)
+        self.st["survey_reach"] = reach
         return got
 
     def _dump_look(self, depth, K, head, T, look):
@@ -2130,6 +2132,7 @@ class PickCore:
         fail = fail or self.say
         st = self.st
         st["spot"] = st["surface"] = None
+        st["survey_reach"] = False
         st["flag"] = "SEARCHING"
         if self.head_goal is None:
             self.head_goal = self.head_now()
@@ -2193,6 +2196,8 @@ class PickCore:
                 self.say(f"the arm reaches down only to {low * 100:.0f} cm over this table: a package shorter "
                          f"than that drops the difference", 8.0)
         if spot is None:
+            # out of reach (not cluttered, not sloped): Unload may still use the taught table pose
+            st["survey_reach"] = len(ii) > 0
             if band is None and len(ii):
                 lo = self.place_band(s["z"] + 0.10, 0.0, roll)
                 why = (f"the table is {s['z'] * 100:+.0f} cm in the arm's frame, "
@@ -2860,9 +2865,16 @@ class PickCore:
                     and not self.go_rest():
                 return "failed"
             got = self.survey_surface(look=look, want=want, cls=cls)
-            if got == "refused" or (got == "none" and (st["table_q"] is None or drop)):
+            # A table seen with free room but too high for the magnet to come down flat onto from
+            # over the tallest package (+7.5 cm in the arm's frame, 2026-12-07: nothing solves from
+            # 10 to 42 cm out) is still the table the taught pose was saved on: that, as with no table.
+            reach = got == "refused" and st.get("survey_reach") and st["table_q"] is not None and not drop
+            if not reach and (got == "refused" or (got == "none" and (st["table_q"] is None or drop))):
                 return "aborted" if self.abort.is_set() else "failed"
-            if got == "none":
+            if reach:
+                self.say("the free part of the table is out of the arm's reach: unloading onto the taught "
+                         "table pose", 8.0)
+            elif got == "none":
                 self.say("no table seen: unloading onto the taught table pose", 8.0)
         self.unloading = True
         try:
