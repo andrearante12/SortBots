@@ -1945,3 +1945,24 @@ if __name__ == "__main__":  # no pytest: run every test_* and report
             print(f"FAIL {name}")
             traceback.print_exc()
     sys.exit(1 if failed else 0)
+
+
+def test_the_survey_looks_round_the_arm_and_takes_a_table_in_front():
+    # a table ahead of the arm and to its left, the taught table pose round to the right: one look at the
+    # table pose never saw it (2026-12-07); the sweep looks ahead first
+    core, bus, mag, reports = _spot_core(table=(0.12, 0.45, 0.0, 0.40))
+    core.st["table_q"] = np.radians([94.2418, 54.5934, 21.9341, 19.1648, 2.5055])   # 2026-11-21's
+    assert core.look_point()[1] < -0.15                                          # round to the right
+    pts = core.sweep_points()
+    assert len(pts) >= 7 and abs(pts[0][1]) < 1e-9 and pts[0][0] > 0.2   # ahead first
+    assert core.survey_surface() == "ok", reports[-2:]
+    assert core.st["spot"][0] > 0.1 and abs(core.st["spot"][2] - TABLE_Z) < 0.005
+    # the sweep off: the one look at the table pose, which finds no table
+    core.cfg = pc.dataclasses.replace(core.cfg, surface_sweep_deg=())
+    assert core.sweep_points() == [] and core.survey_surface() == "none"
+
+
+def test_a_sweep_that_finds_no_spot_says_why_once():
+    core, *_, reports = _spot_core(tilt_deg=20.0)
+    assert core.survey_surface() == "refused"
+    assert "isn't level" in reports[-1][1] and "ways round the arm" in reports[-1][1], reports[-1]

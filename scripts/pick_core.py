@@ -266,6 +266,12 @@ SPOT_HOVER_M = 0.04
 SPOT_FRAMES = 3                  # depth frames the survey takes the median of (D435 speckle)
 SPOT_LOOK_BELOW_M = 0.08         # no look point given: this far under the table pose's magnet
 SPOT_LOOK_AHEAD_M = (0.30, 0.0, -0.10)   # ...and no table pose either: in front, below the arm
+# The sweep (PickConfig.surface_sweep_deg): with no look point given, the head looks round the arm at
+# these bearings (deg from straight ahead, + left), this far out from the pan axis, ahead first. One
+# look at the taught table pose missed a table right in front of the robot, and at the pose's -71 deg
+# of head pan misread the table it did see by ~13 cm (2026-12-07); the front looks need the least pan.
+SPOT_SWEEP_DEG = (0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0)
+SPOT_SWEEP_R_M = 0.25
 
 
 @dataclasses.dataclass
@@ -317,6 +323,8 @@ class PickConfig:
     # "table_q": the taught pose always
     unload_target: str = "free_spot"
     surface_look_m: tuple | None = None   # where the head looks for the table (arm frame); None: see SPOT_LOOK_*
+    # ...or, with none given, look round the arm at these bearings (SPOT_SWEEP_*); empty: the one look
+    surface_sweep_deg: tuple = SPOT_SWEEP_DEG
     surface: dict | None = None           # surface_spot.DEFAULTS overrides (radius_m, edge_m, ...)
     place_max_pkg_m: float = 0.12         # the tallest package: the hover clears it
     place_min_pkg_m: float = 0.03         # the shortest: the magnet never goes nearer the table
@@ -2044,16 +2052,59 @@ class PickCore:
         hp = self.head_now()
         return np.nan_to_num(med, nan=0.0), np.asarray(K, float), (hp["head_pan"], hp["head_tilt"])
 
+    def sweep_points(self):
+        """The look points survey_surface tries in turn with none given: SPOT_SWEEP_R_M out from
+        the pan axis at each surface_sweep_deg bearing (the taught table pose's bearing added),
+        at the table pose's look height, the front first. [] when surface_look_m is set or the
+        sweep is off: the one look_point."""
+        if self.cfg.surface_look_m is not None or not self.cfg.surface_sweep_deg:
+            return []
+        base = self.look_point()
+        bears = [math.radians(float(b)) for b in self.cfg.surface_sweep_deg]
+        if self.st["table_q"] is not None:
+            tb = math.atan2(base[1], base[0] - head_cam.PAN_AXIS_X_M)
+            if all(abs(tb - b) > math.radians(15) for b in bears):
+                bears.append(tb)
+        bears.sort(key=abs)
+        return [np.array([head_cam.PAN_AXIS_X_M + SPOT_SWEEP_R_M * math.cos(b), SPOT_SWEEP_R_M * math.sin(b),
+                          base[2]]) for b in bears]
+
     def survey_surface(self, look=None, want=None, cls=None):
         """Look at the table and choose where the package goes: st["spot"] (arm frame, on the
         plane) and st["surface"]. -> "ok", "none" (no table seen there: a caller may fall back to
         the table pose) or "refused" (a table, but level/free/reachable it isn't), the reason said.
-        The arm must be out of the view (at rest). want: the point to come nearest (x, y); cls: a
-        surface class (configs/dynamic_segment.yaml surface_classes) the segmenter is asked for,
-        whose mask picks the plane; none found, the most-agreed plane near `look`, said so."""
+        The arm must be out of the view (at rest). With no `look`, sweep_points one after another
+        until one gives a spot. want: the point to come nearest (x, y); cls: a surface class
+        (configs/dynamic_segment.yaml surface_classes) the segmenter is asked for, whose mask picks
+        the plane; none found, the most-agreed plane near `look`, said so."""
+        pts = self.sweep_points() if look is None else []
+        if not pts:
+            return self._survey_at(self.look_point() if look is None else np.asarray(look, float), want, cls)
+        whys, got = [], "none"
+        for i, p in enumerate(pts):
+            bear = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M))
+            r = self._survey_at(p, want, cls, fail=lambda text, secs=20.0, b=bear: whys.append((b, text)))
+            if r == "ok":
+                return r
+            if self.abort.is_set():
+                return "refused"
+            log.info("surface: look %d/%d at %+.0f deg: %s (%s)", i + 1, len(pts), bear, r, whys[-1][1] if whys else "")
+            if r == "refused":
+                got = "refused"
+        # the refusals say more than "no table here" does; the same reason once
+        seen, why = set(), []
+        for b, text in whys:
+            if text not in seen and (got == "none" or not text.startswith("no table found")):
+                seen.add(text)
+                why.append(f"{text} ({b:+.0f} deg)")
+        self.say(f"looked {len(pts)} ways round the arm, no spot: " + "; ".join(why[:3]), 20.0)
+        return got
+
+    def _survey_at(self, look, want=None, cls=None, fail=None):
+        """survey_surface's one look, at `look`. fail(text): where a failure's reason goes (say)."""
+        fail = fail or self.say
         st = self.st
         st["spot"] = st["surface"] = None
-        look = self.look_point() if look is None else np.asarray(look, float)
         st["flag"] = "SEARCHING"
         if self.head_goal is None:
             self.head_goal = self.head_now()
@@ -2062,7 +2113,7 @@ class PickCore:
         fr = self.depth_frame()
         st["flag"] = "HELD" if st["arm_held"] else "FREE"
         if fr is None:
-            self.say("no depth frame from the head camera to look for the table with", 20.0)
+            fail("no depth frame from the head camera to look for the table with", 20.0)
             return "none"
         depth, K, head = fr
         T = self.hc.matrix(*head)
@@ -2082,10 +2133,10 @@ class PickCore:
             self.say(f"the segmenter found no {cls} ({mwhy}): using the flattest surface near the spot instead",
                      8.0)
         if s is None:
-            self.say(f"no table found where it was looked for: {why}", 20.0)
+            fail(f"no table found where it was looked for: {why}", 20.0)
             return "none"
         if not s.get("level", True):
-            self.say(f"not placing there: {why}", 20.0)
+            fail(f"not placing there: {why}", 20.0)
             return "refused"
         st["surface"] = s
         roll = float(self.arm_q()[4])
@@ -2120,7 +2171,7 @@ class PickCore:
                 lo = self.place_band(s["z"] + 0.10, 0.0, roll)
                 why = (f"the table is {s['z'] * 100:+.0f} cm in the arm's frame, "
                        + ("too low for the arm to set a package on" if lo is not None else "out of the arm's reach"))
-            self.say(f"not placing: {why}", 20.0)
+            fail(f"not placing: {why}", 20.0)
             return "refused"
         st["spot"] = spot
         log.info("surface: plane %.1f cm (tilt %.1f deg, %d points), %d free cells; spot %s cm, %.0f cm from the "
