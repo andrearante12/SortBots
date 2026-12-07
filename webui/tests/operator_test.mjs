@@ -1389,6 +1389,12 @@ async function main() {
   await sleep(300);
   check('drive: and nothing more is sent once stopped', (await twists()).length === n);
   check('drive: the pad never opens or closes the card', await page.eval(`window.__operator.open.has(${JSON.stringify(r1)})`));
+  // A robot's own speed levels (base_status speed_levels, 2026-12-06): its pad's buttons name them.
+  await page.eval(`window.__emit('/${r1}/base_status', { data: JSON.stringify({ state: 'idle', speed_levels: [[0.2, 45], [0.5, 90], [0.8, 120]] }) })`);
+  await sleep(150);
+  check('drive: the L3 button names the robot\'s own top speed from base_status', await page.eval(
+    `document.querySelector('#fleet .robot[data-id="${r1}"] .drive [data-drive-level="2"]').title.includes('0.8 m/s')`),
+    await page.eval(`document.querySelector('#fleet .robot[data-id="${r1}"] .drive [data-drive-level="2"]').title`));
   await page.eval(`window.__published.length = 0`);
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w' })); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))`);
   await sleep(150);

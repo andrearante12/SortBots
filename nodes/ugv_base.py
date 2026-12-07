@@ -302,6 +302,9 @@ class UgvDrive:
                 "type": TYPE,
                 "max_mps": self.ros["max_xy"], "max_dps": round(math.degrees(self.ros["max_w"])),
                 "speed_level": self.ros["speed_level"],
+                # The operator view's pad drives at these (its L1-L3), so each robot's buttons
+                # mean that robot's speeds, not the worker's (2026-12-06).
+                "speed_levels": [[float(l["xy_mps"]), float(l["theta_dps"])] for l in self.cfg["speed_levels"]],
                 "wheels_mps": [round(float(fb.get("L", 0.0)), 3), round(float(fb.get("R", 0.0)), 3)]
                 if fb else [0.0, 0.0],
                 "imu": imu, "imu_live": self.odom.gyro_live,

@@ -305,6 +305,8 @@ class Drive:
                 "board": self.board, "missing": self.missing, "estop": self.estop,
                 "max_mps": self.ros["max_xy"], "max_dps": round(math.degrees(self.ros["max_w"])),
                 "speed_level": self.ros["speed_level"], "wheels_raw": self.raw,
+                "speed_levels": [[float(l["xy_mps"]), float(l["theta_dps"])] for l in self.cfg["speed_levels"]],
+
                 "odom": {"x": round(self.odom.x, 3), "y": round(self.odom.y, 3),
                          "yaw": round(self.odom.yaw, 3),
                          "vel": [round(v, 3) for v in self.odom.vel],

@@ -1049,7 +1049,12 @@
       let b;
       try { b = JSON.parse(msg.data); } catch (e) { return; }
       const was = r.base && r.base.state, wasBoard = r.base && r.base.board;
+      const levelsWere = JSON.stringify(r.base && r.base.speed_levels);
       r.base = b; r.baseAt = performance.now();
+      if (JSON.stringify(b.speed_levels) !== levelsWere) {   // this robot's own L1-L3 arrived
+        const pad = cams.get(id) && cams.get(id).el.querySelector(".drive");
+        if (pad && pad.showLevel) pad.showLevel();
+      }
       if ((b.state === "busy" || b.state === "error") && b.state !== was) toast(`${nameOf(id)}: base ${b.state}. ${b.message || ""}`);
       noteBoard(id, "wheel board", wasBoard, b);
     });
@@ -1641,10 +1646,18 @@
   // speed_levels and the Robot view's gamepad. base_driver clamps to the top one whatever is sent.
   // Each page starts at L1, so a stray touch after a reload never starts fast. The sim keeps
   // DRIVE_LINEAR_MPS (its base's URDF limit): the levels are a real-robot thing.
+  // Each robot's own levels win when its base reports them (base_status speed_levels,
+  // 2026-12-06): the UGV support robot is faster than XLeRobot, and its L3 must mean its L3.
   const DRIVE_LEVELS = [[0.1, 30], [0.2, 60], [0.3, 90]];
+  function levelsOf(id) {
+    const r = robots.get(id), l = r && r.base && r.base.speed_levels;
+    const ok = Array.isArray(l) && l.length >= 3 && l.slice(0, 3).every((p) => Array.isArray(p) && p.length === 2
+      && p.every((v) => Number.isFinite(v) && v > 0 && v < 5 * 180));
+    return ok ? l.slice(0, 3) : DRIVE_LEVELS;
+  }
   function driveScale(id) {
     if (platform !== "real") return [1, 1];
-    const [mps, dps] = DRIVE_LEVELS[driveOf(id).level || 0];
+    const [mps, dps] = levelsOf(id)[driveOf(id).level || 0];
     return [mps / DRIVE_LINEAR_MPS, (dps * Math.PI / 180) / DRIVE_ANGULAR_RADPS];
   }
   function drivePublish(id) {
@@ -1698,6 +1711,8 @@
     const showLevel = () => levels.forEach((b) => {
       b.hidden = platform !== "real";
       b.classList.toggle("sel", Number(b.dataset.driveLevel) === (driveOf(id).level || 0));
+      const [mps, dps] = levelsOf(id)[Number(b.dataset.driveLevel)] || [];
+      if (mps) b.title = `Speed L${Number(b.dataset.driveLevel) + 1}: ${mps} m/s, ${dps} deg/s`;
     });
     for (const b of levels) b.addEventListener("click", (e) => {
       e.stopPropagation();

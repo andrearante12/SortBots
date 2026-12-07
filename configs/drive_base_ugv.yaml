@@ -36,10 +36,14 @@ boot_timeout_s: 15
 # ({"T":136}; its default is 3000). The driver resends at 10 Hz, so 500 ms is five misses.
 firmware_heartbeat_ms: 500
 
+# The operator view's L1-L3 (base_status reports them; the pad drives at them). Raised from
+# 0.1/0.2/0.35 on 2026-12-06 to find the rover's real top speed: watch base_status wheels_mps
+# at L3. If the wheels stay well short of 0.8, the motors are short of voltage (the board's own
+# supply reads 5.2 V), not short of command.
 speed_levels:
-  - {xy_mps: 0.1, theta_dps: 30}
-  - {xy_mps: 0.2, theta_dps: 60}
-  - {xy_mps: 0.35, theta_dps: 90}
+  - {xy_mps: 0.2, theta_dps: 45}
+  - {xy_mps: 0.5, theta_dps: 90}
+  - {xy_mps: 0.8, theta_dps: 120}
 
 accel_mps2: 0.8
 alpha_dps2: 180
@@ -47,6 +51,6 @@ estop_decel_mps2: 2.5
 watchdog_s: 0.3
 
 ros:
-  # The cap on every cmd_vel (index into speed_levels). L2 = 0.35 m/s.
+  # The cap on every cmd_vel (index into speed_levels): L3, the top of the levels above.
   speed_level: 2
   watchdog_s: 0.5
