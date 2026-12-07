@@ -668,9 +668,15 @@ def consistency(cache: _DepthCache, candidates: dict[str, dict], pairs) -> dict:
     return out
 
 
-def graph_poses(con, log=None, source: str = "auto"):
+def graph_poses(con, log=None, source: str = "auto", realign=None):
     """(base_link poses in <rid>/map, node table, summary). `source` picks the
-    pose set (see the block comment above); `auto` measures both."""
+    pose set (see the block comment above); `auto` measures both.
+
+    `realign` (True, or a dict of splat/realign.py DEFAULTS overrides) first looks for
+    the loop closures RTAB-Map missed between passes over the same place and adds them
+    to the graph: without them a second lap sits wherever odometry drifted to, and a
+    splat holds the room twice. They are closures like any other afterwards: counted,
+    and among the pairs `auto` scores. `odometry` ignores them, as it does every closure."""
     if source not in POSE_SOURCES:
         raise DbError(f"poses {source!r}: expected one of {', '.join(POSE_SOURCES)}")
     log = log or (lambda m: None)
@@ -687,10 +693,22 @@ def graph_poses(con, log=None, source: str = "auto"):
     # Chained along neighbour links first: for one session this IS the odometry.
     odom = initial_guess(nodes, links, root, keep)
     summary = {"nodes": len(keep), "links": len(links), "loop_closures": n_loop}
-    if source == "odometry" or (source == "auto" and not n_loop):
-        summary["poses"] = "odometry" if source == "odometry" else "optimized"
+    if source == "odometry":
+        summary["poses"] = "odometry"
+        return odom, nodes, summary
+    opt = optimize_graph(odom, links, root) if n_loop else odom
+    if realign and (realign is True or realign.get("enabled", True)):
+        import realign as realign_mod      # lazy: it imports this module for the solver
+        opt, added, rsum = realign_mod.realign(con, opt, nodes, links, root,
+                                               None if realign is True else realign, log)
+        summary["realign"] = rsum
+        if added:
+            links = links + added
+            n_loop += len(added)
+            summary["links"], summary["loop_closures"] = len(links), n_loop
+    if source == "auto" and not n_loop:
+        summary["poses"] = "optimized"
         return odom, nodes, summary     # no closure: the optimum IS the chain
-    opt = optimize_graph(odom, links, root)
     if source == "optimized":
         summary["poses"] = "optimized"
         return opt, nodes, summary
@@ -713,7 +731,8 @@ def graph_poses(con, log=None, source: str = "auto"):
 # Export
 # --------------------------------------------------------------------------
 
-def export(db: Path, out_dir: Path, prefix: str, log=print, poses_source: str = "auto") -> dict:
+def export(db: Path, out_dir: Path, prefix: str, log=print, poses_source: str = "auto",
+           realign=None) -> dict:
     """The rtabmap-export layout splat/dataset.py reads. Returns a small summary."""
     from PIL import Image
 
@@ -723,7 +742,7 @@ def export(db: Path, out_dir: Path, prefix: str, log=print, poses_source: str = 
         d.mkdir(parents=True, exist_ok=True)
     con = connect(db)
     try:
-        poses, nodes, summary = graph_poses(con, log=log, source=poses_source)
+        poses, nodes, summary = graph_poses(con, log=log, source=poses_source, realign=realign)
         lines = ["#timestamp x y z qx qy qz qw id"]
         cloud_xyz, cloud_rgb, chunk_n = [], [], 0
         n_frames = n_depth = 0

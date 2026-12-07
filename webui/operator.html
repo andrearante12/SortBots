@@ -1007,6 +1007,10 @@
       </span>
       <span id="splat-ctl" hidden>
         <select id="splat-pick" aria-label="Splat to show" title="Finished splats on the splat worker, newest first"></select>
+        <div class="seg" id="splat-clean" role="group" aria-label="Splat cleanup" hidden>
+          <button type="button" data-c="clean" class="active" title="Floaters and fog removed: only gaussians on surfaces the map's depth confirms (splat/clean.py)">Clean</button>
+          <button type="button" data-c="raw" title="The splat as trained. Includes surfaces the depth camera missed (glass, shiny or far things), and the floaters">Raw</button>
+        </div>
         <span class="sep" aria-hidden="true"></span>
         <select id="splat-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a splat from"></select>
         <button type="button" class="btn small" id="splat-build" title="Train a splat from this saved map on the workstation's GPU (a few minutes)">Build</button>

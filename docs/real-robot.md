@@ -292,6 +292,7 @@ scripts/splat.sh serve                 # worker on :8082
 scripts/sim_ctl.sh stop --save-map NAME --splat                     # sim
 scripts/splat.sh build NAME --from http://jetson-orin.<tailnet>:8081 --wait   # real robot's map
 scripts/splat.sh status | log JOB
+scripts/splat.sh clean NAME            # redo only the cleanup of NAME's newest splat (below)
 ```
 
 Or from the GUI: 3D cloud → **Splat**, pick a saved map, **Build**. Progress shows in the
@@ -317,6 +318,40 @@ optimized or odometry, agrees better with the keyframes' own depth. On
 because that map's loop closures were ~10 cm off. A real robot's drifting visual odometry
 should pick the optimized graph. The job log says which one it used.
 
+**Two laps, one room** (`splat/realign.py`, `dataset.realign`, on by default). A map
+driven past the same place twice is one map only if a loop closure ties the second pass
+to the first, and RTAB-Map's vocabulary can miss every one. `seh6040_4` (2026-12-04) has
+44 closures, all between keyframes under 20 s apart: its way back rode on visual odometry
+alone and ended 1.6 m and 15 degrees off its way out, and 1.09 m under the floor. The
+splat trained on it holds the room twice, one copy over the other, and Clean (below)
+cannot help: the depth vouches for both copies. Before solving the pose graph the reader
+therefore matches the ORB descriptors the DB keeps for every keyframe (not the vocabulary
+words: the passes share almost none) between keyframes over 30 s apart, registers the
+matched 3D points with RANSAC, adds the registrations as closures, solves, and drops any
+the solution still misses by 15 cm. Two more steps tighten what the features leave: every
+solve holds each keyframe near the first one's height, roll and pitch (the robot drives on
+a floor; `planar`, turn off for a map with a ramp), and keyframes that now overlap have
+their depth images registered directly (point-to-plane ICP; `dense`).
+
+Measured on `seh6040_4` (2026-12-06) on 23 pairs of keyframes that see the same place
+over 30 s apart and were never used as a closure:
+
+| | depth disagreement | points within 5 cm | robot height over the run | worst tilt |
+|---|---|---|---|---|
+| nothing | 97.4 cm | 3% | -1.09 to +0.03 m | 16.4 deg |
+| features | 16.4 cm | 19% | -0.31 to +0.05 m | 7.2 deg |
+| features + planar | 9.2 cm | 27% | -0.02 to +0.02 m | 2.0 deg |
+| features + dense | 6.7 cm | 39% | -0.27 to +0.21 m | 8.8 deg |
+| all three (default) | 7.5 cm | 33% | -0.02 to +0.05 m | 1.8 deg |
+
+39 feature closures and 107 depth closures, 83 s on a laptop CPU. Neighbouring keyframes
+agree to 3 cm and 65% throughout, the floor for this camera, so expect soft edges where
+the passes overlap rather than two rooms. A place seen only from opposite sides gets no
+feature closure (ORB here matches a view, not its reverse). The job log has `realign:`
+lines with the counts and how far apart the map had the passes. A map with no revisit, or
+with no stored
+features, comes out unchanged. Not yet measured: a splat trained on realigned poses.
+
 **The real robot.** Save the map on the Jetson as usual. `worker_url` points at the team's
 worker, the RTX 4070 laptop: `http://workstation.tail0d28f9.ts.net:8082`. So the Jetson's
 operator view reaches it from any browser on the tailnet, and **Build** sends the Jetson's
@@ -332,8 +367,33 @@ extract + 186 s training (15k steps), 1.42 M gaussians, 29.1 dB on the training 
 45 MB `.splat`. Earlier: the 1,157-keyframe `warehouse`, about 4 min and 42 MB. Jobs wait
 while Isaac holds the GPU. Output goes to `~/.cache/sortbots/splats/`.
 
+**Clean / Raw.** A splat is trained to reproduce the keyframes and nothing else, so where
+no keyframe constrains it (the air in front of a wall, above the shelves, behind
+everything) it is floaters and fog, and zoomed out that is most of the picture. Every
+splat job therefore ends by writing a second file, `model.clean.splat`, beside the
+untouched `model.splat` (`splat/clean.py`): the same gaussians, minus every one that
+fails a rule below. The test for "is this a floater" is the drop model's cubes (next
+section), built from the same keyframes' depth.
+
+| Rule (`configs/splat.yaml` `clean`) | Removes |
+|---|---|
+| centre within `margin_m` (0.12 m) of a drop-model cube | floaters in free space, fog behind walls |
+| between the floor and `ceiling_m` (2.4 m) above it | roof fog, a second floor under the first |
+| opacity `min_opacity` (0.05) or more | haze: nothing alone, fog in bulk |
+| longest axis `max_scale_m` (0.5 m) or less | smears |
+| longest axis under `needle_ratio` (10) x the middle one, when over 10 cm | needle streaks (not flat discs: a wall patch is one) |
+
+The Splat bar shows **Clean / Raw** when the picked splat has a cleaned copy; Clean is the
+default and the info line says how many gaussians it took out. Raw stays because Clean
+also removes real things the depth camera could not measure: glass, black or shiny
+surfaces, anything further than the drop model's `depth_max` (5 m). The job log has the
+count each rule failed. To tune, edit `clean:` and run `scripts/splat.sh clean NAME`
+(seconds, no GPU, no retrain; flags like `--margin-m 0.2` override the file), then
+reload. A splat trained before the drop model existed has no cubes to test against and
+needs a rebuild. This is a filter, not a repair: it cannot fill a hole or sharpen a blur.
+
 ```bash
-/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, dataset, convert, worker, drop model (no GPU)
+/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean (no GPU)
 node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
 node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
 ```

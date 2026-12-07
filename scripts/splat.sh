@@ -15,6 +15,8 @@
 #       sim:   scripts/splat.sh build warehouse --wait
 #       robot: scripts/splat.sh build warehouse --from http://jetson-orin.tail0d28f9.ts.net:8081
 #   scripts/splat.sh log JOB_ID            # a job's log
+#   scripts/splat.sh clean NAME [--margin-m M ...]   # redo only the cleanup of NAME's newest
+#       splat (splat/clean.py, configs/splat.yaml clean): seconds, no GPU, no worker needed
 #
 # One-time setup: scripts/install_splat.sh (the `splat` conda env, or a uv venv
 # where there is no conda; scripts/_splat_env.sh).
@@ -135,11 +137,20 @@ cmd_log() {
   curl -s "${API}/jobs/$1/log?offset=0" | json_field '["text"]'
 }
 
+cmd_clean() {
+  [[ -n "${1:-}" && "$1" != -* ]] || die "usage: splat.sh clean NAME [--margin-m M ...]" 2
+  local name="$1" py
+  shift
+  py="$(splat_python)" || die "no splat env — run scripts/install_splat.sh" 1
+  "$py" "$REPO_ROOT/splat/clean.py" --map "$name" "$@"
+}
+
 case "${1:-}" in
   serve)  shift; cmd_serve "$@";;
   stop)   shift; cmd_stop "$@";;
   status) shift; cmd_status "$@";;
   build)  shift; cmd_build "$@";;
   log)    shift; cmd_log "$@";;
-  *)      sed -n '2,27p' "$0"; exit 2;;
+  clean)  shift; cmd_clean "$@";;
+  *)      sed -n '2,29p' "$0"; exit 2;;
 esac

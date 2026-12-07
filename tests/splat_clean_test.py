@@ -1,0 +1,156 @@
+"""splat/clean.py: a trained splat filtered against the drop model's cubes.
+
+No GPU, no map: a few hand-placed gaussians (splat/convert.py's 32-byte records) around a
+small synthetic drop model, one per rule. Needs numpy and scipy, as the worker does.
+"""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("scipy")
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "splat"))
+import clean as C  # noqa: E402
+from convert import SPLAT_DTYPE  # noqa: E402
+from dropmodel import BIN_DTYPE  # noqa: E402
+
+VOXEL = 0.04
+FLOOR_Z = 0.0
+
+
+def write_drop(job_dir: Path, ijk, floor_z=FLOOR_Z):
+    rec = np.zeros(len(ijk), BIN_DTYPE)
+    if len(ijk):
+        rec["ix"], rec["iy"], rec["iz"] = np.asarray(ijk).T
+    rec.tofile(job_dir / "drop.bin")
+    (job_dir / "drop.json").write_text(json.dumps(
+        {"schema": 1, "voxel": VOXEL, "count": len(ijk), "floor_z": floor_z}))
+
+
+def floor_cubes(n=25):
+    """An n x n sheet of floor cubes, top face at z = 0."""
+    i = np.arange(n)
+    ix, iy = np.meshgrid(i, i)
+    return np.stack([ix.ravel(), iy.ravel(), np.full(n * n, -1)], axis=1)
+
+
+def gaussian(pos, scale=(0.03, 0.03, 0.005), alpha=200):
+    g = np.zeros(1, SPLAT_DTYPE)
+    g["pos"], g["scale"] = pos, scale
+    g["rgba"] = (120, 120, 120, alpha)
+    g["rot"] = (255, 128, 128, 128)
+    return g
+
+
+ON_FLOOR = (0.5, 0.5, 0.0)
+
+
+def run(gs, cfg=None):
+    splat = np.concatenate(gs)
+    centres = (floor_cubes() + 0.5) * VOXEL
+    return C.clean(splat, centres, FLOOR_Z, cfg)
+
+
+def test_a_gaussian_on_a_surface_is_kept():
+    out, s = run([gaussian(ON_FLOOR)])
+    assert len(out) == 1 and s["kept"] == 1 and not any(s["removed"].values())
+
+
+def test_a_floater_in_free_space_is_removed():
+    out, s = run([gaussian(ON_FLOOR), gaussian((0.5, 0.5, 0.6))])
+    assert len(out) == 1 and s["removed"]["near"] == 1
+    np.testing.assert_allclose(out["pos"][0], ON_FLOOR)
+
+
+def test_margin_reaches_a_few_cubes_off_the_surface():
+    # 10 cm over the floor cubes' centres' plane: inside the 12 cm margin, outside a 4 cm one
+    g = gaussian((0.5, 0.5, 0.08))
+    assert run([g])[1]["kept"] == 1
+    assert run([g], {"margin_m": 0.04})[1]["kept"] == 0
+
+
+def test_above_the_ceiling_and_under_the_floor_are_removed():
+    # each next to a cube of its own, so only the band rule can remove it
+    splat = np.concatenate([gaussian((0.5, 0.5, 3.0)), gaussian((0.5, 0.5, -1.0)),
+                            gaussian(ON_FLOOR)])
+    cubes = np.concatenate([floor_cubes(), [[12, 12, 75], [12, 12, -25]]])
+    out, s = C.clean(splat, (cubes + 0.5) * VOXEL, FLOOR_Z, None)
+    assert s["removed"]["near"] == 0 and s["removed"]["band"] == 2 and len(out) == 1
+
+
+def test_haze_is_removed_by_opacity():
+    out, s = run([gaussian(ON_FLOOR, alpha=5), gaussian(ON_FLOOR, alpha=13)])
+    assert s["removed"]["opacity"] == 1 and len(out) == 1 and out["rgba"][0, 3] == 13
+
+
+def test_a_blob_is_removed_by_size():
+    out, s = run([gaussian(ON_FLOOR, scale=(0.8, 0.8, 0.8))])
+    assert s["removed"]["size"] == 1 and s["removed"]["needle"] == 0 and not len(out)
+
+
+def test_a_needle_is_removed_and_a_flat_disc_is_not():
+    needle = gaussian(ON_FLOOR, scale=(0.3, 0.01, 0.01))
+    disc = gaussian(ON_FLOOR, scale=(0.3, 0.3, 0.0003))        # a wall patch: 1000x wider than thick
+    short = gaussian(ON_FLOOR, scale=(0.05, 0.002, 0.002))     # thin but small: an edge, not a streak
+    out, s = run([needle, disc, short])
+    assert s["removed"]["needle"] == 1 and len(out) == 2
+    np.testing.assert_allclose(sorted(out["scale"].max(axis=1)), [0.05, 0.3], rtol=1e-5)
+
+
+def test_order_is_kept():
+    gs = [gaussian((0.1 * k, 0.5, 0.0 if k % 2 else 0.9)) for k in range(1, 9)]
+    out, _ = run(gs)
+    np.testing.assert_allclose(out["pos"][:, 0], [0.1, 0.3, 0.5, 0.7], rtol=1e-5)
+
+
+def test_build_writes_beside_the_raw_splat(tmp_path):
+    write_drop(tmp_path, floor_cubes())
+    raw = np.concatenate([gaussian(ON_FLOOR), gaussian((0.5, 0.5, 0.6))])
+    raw.tofile(tmp_path / "model.splat")
+    lines = []
+    s = C.build(tmp_path, {}, log=lines.append)
+    assert s == {"gaussians": 2, "kept": 1,
+                 "removed": {"near": 1, "band": 0, "opacity": 0, "size": 0, "needle": 0}}
+    assert (tmp_path / "model.clean.splat").stat().st_size == 32
+    assert (tmp_path / "model.splat").read_bytes() == raw.tobytes()      # untouched
+    assert "kept 1 of 2" in lines[0]
+
+
+def test_build_refuses_rather_than_write_an_empty_splat(tmp_path):
+    gaussian(ON_FLOOR).tofile(tmp_path / "model.splat")
+    with pytest.raises(C.CleanError, match="no drop model"):
+        C.build(tmp_path, {}, log=lambda m: None)
+    write_drop(tmp_path, np.zeros((0, 3), int))
+    with pytest.raises(C.CleanError, match="no cubes"):
+        C.build(tmp_path, {}, log=lambda m: None)
+    write_drop(tmp_path, floor_cubes() + [1000, 0, 0])       # another map's model
+    with pytest.raises(C.CleanError, match="no gaussian is near"):
+        C.build(tmp_path, {}, log=lambda m: None)
+    assert not (tmp_path / "model.clean.splat").exists()
+
+
+def test_cli(tmp_path, capsys):
+    write_drop(tmp_path, floor_cubes())
+    np.concatenate([gaussian(ON_FLOOR), gaussian((0.5, 0.5, 0.08))]).tofile(tmp_path / "model.splat")
+    assert C.main([str(tmp_path), "--margin-m", "0.04"]) == 0
+    assert "kept 1 of 2" in capsys.readouterr().out
+    assert C.main([str(tmp_path / "nope")]) == 1
+
+
+def test_cli_map_picks_the_newest_job_with_a_drop_model(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SORTBOTS_SPLAT_DIR", str(tmp_path))
+    old, new, bare = (tmp_path / "wh" / n for n in ("wh-20261201T000000Z", "wh-20261203T000000Z",
+                                                    "wh-20261205T000000Z"))
+    for d in (old, new, bare):
+        d.mkdir(parents=True)
+        gaussian(ON_FLOOR).tofile(d / "model.splat")
+    write_drop(old, floor_cubes())
+    write_drop(new, floor_cubes())           # `bare` is newest but has no drop model
+    assert C.main(["--map", "wh"]) == 0
+    assert (new / "model.clean.splat").is_file() and not (old / "model.clean.splat").exists()
+    assert C.main(["--map", "nope"]) == 1
+    assert "has both" in capsys.readouterr().err

@@ -25,6 +25,9 @@ A job's `kind` is "splat" (the default: all of the above) or "drop", which stops
               splat is what that job is for.
   training    splat/train.py as a subprocess (an OOM or CUDA fault must not take
               the server down); progress comes from its progress.json.
+  (cleaning)  not a state, the tail of training: splat/clean.py filters the trained
+              gaussians against the drop model's cubes into model.clean.splat, beside
+              model.splat (configs/splat.yaml clean). Only logged if it fails.
 
 Sim and real are the same pipeline — a sim map is just "local". The dashboard
 (served by EITHER host) never stores a splat: its browser fetches
@@ -39,6 +42,7 @@ HTTP (default :8082):
   POST /api/jobs/<id>/cancel
   GET  /api/splats                  finished models, newest first
   GET  /splats/<map>/<job|latest>.splat
+  GET  /splats/<map>/<job|latest>.clean.splat   the cleaned copy, 404 when the job has none
   GET  /api/drops                   finished drop models, newest first
   GET  /drops/<map>/<job|latest>.json | .bin
 
@@ -74,6 +78,7 @@ REPO_ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import dataset  # noqa: E402
+import clean  # noqa: E402
 import dropmodel  # noqa: E402
 import extract  # noqa: E402
 import maps_lib  # noqa: E402
@@ -250,6 +255,8 @@ class Job:
                 pass
         if (self.dir / "model.splat").is_file():
             d["splat_url"] = f"/splats/{self.map}/{self.id}.splat"
+        if (self.dir / clean.OUT_NAME).is_file():
+            d["clean_url"] = f"/splats/{self.map}/{self.id}.clean.splat"
         if (self.dir / "drop.json").is_file():
             d["drop_url"] = f"/drops/{self.map}/{self.id}.json"
         return d
@@ -353,25 +360,34 @@ class Worker:
         for j in sorted(self.jobs.values(), key=lambda j: -j.created):
             f = j.dir / "model.splat"
             if j.state == "done" and f.is_file():
-                out.append({"map": j.map, "job": j.id, "source": j.source,
-                            "finished": j.finished, "bytes": f.stat().st_size,
-                            "gaussians": f.stat().st_size // 32,
-                            "psnr": j.result.get("psnr"),
-                            "url": f"/splats/{j.map}/{j.id}.splat"})
+                s = {"map": j.map, "job": j.id, "source": j.source,
+                     "finished": j.finished, "bytes": f.stat().st_size,
+                     "gaussians": f.stat().st_size // 32,
+                     "psnr": j.result.get("psnr"),
+                     "url": f"/splats/{j.map}/{j.id}.splat"}
+                # The cleaned copy (splat/clean.py), when the job has one. Sized from the
+                # file, not job.result: `splat.sh clean` rewrites it without the worker.
+                c = j.dir / clean.OUT_NAME
+                if c.is_file():
+                    s["clean_url"] = f"/splats/{j.map}/{j.id}.clean.splat"
+                    s["clean_gaussians"] = c.stat().st_size // 32
+                out.append(s)
         return out
 
-    def splat_file(self, map_name: str, which: str) -> Path | None:
+    def splat_file(self, map_name: str, which: str, cleaned: bool = False) -> Path | None:
+        name = clean.OUT_NAME if cleaned else "model.splat"
         if not NAME_RX.match(map_name):
             return None
         if which == "latest":
             for s in self.splats():
                 if s["map"] == map_name:
-                    return self.jobs[s["job"]].dir / "model.splat"
+                    f = self.jobs[s["job"]].dir / name
+                    return f if f.is_file() else None
             return None
         job = self.jobs.get(which)
         if job is None or job.map != map_name:
             return None
-        f = job.dir / "model.splat"
+        f = job.dir / name
         # A running job's snapshot is fine to view; that's what snapshots are for.
         return f if f.is_file() else None
 
@@ -509,7 +525,8 @@ class Worker:
             backend = extract.pick_backend(self.cfg.get("extract", {}).get("backend", "auto"))
             log(f"export {rid} ({backend}): {db}")
             extract.run_export(db, export_dir, rid, logf, backend=backend,
-                               poses=dcfg.get("poses", "auto"))
+                               poses=dcfg.get("poses", "auto"),
+                               realign=dcfg.get("realign", True))
             sources.append({"export_dir": export_dir, "prefix": rid, "robot_id": rid,
                             "anchor": dataset.spawn_anchor(scene, rid)})
         # The downloaded DBs are the biggest thing in the job; the export has
@@ -578,6 +595,18 @@ class Worker:
         if not (job.dir / "model.splat").is_file():
             raise JobError("training finished without writing model.splat")
 
+        # -- cleaning ----------------------------------------------------
+        # The same splat with everything the drop model's cubes don't vouch for taken
+        # out (splat/clean.py). Beside model.splat, never instead of it, and never a
+        # reason to fail a job that trained: the viewer falls back to the raw one.
+        ccfg = dict(self.cfg.get("clean") or {})
+        if ccfg.pop("enabled", True) and (job.dir / "drop.json").is_file():
+            log("clean (splat/clean.py)")
+            try:
+                job.result = {**job.result, "clean": clean.build(job.dir, ccfg, log=log)}
+            except (clean.CleanError, ValueError, OSError) as e:
+                log(f"clean failed ({e}); the raw splat is what there is")
+
     def _default_train_argv(self, ds_dir: Path, job: Job) -> list[str]:
         # sys.executable: the worker itself runs in the `splat` env.
         argv = [sys.executable, str(HERE / "train.py"), str(ds_dir), str(job.dir)]
@@ -637,6 +666,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(job.to_dict()) if job else self._error(404, "no such job")
         elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "log":
             self._log(parts[2], u.query)
+        elif len(parts) == 3 and parts[0] == "splats" and parts[2].endswith(".clean.splat"):
+            self._splat(parts[1], parts[2][:-len(".clean.splat")], cleaned=True)
         elif len(parts) == 3 and parts[0] == "splats" and parts[2].endswith(".splat"):
             self._splat(parts[1], parts[2][:-len(".splat")])
         elif len(parts) == 3 and parts[0] == "drops" and parts[2].rsplit(".", 1)[-1] in ("json", "bin"):
@@ -690,9 +721,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"offset": min(offset, size) + len(text.encode()), "size": size,
                     "text": text, "state": job.state})
 
-    def _splat(self, map_name: str, which: str):
-        self._file(WORKER.splat_file(map_name, which), "application/octet-stream",
-                   f"no splat for {map_name}/{which}")
+    def _splat(self, map_name: str, which: str, cleaned: bool = False):
+        self._file(WORKER.splat_file(map_name, which, cleaned), "application/octet-stream",
+                   f"no {'cleaned ' if cleaned else ''}splat for {map_name}/{which}")
 
     def _file(self, f: Path | None, ctype: str, missing: str):
         if f is None:

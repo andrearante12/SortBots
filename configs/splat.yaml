@@ -41,6 +41,16 @@ dataset:
   # loop closures, 0.6 vs 3.8 cm (2026-11-17); a real robot's visual odometry
   # drifts and wants the closures.
   poses: auto
+  # Look for the loop closures RTAB-Map missed between passes over the same place, and
+  # solve the pose graph again with them (splat/realign.py, python backend only; every
+  # key of realign.DEFAULTS may be set under it). Without this a second lap sits
+  # wherever visual odometry drifted to and the splat holds the room twice: seh6040_4
+  # had its way back 1.6 m and 15 deg off its way out (2026-12-06). false turns it off;
+  # a map with no revisit, or no stored features, comes out unchanged either way.
+  realign:
+    enabled: true
+    planar: true           # hold keyframes to the first one's height and tilt: false for a map with a ramp
+    dense: true            # then register overlapping keyframes' depth images (ICP): 16 -> 7.5 cm on seh6040_4
   stride: 1                # keep every Nth keyframe (RTAB-Map already decimates)
   init_points: 300000      # init cloud budget after voxel downsampling
   init_voxel: 0.03         # m
@@ -69,3 +79,18 @@ drop:
   min_height: 0.15     # m: flat tops between these heights over the floor are surfaces
   max_height: 1.6
   min_area: 0.06       # m^2 (~25 x 25 cm): a smaller top won't hold a package
+
+clean:
+  # The cleaned copy of a trained splat (splat/clean.py; every key of clean.DEFAULTS
+  # may be set here): model.clean.splat beside model.splat, what the Splat view shows
+  # by default (Clean / Raw). A gaussian is kept only when it is near a cube of the
+  # drop model above, i.e. on a surface the depth of 3+ keyframes agrees on. Needs the
+  # drop model, so drop.with_splat must be true. Redo it without retraining after
+  # changing these: scripts/splat.sh clean NAME (seconds, no GPU).
+  enabled: true
+  margin_m: 0.12       # m from the nearest cube's centre: three 4 cm cubes of slack
+  ceiling_m: 2.4       # crop above the floor, as the drop model's
+  min_opacity: 0.05    # fainter gaussians are haze: nothing alone, fog in bulk
+  max_scale_m: 0.5     # longest axis: bigger is a smear, not a surface patch
+  needle_ratio: 10.0   # longest / MIDDLE axis (a flat disc on a wall is fine)...
+  needle_min_m: 0.10   # ...and only for gaussians longer than this

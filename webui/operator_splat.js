@@ -434,13 +434,29 @@
   const POLL_MS = 3000;
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
 
-  // ui: {pick, mapSel, build, status, msg} elements; container: where the splat canvas goes.
+  // ui: {pick, clean, mapSel, build, status, msg} elements; container: where the splat canvas goes.
   // hooks: requestRender(), frame(bounds) (camera fit), setInfo(text), softwareGL.
   function createPanel(container, ui, hooks) {
     const QS = new URLSearchParams(location.search);
     let view = null, viewError = null, worker = null, loadedUrl = null, timer = null;
     let active = false, reachable = null;
     const seen = new Map(); // job id -> state, to notice "done"
+    // Clean vs Raw. A splat job leaves two files: the splat as trained, and the same one
+    // with everything the map's depth doesn't vouch for taken out (splat/clean.py). Clean
+    // is the default, because zoomed out the raw one is mostly floaters; Raw stays one
+    // click away, because Clean also drops real surfaces the depth camera missed. The
+    // picker's values stay the raw URLs; cleanUrls maps one to its cleaned copy.
+    const cleanUrls = new Map(); // raw url -> { url, gaussians }
+    let wantClean = true;
+    try { wantClean = localStorage.getItem("sortbots.splatClean") !== "raw"; } catch (e) { /* clean */ }
+
+    function syncClean() {
+      if (!ui.clean) return;
+      ui.clean.hidden = !cleanUrls.has(ui.pick.value);
+      for (const b of ui.clean.querySelectorAll("button")) {
+        b.classList.toggle("active", (b.dataset.c === "clean") === wantClean);
+      }
+    }
 
     // hidden follows emptiness, so an empty status or message takes no room whichever
     // way the markup starts out.
@@ -484,13 +500,16 @@
       setReachable(true);
       const keep = ui.pick.value;
       ui.pick.textContent = "";
+      cleanUrls.clear();
       for (const sp of splats) {
+        if (sp.clean_url) cleanUrls.set(sp.url, { url: sp.clean_url, gaussians: sp.clean_gaussians });
         const o = document.createElement("option");
         o.value = sp.url;
         const when = sp.finished ? new Date(sp.finished * 1000).toLocaleString() : "";
         const g = sp.gaussians >= 1e6 ? `${(sp.gaussians / 1e6).toFixed(2)}M`
           : `${Math.max(1, Math.round(sp.gaussians / 1e3))}k`;
         o.textContent = `${sp.map} · ${g}`;
+        o.dataset.gaussians = sp.gaussians;
         o.title = `${sp.job}${sp.psnr ? ` · ${sp.psnr} dB` : ""} · ${when} · from ${sp.source}`;
         ui.pick.appendChild(o);
       }
@@ -501,6 +520,7 @@
       } else if (keep && [...ui.pick.options].some((o) => o.value === keep)) {
         ui.pick.value = keep;
       }
+      syncClean();
       // The maps a build can start from: this page's own library (/api/maps on the host
       // serving it, the Jetson on the robot), complete DBs only — a "pending" entry has
       // no pose graph yet, and serve.py refuses to stream one anyway.
@@ -533,9 +553,13 @@
       return true;
     }
 
-    async function loadPicked() {
-      const rel = ui.pick.value;
-      if (!rel || !view) return;
+    // reframe: false for a Clean/Raw flip, which is the same scene and must not move the camera.
+    async function loadPicked({ reframe = true } = {}) {
+      syncClean();
+      const raw = ui.pick.value;
+      if (!raw || !view) return;
+      const cleaned = wantClean && cleanUrls.get(raw);
+      const rel = cleaned ? cleaned.url : raw;
       const url = (await workerUrl()) + rel;
       if (url === loadedUrl) return;
       loadedUrl = url;
@@ -543,9 +567,13 @@
       message("");
       try {
         const { count, bounds } = await view.load(url, (f) => status(`loading ${Math.round(f * 100)}%`));
-        hooks.setInfo(`splat · ${count.toLocaleString()} gaussians`);
+        const sel = ui.pick.selectedOptions[0];
+        const total = Number((sel && sel.dataset.gaussians) || 0);
+        hooks.setInfo(cleaned && total > count
+          ? `splat · ${count.toLocaleString()} gaussians · ${(total - count).toLocaleString()} cleaned out`
+          : `splat · ${count.toLocaleString()} gaussians`);
         status("");
-        if (bounds) hooks.frame(bounds);
+        if (bounds && reframe) hooks.frame(bounds);
         hooks.requestRender();
       } catch (e) {
         loadedUrl = null;
@@ -608,7 +636,16 @@
       }
     }
 
-    ui.pick.addEventListener("change", loadPicked);
+    ui.pick.addEventListener("change", () => loadPicked());
+    if (ui.clean) {
+      ui.clean.addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-c]");
+        if (!b || (b.dataset.c === "clean") === wantClean) return;
+        wantClean = b.dataset.c === "clean";
+        try { localStorage.setItem("sortbots.splatClean", wantClean ? "clean" : "raw"); } catch (err) { /* this page only */ }
+        loadPicked({ reframe: false });
+      });
+    }
     ui.build.addEventListener("click", build);
 
     function show() {

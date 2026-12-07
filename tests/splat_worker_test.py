@@ -68,10 +68,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "HEADROOM_BYTES", 0)
     exports, export_opts = [], []
 
-    def fake_export(db, out_dir, prefix, log, timeout=3600, *, backend="python", poses="auto"):
+    def fake_export(db, out_dir, prefix, log, timeout=3600, *, backend="python", poses="auto",
+                    realign=None):
         assert Path(db).read_bytes() == DB_BYTES       # local or downloaded, intact
         exports.append((Path(db), prefix))
-        export_opts.append({"backend": backend, "poses": poses})
+        export_opts.append({"backend": backend, "poses": poses, "realign": realign})
         make_export(out_dir, prefix, {1: (0, 0, 1.2), 2: (1, 0, 1.2)})
         return {"poses": "optimized" if poses == "auto" else poses, "frames": 2}
 
@@ -362,7 +363,12 @@ def test_dataset_poses_reaches_the_export(env):
     w.submit("warehouse")
     job = run_next(w)
     assert job.state == "done", job.error
-    assert env["export_opts"] == [{"backend": "python", "poses": "odometry"}]
+    # realign (splat/realign.py) is on unless dataset.realign says otherwise
+    assert env["export_opts"] == [{"backend": "python", "poses": "odometry", "realign": True}]
+    env["cfg"]["dataset"]["realign"] = {"enabled": False}
+    w.submit("warehouse")
+    run_next(w)
+    assert env["export_opts"][-1]["realign"] == {"enabled": False}
 
 
 # -- drop models (splat/dropmodel.py, the operator view's Drop point mode) -----------------
@@ -484,5 +490,79 @@ def test_http_drop_routes(env, monkeypatch):
             raise AssertionError("expected 400")
         except urllib.error.HTTPError as e:
             assert e.code == 400
+    finally:
+        srv.shutdown()
+
+
+# -- cleaned splats (splat/clean.py) --------------------------------------------------------
+# fake_train's gaussians are all zeros: at the origin, beside fake_dropmodel's three cubes,
+# and fully transparent, so only clean's opacity rule decides whether they are kept.
+
+def test_splat_job_writes_a_cleaned_copy_beside_the_raw_one(env, monkeypatch):
+    fake_dropmodel(monkeypatch, [])
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["clean"] = {"min_opacity": 0.0}
+    w = env["make"]()
+    w.submit("warehouse")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert (job.dir / "model.splat").stat().st_size == 64           # untouched
+    assert (job.dir / "model.clean.splat").stat().st_size == 64
+    assert job.result["clean"]["kept"] == 2 and job.result["psnr"] == 30.0
+    assert job.to_dict()["clean_url"] == f"/splats/warehouse/{job.id}.clean.splat"
+    s = w.splats()[0]
+    assert s["clean_url"] == f"/splats/warehouse/{job.id}.clean.splat" and s["clean_gaussians"] == 2
+    assert w.splat_file("warehouse", "latest", cleaned=True) == job.dir / "model.clean.splat"
+    assert w.splat_file("warehouse", job.id, cleaned=True) == job.dir / "model.clean.splat"
+    assert w.splat_file("warehouse", "latest") == job.dir / "model.splat"
+
+
+def test_a_failed_clean_does_not_fail_the_splat(env, monkeypatch):
+    fake_dropmodel(monkeypatch, [])
+    seed_map(env["maps"], "warehouse")
+    w = env["make"]()                      # default min_opacity: nothing survives, clean refuses
+    w.submit("warehouse")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert not (job.dir / "model.clean.splat").exists()
+    assert "clean failed" in job.log_path.read_text()
+    assert "clean_url" not in job.to_dict() and "clean_url" not in w.splats()[0]
+    assert w.splat_file("warehouse", "latest", cleaned=True) is None
+
+
+def test_no_clean_without_a_drop_model_or_when_disabled(env, monkeypatch):
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["drop"] = {"with_splat": False}
+    w = env["make"]()
+    w.submit("warehouse")
+    job = run_next(w)
+    assert job.state == "done" and "clean (" not in job.log_path.read_text()
+    fake_dropmodel(monkeypatch, [])
+    env["cfg"]["drop"] = {"with_splat": True}
+    env["cfg"]["clean"] = {"enabled": False, "min_opacity": 0.0}
+    w.submit("warehouse")
+    job = run_next(w)
+    assert job.state == "done" and (job.dir / "drop.json").is_file()
+    assert not (job.dir / "model.clean.splat").exists()
+
+
+def test_http_clean_route(env, monkeypatch):
+    fake_dropmodel(monkeypatch, [])
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["clean"] = {"min_opacity": 0.0}
+    W.WORKER = env["make"]()
+    W.WORKER.submit("warehouse")
+    job = run_next(W.WORKER)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), W.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        for which in ("latest", job.id):
+            code, body = _get(f"{base}/splats/warehouse/{which}.clean.splat")
+            assert code == 200 and len(body) == 64
+        (job.dir / "model.clean.splat").unlink()
+        assert _get(f"{base}/splats/warehouse/latest.clean.splat")[0] == 404
+        assert _get(f"{base}/splats/warehouse/latest.splat")[0] == 200
+        assert _get(f"{base}/splats/..%2Fx/latest.clean.splat")[0] == 404
     finally:
         srv.shutdown()

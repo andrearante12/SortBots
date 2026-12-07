@@ -103,7 +103,7 @@
     }
     if (window.sortbotsSplat) {
       splat = window.sortbotsSplat.createPanel(container, {
-        pick: $("#splat-pick"), mapSel: $("#splat-map"), build: $("#splat-build"),
+        pick: $("#splat-pick"), clean: $("#splat-clean"), mapSel: $("#splat-map"), build: $("#splat-build"),
         status: $("#splat-status"), msg: $("#splat-msg"),
       }, {
         requestRender: () => { needsRender = true; },
