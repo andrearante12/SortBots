@@ -144,6 +144,7 @@ ANY_MIN_R_M = 0.35
 # head search found box 10 in the basket, 16 cm out, and moved it to the other half (2026-11-29).
 BASKET_R_M = 0.12
 BASKET_UP_M = 0.12
+BASKET_CARGO_R_M = 0.20   # in_basket: a box the cargo lists, this far from the spots' line
 # basket_survey: a spot whose depth points stand up less than this is read empty (a box reads
 # well over PLACE_DEPTH_FRAC; the bare floor of the basket near 0)
 BASKET_EMPTY_FRAC = 0.15
@@ -229,6 +230,19 @@ def cargo_clear():
     _CARGO.clear()
     _FILLED_SPOTS.clear()
     _cargo_save()
+
+
+def _dist_to_polyline(p, pts):
+    """Distance from 2D point p to the polyline through pts (one point: to it)."""
+    p = np.asarray(p, float)
+    if len(pts) == 1:
+        return float(np.linalg.norm(p - pts[0]))
+    best = 1e9
+    for a, b in zip(pts[:-1], pts[1:]):
+        ab = b - a
+        t = 0.0 if not ab.any() else float(np.clip((p - a) @ ab / (ab @ ab), 0.0, 1.0))
+        best = min(best, float(np.linalg.norm(p - (a + t * ab))))
+    return best
 
 
 def cargo_reconcile(seen, empty):
@@ -2663,8 +2677,12 @@ class PickCore:
         return True
 
     def in_basket(self, e):
-        """A package marker's sighting that sits in the robot's own basket (BASKET_R_M of a place
-        spot, under the place pose's magnet + BASKET_UP_M). False without a place pose."""
+        """A package marker's sighting that sits in the robot's own basket: under the place pose's
+        magnet + BASKET_UP_M, and within BASKET_R_M of the line through the place spots (the
+        whole basket between and round them, not a circle per spot). A marker of a box the cargo
+        lists counts out to BASKET_CARGO_R_M: with the spots moved out to the basket's ends, box
+        10's side marker in the left half fell outside the old 12 cm circle and the pick drove up
+        to its own basket (2026-12-07). False without a place pose."""
         q_pl = self.st.get("place_q")
         if not self.cfg.skip_basket or q_pl is None or e.get("centre") is None:
             return False
@@ -2673,8 +2691,12 @@ class PickCore:
         tool = self.kin.tool_point(q_pl, self.hc.magnet_m)
         if p[2] > tool[2] + BASKET_UP_M:
             return False
-        return any(float(np.hypot(p[0] - tool[0] - dx / 100.0, p[1] - tool[1] - dy / 100.0)) < BASKET_R_M
-                   for dx, dy in (self.cfg.place_spots_cm or [(0.0, 0.0)]))
+        mid = int(e["id"]) if e.get("id") is not None else None
+        box = mid if mid in head_cam.PACKAGE_TARGETS_M else head_cam.PACKAGE_LOCATORS.get(mid)
+        r = BASKET_CARGO_R_M if box is not None and any(c["id"] == box for c in _CARGO) else BASKET_R_M
+        spots = [np.array([tool[0] + dx / 100.0, tool[1] + dy / 100.0])
+                 for dx, dy in (self.cfg.place_spots_cm or [(0.0, 0.0)])]
+        return _dist_to_polyline(p[:2], spots) < r
 
     def locate(self, seen, T):
         """find_marker saw only front markers: st["approach"] = (box, where its top is, arm
