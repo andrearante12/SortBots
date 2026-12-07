@@ -301,18 +301,29 @@ print((pick or {}).get("role", "worker"))' "$REPO_ROOT/configs/robots.yaml" 2>/d
       start)
         cam_up && { echo "[jetson] cam server already running (pid $(cat "$CAM_PID"))"; exit 0; }
         [[ -e /dev/video0 ]] || { echo "[jetson] no /dev/video0: is the CSI camera's overlay enabled (jetson-io) and the ribbon in?"; exit 1; }
-        setsid gst-launch-1.0 -q nvarguscamerasrc sensor-id=0 \
-          ! "video/x-raw(memory:NVMM),width=1640,height=1232,framerate=30/1" \
-          ! nvvidconv flip-method="$CAM_FLIP" ! "video/x-raw(memory:NVMM),width=640,height=480" \
-          ! nvjpegenc quality=80 ! videorate drop-only=true ! "image/jpeg,framerate=15/1" \
-          ! multipartmux boundary=sortbotsframe ! tcpserversink host=127.0.0.1 port="$CAM_PORT" sync=false \
-          >"$CAM_LOG" 2>&1 < /dev/null &
+        # Restarted whenever it exits: a short or corrupt frame on the CSI link (Argus logs
+        # "VI Error in frame ... PIX_SHORT", a loose or flexing ribbon) ends the stream cleanly,
+        # and before this loop the camera stayed dead until someone ran cam start again
+        # (2026-12-06, 25 min in). csi_camera.py reconnects by itself.
+        setsid bash -c '
+          while true; do
+            echo "[cam] starting $(date +%T)"
+            gst-launch-1.0 -q nvarguscamerasrc sensor-id=0 \
+              ! "video/x-raw(memory:NVMM),width=1640,height=1232,framerate=30/1" \
+              ! nvvidconv flip-method="$0" ! "video/x-raw(memory:NVMM),width=640,height=480" \
+              ! nvjpegenc quality=80 ! videorate drop-only=true ! "image/jpeg,framerate=15/1" \
+              ! multipartmux boundary=sortbotsframe ! tcpserversink host=127.0.0.1 port="$1" sync=false
+            echo "[cam] pipeline exited ($?) $(date +%T); restarting in 2 s"
+            sleep 2
+          done' "$CAM_FLIP" "$CAM_PORT" >"$CAM_LOG" 2>&1 < /dev/null &
         echo $! > "$CAM_PID"
         sleep 3
         cam_up && echo "[jetson] cam server up (pid $(cat "$CAM_PID")) on 127.0.0.1:$CAM_PORT, log $CAM_LOG" \
                || { echo "[jetson] cam server died:"; tail -20 "$CAM_LOG"; exit 1; } ;;
       stop)
-        cam_up && kill "$(cat "$CAM_PID")" && echo "[jetson] cam server stopped" || echo "[jetson] cam server not running"
+        # The loop and its gst-launch share a process group (setsid): stop both, or the
+        # loop's next turn would start a fresh pipeline.
+        cam_up && kill -- -"$(cat "$CAM_PID")" && echo "[jetson] cam server stopped" || echo "[jetson] cam server not running"
         rm -f "$CAM_PID" ;;
       status)
         cam_up && echo "[jetson] cam server running (pid $(cat "$CAM_PID"))" || echo "[jetson] cam server not running"
