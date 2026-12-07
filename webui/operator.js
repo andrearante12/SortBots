@@ -134,17 +134,52 @@
 
   // -- rosbridge --------------------------------------------------------------
 
-  const ros = new ROSLIB.Ros({ url: ROSBRIDGE_URL });
-  ros.on("connection", () => { $("#link-down").hidden = true; outage.ros(true); });
-  ros.on("close", () => {
-    $("#link-down").hidden = false;
-    outage.ros(false);
-    setTimeout(() => ros.connect(ROSBRIDGE_URL), 2000);
-  });
-  ros.on("error", (e) => { $("#link-down").hidden = false; console.error("rosbridge error", e); });
-
-  const topic = (name, messageType, extra) =>
-    new ROSLIB.Topic({ ros, name, messageType, reconnect_on_close: true, ...extra });
+  // The fleet hub (serve.py --hub, webui/hub.py, 2026-12-06) sets window.__sortbotsHub before
+  // this script: one page for every real robot, each robot keeping its own stack and its own
+  // rosbridge. The page opens one connection per robot. A robot's /<id>/... topics go to that
+  // robot's connection; a global topic (/tf, /map_anchors, /map, /fleet/*) is subscribed on
+  // every connection, since each robot publishes its own frames, and published on the first
+  // only, so a request isn't sent once per robot. Off the hub: one connection, as before.
+  const HUB = window.__sortbotsHub && Array.isArray(window.__sortbotsHub.robots) && window.__sortbotsHub.robots.length
+    ? window.__sortbotsHub : null;
+  const ROBOT_TOPIC = /^\/(robot_[A-Za-z0-9_]+)\//;
+  const connUp = new Map();
+  function linkChanged() {
+    const any = [...connUp.values()].some(Boolean);   // the hub: down only when every robot is
+    $("#link-down").hidden = any;
+    outage.ros(any);
+  }
+  function openRos(url, key) {
+    const r = new ROSLIB.Ros({ url });
+    r.on("connection", () => { connUp.set(key, true); linkChanged(); });
+    r.on("close", () => {
+      connUp.set(key, false);
+      linkChanged();
+      setTimeout(() => r.connect(url), 2000);
+    });
+    r.on("error", (e) => { if (!HUB) $("#link-down").hidden = false; console.error(`rosbridge error (${key})`, e); });
+    return r;
+  }
+  const conns = new Map(); // robot id -> its rosbridge (hub only)
+  if (HUB) for (const r of HUB.robots) conns.set(r.id, openRos(r.rosbridge, r.id));
+  const ros = HUB ? conns.values().next().value : openRos(ROSBRIDGE_URL, "local");
+  const rosFor = (name) => { const m = HUB && ROBOT_TOPIC.exec(name || ""); return (m && conns.get(m[1])) || ros; };
+  function fanTopic(name, messageType, extra) {
+    const parts = [...conns].map(([id, r]) => ({ id, t: new ROSLIB.Topic({ ros: r, name, messageType, reconnect_on_close: true, ...extra }) }));
+    return {
+      name,
+      subscribe(cb) { for (const p of parts) p.t.subscribe((msg) => cb(msg, p.id)); },
+      unsubscribe() { for (const p of parts) p.t.unsubscribe(); },
+      advertise() { if (parts[0]) parts[0].t.advertise(); },
+      publish(m) { if (parts[0]) parts[0].t.publish(m); },
+    };
+  }
+  const topic = (name, messageType, extra) => (HUB && !ROBOT_TOPIC.test(name)
+    ? fanTopic(name, messageType, extra)
+    : new ROSLIB.Topic({ ros: rosFor(name), name, messageType, reconnect_on_close: true, ...extra }));
+  // The hub gets a /map from every robot (each runs its own map_merge): it draws the selected
+  // robot's, else the first robot's, rather than flick between them.
+  const mapFromHere = (from) => !HUB || !from || from === (selected && conns.has(selected) ? selected : conns.keys().next().value);
   const publishers = new Map();
   function publish(name, messageType, msg) {
     if (!publishers.has(name)) publishers.set(name, topic(name, messageType));
@@ -241,7 +276,7 @@
   systemDark.addEventListener("change", applyTheme); // only matters while nothing is pinned
 
   let lastMap = null;
-  topic("/map", "nav_msgs/OccupancyGrid").subscribe((msg) => { lastMap = msg; handleMap(msg); });
+  topic("/map", "nav_msgs/OccupancyGrid").subscribe((msg, from) => { if (!mapFromHere(from)) return; lastMap = msg; handleMap(msg); });
   function handleMap(msg) {
     const { width: w, height: h, resolution: res, origin } = msg.info;
     if (!w || !h) return;
@@ -2269,7 +2304,7 @@
     }
     const goalId = `sortbots_op_${Date.now()}_${navSeq++}`;
     const action = `/${id}/navigate_to_pose`;
-    ros.callOnConnection({ op: "send_action_goal", id: goalId, action, action_type: "nav2_msgs/action/NavigateToPose", args: { pose: mapPose(x, y, yaw) } });
+    rosFor(action).callOnConnection({ op: "send_action_goal", id: goalId, action, action_type: "nav2_msgs/action/NavigateToPose", args: { pose: mapPose(x, y, yaw) } });
     r.nav = { id: goalId, action, label, state: "accepted", done: false, afterStamp: r.seenStamp.navigate_to_pose ?? -1, at: performance.now() };
     toast(`${nameOf(id)} is on its way to ${label}`);
     lastFleetSig = ""; renderFleet();
@@ -2279,7 +2314,7 @@
   // "cancel all" request), so a task_manager goal stops too, not just ours.
   function cancelGoals(id) {
     for (const action of ["navigate_to_pose", "follow_waypoints"]) {
-      new ROSLIB.Service({ ros, name: `/${id}/${action}/_action/cancel_goal`, serviceType: "action_msgs/srv/CancelGoal" })
+      new ROSLIB.Service({ ros: rosFor(`/${id}/`), name: `/${id}/${action}/_action/cancel_goal`, serviceType: "action_msgs/srv/CancelGoal" })
         .callService(new ROSLIB.ServiceRequest({ goal_info: { goal_id: { uuid: new Array(16).fill(0) }, stamp: { sec: 0, nanosec: 0 } } }), () => {}, () => {});
     }
     publish(`/${id}/cmd_vel`, "geometry_msgs/Twist", { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
@@ -3858,5 +3893,5 @@
   setInterval(refreshRoster, 15000);
 
   // Test hook: the offline test (tests/operator_test.mjs) drives state through here.
-  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion, loadConsoles };
+  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion, loadConsoles, get lastMap() { return lastMap; }, get hub() { return HUB; } };
 })();

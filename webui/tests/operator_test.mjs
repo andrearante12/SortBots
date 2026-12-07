@@ -37,15 +37,22 @@ const SCREENSHOT_DIR = args.includes('--screenshot')
 const ROSLIB_STUB = `
 window.__topics = {}; window.__published = []; window.__ops = []; window.__services = [];
 window.__emit = (name, msg) => (window.__topics[name] || []).forEach((cb) => cb(msg));
+// The fleet hub: which rosbridge each connection, subscription and publish went to.
+window.__rosUrls = []; window.__subsVia = []; window.__topicsVia = {};
+window.__emitVia = (url, name, msg) => (window.__topicsVia[url + '|' + name] || []).forEach((cb) => cb(msg));
+try { const h = sessionStorage.getItem('__hubTest'); if (h) window.__sortbotsHub = JSON.parse(h); } catch (e) { /* no storage */ }
 window.__noAutoOpen = true; // the card checks below open and close them by hand
 window.ROSLIB = {
-  Ros: function () { this.on = () => {}; this.connect = () => {}; this.close = () => {};
-                     this.callOnConnection = (op) => window.__ops.push(op); },
+  Ros: function (o) { this.url = o && o.url; window.__rosUrls.push(this.url);
+                      this.on = () => {}; this.connect = () => {}; this.close = () => {};
+                      this.callOnConnection = (op) => window.__ops.push({ ...op, via: this.url }); },
   Topic: function (o) { this.name = o.name;
     let mine = null;
-    this.subscribe = (cb) => { mine = cb; (window.__topics[o.name] = window.__topics[o.name] || []).push(cb); };
+    const via = o.ros && o.ros.url;
+    this.subscribe = (cb) => { mine = cb; (window.__topics[o.name] = window.__topics[o.name] || []).push(cb);
+      window.__subsVia.push(via + '|' + o.name); (window.__topicsVia[via + '|' + o.name] = window.__topicsVia[via + '|' + o.name] || []).push(cb); };
     this.unsubscribe = () => { if (mine && window.__topics[o.name]) window.__topics[o.name] = window.__topics[o.name].filter((x) => x !== mine); }; this.advertise = () => {};
-    this.publish = (m) => window.__published.push({ topic: o.name, msg: m }); },
+    this.publish = (m) => window.__published.push({ topic: o.name, msg: m, via }); },
   Message: function (d) { Object.assign(this, d); },
   Service: function (o) { this.callService = (req) => window.__services.push({ name: o.name, req }); },
   ServiceRequest: function (d) { Object.assign(this, d); },
@@ -1804,6 +1811,34 @@ async function main() {
   await page.eval(`window.__emit('/map', ${JSON.stringify(grid(60, 40, 0.5, -10, -10))})`);
   await click('#empty-go'); await sleep(700); await shot('dark-session-panel');
   await emulate('no-override');
+
+  // -- the fleet hub: one page, one rosbridge per robot (serve.py --hub, webui/hub.py) ------------
+  console.log('\n--- fleet hub ---');
+  const W0 = 'ws://worker.test:9090', U1 = 'ws://ugv.test:9090';
+  await page.eval(`sessionStorage.setItem('__hubTest', JSON.stringify({ robots: [
+    { id: 'robot_0', role: 'worker', name: 'Jetson', console: 'http://worker.test:8081', rosbridge: '${W0}' },
+    { id: 'robot_1', role: 'support', name: 'UGV', console: 'http://ugv.test:8081', rosbridge: '${U1}' }] }))`);
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${PORT}/operator.html` }); await sleep(1500);
+  check('hub: one rosbridge per robot, none to the page\'s own host',
+        await page.eval(`JSON.stringify(window.__rosUrls) === JSON.stringify(['${W0}', '${U1}'])`), await page.eval(`JSON.stringify(window.__rosUrls)`));
+  check('hub: each robot\'s topics go to its own rosbridge only', await page.eval(`(() => {
+    const s = new Set(window.__subsVia);
+    return s.has('${U1}|/robot_1/base_status') && !s.has('${W0}|/robot_1/base_status')
+        && s.has('${W0}|/robot_0/base_status') && !s.has('${U1}|/robot_0/base_status');
+  })()`));
+  check('hub: global topics come in from every robot', await page.eval(`(() => {
+    const s = new Set(window.__subsVia);
+    return ['/tf', '/tf_static', '/map_anchors', '/map'].every((t) => s.has('${W0}|' + t) && s.has('${U1}|' + t));
+  })()`));
+  await page.eval(`window.__emitVia('${U1}', '/map', ${JSON.stringify(grid(20, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: another robot\'s /map is not drawn over the first robot\'s', await page.eval(`!window.__operator.lastMap`));
+  await page.eval(`window.__emitVia('${W0}', '/map', ${JSON.stringify(grid(30, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: with nothing selected, the first robot\'s /map is drawn', await page.eval(`(window.__operator.lastMap || {}).info?.width === 30`));
+  await page.eval(`window.__operator.select('robot_1')`); await sleep(100);
+  await page.eval(`window.__emitVia('${U1}', '/map', ${JSON.stringify(grid(20, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: selecting a robot draws its /map', await page.eval(`(window.__operator.lastMap || {}).info?.width === 20`));
+  await page.eval(`window.__published.length = 0; window.__operator.select(null)`);
+  await page.eval(`sessionStorage.removeItem('__hubTest')`);
 
   check('no uncaught page errors', pageErrors.length === 0, pageErrors.join('; '));
   page.close();

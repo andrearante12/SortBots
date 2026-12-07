@@ -67,6 +67,7 @@ from simtest import world as simtest_world
 from simtest_runner import SimtestRunner
 from drive_proxy import DriveProxy
 from snapshot_proxy import SnapshotProxy
+import hub as hub_mod
 
 WEBUI_DIR = Path(__file__).resolve().parent
 DEMO_TASKS_CONFIG = WEBUI_DIR.parent / "configs" / "demo_tasks.yaml"
@@ -133,6 +134,9 @@ def _commsim_hub():
 
 # Set by main() when --control is given. None means "control endpoints off".
 SESSIONS: session_mod.SessionManager | None = None
+# The fleet hub (--hub, webui/hub.py): this server isn't on a robot; the page it serves
+# connects to every robot's rosbridge itself. None on a robot's or the sim's own console.
+HUB: "hub_mod.Hub | None" = None
 
 # Scored test runs (scripts/simtest.py) — launched only in --control mode on
 # the sim platform, like sessions.
@@ -295,7 +299,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             # `robot`: which robot this console drives (real only). scripts/jetson.sh reads its
             # `autostart` at boot, and the page could say which robot it is on.
             self._serve_json({"platform": PLATFORM, "consoles": _load_consoles(),
-                              "robot": session_mod.console_robot() if PLATFORM == "real" else None})
+                              "hub": HUB is not None,
+                              "robot": session_mod.console_robot() if PLATFORM == "real" and HUB is None
+                              else None})
+        elif route == "/api/hub":
+            self._serve_json({"hub": HUB is not None, "robots": HUB.robots if HUB else []})
         elif route == "/api/packages":
             self._serve_json(_load_packages())
         elif route == "/api/version":
@@ -330,6 +338,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             # The operator view is the only GUI (the per-robot dashboard,
             # index.html + app.js, was removed 2026-10-23).
             self.path = "/operator.html"
+            if HUB is not None:
+                self._serve_hub_page()
+                return
             super().do_GET()
         else:
             super().do_GET()
@@ -426,12 +437,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(jpeg)
 
+    def _serve_hub_page(self):
+        """operator.html with the fleet (webui/hub.py) set before its scripts run."""
+        html = hub_mod.inject((WEBUI_DIR / "operator.html").read_text(), HUB.robots).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(html)))
+        self.end_headers()
+        self.wfile.write(html)
+
     def _serve_snapshot(self):
         topic = parse_qs(urlsplit(self.path).query).get("topic", [""])[0]
         if not SNAPSHOTS.valid_topic(topic):
             self._serve_error(400, "bad topic")
             return
-        jpeg = SNAPSHOTS.get(topic)
+        # The hub asks the topic's robot's own console; a robot's console asks its web_video_server.
+        jpeg = HUB.snapshot(topic) if HUB is not None else SNAPSHOTS.get(topic)
         if jpeg is None:
             # The tile's onerror retries in 3 s; 502 says it's upstream, not us.
             self._serve_error(502, "no frame from web_video_server")
@@ -660,6 +681,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self._serve_json({"ok": True})
 
     def _serve_robots(self):
+        if HUB is not None:
+            ids = [r["id"] for r in HUB.robots]
+            self._serve_json({"default": ids[0] if ids else "robot_0", "robots": ids, "configured": ids})
+            return
         # configs/robots.yaml is the fleet roster (ids + per-scene spawn
         # poses); the dashboard only needs the id list, so reduce each
         # `robots:` entry ({id, spawn}) to its id here. Missing file degrades
@@ -713,7 +738,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                      if s["platform"] in (PLATFORM, None)]
         # And on a robot, only its role's: the support robot can't run the camera stack, and
         # the worker has no use for the camera-less one.
-        if PLATFORM == "real":
+        if HUB is not None:
+            # Scenarios run on each robot's own console; the hub starts none.
+            scenarios = []
+        elif PLATFORM == "real":
             role = session_mod.console_robot()["role"]
             scenarios = [s for s in scenarios if s["platform"] is None or s.get("role") == role]
         self._serve_json({
@@ -878,6 +906,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
     def _robot_poweroff(self):
         """Stop the robot stack, then ask the host to shut the Jetson down."""
+        if HUB is not None:
+            # The hub isn't a robot: a request file here would power nothing off, or worse,
+            # the hub machine if it ever ran the robot's host setup.
+            self._serve_error(409, "power off from the robot's own console, not the fleet hub")
+            return
         if PLATFORM != "real":
             self._serve_error(409, "power off is only for the robot's own console (REAL)")
             return
@@ -1050,7 +1083,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    global SESSIONS, PLATFORM, TESTS, DRIVE
+    global SESSIONS, PLATFORM, TESTS, DRIVE, HUB
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8081)
@@ -1069,8 +1102,19 @@ def main() -> None:
         help="enable the Drive view: live D435 + gamepad driving of the real omni base "
              "(scripts/drive_bridge.py in the lerobot env; localhost browsers only, docs/drive.md)",
     )
+    parser.add_argument(
+        "--hub", action="store_true",
+        help="the fleet hub: one operator view connecting to every real robot's rosbridge "
+             "(configs/consoles.yaml entries with a `robot:`; webui/hub.py). No control, no drive.",
+    )
     args = parser.parse_args()
 
+    if args.hub:
+        if args.control or args.drive:
+            parser.error("--hub serves the fleet page only: scenarios run on each robot's own console")
+        HUB = hub_mod.Hub(hub_mod.load_robots(CONSOLES_FILE))
+        print(f"fleet hub: {', '.join(f'{r['id']} at {r['rosbridge']}' for r in HUB.robots) or 'no robots'}")
+        args.platform = "real"
     PLATFORM = args.platform or session_mod.detect_platform()
     if args.control:
         SESSIONS = session_mod.SessionManager(PLATFORM)

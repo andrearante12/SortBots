@@ -5,15 +5,19 @@
 #
 # role (real only): worker or support, the robot's configs/robots.yaml role. The menu groups
 # the real consoles under Workers and Support. Missing = worker.
+# robot (real only): the robot that console drives. The fleet hub (serve.py --hub, webui/hub.py)
+# shows every real console's robot on one page, connecting to rosbridge on that console's host.
 consoles:
   - name: Jetson, real robot
     url: http://jetson-orin.tail0d28f9.ts.net:8081/
     platform: real
     role: worker
+    robot: robot_0
   - name: UGV, support robot
     url: http://ugv-orin.tail0d28f9.ts.net:8081/
     platform: real
     role: support
+    robot: robot_1
   - name: Workstation, Isaac sim
     url: http://workstation.tail0d28f9.ts.net:8081/
     platform: sim
