@@ -617,8 +617,10 @@ more than an unmasked build, on CPU): 407 of 419 keyframes masked, 46 of them on
 vote, and the chairs and the person at the desk are gone from the splat. What it costs,
 and why it is still off by default:
 
-- where a chair stood there is now loose junk on the floor: nothing was ever asked to
-  explain that spot, and Clean keeps anything at floor height;
+- where a chair stood nothing was ever asked to explain the spot. The trainer now ends by
+  removing every gaussian that only ever showed where keyframes are masked
+  (`train.mask_prune`; 29,942 on this map), which took out the loose white, pink and red
+  blobs the first try left on the floor. A few small ones remain;
 - desk edges and legs right behind a chair are rougher, they were seen less;
 - the main bench's drop surface came out smaller (1.97 m2, from 5.11 unmasked);
 - PSNR reads higher (29.6) only because masked pixels count as perfect.
