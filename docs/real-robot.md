@@ -367,6 +367,15 @@ extract + 186 s training (15k steps), 1.42 M gaussians, 29.1 dB on the training 
 45 MB `.splat`. Earlier: the 1,157-keyframe `warehouse`, about 4 min and 42 MB. Jobs wait
 while Isaac holds the GPU. Output goes to `~/.cache/sortbots/splats/`.
 
+**Pose correction** (`train.pose_opt`, on by default). Realignment leaves the two laps a
+few centimetres apart, and a pose graph is never better than that anyway; to the trainer
+it is the same table edge in two places, and it paints both. So the trainer also learns a
+small correction to each keyframe's pose, in the camera's own frame, from step 1,000 on
+(`splat/train.py` `PoseDelta`). On `seh6040_4` the corrections are small (median 0.5 cm
+and 0.27 degrees, none over 0.9 cm) and worth 1.3 dB (26.2 to 27.5); the job log has the
+line. Training at the full 848x480 instead of half was tried the same day and is not the
+lever: +0.2 dB against the full-size frames for 9x the time (26 minutes on the Thor).
+
 **Clean / Raw.** A splat is trained to reproduce the keyframes and nothing else, so where
 no keyframe constrains it (the air in front of a wall, above the shelves, behind
 everything) it is floaters and fog, and zoomed out that is most of the picture. Every
@@ -417,7 +426,7 @@ keyframes plus those views at half weight.
 | Fixer on a view that is garbage | invention (shelving became grey mush): why the most-changed 30% are dropped |
 | After training them in | fewer streaks, smoother walls off the path; clutter seen from one side stays clutter |
 | A second round | little more |
-| Cost | ~0.5 dB on the real keyframes (26.4 to 25.9): part of the picture is now painted, not seen |
+| Cost | 0.5 to 0.7 dB on the real keyframes (27.6 to 27.0 with pose correction): part of the picture is now painted, not seen |
 
 Fixer does not fit beside training on the workstation's 8 GB card, so it runs on another
 machine, by default the Jetson Thor over Tailscale SSH (`scripts/fixer.sh`,
