@@ -58,3 +58,17 @@ def test_the_real_overlay_names_only_nodes_the_sim_file_configures():
     for node, block in over.items():
         assert node.startswith("/**/"), node         # a bare name no-ops under a namespace
         assert isinstance(block, dict) and block
+
+
+def test_the_real_collision_sweep_is_no_coarser_in_distance_than_the_sims():
+    """The real robot halves the monitor's passes per command by doubling the time step.
+    That is only the same check while a step is still a shorter distance than the sim's,
+    and the look-ahead, the action and the point threshold are the sim's own."""
+    sim = _params(False)
+    real = _params(True)
+    cm = lambda p: p["/**/collision_monitor"]["ros__parameters"]["FootprintApproach"]
+    top = lambda p: p["/**/velocity_smoother"]["ros__parameters"]["max_velocity"][0]
+    assert cm(real)["simulation_time_step"] * top(real) <= cm(sim)["simulation_time_step"] * top(sim)
+    for same in ("time_before_collision", "action_type", "min_points", "footprint_topic", "enabled"):
+        assert cm(real)[same] == cm(sim)[same], same
+    assert cm(real)["time_before_collision"] / cm(real)["simulation_time_step"] >= 10

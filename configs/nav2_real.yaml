@@ -135,6 +135,16 @@
       min_height: 0.12
       max_height: 1.5
       enabled: true
+    # 0.1 s steps over the same 1 s look-ahead, not the sim's 0.05 (2026-12-07). Each command
+    # the monitor moves the footprint forward a step at a time and tests every point of the
+    # obstacle cloud (~25k) against it at each: 21 passes at 0.05, 11 at 0.1
+    # (nav2_collision_monitor polygon.cpp getCollisionTime, Jazzy). The step is a distance,
+    # and the sim's is sized for 0.5 m/s: 25 mm. At the real base's 0.15 m/s, 0.1 s is 15 mm,
+    # still finer than the sim's, and a corner turning at 0.6 rad/s moves under 2 cm. What
+    # gets coarser: the speed it lets through comes in tenths of the command, not twentieths,
+    # and it reacts up to 15 mm earlier (it stops a step BEFORE the one that touches).
+    FootprintApproach:
+      simulation_time_step: 0.1
 
 # BT timeouts (2026-11-30). Nav2's defaults are 20 ms for a BT node to hear an action server
 # acknowledge a goal (and a service answer), and 1 s to find a service. On the Orin under full
