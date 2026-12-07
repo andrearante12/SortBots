@@ -1098,6 +1098,7 @@
     sub(`/${id}/plan`, "nav_msgs/Path").subscribe((msg) => {
       r.plan = (msg.poses || []).map((p) => [p.pose.position.x, p.pose.position.y]);
       dirty = true;
+      if (view3d) syncCloudRobots();
     });
     sub(`/${id}/explore_status`, "std_msgs/String").subscribe((msg) => {
       try { r.explore = JSON.parse(msg.data); } catch (e) { return; }
@@ -1108,6 +1109,7 @@
       try { s = JSON.parse(msg.data); } catch (e) { return; }
       r.task = s; r.taskAt = performance.now(); r.queueDepth = s.queue_depth || 0;
       noteStatus(id, s);
+      if (view3d) syncCloudRobots();   // a finished task takes its path line away
     });
     // Progress of a goal we sent: from each action's GoalStatusArray (roslib drops
     // rosbridge's action_result), same trick as app.js.
@@ -3916,7 +3918,12 @@
     try { localStorage.setItem("sortbots.comms", commsWanted ? "on" : "off"); } catch (e) { /* this tab only */ }
   });
 
-  const syncCloudRobots = () => window.sortbotsCloud.setRobots([...robots.values()].map((r) => ({ id: r.id, color: r.color, pose: r.pose })));
+  // The plan goes along only while the robot is moving somewhere (factsOf's rule): once the goal
+  // is done Nav2's last plan lingers, and a stale line read as where it was still going.
+  const syncCloudRobots = () => window.sortbotsCloud.setRobots([...robots.values()].map((r) => ({
+    id: r.id, color: r.color, pose: r.pose,
+    plan: ["on a task", "navigating", "exploring"].includes(statusOf(r).tag) ? r.plan : null,
+  })));
   $("#view").addEventListener("click", (e) => { if (e.target.dataset.v) setView(e.target.dataset.v); });
 
   // -- phone panes ----------------------------------------------------------------------------------
