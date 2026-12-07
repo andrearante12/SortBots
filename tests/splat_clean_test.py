@@ -49,10 +49,15 @@ def gaussian(pos, scale=(0.03, 0.03, 0.005), alpha=200):
 ON_FLOOR = (0.5, 0.5, 0.0)
 
 
+NO_FILL = {"floor_fill": False}      # the rules on their own; the floor fill has its tests below
+
+
 def run(gs, cfg=None):
     splat = np.concatenate(gs)
     centres = (floor_cubes() + 0.5) * VOXEL
-    return C.clean(splat, centres, FLOOR_Z, cfg)
+    out, s = C.clean(splat, centres, FLOOR_Z, {**NO_FILL, **(cfg or {})})
+    s.pop("floor_patches")
+    return out, s
 
 
 def test_a_gaussian_on_a_surface_is_kept():
@@ -78,7 +83,7 @@ def test_above_the_ceiling_and_under_the_floor_are_removed():
     splat = np.concatenate([gaussian((0.5, 0.5, 3.0)), gaussian((0.5, 0.5, -1.0)),
                             gaussian(ON_FLOOR)])
     cubes = np.concatenate([floor_cubes(), [[12, 12, 75], [12, 12, -25]]])
-    out, s = C.clean(splat, (cubes + 0.5) * VOXEL, FLOOR_Z, None)
+    out, s = C.clean(splat, (cubes + 0.5) * VOXEL, FLOOR_Z, NO_FILL)
     assert s["removed"]["near"] == 0 and s["removed"]["band"] == 2 and len(out) == 1
 
 
@@ -112,8 +117,8 @@ def test_build_writes_beside_the_raw_splat(tmp_path):
     raw = np.concatenate([gaussian(ON_FLOOR), gaussian((0.5, 0.5, 0.6))])
     raw.tofile(tmp_path / "model.splat")
     lines = []
-    s = C.build(tmp_path, {}, log=lines.append)
-    assert s == {"gaussians": 2, "kept": 1,
+    s = C.build(tmp_path, NO_FILL, log=lines.append)
+    assert s == {"gaussians": 2, "kept": 1, "floor_patches": 0,
                  "removed": {"near": 1, "band": 0, "opacity": 0, "size": 0, "needle": 0}}
     assert (tmp_path / "model.clean.splat").stat().st_size == 32
     assert (tmp_path / "model.splat").read_bytes() == raw.tobytes()      # untouched
@@ -137,7 +142,8 @@ def test_cli(tmp_path, capsys):
     write_drop(tmp_path, floor_cubes())
     np.concatenate([gaussian(ON_FLOOR), gaussian((0.5, 0.5, 0.08))]).tofile(tmp_path / "model.splat")
     assert C.main([str(tmp_path), "--margin-m", "0.04"]) == 0
-    assert "kept 1 of 2" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "kept 1 of 2" in out and "floor patches added" in out
     assert C.main([str(tmp_path / "nope")]) == 1
 
 
@@ -154,3 +160,54 @@ def test_cli_map_picks_the_newest_job_with_a_drop_model(tmp_path, monkeypatch, c
     assert (new / "model.clean.splat").is_file() and not (old / "model.clean.splat").exists()
     assert C.main(["--map", "nope"]) == 1
     assert "has both" in capsys.readouterr().err
+
+
+def room_cubes(n=50):
+    """Four walls, 2 m square and 5 cubes high, and floor cubes under the left half only:
+    the right half is floor the depth camera never returned."""
+    i = np.arange(n)
+    wall = [(a, b, k) for a in i for b in (0, n - 1) for k in range(5)]
+    wall += [(b, a, k) for a in i for b in (0, n - 1) for k in range(5)]
+    ix, iy = np.meshgrid(np.arange(n // 2), i)
+    floor = np.stack([ix.ravel(), iy.ravel(), np.full(ix.size, -1)], axis=1)
+    return np.concatenate([np.array(wall), floor])
+
+
+def test_floor_without_depth_is_kept_inside_the_room_only():
+    centres = (room_cubes() + 0.5) * VOXEL
+    inside = gaussian((1.5, 1.0, 0.02))          # on the floor, 0.5 m from any cube
+    over = gaussian((1.5, 1.0, 0.30))            # same place, in the air
+    outside = gaussian((3.5, 1.0, 0.02))         # floor height, past the wall
+    out, s = C.clean(np.concatenate([inside, over, outside]), centres, FLOOR_Z, NO_FILL)
+    assert len(out) == 1 and s["removed"]["near"] == 2
+    np.testing.assert_allclose(out["pos"][0], (1.5, 1.0, 0.02), rtol=1e-5)
+    assert C.clean(inside, centres, FLOOR_Z, {**NO_FILL, "floor_keep_m": 0})[1]["kept"] == 0
+
+
+def test_unseen_floor_is_patched_from_the_floor_beside_it():
+    centres = (room_cubes() + 0.5) * VOXEL
+    # floor gaussians over the left half, one per cube, all one colour, 1 cm up
+    ix, iy = np.meshgrid(np.arange(25), np.arange(50))
+    seen = np.concatenate([gaussian(((a + 0.5) * VOXEL, (b + 0.5) * VOXEL, 0.01), scale=(0.02, 0.02, 0.002))
+                           for a, b in zip(ix.ravel(), iy.ravel())])
+    seen["rgba"][:, :3] = (90, 80, 70)
+    out, s = C.clean(seen, centres, FLOOR_Z, None)
+    patches = out[len(seen):]
+    assert s["kept"] == len(seen) and s["floor_patches"] == len(patches) > 1000
+    np.testing.assert_array_equal(out[:len(seen)], seen)              # the trained ones first, untouched
+    assert patches["pos"][:, 0].min() > 0.9                            # only where nothing was
+    assert patches["pos"][:, 0].max() < 2.0 and patches["pos"][:, 1].max() < 2.0   # and only inside
+    np.testing.assert_allclose(patches["pos"][:, 2], 0.01, atol=1e-6)  # at the trained floor's height
+    assert (patches["rgba"][:, :3] == (90, 80, 70)).all()
+    assert (patches["scale"][:, 2] < patches["scale"][:, 0] / 3).all() # flat
+    # reach: nothing further than fill_reach_m from floor that was seen
+    near, _ = C.clean(seen, centres, FLOOR_Z, {"fill_reach_m": 0.3})
+    assert 0 < len(near) - len(seen) < len(patches)
+    assert near["pos"][len(seen):, 0].max() < 1.0 + 0.3 + VOXEL
+
+
+def test_a_covered_floor_gets_no_patches():
+    ix, iy = np.meshgrid(np.arange(25), np.arange(25))
+    seen = np.concatenate([gaussian(((a + 0.5) * VOXEL, (b + 0.5) * VOXEL, 0.0)) for a, b in zip(ix.ravel(), iy.ravel())])
+    out, s = C.clean(seen, (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, None)
+    assert s["floor_patches"] == 0 and len(out) == len(seen)

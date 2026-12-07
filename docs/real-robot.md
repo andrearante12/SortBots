@@ -377,7 +377,7 @@ section), built from the same keyframes' depth.
 
 | Rule (`configs/splat.yaml` `clean`) | Removes |
 |---|---|
-| centre within `margin_m` (0.12 m) of a drop-model cube | floaters in free space, fog behind walls |
+| centre within `margin_m` (0.12 m) of a drop-model cube, or on the floor (within `floor_keep_m`, 6 cm, of its height and inside the room's outline) | floaters in free space, fog behind walls |
 | between the floor and `ceiling_m` (2.4 m) above it | roof fog, a second floor under the first |
 | opacity `min_opacity` (0.05) or more | haze: nothing alone, fog in bulk |
 | longest axis `max_scale_m` (0.5 m) or less | smears |
@@ -390,7 +390,17 @@ surfaces, anything further than the drop model's `depth_max` (5 m). The job log 
 count each rule failed. To tune, edit `clean:` and run `scripts/splat.sh clean NAME`
 (seconds, no GPU, no retrain; flags like `--margin-m 0.2` override the file), then
 reload. A splat trained before the drop model existed has no cubes to test against and
-needs a rebuild. This is a filter, not a repair: it cannot fill a hole or sharpen a blur.
+needs a rebuild.
+
+The floor is the one thing Clean also repairs (`floor_fill`). The D435 returns no depth
+on a shiny floor at a grazing angle (seh6040_4: cubes under 78% of the free floor), and
+where no keyframe looked down there is no floor in the splat at all, which from an
+orbiting camera is the first thing that reads as broken. The room's outline is the
+cubes seen from above with gaps of `outline_close_m` closed; every cell of it that no
+floor gaussian covers gets a flat patch at the height and colour of the nearest floor
+that was seen, no further than `fill_reach_m` from it (seh6040_4: ~42,000 patches). The
+plane is measured; the colour is a guess, so a rug or a marking the camera never saw is
+not there. Raw has no patches. Nothing else is filled, and nothing is sharpened.
 
 ```bash
 /usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean (no GPU)

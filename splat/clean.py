@@ -21,7 +21,11 @@ that is hard to fool: cubes seen from several keyframes, no flying pixels, floor
 ceiling, no small clusters (drop.bin). A gaussian that is not near one of those cubes
 is not on anything any camera measured. This keeps a gaussian only when:
 
-  near      its centre is within margin_m of an occupied cube;
+  near      its centre is within margin_m of an occupied cube, OR it lies on the floor
+            (within floor_keep_m of the floor's height, inside the room's outline). A
+            D435 gives no depth on a shiny floor at a grazing angle, so the floor has
+            holes in the cubes where the trainer, from colour, got it right
+            (seh6040_4, 2026-12-06: cubes under 78% of the free floor);
   band      it is between the floor (less margin_m) and ceiling_m above it;
   opacity   its opacity is min_opacity or more: fainter ones are haze that only
             adds up when many are seen through at once, zoomed out;
@@ -35,6 +39,13 @@ linear scale and opacity are all there, the order (most visible first) is kept, 
 splat fetched from the worker can be cleaned on another machine. model.splat is never
 touched: real surfaces that gave no depth (glass, black or shiny things, anything past
 the drop model's depth_max) fail `near` too, so the viewer keeps Raw one click away.
+
+Then the floor is filled in (floor_fill): where the room's outline has no floor
+gaussian at all, because no keyframe looked there, a flat patch goes in at the height
+and colour of the nearest floor that was seen. The floor is the one surface this is
+honest for: its plane is measured, and it is where a hole reads as "broken" from an
+orbiting camera. A patch is a guess at COLOUR only, it is in model.clean.splat only,
+and nothing is patched further than fill_reach_m from real floor.
 
 numpy + scipy, no torch, no GPU; ~1.5 M gaussians against ~0.5 M cubes is seconds.
 """
@@ -65,6 +76,13 @@ DEFAULTS = {
     "max_scale_m": 0.5,      # longest axis (one standard deviation, as stored)
     "needle_ratio": 10.0,    # longest / middle axis...
     "needle_min_m": 0.10,    # ...and only when the longest is over this
+    # the floor
+    "floor_keep_m": 0.06,    # this close to the floor's height counts as on it
+    "outline_close_m": 0.6,  # the room's outline: the cubes' footprint, gaps this wide closed
+    "floor_fill": True,
+    "fill_cell_m": 0.04,     # one patch per cell of this size
+    "fill_alpha": 0.30,      # a floor gaussian this opaque covers its cell
+    "fill_reach_m": 1.5,     # no patch further than this from floor that was seen
 }
 RULES = ("near", "band", "opacity", "size", "needle")
 OUT_NAME = "model.clean.splat"
@@ -93,7 +111,41 @@ def read_drop(job_dir: Path) -> tuple[np.ndarray, dict]:
     return (ijk + 0.5) * voxel, meta
 
 
-def keep_masks(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict) -> dict:
+class Outline:
+    """The room seen from above: every XY cell with a cube over it, gaps of close_m
+    closed and the inside filled. What is inside is floor, seen or not."""
+
+    def __init__(self, centres: np.ndarray, cell: float, close_m: float):
+        from scipy import ndimage
+        self.cell = float(cell)
+        ij = np.floor(centres[:, :2] / self.cell).astype(np.int64)
+        n = max(1, int(round(close_m / self.cell)))
+        self.lo = ij.min(axis=0) - n - 1         # room for the closing to grow into
+        shape = ij.max(axis=0) - self.lo + n + 2
+        mask = np.zeros(shape, bool)
+        mask[tuple((ij - self.lo).T)] = True
+        # Closed with a round brush (two distance transforms). A square or diamond one
+        # leaves saw teeth outside every wall that is not along x or y, and seh6040's
+        # room sits at 45 degrees in its map (2026-12-06).
+        grown = ndimage.distance_transform_edt(~mask) <= n
+        mask = ndimage.distance_transform_edt(grown) > n
+        self.mask = ndimage.binary_fill_holes(mask)
+
+    def index(self, xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """-> (cell indices, which of them are inside the array at all)."""
+        ij = np.floor(np.asarray(xy, np.float64) / self.cell).astype(np.int64) - self.lo
+        ok = (ij >= 0).all(axis=1) & (ij < self.mask.shape).all(axis=1)
+        return ij, ok
+
+    def inside(self, xy: np.ndarray) -> np.ndarray:
+        ij, ok = self.index(xy)
+        out = np.zeros(len(ij), bool)
+        out[ok] = self.mask[tuple(ij[ok].T)]
+        return out
+
+
+def keep_masks(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict,
+               outline: Outline | None = None) -> dict:
     """One boolean mask per rule (True = passes). A gaussian is kept when all are True."""
     from scipy.spatial import cKDTree
 
@@ -108,6 +160,8 @@ def keep_masks(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict
         near = np.isfinite(d)            # nothing within the bound comes back as inf
     else:
         near = np.zeros(len(pos), bool)
+    if outline is not None and float(c["floor_keep_m"]) > 0:
+        near |= (np.abs(pos[:, 2] - floor_z) <= float(c["floor_keep_m"])) & outline.inside(pos[:, :2])
     return {
         "near": near,
         "band": (pos[:, 2] >= floor_z - margin) & (pos[:, 2] <= floor_z + float(c["ceiling_m"])),
@@ -118,19 +172,73 @@ def keep_masks(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict
     }
 
 
+def floor_patches(kept: np.ndarray, outline: Outline, floor_z: float, cfg: dict) -> np.ndarray:
+    """Flat gaussians for the outline's cells that no kept floor gaussian covers."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+
+    c = {**DEFAULTS, **(cfg or {})}
+    cell = outline.cell
+    alpha = kept["rgba"][:, 3].astype(np.float64) / 255.0
+    on = (np.abs(kept["pos"][:, 2] - floor_z) <= 2 * float(c["floor_keep_m"])) \
+        & (alpha >= float(c["fill_alpha"]))
+    floor = kept[on]
+    if not len(floor):
+        return kept[:0]
+    # A gaussian covers the cells its footprint reaches (its second-longest axis: a floor
+    # gaussian is a disc, and one long streak should not count for its whole length).
+    reach = np.clip(np.sort(floor["scale"], axis=1)[:, 1] / cell, 0, 4).round().astype(int)
+    ij, ok = outline.index(floor["pos"][:, :2])
+    covered = np.zeros(outline.mask.shape, bool)
+    disc = ndimage.generate_binary_structure(2, 1)
+    for r in range(int(reach.max()) + 1):
+        sel = ok & (reach == r)
+        if not sel.any():
+            continue
+        m = np.zeros_like(covered)
+        m[tuple(ij[sel].T)] = True
+        covered |= ndimage.binary_dilation(m, disc, iterations=r) if r else m
+    holes = np.argwhere(outline.mask & ~covered)
+    if not len(holes):
+        return kept[:0]
+    xy = (holes + outline.lo + 0.5) * cell
+    k = min(8, len(floor))
+    d, idx = cKDTree(floor["pos"][:, :2].astype(np.float64)).query(xy, k=k)
+    d, idx = d.reshape(len(xy), k), idx.reshape(len(xy), k)
+    near = d[:, 0] <= float(c["fill_reach_m"])
+    xy, idx = xy[near], idx[near]
+    out = np.zeros(len(xy), SPLAT_DTYPE)
+    out["pos"][:, :2] = xy
+    out["pos"][:, 2] = np.median(floor["pos"][:, 2][idx], axis=1)      # the floor as trained, not as binned
+    out["scale"] = (0.6 * cell, 0.6 * cell, 0.1 * cell)
+    out["rgba"][:, :3] = np.median(floor["rgba"][:, :3][idx], axis=1).round().astype(np.uint8)
+    out["rgba"][:, 3] = 230
+    out["rot"] = (255, 128, 128, 128)                                # w = 1: thin axis is z
+    return out
+
+
 def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | None = None):
-    """-> (kept gaussians in their original order, summary)."""
-    masks = keep_masks(splat, centres, floor_z, cfg or {})
+    """-> (kept gaussians in their original order, then any floor patches; summary)."""
+    c = {**DEFAULTS, **(cfg or {})}
+    outline = Outline(centres, float(c["fill_cell_m"]), float(c["outline_close_m"])) \
+        if len(centres) else None
+    masks = keep_masks(splat, centres, floor_z, c, outline)
     keep = np.ones(len(splat), bool)
     for m in masks.values():
         keep &= m
+    out = splat[keep]
     summary = {
         "gaussians": int(len(splat)),
         "kept": int(keep.sum()),
         # failed by each rule; a gaussian can fail several, so these don't add up
         "removed": {k: int((~masks[k]).sum()) for k in RULES},
+        "floor_patches": 0,
     }
-    return splat[keep], summary
+    if outline is not None and c["floor_fill"] and len(out):
+        patches = floor_patches(out, outline, floor_z, c)
+        summary["floor_patches"] = int(len(patches))
+        out = np.concatenate([out, patches])
+    return out, summary
 
 
 def build(job_dir: Path, cfg: dict | None = None, log=print) -> dict:
@@ -151,7 +259,8 @@ def build(job_dir: Path, cfg: dict | None = None, log=print) -> dict:
     r = summary["removed"]
     log(f"  clean: kept {summary['kept']} of {summary['gaussians']} gaussians "
         f"({100.0 * summary['kept'] / max(1, summary['gaussians']):.0f}%); failed "
-        + ", ".join(f"{k} {r[k]}" for k in RULES))
+        + ", ".join(f"{k} {r[k]}" for k in RULES)
+        + (f"; {summary['floor_patches']} floor patches added" if summary["floor_patches"] else ""))
     return summary
 
 
@@ -179,7 +288,7 @@ def main(argv=None) -> int:
     ap.add_argument("--map", help="clean this map's newest job instead of naming a JOB_DIR")
     ap.add_argument("--config", type=Path, default=CONFIG)
     for k, v in DEFAULTS.items():
-        if k != "enabled":
+        if not isinstance(v, bool):
             ap.add_argument("--" + k.replace("_", "-"), type=type(v), default=None)
     args = ap.parse_args(argv)
     if (args.job_dir is None) == (args.map is None):

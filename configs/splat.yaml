@@ -94,3 +94,14 @@ clean:
   max_scale_m: 0.5     # longest axis: bigger is a smear, not a surface patch
   needle_ratio: 10.0   # longest / MIDDLE axis (a flat disc on a wall is fine)...
   needle_min_m: 0.10   # ...and only for gaussians longer than this
+  # The floor. A D435 gives no depth on a shiny floor at a grazing angle, so the cubes
+  # have holes where the trainer got the floor right from colour: a gaussian at the
+  # floor's height inside the room's outline is kept without a cube. Then cells of the
+  # outline with no floor gaussian at all (no keyframe looked there) get a flat patch at
+  # the height and colour of the nearest floor that was seen. Clean only; Raw has none.
+  floor_keep_m: 0.06     # this close to the floor's height counts as on it
+  outline_close_m: 0.6   # the room's outline: the cubes seen from above, gaps this wide closed
+  floor_fill: true
+  fill_cell_m: 0.04      # one patch per cell
+  fill_alpha: 0.30       # a floor gaussian this opaque covers its cell
+  fill_reach_m: 1.5      # no patch further than this from floor that was seen
