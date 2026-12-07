@@ -1,0 +1,32 @@
+# Real-robot scenario — see real_map_fresh.yaml for the format. real_localize with the person
+# detector off (dynamic_seg off: no dynamic_segment.py, no depth filter), for package tasks on a
+# saved map. 2026-12-07, seh3040: with the detector on, the Orin sat at load ~17 on 6 cores, the
+# Nav2 controller fell from 10 Hz to 2 Hz, and the BT aborted a drive to the drop-off (error 105)
+# because follow_path and the costmap-clear service answered too late. In a read-only map the
+# detector buys nothing (people can't get into a map that isn't learning); Nav2's obstacles are
+# obstacle_cloud's either way. GPU odometry, Nav2 and task_manager as real_localize.
+name: real_localize_lite
+
+title: Real robot — saved map, localize only (light)
+description: >
+  Loads a saved map read-only, as real_localize, with person detection off so
+  the Orin's CPU goes to odometry, RTAB-Map and Nav2. Use it for package tasks
+  on a mapped room: a read-only map can't learn people, so the detector buys
+  nothing here.
+
+platform: real
+status: ready
+
+run:
+  robot_id: robot_0
+  localize: true
+  resume: false
+  map: null
+  nav: true
+  dynamic_seg: "off"
+  odometry: cuvslam
+
+overrides: [map]
+
+capture:
+  bag: false
