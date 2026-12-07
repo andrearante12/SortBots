@@ -33,7 +33,6 @@ import yaml
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch_ros.actions import Node
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -46,14 +45,18 @@ def _real_spawn(robot_id: str):
     raise ValueError(f"robot_id:={robot_id!r} is not in configs/robots.yaml")
 
 
-def _static(name, parent, child, xyz=(0.0, 0.0, 0.0), rpy=(0.0, 0.0, 0.0)):
-    x, y, z = xyz
-    roll, pitch, yaw = rpy
-    return Node(package="tf2_ros", executable="static_transform_publisher", name=name, output="screen",
-                arguments=["--x", str(x), "--y", str(y), "--z", str(z),
-                           "--roll", str(roll), "--pitch", str(pitch), "--yaw", str(yaw),
-                           "--frame-id", parent, "--child-frame-id", child],
-                parameters=[{"use_sim_time": False}])
+def _tf(parent, child, xyz=(0.0, 0.0, 0.0), rpy=(0.0, 0.0, 0.0)) -> str:
+    return " ".join(str(v) for v in (parent, child, *xyz, *rpy))
+
+
+def _statics(rid: str, tfs: list[str]):
+    """Every static transform in one /tf_static message (nodes/static_tf.py): rosbridge keeps
+    only the last latched one for a page that connects later, so separate publishers left the
+    fleet hub's page with one of three and the robot's pose short of `map` (2026-12-06)."""
+    cmd = ["python3", os.path.join(REPO_ROOT, "nodes", "static_tf.py"), "--name", f"{rid}_static_tf"]
+    for t in tfs:
+        cmd += ["--tf", t]
+    return ExecuteProcess(cmd=cmd, output="screen")
 
 
 # The grid from estimated depth, layered over the worker's GRID_ARGS (later flags win in
@@ -95,25 +98,22 @@ def _setup(context):
     if mapping and not camera:
         raise ValueError("mapping:=true needs camera:=true: the grid comes from the camera")
     spawn = _real_spawn(rid)
-    actions = [
-        _static(f"{rid}_map_anchor", "map", f"{rid}/map", spawn),
-        _static(f"{rid}_odom_wheel_odom", f"{rid}/odom", f"{rid}/wheel_odom"),
-        ExecuteProcess(cmd=["python3", os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
-                            "--robot-id", rid, "--odom-tf"], output="screen"),
-    ]
+    tfs = [_tf("map", f"{rid}/map", spawn), _tf(f"{rid}/odom", f"{rid}/wheel_odom")]
     if not mapping:
         # No SLAM to correct the wheels: the pose is wheel odometry, fixed into the map.
-        actions.append(_static(f"{rid}_map_odom", f"{rid}/map", f"{rid}/odom"))
+        tfs.append(_tf(f"{rid}/map", f"{rid}/odom"))
     if camera:
         # The camera on the robot (configs/mono_depth.yaml mount), then the optical frame
         # (x right, y down, z forward) that csi_camera.py stamps its images in.
         m = _mount()
-        actions += [
-            _static(f"{rid}_camera_mount", f"{rid}/base_link", f"{rid}/camera_link",
-                    (m["x"], m["y"], m["z"]), (0.0, math.radians(float(m["pitch_deg"])), 0.0)),
-            _static(f"{rid}_camera_optical", f"{rid}/camera_link", f"{rid}/camera_optical_frame",
-                    rpy=(-math.pi / 2, 0.0, -math.pi / 2)),
-        ]
+        tfs += [_tf(f"{rid}/base_link", f"{rid}/camera_link", (m["x"], m["y"], m["z"]),
+                    (0.0, math.radians(float(m["pitch_deg"])), 0.0)),
+                _tf(f"{rid}/camera_link", f"{rid}/camera_optical_frame", rpy=(-math.pi / 2, 0.0, -math.pi / 2))]
+    actions = [
+        _statics(rid, tfs),
+        ExecuteProcess(cmd=["python3", os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
+                            "--robot-id", rid, "--odom-tf"], output="screen"),
+    ]
     if mapping:
         actions.append(ExecuteProcess(
             cmd=["python3", os.path.join(REPO_ROOT, "nodes", "mono_depth.py"), "--robot-id", rid],

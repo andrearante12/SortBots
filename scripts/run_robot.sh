@@ -86,7 +86,7 @@ PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry gpu_odometr
                    fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py dynamic_segment.py recon_cloud_merge.py \
                    depth_colorizer.py feature_overlay.py obstacle_cloud.py \
                    obstacle_detector.py package_detector.py map_handoff.py rtabmap_sync \
-                   base_driver.py arm_driver.py csi_camera.py mono_depth.py \
+                   base_driver.py arm_driver.py csi_camera.py mono_depth.py static_tf.py \
                    sortbots_bringup.launch.py sortbots_support.launch.py)
 KEEP_CONSOLE=false
 
