@@ -87,6 +87,17 @@ def find_board(gray: np.ndarray, pattern: tuple[int, int]):
                             (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3))
 
 
+def file_frames(path: Path):
+    """The JPEGs in a recording of the same stream (multipart JPEG, as `jetson.sh cam` serves
+    it): calibrate offline from a clip, every frame, no live-detector pacing."""
+    buf = b""
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            buf += chunk
+            got, buf = split_jpegs(buf)
+            yield from got
+
+
 def frames(host: str, port: int):
     sock = socket.create_connection((host, port), timeout=5.0)
     buf = b""
@@ -110,6 +121,8 @@ def main(argv=None) -> int:
     p.add_argument("--frames", type=int, default=25)
     p.add_argument("--port", type=int, default=7330)
     p.add_argument("--out", type=Path, default=OUT)
+    p.add_argument("--video", type=Path, default=None,
+                   help="calibrate from a recording of the stream instead of the live camera")
     a = p.parse_args(argv)
     import cv2
 
@@ -118,8 +131,9 @@ def main(argv=None) -> int:
     kept_sigs, img_pts, size = [], [], None
     last_try, tried, found, last_note = 0.0, 0, 0, time.monotonic()
     print(f"looking for a {a.cols}x{a.rows} inner-corner board; keep moving it ({a.frames} views)")
-    for jpeg in frames("127.0.0.1", a.port):
-        if time.monotonic() - last_try < 0.25:        # the detector is slow on a miss; 4 tries/s
+    source = file_frames(a.video) if a.video else frames("127.0.0.1", a.port)
+    for jpeg in source:
+        if not a.video and time.monotonic() - last_try < 0.25:   # live: the detector is slow on a miss
             continue
         last_try = time.monotonic()
         if last_try - last_note >= 5.0:
