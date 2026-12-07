@@ -898,6 +898,30 @@ RETREAT_CLEAR_M = 0.20
 BASKET_CHECK_DELAY_S = 15.0
 
 
+# A package task's place: Nav2 can stop up to ~0.55 m short of the drop-off waypoint (the
+# planner's 0.3 m tolerance onto a goal inside the table's inflation, plus the 0.25 m goal
+# checker), and B's unload then found no table in reach: 0.51 m short and 33 deg off on
+# 2026-12-07. The rest is driven by commanded moves, slowly, onto the waypoint's own pose.
+APPROACH_MPS, APPROACH_DPS = 0.08, 20.0
+APPROACH_MIN_M, APPROACH_MIN_DEG = 0.05, 5.0
+APPROACH_MAX_M = 0.7         # farther than Nav2 can have stopped short: a pose jump, don't drive it
+
+
+def approach_move(goal, now):
+    """From pose `now` onto `goal` (x, y, yaw rad or None, map frame): (turn degrees ccw first,
+    then dx forward, dy left in metres in the frame the turn leaves), or None if too small to
+    bother. Turned where it stands, away from the table, then a straight line in: turned at the
+    end the corners swing into the table it was driven up to. yaw None keeps the heading."""
+    gyaw = now[2] if goal[2] is None else goal[2]
+    turn = math.degrees(math.atan2(math.sin(gyaw - now[2]), math.cos(gyaw - now[2])))
+    ex, ey = goal[0] - now[0], goal[1] - now[1]
+    c, s = math.cos(gyaw), math.sin(gyaw)
+    dx, dy = c * ex + s * ey, -s * ex + c * ey
+    if math.hypot(dx, dy) < APPROACH_MIN_M and abs(turn) < APPROACH_MIN_DEG:
+        return None
+    return (turn if abs(turn) >= APPROACH_MIN_DEG else 0.0, dx, dy)
+
+
 class MoveLog:
     """Wraps pick_core's Base and composes the moves it was told to make into a pose
     (x, y, yaw rad) from where the pick began: what back_out undoes. Not odometry: the visual
@@ -1262,6 +1286,26 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             if not base.move_xy(-RETREAT_CLEAR_M, 0.0, RETREAT_MPS):
                 log.warning("the clearance back-off stopped short (aborted, or the base didn't drive)")
 
+        def final_approach(goal):
+            """A package task's place: the last of the way onto the drop-off waypoint that Nav2
+            left (approach_move). Logged and skipped when it can't run: the unload still looks."""
+            T = lookup_once("map", f"{robot_id}/base_link")
+            if T is None or not all(isinstance(goal.get(k), (int, float)) for k in ("x", "y")):
+                return log.warning("final approach skipped: no map -> base_link (not localized?)")
+            now = (float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
+            yaw = goal.get("yaw")
+            mv = approach_move((goal["x"], goal["y"], float(yaw) if isinstance(yaw, (int, float)) else None), now)
+            if mv is None:
+                return log.info("final approach: already on the waypoint")
+            turn, dx, dy = mv
+            if math.hypot(dx, dy) > APPROACH_MAX_M:
+                return log.warning(f"final approach skipped: {math.hypot(dx, dy):.2f} m is more than Nav2 "
+                                   "can have stopped short (the pose jumped?)")
+            report("MOVING", f"FINAL APPROACH onto the drop-off: turning {turn:+.0f} deg, then "
+                             f"{dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left")
+            if not base.turn(turn, APPROACH_DPS) or not base.move_xy(dx, dy, APPROACH_MPS):
+                log.warning("final approach stopped short (aborted, or the base didn't drive)")
+
         def run():
             result, note = "failed", ""
             try:
@@ -1289,6 +1333,8 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     result = "checked" if core.basket_survey() else "failed"
                 elif action == "unload":
                     # {"all": true}: every box in the cargo; {"id": N}: that box; neither: any box
+                    if isinstance(args.get("approach"), dict):
+                        final_approach(args["approach"])
                     core.start()
                     if args.get("all"):
                         result = core.unload_all()

@@ -936,7 +936,12 @@ class TaskManager(Node):
         self._set_state("PLACING")
         self._pick_deadline = time.monotonic() + PICK_TIMEOUT_SEC
         if self.real:
-            self._send_pick_request({"cmd": "unload", "id": task.marker, "task_id": task.task_id})
+            # the drop-off's own pose: arm_driver drives the last of the way Nav2 stopped short
+            # of (arm_driver.approach_move); a heading-"any" waypoint keeps the robot's
+            wp = task.stops[1] if len(task.stops) > 1 else None
+            extra = {} if wp is None else {"approach": {
+                "x": wp.x, "y": wp.y, "yaw": None if getattr(wp, "heading", "fixed") == "any" else wp.yaw}}
+            self._send_pick_request({"cmd": "unload", "id": task.marker, "task_id": task.task_id, **extra})
         else:
             self._send_pick_request({"cmd": "detach", "package": task.package,
                                      "task_id": task.task_id, "place": task.place, **task.cargo})

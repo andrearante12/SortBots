@@ -555,3 +555,16 @@ def test_the_back_out_undoes_the_commanded_line_ups_not_odometry():
     b.move_xy(dx, dy, 0.08); b.turn(turn, 20)
     assert b.pose[0] == pytest.approx(0.0, abs=1e-9) and b.pose[1] == pytest.approx(0.0, abs=1e-9)
     assert math.degrees(b.pose[2]) % 360 == pytest.approx(0.0, abs=1e-6)
+
+
+def test_the_final_approach_turns_first_then_drives_onto_the_waypoint():
+    # 2026-12-07: Nav2 left the robot 0.51 m short of B and 33 deg off; B faces +y (92 deg)
+    b = (-2.264, 0.321, math.radians(92))
+    turn, dx, dy = ad.approach_move(b, (-2.18, -0.19, math.radians(125)))
+    assert turn == pytest.approx(-33, abs=0.5)
+    # in B's own frame: half a metre forward, a few cm to the right
+    assert dx == pytest.approx(0.51, abs=0.02) and dy == pytest.approx(0.07, abs=0.02)
+    assert ad.approach_move(b, (b[0], b[1] - 0.02, b[2])) is None   # close enough already
+    # a heading-"any" waypoint keeps the robot's heading
+    turn, dx, dy = ad.approach_move((1.0, 0.0, None), (0.0, 0.0, 0.0))
+    assert turn == 0.0 and dx == pytest.approx(1.0) and dy == pytest.approx(0.0)
