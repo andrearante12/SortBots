@@ -287,6 +287,8 @@ would put the walls it sees in the wrong place.
 
 Untested so far: how much a fast head sweep smears the map. The head's angle lags the
 camera frames by up to one read, so a slow turn is safer than a fast one.
+For a map that has to be good (a splat), keep the head still while the base moves and turn
+it only when stopped: [recording for a reconstruction](recording.md#recording-for-a-reconstruction).
 
 ### SLAM offload
 
