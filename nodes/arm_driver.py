@@ -887,6 +887,12 @@ def vo_should_pause(now: float, head_moved_at: float, wheels_raw) -> bool:
 RETREAT_MPS, RETREAT_DPS = 0.08, 20.0
 RETREAT_MIN_M, RETREAT_MIN_DEG = 0.03, 5.0
 RETREAT_MAX_M = 0.9          # farther than the line-up can have gone: odometry jumped, don't drive it
+# ...and then straight back this much more before Nav2 takes over (2026-12-07, seh3040): Nav2 parks
+# at a pick-up nose-in, the table ~0.2 m off the bumper, and the real base needs ~0.3 m round its
+# centre to turn in place. Backed out exactly to that pose, the rotation shim and the spin recovery
+# both said "collision ahead" and the leg to the drop-off failed (error 104) with the box aboard.
+# It came in that way, so behind is where it has just been.
+RETREAT_CLEAR_M = 0.20
 
 
 class MoveLog:
@@ -1239,17 +1245,19 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         def back_out(start_pose):
             """After a task's pick: drive back to where the pick began (retreat_move). The box is
             already in the basket, so a back-out that can't run is logged, not a failed pick."""
-            mv = retreat_move(start_pose, base.pose)   # the commanded moves, not odometry (MoveLog)
-            if mv is None:
-                return
+            mv = retreat_move(start_pose, base.pose) or (0.0, 0.0, 0.0)   # commanded moves (MoveLog)
             dx, dy, turn = mv
             if math.hypot(dx, dy) > RETREAT_MAX_M:
                 return log.warning(f"back-out skipped: {math.hypot(dx, dy):.2f} m is more than the line-up "
                                    "can have moved (odometry jumped?)")
-            report("MOVING", f"BACKING OUT to where the pick began: base {dx * 100:+.0f} cm forward, "
-                             f"{dy * 100:+.0f} cm left, then turning {turn:+.0f} deg")
-            if not base.move_xy(dx, dy, RETREAT_MPS) or not base.turn(turn, RETREAT_DPS):
-                log.warning("back-out stopped short (aborted, or the base didn't drive)")
+            if dx or dy or turn:
+                report("MOVING", f"BACKING OUT to where the pick began: base {dx * 100:+.0f} cm forward, "
+                                 f"{dy * 100:+.0f} cm left, then turning {turn:+.0f} deg")
+                if not base.move_xy(dx, dy, RETREAT_MPS) or not base.turn(turn, RETREAT_DPS):
+                    return log.warning("back-out stopped short (aborted, or the base didn't drive)")
+            report("MOVING", f"BACKING OUT {RETREAT_CLEAR_M * 100:.0f} cm more, so Nav2 has room to turn")
+            if not base.move_xy(-RETREAT_CLEAR_M, 0.0, RETREAT_MPS):
+                log.warning("the clearance back-off stopped short (aborted, or the base didn't drive)")
 
         def run():
             result, note = "failed", ""
