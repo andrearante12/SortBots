@@ -31,6 +31,9 @@ DEFAULT_CFG = REPO_ROOT / "configs" / "fleet_radio.yaml"
 
 STATUS_TOPIC = "/fleet/status"
 INTENT_TOPIC = "/fleet/intent"
+# Moving-obstacle tracks a robot has seen, in `map` (nodes/track_share.py,
+# issue #62): what lets a peer react to a mover before its own camera can.
+TRACKS_TOPIC = "/fleet/tracks"
 
 DEFAULTS = {
     "status_hz": 5.0,
@@ -113,6 +116,68 @@ def encode_intent(
     if released:
         data["released"] = True
     return json.dumps(data)
+
+
+def encode_tracks(robot_id: str, seq: int, tracks: list[dict], *,
+                  stamp: float | None = None) -> str:
+    """One snapshot of the sender's moving tracks, already in `map`.
+
+    Each track: id, p [x, y] (m), v [vx, vy] (m/s), P (upper triangle of the
+    4x4 covariance of [x, y, vx, vy], 10 numbers), r (footprint radius, m),
+    t (when the estimate was valid, on the sender's ROS clock) and lag (how
+    old it was when sent). The receiver needs t or lag to age the track: a
+    snapshot is a claim about the past by the time it lands.
+
+    Rounded hard (cm, cm/s) and with compact separators: this is the one
+    fleet message whose size scales with the scene, and every byte is
+    airtime on a channel sized for ~1 % busy (commsim/configs/base.yaml).
+    """
+    out = []
+    for tr in tracks:
+        out.append({
+            "id": int(tr["id"]),
+            "p": [round(float(tr["p"][0]), 2), round(float(tr["p"][1]), 2)],
+            "v": [round(float(tr["v"][0]), 2), round(float(tr["v"][1]), 2)],
+            "P": [round(float(c), 3) for c in tr["P"]],
+            "r": round(float(tr["r"]), 2),
+            "t": round(float(tr["t"]), 2),
+            "lag": round(float(tr.get("lag", 0.0)), 2),
+        })
+    return json.dumps({
+        "robot_id": robot_id,
+        "stamp": round(float(time.time() if stamp is None else stamp), 2),
+        "seq": int(seq),
+        "tracks": out,
+    }, separators=(",", ":"))
+
+
+def parse_tracks(raw: str) -> dict | None:
+    """None on anything malformed: a track that can't be read is dropped,
+    never half-used."""
+    try:
+        c = json.loads(raw)
+        out = []
+        for tr in c["tracks"]:
+            P = [float(v) for v in tr["P"]]
+            if len(P) != 10:
+                return None
+            out.append({
+                "id": int(tr["id"]),
+                "p": [float(tr["p"][0]), float(tr["p"][1])],
+                "v": [float(tr["v"][0]), float(tr["v"][1])],
+                "P": P,
+                "r": float(tr["r"]),
+                "t": float(tr["t"]),
+                "lag": max(0.0, float(tr.get("lag", 0.0))),
+            })
+        for tr in out:
+            if not all(math.isfinite(v) for v in
+                       tr["p"] + tr["v"] + tr["P"] + [tr["r"], tr["t"], tr["lag"]]):
+                return None
+        return {"robot_id": str(c["robot_id"]), "stamp": float(c.get("stamp") or 0.0),
+                "seq": int(c["seq"]), "tracks": out}
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError, IndexError):
+        return None
 
 
 def parse_status(raw: str) -> dict | None:

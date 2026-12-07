@@ -568,8 +568,8 @@ class Tracker:
         return out
 
 
-def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict | None = None
-                           ) -> np.ndarray:
+def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict | None = None,
+                           *, include_now: bool = False) -> np.ndarray:
     """Where the moving tracks will be over the next pred_cloud_horizon_s, as
     an (N, 2) array of world-frame points on a pred_cloud_cell_m grid.
 
@@ -580,6 +580,10 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
     about to be. Empty when nothing is moving: the costmap source keeps only
     the latest cloud (observation_persistence 0), so an empty one is what
     clears the previous ribbon.
+
+    include_now also marks the disc at s = 0. The detector leaves it out
+    (its own depth cloud already marks where the mover is); a peer's shared
+    track has nothing else marking it (nodes/track_share.py).
     """
     c = {**DEFAULTS, **(cfg or {})}
     cell = float(c["pred_cloud_cell_m"])
@@ -594,7 +598,7 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
         k = int(math.ceil(r / cell))
         offs = [(i, j) for i in range(-k, k + 1) for j in range(-k, k + 1)
                 if (i * cell) ** 2 + (j * cell) ** 2 <= r * r]
-        for n in range(1, n_steps + 1):
+        for n in range(0 if include_now else 1, n_steps + 1):
             s_ = n * c["pred_cloud_step_s"]
             ci, cj = int(math.floor((px + vx * s_) / cell)), int(math.floor((py + vy * s_) / cell))
             for i, j in offs:

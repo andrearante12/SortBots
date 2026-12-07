@@ -1,0 +1,49 @@
+# nodes/track_share.py — moving-obstacle tracks shared between robots
+# (issue #62). Sender half, then receiver half.
+
+# -- send ---------------------------------------------------------------------
+# Snapshots per second on /fleet/tracks, and the most tracks in one. A walker
+# covers 0.7 m between 2 Hz snapshots; the receiver's prediction fills that
+# in, so faster buys little and costs airtime on every peer link
+# (commsim/configs/base.yaml fleet_tracks is the same pair for the model).
+share_hz: 2.0
+max_tracks: 8
+# A track this close to a peer's /fleet/status pose IS the peer: not shared.
+# Robot centre to the far edge of its depth cluster, plus status staleness.
+peer_radius_m: 0.8
+# Footprint radius sent for a track: half its cluster extent, at least this.
+min_radius_m: 0.25
+
+# -- receive ------------------------------------------------------------------
+rx_hz: 5.0
+# A shared track is dropped when the estimate is older than ttl_s, or when
+# its predicted position sigma passes max_sigma_m, whichever comes first.
+# With accel_sigma 1.0 the sigma passes 1 m about 1.3 s after the estimate,
+# so in practice the covariance decides and ttl_s is the backstop. Nothing
+# else removes a track: a missing message never reads as "clear".
+ttl_s: 2.0
+max_sigma_m: 1.0
+# A shared track this close to OUR pose is a peer tracking us: not marked.
+self_radius_m: 0.7
+# true: age a track from the sender's own stamp (every node in the sim runs
+# on /clock, so this also counts transport delay). false: from when it
+# arrived, plus the lag the sender reported; for robots whose clocks aren't
+# synchronised.
+trust_sender_clock: true
+# Process noise used to age a track; keep equal to kf_accel_sigma in
+# configs/obstacle_detector.yaml (the sender's filter).
+accel_sigma: 1.0
+
+# -- the costmap cloud (/<id>/shared_obstacles) ---------------------------------
+# Each live track is a disc of radius r + sigma_gain * sigma (at most
+# max_radius_m, so a vague track can't wall off an aisle) swept
+# cloud_horizon_s along its velocity. Same grid and height as the
+# detector's own predicted cloud.
+sigma_gain: 1.0
+max_radius_m: 1.0
+cloud_horizon_s: 1.5
+cloud_step_s: 0.1
+cloud_cell_m: 0.1
+cloud_z_m: 0.5
+# How long a peer's /fleet/status pose is believed (peer_radius_m check).
+status_ttl_s: 1.0
