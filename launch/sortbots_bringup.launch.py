@@ -466,12 +466,17 @@ def _make_per_robot_actions(
         # track in the wrong place is worse than none. With it off, the
         # costmap's shared_scan source (configs/nav2_params.yaml) simply never
         # gets a message. Needs fleet_radio above for the peer poses.
+        # use_sim_time is REQUIRED: a track's stamp is the depth frame's (sim
+        # time) and the node ages it against its own clock. On the wall clock
+        # every track read 1.8e9 s old and expired on arrival, so nothing was
+        # ever shared (first live run, 2026-12-06).
         if platform != "real" and share_tracks == "true":
             actions.append(ExecuteProcess(
                 cmd=low + [
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "track_share.py"),
                     "--robot-id", rid,
+                    "--ros-args", "-p", ["use_sim_time:=", use_sim_time],
                 ],
                 output="screen",
             ))
