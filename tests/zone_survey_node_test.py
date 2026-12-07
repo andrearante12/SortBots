@@ -38,9 +38,11 @@ def tf_msg(R, t):
 
 class World:
     """What the stand-ins read: the head where it was last sent, the robot at a map pose."""
-    head = (0.0, math.radians(32.0))
+    nav = (0.0, math.radians(32.0))    # arm_driver's nav pose for the head
+    head = nav
     robot = (1.0, 2.0, 0.0)
     unregistered = 0
+    cmds = modes = 0                   # head_cmd / robot_mode_cmd messages arm_driver has acted on
 
 
 def install(monkeypatch):
@@ -57,7 +59,7 @@ def install(monkeypatch):
 
     class Node:
         def __init__(self, name):
-            self.subs, self.pubs, self.timers = {}, {}, []
+            self.subs, self.pubs, self.timers, self.clients = {}, {}, [], {}
 
         def get_logger(self):
             return types.SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None,
@@ -78,6 +80,12 @@ def install(monkeypatch):
 
         def create_timer(self, period, cb, clock=None):
             self.timers.append(cb)
+
+        def create_client(self, _t, name):
+            c = types.SimpleNamespace(calls=[], service_is_ready=lambda: True)
+            c.call_async = c.calls.append
+            self.clients[name] = c
+            return c
 
         def get_clock(self):
             return types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_msg=lambda: "stamp"))
@@ -130,6 +138,8 @@ def install(monkeypatch):
     PointField.FLOAT32 = 7
     mod("std_msgs")
     mod("std_msgs.msg", String=Msg)
+    mod("std_srvs")
+    mod("std_srvs.srv", Empty=types.SimpleNamespace(Request=lambda: "empty"))
     mod("tf2_ros", Buffer=Buffer, TransformListener=Listener)
     assert rclpy
     return made, Msg
@@ -147,7 +157,8 @@ def node(monkeypatch, tmp_path):
     clock = {"t": 100.0}
     monkeypatch.setattr(zone_survey.time, "monotonic", lambda: clock["t"])
     monkeypatch.setattr(zone_survey, "REPO", tmp_path)          # data/zones/ goes to tmp
-    World.head, World.robot, World.unregistered = (0.0, math.radians(32.0)), (1.0, 2.0, 0.0), 0
+    World.head, World.robot, World.unregistered = World.nav, (1.0, 2.0, 0.0), 0
+    World.cmds = World.modes = 0
     zone_survey.main(["--config", str(cfg)])
     n = made["node"]
     n.clock, n.Msg, n.tmp = clock, Msg, tmp_path
@@ -160,7 +171,20 @@ def sent(n, topic):
 
 def head_state(n):
     pan, tilt = World.head
-    n.subs["/robot_0/head_state"](n.Msg(json.dumps({"pan": pan, "tilt": tilt, "held": True})))
+    n.subs["/robot_0/head_state"](n.Msg(json.dumps({"pan": pan, "tilt": tilt, "held": True,
+                                                    "nav": {"pan": World.nav[0], "tilt": World.nav[1]}})))
+
+
+def arm_driver(n, follow_head=True):
+    """Plays arm_driver: the head goes where it is sent and back to its nav pose on nav mode,
+    which the node waits for before it answers (the result is held until the head is home)."""
+    cmds, modes = sent(n, "/robot_0/head_cmd"), sent(n, "/robot_0/robot_mode_cmd")
+    if follow_head and len(cmds) > World.cmds:
+        World.head = tuple(cmds[-1].position)
+    if len(modes) > World.modes and json.loads(modes[-1].data) == {"mode": "nav"}:
+        World.head = World.nav
+    World.cmds, World.modes = len(cmds), len(modes)
+    head_state(n)
 
 
 def depth_frame(n, boxes=()):
@@ -171,15 +195,15 @@ def depth_frame(n, boxes=()):
     n.subs["/robot_0/camera/depth"](m)
 
 
-def run(n, boxes=(), ticks=200, follow_head=True):
-    """Tick the node: the head goes wherever it is sent, a frame arrives every tick."""
+def run(n, boxes=(), ticks=200, follow_head=True, creep_m=0.0):
+    """Tick the node: the head goes wherever it is sent, a frame arrives every tick, the base
+    creeps creep_m a tick."""
     for _ in range(ticks):
         n.clock["t"] += 0.1
-        if follow_head and sent(n, "/robot_0/head_cmd"):
-            World.head = tuple(sent(n, "/robot_0/head_cmd")[-1].position)
-        head_state(n)
+        arm_driver(n, follow_head)
         if "/robot_0/camera/depth" in n.subs:
             depth_frame(n, boxes)
+        World.robot = (World.robot[0] + creep_m, World.robot[1], World.robot[2])
         for cb in n.timers:
             cb()
         if sent(n, "/robot_0/zone_survey_result"):
@@ -211,28 +235,21 @@ def test_a_survey_turns_the_head_through_its_poses_and_answers(node):
     assert World.unregistered == 1 and "/robot_0/camera/depth" not in node.subs
     assert (node.tmp / "data" / "zones" / "shelf.json").is_file()
     assert np.load(node.tmp / "data" / "zones" / "shelf.npy").shape[1] == 3
+    # mapping paused for the survey, resumed with the head home
+    assert len(node.clients["/robot_0/rtabmap/pause"].calls) == 1
+    assert len(node.clients["/robot_0/rtabmap/resume"].calls) == 1
 
 
 def test_a_moving_base_fails_the_survey(node):
     start(node)
-    for _ in range(30):
-        node.clock["t"] += 0.1
-        if sent(node, "/robot_0/head_cmd"):
-            World.head = tuple(sent(node, "/robot_0/head_cmd")[-1].position)
-        head_state(node)
-        if "/robot_0/camera/depth" in node.subs:
-            depth_frame(node)
-        World.robot = (World.robot[0] + 0.02, World.robot[1], World.robot[2])
-        for cb in node.timers:
-            cb()
-    res = json.loads(sent(node, "/robot_0/zone_survey_result")[-1].data)
+    res = run(node, ticks=60, creep_m=0.02)
     assert res["ok"] is False and "moved" in res["note"]
 
 
 def test_cancel_and_a_head_that_never_arrives(node):
     start(node)
     node.subs["/robot_0/zone_survey_cmd"](node.Msg('{"cmd": "cancel"}'))
-    res = json.loads(sent(node, "/robot_0/zone_survey_result")[-1].data)
+    res = run(node, ticks=20)
     assert res["ok"] is False and res["note"].startswith("cancelled")
     sent(node, "/robot_0/zone_survey_result").clear()
     start(node, kind="drop")
