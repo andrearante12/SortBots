@@ -641,7 +641,7 @@ class Worker:
         prog = job.dir / "progress.json"
         if prog.is_file():
             try:
-                job.result = json.loads(prog.read_text())
+                job.result = {**json.loads(prog.read_text()), **masks}
             except ValueError:
                 pass
         if rc != 0 and not job.cancel_requested:
@@ -671,7 +671,7 @@ class Worker:
                 log(f"refine exited {rc}; the splat stays as trained")
             elif prog.is_file():
                 try:
-                    job.result = json.loads(prog.read_text())
+                    job.result = {**json.loads(prog.read_text()), **masks}
                 except ValueError:
                     pass
 

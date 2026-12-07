@@ -680,11 +680,19 @@ def test_masks_are_built_before_the_drop_model_only_when_enabled(env, monkeypatc
     job = run_next(w)
     assert job.state == "done" and order == [{}] and "masks" not in job.result   # off by default
     order.clear()
-    w.cfg = {**w.cfg, "mask": {"enabled": True, "grow_px": 4}}
-    w.submit("wh")
+    w.cfg = {**w.cfg, "mask": {"enabled": False, "grow_px": 4}}
+    w.submit("wh", mask=True)                                     # one job asks, the file says no
     job = run_next(w)
     assert job.state == "done", job.error
     assert order[0] == "masks" and len(order) == 2
+    assert job.result["masks"] == {"masked": 1, "frames": 2, "classes": {"chair": 1}}   # survives training
+    assert job.result["psnr"] == 30.0 and job.to_dict()["mask"] is True
+    order.clear()
+    w.cfg = {**w.cfg, "mask": {"enabled": True, "grow_px": 4}}
+    w.submit("wh", mask=False)
+    assert "masks" not in run_next(w).result and order == [{}]
+    with pytest.raises(W.JobError, match="mask must be"):
+        w.submit("wh", mask="yes")
     assert "masks: 1/2 keyframes, chair 1" in job.log_path.read_text()
 
 

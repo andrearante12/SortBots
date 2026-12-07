@@ -586,7 +586,8 @@ node webui/tests/droppoint_test.mjs                 # Drop point mode in headles
 ### Masking what moves: chairs, people, carts
 
 A splat is trained as if the room stood still, so a chair that was pushed in between two
-passes is painted in both places. With `mask.enabled: true` in `configs/splat.yaml` the
+passes is painted in both places. With `scripts/splat.sh build NAME --mask` (one job) or
+`mask.enabled: true` in `configs/splat.yaml` (every job) the
 worker first runs the robot's detector and SAM (`nodes/dynamic_segment.py`, YOLO-World +
 NanoSAM, no training of our own) over every keyframe and writes a mask beside it
 (`splat/movers.py`). After that:

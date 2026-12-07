@@ -11,7 +11,7 @@
 #   scripts/splat.sh serve                 # start the worker, detached (:8082)
 #   scripts/splat.sh stop                  # stop it (a running job is lost)
 #   scripts/splat.sh status                # worker health + recent jobs
-#   scripts/splat.sh build NAME [--from URL] [--iters N] [--force] [--refine] [--wait]
+#   scripts/splat.sh build NAME [--from URL] [--iters N] [--force] [--refine] [--mask] [--wait]
 #       sim:   scripts/splat.sh build warehouse --wait
 #       robot: scripts/splat.sh build warehouse --from http://jetson-orin.tail0d28f9.ts.net:8081
 #   scripts/splat.sh log JOB_ID            # a job's log
@@ -91,7 +91,7 @@ EOF
 
 
 cmd_build() {
-  local name="" from="local" iters="" force=false wait=false timeout=3600 refine=""
+  local name="" from="local" iters="" force=false wait=false timeout=3600 refine="" mask=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --from)    from="${2:-}"; shift 2;;
@@ -99,20 +99,23 @@ cmd_build() {
       --force)   force=true; shift;;
       --refine)    refine=true; shift;;
       --no-refine) refine=false; shift;;
+      --mask)      mask=true; shift;;
+      --no-mask)   mask=false; shift;;
       --wait)    wait=true; shift;;
       --timeout) timeout="${2:-}"; shift 2;;
       -*)        die "unknown option $1" 2;;
       *)         [[ -z "$name" ]] && name="$1" || die "extra argument $1" 2; shift;;
     esac
   done
-  [[ -n "$name" ]] || die "usage: splat.sh build NAME [--from URL] [--iters N] [--force] [--refine|--no-refine] [--wait]" 2
+  [[ -n "$name" ]] || die "usage: splat.sh build NAME [--from URL] [--iters N] [--force] [--refine|--no-refine] [--mask|--no-mask] [--wait]" 2
   up || die "worker not running (scripts/splat.sh serve)" 3
   local body resp code id
   body="$("$PY" -c 'import json,sys
 d = {"map": sys.argv[1], "source": sys.argv[2], "force": sys.argv[4] == "true"}
 if sys.argv[3]: d["iters"] = int(sys.argv[3])
 if sys.argv[5]: d["refine"] = sys.argv[5] == "true"
-print(json.dumps(d))' "$name" "$from" "$iters" "$force" "$refine")" || die "bad --iters" 2
+if sys.argv[6]: d["mask"] = sys.argv[6] == "true"
+print(json.dumps(d))' "$name" "$from" "$iters" "$force" "$refine" "$mask")" || die "bad --iters" 2
   resp="$(curl -s -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' -d "$body" "${API}/jobs")"
   code="${resp##*$'\n'}"; resp="${resp%$'\n'*}"
   [[ "$code" == "201" ]] || die "refused: $(echo "$resp" | json_field '["error"]' 2>/dev/null || echo "$resp")" 1
