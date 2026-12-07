@@ -20,12 +20,13 @@
 // low-pass so it renders like it trained, and rendering is on demand only —
 // the page shares the GPU with Isaac Sim on the workstation.
 //
-// A "sided" splat (splat/clean.py sides(), 2026-12-07) says in each quaternion which side of
-// a flat gaussian the cameras saw: its thinnest axis points at them, and w >= 0 means it has
-// one side. Such a gaussian is not drawn from behind. The robot never looked at the back of a
-// wall or a cabinet, so what is there is leftover smear; hidden, the room is seen INTO from
-// outside instead of through its own back. Only for a file the worker says is sided: in any
-// other the sign of w and the way the axis points are whatever training left.
+// A "sided" splat (splat/clean.py sides(), 2026-12-07) carries, in the lowest byte of each
+// scale float, the direction each gaussian was seen from (round(127 v) + 128 a component,
+// all zero for none; length 1 for a flat gaussian's normal, 0.5 for a blob's mean view).
+// Such a gaussian is not drawn from behind. The robot never looked at the back of a wall
+// or a cabinet, so what is there is leftover smear; hidden, the room is seen INTO from
+// outside instead of through its own back. Only for a file the worker says is sided: in
+// any other those bytes are just the scale.
 //
 // The splat is trained post-run by splat/worker.py on the WORKSTATION, never on the
 // Jetson. This page may be served by the Jetson's serve.py, so the worker is another
@@ -93,19 +94,11 @@
         1.0 - 2.0 * (rot[1] * rot[1] + rot[2] * rot[2]),
       ];
       const M = R.map((k, j) => k * scale[Math.floor(j / 3)]);
-      // The side it was seen from, in the centre texel's spare word: bit 30, then the
-      // normal (the thinnest axis, as stored) at 10 bits a component. Same test as
-      // clean.side_normals: w >= 0 and thinnest <= half the middle axis.
-      if (sided && u8[32 * i + 28] >= 128) {
-        let k = 0;
-        if (scale[1] < scale[k]) k = 1;
-        if (scale[2] < scale[k]) k = 2;
-        const mid = scale[0] + scale[1] + scale[2] - scale[k] - Math.max(scale[0], scale[1], scale[2]);
-        const n = [R[3 * k], R[3 * k + 1], R[3 * k + 2]], len = Math.hypot(n[0], n[1], n[2]);
-        if (scale[k] <= 0.5 * mid && len > 1e-6) {
-          const p = (v) => Math.max(0, Math.min(1023, Math.round((v / len + 1) * 511.5)));
-          texdata[8 * i + 3] = ((1 << 30) | p(n[0]) | (p(n[1]) << 10) | (p(n[2]) << 20)) >>> 0;
-        }
+      // The side it was seen from, into the centre texel's spare word: bit 30, then the
+      // three bytes as they are (see the top of this file).
+      if (sided) {
+        const a = u8[32 * i + 12], b = u8[32 * i + 16], c = u8[32 * i + 20];
+        if (a | b | c) texdata[8 * i + 3] = ((1 << 30) | a | (b << 8) | (c << 16)) >>> 0;
       }
       const s = [
         M[0] * M[0] + M[3] * M[3] + M[6] * M[6],
@@ -204,10 +197,13 @@
     uvec4 cen = texelFetch(u_texture, ivec2((uint(index) & 0x3ffu) << 1, uint(index) >> 10), 0);
     float side = 1.0;
     if ((cen.w >> 30) == 1u) {
-      // One-sided, and we may be behind it. Faded over a few degrees, not cut: an orbit
-      // past a wall's plane should not pop it.
-      vec3 n = vec3(float(cen.w & 0x3ffu), float((cen.w >> 10) & 0x3ffu), float((cen.w >> 20) & 0x3ffu)) / 511.5 - 1.0;
-      side = smoothstep(-0.30, -0.05, dot(n, normalize(camPos - uintBitsToFloat(cen.xyz))));
+      // It has a side, and we may be behind it. Faded over a few degrees, not cut: an
+      // orbit past a wall's plane should not pop it. A blob (half length) only says
+      // roughly where it was seen from, so it goes later: well round the back.
+      vec3 n = (vec3(float(cen.w & 0xffu), float((cen.w >> 8) & 0xffu), float((cen.w >> 16) & 0xffu)) - 128.0) / 127.0;
+      float len = length(n);
+      float lo = len > 0.75 ? -0.30 : -0.60;
+      side = smoothstep(lo, lo + 0.25, dot(n / len, normalize(camPos - uintBitsToFloat(cen.xyz))));
       if (side <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
     }
     vec4 cam = view * vec4(uintBitsToFloat(cen.xyz), 1);

@@ -70,11 +70,12 @@ function makeSplat(n) {
 }
 const SPLAT = makeSplat(N_GAUSSIANS);
 // One flat red gaussian standing in the y-z plane at (2, 3, 1), its thin axis (+x, identity
-// quaternion, w >= 0) the side it was seen from: what splat/clean.py sides() writes.
+// quaternion), seen from +x: what splat/clean.py sides() writes into the scales' low bytes.
 const ONE_SIDED = (() => {
   const b = makeSplat(1);
   b.writeFloatLE(2, 0); b.writeFloatLE(3, 4); b.writeFloatLE(1, 8);
   b.writeFloatLE(0.004, 12); b.writeFloatLE(0.4, 16); b.writeFloatLE(0.4, 20);
+  b[12] = 255; b[16] = 128; b[20] = 128;
   b[24] = 255; b[25] = 0; b[26] = 0; b[27] = 255;
   return b;
 })();

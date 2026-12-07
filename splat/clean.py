@@ -89,7 +89,8 @@ DEFAULTS = {
     "side_flat_ratio": 0.5,  # thinnest / middle axis under this: flat enough to have a side
     "side_range_m": 6.0,     # a camera further off than this did not see it (depth_max + slack)
     "side_fov_deg": 50.0,    # ...nor one it is this far off the axis of
-    "side_both_frac": 0.2,   # this share of the views from the other side: seen from both
+    "side_both_frac": 0.2,   # a flat one: this share of the views from its other face is "both"
+    "side_focus": 0.5,       # a blob: the views agree when their mean direction is this long
 }
 RULES = ("near", "band", "opacity", "size", "needle")
 OUT_NAME = "model.clean.splat"
@@ -243,74 +244,76 @@ def _axes(q: np.ndarray) -> np.ndarray:
         np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], 1)], 1)
 
 
-def _qmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    aw, ax, ay, az = a.T
-    bw, bx, by, bz = b.T
-    return np.stack([aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
-                     aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw], 1)
+def _scale_low(splat: np.ndarray) -> np.ndarray:
+    """A (N, 3) uint8 VIEW of the lowest byte of each scale float (little-endian)."""
+    return splat["scale"].view(np.uint8).reshape(len(splat), 3, 4)[:, :, 0]
 
 
-def side_normals(splat: np.ndarray, flat_ratio: float = DEFAULTS["side_flat_ratio"]):
-    """What the viewer reads back out of a sided splat: (unit normals, one-sided mask).
-
-    The normal is the thinnest axis as the quaternion has it; one-sided is w >= 0 on a
-    gaussian flat enough to have a side. operator_splat.js does the same sums."""
-    q = _quat(splat)
-    s = np.sort(splat["scale"].astype(np.float64), axis=1)
-    k = np.argmin(splat["scale"], axis=1)
-    n = _axes(q)[np.arange(len(splat)), :, k]
-    flat = s[:, 0] <= flat_ratio * s[:, 1]
-    return n, flat & (splat["rot"][:, 0] >= 128)
+def side_vectors(splat: np.ndarray) -> np.ndarray:
+    """What the viewer reads back out of a sided splat: (N, 3), the direction each gaussian
+    was seen from, length 1 for a flat one and 0.5 for a blob; zeros where it has no side."""
+    b = _scale_low(splat).astype(np.float64)
+    return np.where((b == 0).all(axis=1)[:, None], 0.0, (b - 128.0) / 127.0)
 
 
 def sides(splat: np.ndarray, c2w: np.ndarray, cfg: dict | None = None) -> tuple[np.ndarray, int]:
-    """Write into each gaussian's quaternion which side of it the cameras saw.
+    """Write into each gaussian the direction the cameras saw it from.
 
     The robot looks at a wall, a cabinet or a chair back from where it drove, and the
     trainer only ever had to make the gaussians look right from there. Seen from behind
-    they are whatever was left over: smears and needles, which is all an orbit round the
+    they are whatever was left over: smears and haze, which is all an orbit round the
     outside of the room showed (2026-12-07). Nothing was measured from there, so the
     honest picture is nothing: the viewer drops a gaussian it is behind, and the room
     opens up like a doll's house.
 
-    No bytes to spare in the .splat, and none needed. A gaussian is the same turned half
-    round one of its own axes, so its thinnest axis can be made to point AT the cameras
-    that saw it; and q and -q are the same rotation, so the sign of w is free to say
-    whether there is a side at all: w >= 0 one-sided, w < 0 seen from both sides, or too
-    round to have one, or seen by no camera we know of. Returns (splat, how many one-sided).
+    The direction is the mean of the unit vectors to the cameras that had it in view,
+    nearer ones counting for more. A gaussian has a side when those agree (their mean is
+    at least side_focus long; seen from all round, it is near zero). A FLAT one is given
+    its own normal instead, turned to that side: a wall seen only at a slant is still
+    visible from the whole room, not just from the slant. A blob has no normal, so it
+    keeps the mean, marked (half length) for the viewer to be more forgiving with.
+
+    Where: there is no byte to spare in the 32, so in the lowest byte of each scale
+    float, one component each, as round(127 v) + 128; all three zero is "no side". That
+    costs a scale 8 of its 24 bits of mantissa, an error of one part in 65,000. Only a
+    file the worker lists as sided is read this way (clean.json): in any other those
+    bytes are just the scale. Returns (splat, how many have a side).
     """
     c = {**DEFAULTS, **(cfg or {})}
     out = splat.copy()
-    q = _quat(out)
+    n_all = len(out)
     k = np.argmin(out["scale"], axis=1)
     s = np.sort(out["scale"].astype(np.float64), axis=1)
-    n = _axes(q)[np.arange(len(out)), :, k]
+    normal = _axes(_quat(out))[np.arange(n_all), :, k]
+    flat = s[:, 0] <= float(c["side_flat_ratio"]) * s[:, 1]
     cam, fwd = c2w[:, :3, 3], c2w[:, :3, 2]                 # OpenCV: z looks forward
     cos_fov = math.cos(math.radians(float(c["side_fov_deg"])))
-    front, back = np.zeros(len(out)), np.zeros(len(out))
+    mean, total = np.zeros((n_all, 3)), np.zeros(n_all)
+    front, back = np.zeros(n_all), np.zeros(n_all)
     pos = out["pos"].astype(np.float64)
-    for a in range(0, len(out), 20000):                     # N x K at once is gigabytes
+    for a in range(0, n_all, 20000):                        # N x K at once is gigabytes
         v = cam[None] - pos[a:a + 20000, None]              # gaussian -> camera
         d = np.linalg.norm(v, axis=2)
         v /= np.maximum(d, 1e-6)[..., None]
         saw = (d < float(c["side_range_m"])) & (-(v * fwd[None]).sum(2) > cos_fov)
         w = saw / np.maximum(d, 0.3) ** 2                   # a close look counts for more
-        f = (v * n[a:a + 20000, None]).sum(2)
+        mean[a:a + 20000] = (w[..., None] * v).sum(1)
+        total[a:a + 20000] = w.sum(1)
+        f = (v * normal[a:a + 20000, None]).sum(2)
         front[a:a + 20000] = (w * (f > 0)).sum(1)
         back[a:a + 20000] = (w * (f < 0)).sum(1)
-    seen = front + back
-    flip = back > front
-    one = (s[:, 0] <= float(c["side_flat_ratio"]) * s[:, 1]) & (seen > 0) \
-        & (np.minimum(front, back) <= float(c["side_both_frac"]) * seen)
-    # Half a turn about another of its own axes: the thinnest now points the other way.
-    turn = np.zeros((len(out), 4))
-    turn[np.arange(len(out)), 1 + (k + 1) % 3] = 1.0
-    q = np.where((flip & one)[:, None], _qmul(q, turn), q)
-    b = np.clip(np.rint(q * 128.0 + 128.0), 0, 255)
-    neg = np.clip(256.0 - b, 0, 255)                        # -q, as bytes
-    b = np.where(((b[:, 0] >= 128) != one)[:, None], neg, b)
-    b[~one & (b[:, 0] >= 128), 0] = 127                     # w = 0 exactly: its own negative
-    out["rot"] = b.astype(np.uint8)
+    length = np.linalg.norm(mean, axis=1)
+    seen = total > 0
+    # flat: by its own normal, unless a real share of the views were from the other face
+    one_flat = flat & seen & (np.minimum(front, back) <= float(c["side_both_frac"]) * (front + back))
+    vec = np.where((back > front)[:, None], -normal, normal)
+    # blob: by where it was seen from, when the views agree
+    one_blob = ~flat & seen & (length >= float(c["side_focus"]) * np.maximum(total, 1e-12))
+    vec = np.where(one_blob[:, None], 0.5 * mean / np.maximum(length, 1e-12)[:, None], vec)
+    one = one_flat | one_blob
+    low = _scale_low(out)
+    low[:] = np.where(one[:, None], np.clip(np.rint(127.0 * vec) + 128, 1, 255), 0).astype(np.uint8)
+    # (0, 0, 0) is "no side": a side whose bytes all came out 0 cannot happen (clip at 1).
     return out, int(one.sum())
 
 

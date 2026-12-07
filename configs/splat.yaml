@@ -137,11 +137,12 @@ clean:
   fill_cell_m: 0.04      # one patch per cell
   fill_alpha: 0.30       # a floor gaussian this opaque covers its cell
   fill_reach_m: 1.5      # no patch further than this from floor that was seen
-  # Which side of a flat gaussian the cameras saw, written into its quaternion; the viewer
+  # Which side of a gaussian the cameras saw, written into its scale's low bytes; the viewer
   # does not draw one from behind (the back of a wall or cabinet is leftover smear, the
   # robot never looked at it). Needs the job's cameras (keyframe_poses.json).
   sided: true
   side_flat_ratio: 0.5   # thinnest / middle axis under this: flat enough to have a side
   side_range_m: 6.0      # a camera further off than this did not see it
   side_fov_deg: 50.0     # ...nor one it is this far off the axis of
-  side_both_frac: 0.2    # this share of the views from the other side: seen from both
+  side_both_frac: 0.2    # a flat one: this share of the views from its other face is "both"
+  side_focus: 0.5        # a blob: the views agree when their mean direction is this long

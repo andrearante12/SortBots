@@ -251,32 +251,44 @@ OUTSIDE = [camera((4.0, y, 1.1), WALL) for y in (-0.5, 0.0, 0.5)]
 
 
 def test_a_wall_gets_the_side_the_cameras_were_on():
-    # Whichever way its quaternion happened to have the thin axis, it ends up pointing
-    # at the cameras, and the gaussian itself is the same gaussian.
+    # Whichever way its quaternion happened to have the thin axis, the side is the one the
+    # cameras were on, at full length (a flat gaussian: its own normal).
     for rot in ((255, 128, 128, 128), (128, 128, 255, 128)):          # identity; half a turn about y
         g = wall(WALL, rot)
         out, n = C.sides(g, np.array(INSIDE))
-        normal, one = C.side_normals(out)
-        assert n == 1 and one[0] and normal[0, 0] < -0.99, (rot, normal, out["rot"])
-        cov = lambda s: (lambda R: R @ np.diag(s["scale"][0].astype(float) ** 2) @ R.T)(C._axes(C._quat(s))[0])
-        assert np.allclose(cov(out), cov(g), atol=1e-6)
-        assert (out["pos"] == g["pos"]).all() and (out["rgba"] == g["rgba"]).all()
+        v = C.side_vectors(out)[0]
+        assert n == 1 and np.allclose(v, (-1, 0, 0), atol=0.02), (rot, v)
+        # Nothing else about it changed, and the scales by less than a part in 10,000.
+        assert (out["pos"] == g["pos"]).all() and (out["rgba"] == g["rgba"]).all() and (out["rot"] == g["rot"]).all()
+        assert np.allclose(out["scale"], g["scale"], rtol=1e-4)
     out, _ = C.sides(wall(WALL), np.array(OUTSIDE))
-    assert C.side_normals(out)[0][0, 0] > 0.99
+    assert np.allclose(C.side_vectors(out)[0], (1, 0, 0), atol=0.02)
+    # Seen only at a slant, it still faces the room squarely: the normal, not the slant.
+    out, _ = C.sides(wall(WALL), np.array([camera((1.0, 3.0, 1.0), WALL)]))
+    assert np.allclose(C.side_vectors(out)[0], (-1, 0, 0), atol=0.02)
 
 
-def test_seen_from_both_sides_round_or_unseen_has_no_side():
-    both, n = C.sides(wall(WALL), np.array(INSIDE + OUTSIDE))
-    assert n == 0 and not C.side_normals(both)[1][0] and both["rot"][0, 0] < 128
+def test_a_blob_gets_the_direction_it_was_seen_from_at_half_length():
     ball = gaussian(WALL, scale=(0.05, 0.05, 0.04))
-    assert C.sides(ball, np.array(INSIDE))[1] == 0
+    out, n = C.sides(ball, np.array(INSIDE))
+    v = C.side_vectors(out)[0]
+    assert n == 1 and abs(np.linalg.norm(v) - 0.5) < 0.02 and v[0] < -0.45, v
+    # Seen from all round, the views cancel: no side.
+    ring = [camera((2 + 2 * np.cos(a), 2 * np.sin(a), 1.0), WALL) for a in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
+    out, n = C.sides(ball, np.array(ring))
+    assert n == 0 and not C.side_vectors(out).any()
+
+
+def test_seen_from_both_sides_or_unseen_has_no_side():
+    both, n = C.sides(wall(WALL), np.array(INSIDE + OUTSIDE))
+    assert n == 0 and not C.side_vectors(both).any()
     far = [camera((40.0, 0.0, 1.1), WALL)]                            # out of range
     assert C.sides(wall(WALL), np.array(far))[1] == 0
     away = [camera((0.0, 0.0, 1.1), (-5.0, 0.0, 1.1))]                # looking the other way
     assert C.sides(wall(WALL), np.array(away))[1] == 0
     # One stray view from behind among many from the front is not "both".
     out, n = C.sides(wall(WALL), np.array(INSIDE * 3 + OUTSIDE[:1]))
-    assert n == 1 and C.side_normals(out)[0][0, 0] < -0.99
+    assert n == 1 and C.side_vectors(out)[0, 0] < -0.98
 
 
 def test_build_marks_sides_only_when_the_job_has_its_cameras(tmp_path):
@@ -288,7 +300,6 @@ def test_build_marks_sides_only_when_the_job_has_its_cameras(tmp_path):
         [camera((0.0, 0.0, 1.1), ON_FLOOR).tolist(), camera((1.0, 0.0, 1.1), ON_FLOOR).tolist()]))
     s = C.build(tmp_path, NO_FILL, log=lambda m: None)
     out = np.fromfile(tmp_path / C.OUT_NAME, SPLAT_DTYPE)
-    normal, one = C.side_normals(out)
-    assert s["sided"] == 1 and one[0] and normal[0, 2] > 0.99          # the floor faces up
+    assert s["sided"] == 1 and C.side_vectors(out)[0, 2] > 0.98        # the floor faces up
     assert json.loads((tmp_path / C.INFO_NAME).read_text())["sided"] == 1
     assert C.build(tmp_path, {**NO_FILL, "sided": False}, log=lambda m: None)["sided"] == 0

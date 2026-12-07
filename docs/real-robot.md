@@ -411,14 +411,15 @@ that was seen, no further than `fill_reach_m` from it (seh6040_4: ~42,000 patche
 plane is measured; the colour is a guess, so a rug or a marking the camera never saw is
 not there. Raw has no patches. Nothing else is filled, and nothing is sharpened.
 
-Clean also records which side of each flat gaussian the cameras saw (`sided`), and the
-viewer does not draw one from behind. The robot looks at a wall, a cabinet or a chair
+Clean also records which side of each gaussian the cameras saw (`sided`: a flat one's
+normal, a blob's mean viewing direction), and the viewer does not draw one from behind. The robot looks at a wall, a cabinet or a chair
 back only from where it drove; from the other side those gaussians are leftover smear,
 which is all an orbit round the outside of the room used to show. Hidden, you see into
 the room from outside, like a doll's house. Nothing is invented: a back nobody saw is
 empty, not painted. It needs the job's cameras (`keyframe_poses.json`, written when
-`train.pose_opt` is on); a gaussian seen from both sides, too round to have a side, or
-seen by no camera within `side_range_m` is always drawn. Raw has no sides.
+`train.pose_opt` is on); a gaussian seen from both sides or from all round, or by no
+camera within `side_range_m`, is always drawn. The cost is inside the room: a chair the
+robot passed on one side only is not there from the other. Raw has no sides.
 
 **Refine (optional): NVIDIA Fixer.** Clean takes out what should not be there; it
 cannot move a gaussian that is in the wrong place, and off the recorded path that is
