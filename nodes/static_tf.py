@@ -3,12 +3,15 @@
 
     python3 nodes/static_tf.py --tf "map robot_1/map 0 0 0 0 0 0" --tf "PARENT CHILD X Y Z ROLL PITCH YAW" ...
 
-One static_transform_publisher per transform is what ROS does by default, and DDS delivers
-every one of them to a late subscriber (they are transient-local). rosbridge doesn't: it keeps
-only the LAST latched /tf_static message for a client that connects later, so of the support
-robot's three separate static publishers a page opened after bringup got one, its robot's pose
-never reached `map`, and the fleet hub showed it offline (2026-12-06). Published together, the
-one latched message rosbridge keeps is all of them. Angles in radians.
+For ROS (tf2, RTAB-Map, Nav2): /tf_static once, as static_transform_publisher would.
+
+For the operator view: the same transforms on /map_anchors every --period seconds. rosbridge
+does not replay a latched /tf_static to a websocket client that subscribes later (probed
+2026-12-06, durability transient_local asked for or not), so a page opened after bringup, the
+fleet hub's every time, never got the support robot's fixed links, its pose never reached `map`,
+and it showed offline. nodes/map_merge.py hit the same wall and republishes its anchors on
+/map_anchors each tick for exactly this reason; the page reads that topic into its TF tree.
+Angles in radians.
 """
 from __future__ import annotations
 
@@ -40,10 +43,13 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tf", action="append", required=True, type=parse_tf)
     p.add_argument("--name", default="static_tf")
+    p.add_argument("--period", type=float, default=1.0, help="seconds between /map_anchors repeats")
     args = p.parse_args(argv)
 
     import rclpy
     from geometry_msgs.msg import TransformStamped
+    from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
+    from tf2_msgs.msg import TFMessage
     from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 
     rclpy.init()
@@ -58,6 +64,17 @@ def main(argv=None) -> int:
          t.transform.rotation.z, t.transform.rotation.w) = quaternion(roll, pitch, yaw)
         out.append(t)
     StaticTransformBroadcaster(node).sendTransform(out)      # one message, all of them
+    # map_merge.py's ANCHOR_QOS, so the page's one /map_anchors subscription takes both.
+    anchors = node.create_publisher(TFMessage, "/map_anchors", QoSProfile(
+        depth=8, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL, reliability=QoSReliabilityPolicy.RELIABLE))
+
+    def repeat():
+        now = node.get_clock().now().to_msg()
+        for t in out:
+            t.header.stamp = now
+        anchors.publish(TFMessage(transforms=out))
+    repeat()
+    node.create_timer(args.period, repeat)
     node.get_logger().info("static: " + ", ".join(f"{t.header.frame_id} -> {t.child_frame_id}" for t in out))
     try:
         rclpy.spin(node)
