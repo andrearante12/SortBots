@@ -33,12 +33,16 @@ floor_max_spread: 0.25   # reject when the band's heights disagree (MAD / median
 
 # Where the camera is on the robot, in base_link (x forward, y left, z up), metres and
 # degrees. MEASURE THESE: they set both the camera TF RTAB-Map projects depth with and the
-# floor height the scale comes from. pitch_deg > 0 tilts the camera down toward the floor.
+# floor height the scale comes from. pitch_deg > 0 tilts the camera down toward the floor;
+# yaw_deg turns it about the vertical: 180 = looking backwards. On the UGV it looks backwards
+# (it faces the end that forward_sign: -1 made the back, 2026-12-06), so x is behind centre.
+# PLACEHOLDERS until measured: x, z and pitch_deg.
 mount:
-  x: 0.10
+  x: -0.10
   y: 0.0
   z: 0.15
   pitch_deg: 15.0
+  yaw_deg: 180.0
 
 # The camera's calibration (scripts/calibrate_camera.py writes it), at the 640x480 the
 # host serves. Missing = csi_camera.py's nominal intrinsics, which are not good enough here.
