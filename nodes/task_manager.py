@@ -421,7 +421,8 @@ class TaskManager(Node):
             elif isinstance(leg, dict):
                 try:
                     out.append(Waypoint({"name": leg.get("name", "pose"), "x": leg["x"],
-                                         "y": leg["y"], "yaw": leg.get("yaw", 0.0)}))
+                                         "y": leg["y"], "yaw": leg.get("yaw", 0.0),
+                                         "heading": leg.get("heading")}))
                 except (KeyError, TypeError, ValueError):
                     self._reject(task_id, f"bad pose leg {leg!r}: want {{x, y, yaw}}")
                     return None
@@ -519,12 +520,11 @@ class TaskManager(Node):
             if stops is None:
                 return
         else:
-            missing = [n for n in names if n not in self.waypoints]
-            if missing:
-                self._reject(task_id, f"unknown waypoint {', '.join(map(repr, missing))} "
-                                      f"(known: {', '.join(sorted(self.waypoints)) or 'none'})")
+            # names or poses, as a package task's legs: a page served by the fleet hub sends the
+            # pose, since its waypoints are saved on the hub and not in this robot's file
+            stops = self._resolve_legs(names, task_id)
+            if stops is None:
                 return
-            stops = [self.waypoints[n] for n in names]
         task = Task(kind, stops, task_id=task_id, carrying=bool(payload.get("carrying", False)),
                     package=package or None, place=place, cargo=cargo,
                     marker=marker, survey=survey)

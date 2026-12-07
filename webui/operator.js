@@ -2937,9 +2937,18 @@
   // One dispatch path for the forms and the demo loader, so a demo task is
   // byte-identical to a hand-added one once queued (same topic, same optimistic
   // row). `spec` is {goto}, {pickup, dropoff} or {drop: {x, y, cls}}; `who` is a robot id.
+  // Each waypoint goes out as its pose, not only its name: task_manager reads names from the
+  // robot's own data/nav_waypoints.json, and a page served by the fleet hub saves its waypoints on
+  // the hub, so the robot rejected them as "unknown waypoint 'B' (known: none)" (2026-12-07).
+  const legOf = (name) => {
+    const w = waypoints.find((x) => x.name === name);
+    return w ? { name: w.name, x: w.x, y: w.y, yaw: w.yaw || 0, ...(w.heading ? { heading: w.heading } : {}) } : name;
+  };
   function queueTask(spec, who) {
     const id = Math.random().toString(16).slice(2, 10);
-    publishString(`/${who}/dispatch_task`, JSON.stringify({ ...spec, task_id: id }));
+    const sent = { ...spec };
+    for (const k of ["goto", "pickup", "dropoff"]) if (typeof sent[k] === "string") sent[k] = legOf(sent[k]);
+    publishString(`/${who}/dispatch_task`, JSON.stringify({ ...sent, task_id: id }));
     tasks.push({ id, kind: spec.goto ? "goto" : spec.drop ? "drop" : "pickup", ...spec, robot: who, state: "QUEUED", at: Date.now() });
     return who;
   }
