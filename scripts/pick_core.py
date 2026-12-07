@@ -128,6 +128,9 @@ FIND_SURVEY_FRAMES = 6
 # above that marker's centre for the line-up, and the robot drives up at most this many times
 # before saying the top marker won't read.
 LOCATOR_TOP_UP_M, LOCATOR_APPROACHES = 0.03, 2
+# A guessed top out of flat reach: drive up so it is this far from the pan axis (mid ALIGN_RADII_M,
+# where the head looking down reads a top marker) and look again rather than give up.
+LOCATOR_GUESS_R_M = 0.24
 ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
 # approach_any_marker: a marker that isn't a package's this near the pan axis is the robot's own
 # (one on its body, 16 cm off and 5 cm under the arm, was "driven up to": a 101 deg turn, and
@@ -1640,10 +1643,11 @@ class PickCore:
         best = max(runs, key=len)
         return best[int(round((len(best) - 1) * frac))] if best else None
 
-    def align_move_top(self, p):
+    def align_move_top(self, p, guess=False):
         """align_move for a top face: turn (align_turn) so it ends up at align_top_pan_deg (or
         align_face_pan_deg), and drive so it is top_reach out; or straight along its bearing
-        without the turn."""
+        without the turn. guess: p's height is only LOCATOR_TOP_UP_M over a side marker, so
+        a top out of flat reach still drives up to LOCATOR_GUESS_R_M out to read the real top."""
         cfg = self.cfg
         yaw = math.radians(cfg.arm_yaw_deg)
 
@@ -1654,6 +1658,13 @@ class PickCore:
         goal = math.radians(pan) if cfg.align_turn else bearing
         u = np.array([math.cos(goal), math.sin(goal)])
         r = self.top_reach(p[2], u)
+        if r is None and guess:
+            # The height is a guess from a side marker (box 10 on the seh3040 table, 2026-12-07:
+            # "26 cm up is out of reach" and the pick quit without moving or looking again).
+            # Drive up and let the top marker, once it reads, say where the top really is.
+            log.info("align (top face): a top %.0f cm up (a guess over a side marker) is out of flat reach; "
+                     "driving up to %.0f cm out to read the real top", p[2] * 100, LOCATOR_GUESS_R_M * 100)
+            r = LOCATOR_GUESS_R_M
         if r is None:
             self.say(f"the top face {p[2] * 100:.0f} cm up is out of the arm's reach from any distance: raise or "
                      "lower the box", 20.0)
@@ -2585,7 +2596,7 @@ class PickCore:
                              if st["boxes"].get(i) not in ("placed", "picked"))
                 self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
             side = n is not None and abs(face_elev(n)) <= FACE_SIDE_DEG
-            move = self.align_move(p, n) if side else self.align_move_top(p)
+            move = self.align_move(p, n) if side else self.align_move_top(p, guess=True)
             if move is None:
                 if st["flag"] != "ABORTED":
                     self.say(f"{what}: no package top marker reads from here, a side marker only: check it isn't "
