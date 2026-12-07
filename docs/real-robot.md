@@ -477,7 +477,7 @@ out to. The flat tops a package can sit on (0.3 to 1.6 m up, 0.12 m² or more, s
 legs or sides) are highlighted. They are found one 6 cm height band at a time, so a bench
 with monitors and boxes on it is still one top (the free part of it); two tops over the
 same spot within 30 cm of height count as one, the bigger; a top must survive losing
-12 cm off every edge; and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). Select the robot, click a top, confirm: the same drop task as
+12 cm off every edge; and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). A top's `z` is the height most keyframes measured it at, not the top of its cube layer (that floated the highlight 2 to 4 cm over the table the splat draws). Select the robot, click a top, confirm: the same drop task as
 the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
 task_manager uses `x, y, cls`. A click off every top does nothing.
 
