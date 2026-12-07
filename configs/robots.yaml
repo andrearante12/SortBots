@@ -53,8 +53,10 @@ robots:
     # A CSI colour camera (IMX219 on CAM0, jetson-io overlay imx219-A, 2026-12-04): served by
     # the host's `scripts/jetson.sh cam`, published by nodes/csi_camera.py. Colour only, no depth.
     camera: csi
-    # Its own boot scenario, in place of configs/jetson.yaml's (the worker's).
-    autostart: real_support_drive
+    # Its own boot scenario, in place of configs/jetson.yaml's (the worker's): mapping from its
+    # camera by default (2026-12-06), which also drives and shows the camera like
+    # real_support_drive does. Each boot starts a FRESH map.
+    autostart: real_support_map
     spawn:
       # Deep in the eastern rack aisle (dashboard click ~(1.23, 13.69)).
       # Paired with robot_0 at (-7.15, 11.62) — different corridors, similar
