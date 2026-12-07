@@ -69,7 +69,10 @@ def cpa(rx, ry, vx, vy):
 @register
 class Reaction(Metric):
     name = "reaction"
-    version = 1
+    # v2 (2026-12-06): + mean_onset_speed_mps, min_onset_speed_mps. A robot
+    # warned by a peer (nodes/track_share.py) is already slow when the
+    # encounter opens, which v1 could only show as "not timed".
+    version = 2
     streams = {"gt"}
     summary = "Time to slow/stop, braking distance, min time-to-collision and yield time per encounter."
     params = {
@@ -87,6 +90,8 @@ class Reaction(Metric):
     values = {
         "encounters": "robot-actor encounters (threat episodes) seen",
         "timed": "encounters the robot entered faster than min_speed_mps",
+        "mean_onset_speed_mps": "mean robot speed at the moment an encounter opened",
+        "min_onset_speed_mps": "slowest such onset speed",
         "reacted": "timed encounters in which the robot slowed to slow_frac of its onset speed",
         "unreacted": "timed encounters in which it never did",
         "mean_time_to_slow_s": "mean sim seconds from onset to slowed, over reacted encounters",
@@ -249,6 +254,8 @@ class Reaction(Metric):
         return {
             "encounters": len(encs),
             "timed": len(timed),
+            "mean_onset_speed_mps": r3(statistics.fmean(e["v0"] for e in encs)) if encs else None,
+            "min_onset_speed_mps": r3(min(e["v0"] for e in encs)) if encs else None,
             "reacted": len(slow),
             "unreacted": len(timed) - len(slow),
             "mean_time_to_slow_s": r3(statistics.fmean(slow)) if slow else None,

@@ -1,0 +1,85 @@
+# A test case (simtest/spec.py has the schema; docs/testing.md the how-to).
+
+# In detail (the description below is what the Tests tab shows):
+#
+#   Issue #62, the second scenario of #18. robot_1 parks on the open apron
+#   facing north, where it can watch the floor south of the racks. robot_0
+#   then drives south out of its aisle past a crate wall that hides that
+#   floor from it. A worker walks along behind the wall and crosses robot_0's
+#   route just past the corner (configs/worlds/blind_corner.yaml has the
+#   sight lines). robot_0's own camera sees the worker ~2.5 m out; robot_1
+#   has been tracking them for seconds and says so on /fleet/tracks.
+#
+#   Two arms, the same encounter: share_off (run_demo.sh --no-share-tracks)
+#   and share_on. Each arm passes on safety alone: no contact, a gap kept,
+#   both goals reached. What sharing buys is read across the two rows of the
+#   report, not judged inside one:
+#
+#     reaction_early   an onset far enough out (6 m, 8 s) that NEITHER arm
+#                      can have reacted yet, so time_to_slow_s is measured
+#                      from the same moment in both and a robot that was
+#                      warned shows a smaller one;
+#     reaction         the stock onset (4 m): with sharing the robot may
+#                      already be slow when it opens (onset_speed_mps), or
+#                      it may never open at all;
+#     clearance        min_m, the closest the two ever got.
+#
+#   robot_1's goal is first and robot_0's is held to t=70 so the observer is
+#   in place; tune the hold and the world's start_at_s together.
+
+name: blind_corner_share
+title: Blind corner — a peer's warning lets the robot yield early
+section: Obstacle avoidance
+description: A worker crosses behind a crate wall in front of one robot; a second robot that can see them shares the track, and the first slows before its own camera could have told it.
+
+scenario: moving_obstacles_mapped
+overrides:
+  world: blind_corner
+  robots: 2
+
+warmup_s: 5
+
+# Over the apron looking north-east at the corner: the wall, robot_0 coming
+# out of the aisle behind it, the worker's line, robot_1 at its post.
+clip_view:
+  eye: [-12.5, 0.0, 7.0]
+  target: [-8.5, 6.0, 0.0]
+
+goals:
+  - robot: robot_1
+    pose: [-11.0, 1.8, 1.5708]   # on the apron, facing the worker's line 3 m ahead
+    timeout_s: 150
+  - robot: robot_0
+    pose: [-8.0, 3.0, -1.5708]
+    at_s: 70
+    timeout_s: 120
+
+stop:
+  sim_s: 220
+  until: [goals_done]
+  settle_s: 3
+
+repeats: 3
+
+variants:
+  - label: share_off
+    set: {overrides.share_tracks: false}
+  - label: share_on
+    set: {overrides.share_tracks: true}
+
+metrics:
+  - metric: clearance
+    pass:
+      contacts: {eq: 0}
+      min_m: {gt: 0.10}
+  - metric: goals
+    pass:
+      success_rate: {gte: 1.0}
+  - metric: reaction
+    params: {robots: [robot_0]}
+  - metric: reaction
+    id: reaction_early
+    params: {robots: [robot_0], threat_range_m: 6.0, threat_ttc_s: 8.0}
+  - metric: run_stats
+
+record: [dyn, trk]

@@ -228,6 +228,18 @@ def test_reaction_slow_robot_is_counted_but_not_timed():
     assert v["encounters"] >= 1 and v["timed"] == 0 and v["reacted"] == 0
 
 
+def test_reaction_reports_the_speed_the_robot_entered_the_encounter_at():
+    """A robot warned early is already slow at onset: v2's onset speeds show
+    it where v1 only had `timed`."""
+    v, _ = _reaction(_braking_robot)
+    assert v["mean_onset_speed_mps"] == pytest.approx(0.6, abs=0.05)
+    assert v["min_onset_speed_mps"] == pytest.approx(0.6, abs=0.05)
+    v, _ = _reaction(lambda t: (0.0, -1.2 + 0.1 * t, math.pi / 2))
+    assert v["timed"] == 0 and v["min_onset_speed_mps"] == pytest.approx(0.1, abs=0.03)
+    v, _ = _reaction(lambda t: (0.0, -3.0, math.pi / 2))
+    assert v["encounters"] == 0 and v["mean_onset_speed_mps"] is None
+
+
 def test_reaction_check_context_needs_actors():
     with pytest.raises(metrics.MetricError, match="no actors"):
         metrics.MetricSet(metrics.validate_list([{"metric": "reaction"}]),

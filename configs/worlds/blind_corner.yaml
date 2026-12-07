@@ -1,0 +1,56 @@
+# A world layout (simtest/world.py has the full schema). See person_crossing.yaml
+# for how these coordinates were chosen.
+#
+# The blind corner (issue #62). A wall of stacked crates continues the west
+# rack line south of robot_0's aisle mouth, so a robot driving south out of
+# the aisle cannot see west along the apron until it is almost level with the
+# wall's end (y = 5.5). A worker walks east along y = 4.8, behind that wall
+# from robot_0's side, and crosses robot_0's route just past the corner.
+#
+#   robot_0 at (-7.6, 8.0) looking at the worker at (-11.0, 4.8): the sight
+#   line crosses the wall's east face (x = -9.0) at y = 6.5, inside the wall.
+#   At (-7.8, 6.3) and the worker at (-10.0, 4.8) it crosses at y = 5.4, just
+#   clear: robot_0's own camera first sees the worker ~2.5 m away, ~1.5 m
+#   short of the line they walk.
+#
+# A second robot parked on the open apron south of that line (the test puts
+# robot_1 at (-11.0, 1.8) facing north) watches the worker the whole way.
+# What it tells robot_0 is the only warning robot_0 gets.
+#
+# start_at_s is tuned to blind_corner_share's goals: robot_0's goal goes out
+# at t = 70 (robot_1 needs ~50 sim-s to reach its post from the east aisle),
+# robot_0 passes y ~ 8 about 11-12 s after its goal (step_out_stop notes) and
+# reaches the corner a few seconds later; the worker needs 4.3 s from x = -13
+# to the route. Re-tune here if either changes: variants can't change actor
+# timing (simtest/spec.py VARIANT_KEYS_RX), which is also what makes the
+# sharing-on and sharing-off arms the same encounter.
+
+name: blind_corner
+title: Blind corner — a worker crosses behind a crate wall
+description: >
+  A crate wall at the aisle mouth hides a worker walking along the apron
+  from a robot coming out of the aisle; a second robot parked on the apron
+  can see them. The beyond-line-of-sight case: the first robot can only
+  slow in time if the second one tells it.
+
+scenes: [nvidia]
+autostart: true
+
+props:
+  - id: crate_wall
+    label: crate wall
+    shape: box
+    size: [0.8, 3.0, 1.8]    # taller than the head camera and a standing worker
+    pose: [-9.4, 7.0, 0.0]   # x -9.8..-9.0, y 5.5..8.5: the rack line carried south
+    color: [0.62, 0.52, 0.36]
+
+actors:
+  - id: worker_0
+    label: worker
+    preset: worker
+    path:
+      waypoints: [[-13.0, 4.8], [-6.0, 4.8]]   # west to east, across the route at x ~ -7.8
+      speed_mps: 1.2
+      mode: once            # walks through and stops clear of the route
+      start_at_s: 82.5
+      dwell_s: 0.0
