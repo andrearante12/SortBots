@@ -735,6 +735,21 @@
   .tp-clip img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: var(--segbg); }
   .tp-clip figcaption { margin-top: 5px; font-size: .76rem; color: var(--faint); }
   .tp-empty { color: var(--muted); font-size: .84rem; padding: 6px 4px; }
+  /* Gallery: every test's clip side by side, the one picture of what the fleet can
+     do. A grid of the same GIFs the rows show; a test with no clip keeps its place,
+     so the grid also shows what has not been recorded yet. */
+  #tp-view { justify-self: start; font-size: .84rem; } #tp-view button { padding: 3px 12px; }
+  #tests-pane.gallery #tp-list, #tests-pane:not(.gallery) #tp-gallery { display: none; }
+  #tp-gallery { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
+  .tg-tile { position: relative; display: block; width: 100%; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--segbg); color: inherit; text-align: left; cursor: pointer; aspect-ratio: 16 / 10; }
+  .tg-tile:hover { border-color: var(--muted); }
+  .tg-tile img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  /* On the picture, so fixed light-on-dark in both themes (like the camera overlays). */
+  .tg-tile .tg-name { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 16px); padding: 2px 10px; border-radius: 6px; background: rgba(10,12,16,.6); color: #e6eaee; font-size: .82rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tg-tile .tg-note { position: absolute; left: 8px; bottom: 6px; padding: 1px 6px; border-radius: 4px; background: rgba(10,12,16,.6); color: #e6eaee; font-size: .68rem; }
+  .tg-tile.none { display: grid; place-items: center; }
+  .tg-tile.none .tg-name { position: static; transform: none; background: none; color: var(--muted); }
+  .tg-tile.none .tg-note { background: none; color: var(--faint); }
   /* A test owns the session it runs: its Stop would abort the run unscored. */
   #session .card.testing #session-finish, #session .card.testing #session-stop { display: none; }
   #session .card.testing #sp-test-note { display: block; margin: 0; font-size: .86rem; color: var(--muted); }
@@ -1219,8 +1234,13 @@
         <button type="button" class="btn small stop" id="tp-cancel" title="Stop the sim. What the run saw so far is still scored">Stop test</button>
         <pre id="tp-log" hidden></pre>
       </div>
+      <div class="seg" id="tp-view" role="tablist" aria-label="How the tests are shown">
+        <button type="button" data-view="list" class="active" role="tab">List</button>
+        <button type="button" data-view="gallery" role="tab" title="Every test's recorded clip, side by side">Gallery</button>
+      </div>
       <section>
         <div id="tp-list"></div>
+        <div id="tp-gallery"></div>
       </section>
     </div>
     <div id="session-pane">

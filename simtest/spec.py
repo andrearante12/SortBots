@@ -535,7 +535,11 @@ def list_tests() -> list[dict]:
         except SpecError as e:
             section, parked = _filing_of(p)
             out.append({"name": p.stem, "title": p.stem, "section": section, "parked": parked,
-                        "description": "", "status": "invalid", "error": str(e)})
+                        "description": "", "status": "invalid", "error": str(e),
+                        # Its clip was cut on a machine where it does run (a test is
+                        # most often invalid for a map this checkout doesn't have):
+                        # the Tests tab's gallery still shows it.
+                        "clip": _clip_of(p.stem)[0], "clip_kind": _clip_of(p.stem)[1]})
     return out
 
 

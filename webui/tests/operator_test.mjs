@@ -677,6 +677,25 @@ async function main() {
       check(`${vp.label}: a recorded clip loads beside it`,
         await page.eval(`(async () => { const i = document.querySelector('#tp-list .tp-test[data-name="pick_block"] .tp-clip img'); if (!i) return false; await i.decode().catch(() => {}); return i.naturalWidth > 0; })()`));
     }
+    // -- the gallery: every test's clip side by side --------------------------------------
+    await click('#tp-view [data-view="gallery"]');
+    await sleep(200);
+    const tiles = await page.eval(`[...document.querySelectorAll('#tp-gallery .tg-tile')].map((x) => [x.dataset.name, !!x.querySelector('img'), x.querySelector('.tg-note').textContent.trim()])`);
+    check(`${vp.label}: the gallery has a tile for every listed test`, tiles.length === onDisk && !(await visible('#tp-list')) && await visible('#tp-gallery'), String(tiles.length));
+    const media = (n) => ['gif', 'preview.gif'].some((x) => fs.existsSync(path.join(REPO_ROOT, 'webui', 'test_media', `${n}.${x}`)));
+    check(`${vp.label}: tiles with a clip show it, the rest say none is recorded`,
+      tiles.every(([n, img, note]) => img === media(n) && (img || /No clip recorded yet/.test(note))), JSON.stringify(tiles.filter(([n, img]) => img !== media(n))));
+    check(`${vp.label}: recorded tiles come first`, tiles.map(([, img]) => img).join('').indexOf('falsetrue') < 0);
+    if (fs.existsSync(path.join(REPO_ROOT, 'webui', 'test_media', 'pick_block.gif'))) {
+      const note = (tiles.find(([n]) => n === 'pick_block') || [])[2];
+      const prev = (tiles.find(([n]) => n === 'step_out_stop') || [])[2];
+      check(`${vp.label}: a passing clip and a preview clip are captioned apart`, /^Passing run/.test(note) && (!prev || !/Passing/.test(prev) || !fs.existsSync(path.join(REPO_ROOT, 'webui', 'test_media', 'step_out_stop.preview.gif')) || fs.existsSync(path.join(REPO_ROOT, 'webui', 'test_media', 'step_out_stop.gif'))), `${note} / ${prev}`);
+    }
+    await shot(`${vp.label}-tests-gallery`);
+    await click('#tp-gallery .tg-tile[data-name="place_block"]');
+    await sleep(150);
+    check(`${vp.label}: a tile opens its test in the list`, await visible('#tp-list') && !(await visible('#tp-gallery')) && await visible('#tp-list .tp-test[data-name="place_block"] .tp-more'));
+    await click('#tp-list .tp-test[data-name="place_block"] .tp-disc');
     await page.eval(`(() => { const c = document.querySelector('#tp-list .tp-test[data-name="pick_block"]'); c.querySelector('[data-repeats]').value = '2'; c.querySelector('[data-run]').click(); })()`);
     await sleep(400);
     const posted = JSON.parse(await page.eval(`JSON.stringify(window.__testPosts)`));
