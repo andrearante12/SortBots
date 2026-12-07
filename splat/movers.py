@@ -26,9 +26,17 @@ keyframes a metre apart, and "it may move before the next visit" is the whole po
 the list (configs/splat.yaml `mask.classes`) holds furniture the robot's `if_moving` rule
 keeps, and leaves out boxes and pallets, which are the stock on the shelves.
 
-A missed detection puts the object back for that keyframe: the mask thins a chair out, the
-drop model's view count and Clean do the rest. Not seen: the floor under a chair no other
-keyframe looked at stays a hole (Clean's floor fill covers it).
+The detector alone is not enough. It misses a chair in some keyframes (far off, half out
+of frame, another colour), and each of those paints it back: the first masked build of
+seh6040_4 (2026-12-07; 361 of 419 keyframes masked, 817 chair masks) still had nearly
+every chair. So the masks are made to agree in 3D (vote): every keyframe's depth goes
+into 5 cm cubes, a cube that was masked in a fair share of the keyframes that saw it is
+a mover, and every pixel whose depth lands in one is masked in every keyframe, found
+there or not. The floor under a chair and the desk beside it are seen unmasked far more
+often than masked, so they are not voted out with it.
+
+Not seen: the floor under a chair no other keyframe looked at stays a hole (Clean's floor
+fill covers it).
 
     python3 splat/movers.py DATASET_DIR
 """
@@ -58,6 +66,15 @@ DEFAULTS = {
     # blurred outline, and that rim alone is enough to train a ghost of the chair.
     "grow_px": 6,
     "segment_config": "configs/dynamic_segment.yaml",
+    # The 3D vote (vote()). A cube is a mover when at least vote_min_views keyframes
+    # masked it and those are vote_frac of all that saw it.
+    "vote": True,
+    "vote_voxel_m": 0.05,
+    "vote_frac": 0.25,      # a chair found in a quarter of its views is a chair in all of them
+    "vote_min_views": 3,
+    "vote_depth_max": 5.0,  # m: as the drop model's; D435 depth past this smears across cubes
+    "vote_decimate": 2,
+    "vote_close_px": 3,     # of the decimated image
 }
 
 
@@ -111,6 +128,84 @@ def frame_mask(rgb: np.ndarray, det, seg, cfg: dict | None = None):
     if not found:
         return None, []
     return grow(mask, int(c["grow_px"])), found
+
+
+def _cubes(depth_m: np.ndarray, f: dict, voxel: float, dec: int, depth_max: float):
+    """One keyframe's depth -> (packed cube key per valid pixel, v, u) on the decimated grid."""
+    z = depth_m[::dec, ::dec].astype(np.float64)
+    v, u = np.nonzero((z > 0.3) & (z <= depth_max))
+    zz = z[v, u]
+    dh, dw = depth_m.shape
+    sx, sy = dw / f["w"], dh / f["h"]              # depth may be stored at another size
+    cam = np.column_stack([(u * dec - f["cx"] * sx) / (f["fl_x"] * sx) * zz,
+                           (v * dec - f["cy"] * sy) / (f["fl_y"] * sy) * zz, zz])
+    T = np.asarray(f["transform_matrix"], np.float64)
+    ijk = np.floor((cam @ T[:3, :3].T + T[:3, 3]) / voxel).astype(np.int64) + (1 << 20)
+    return (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2], v, u
+
+
+def vote(ds_dir: Path, cfg: dict | None = None, log=print, should_stop=None) -> dict | None:
+    """Make the masks under ds_dir agree in 3D (the module docstring). Rewrites them.
+    -> {voxels, frames_added, masked}, or None for a keyframe set with no depth or no mask,
+    which is left as it is."""
+    from PIL import Image
+
+    c = {**DEFAULTS, **(cfg or {})}
+    ds_dir = Path(ds_dir)
+    meta = json.loads((ds_dir / "transforms.json").read_text())
+    scale = float(meta.get("depth_unit_scale_factor", 0.001))
+    frames = [f for f in meta.get("frames", []) if f.get("depth_file_path")]
+    voxel, dec = float(c["vote_voxel_m"]), max(1, int(c["vote_decimate"]))
+
+    def depth_of(f):
+        return np.asarray(Image.open(ds_dir / f["depth_file_path"]), dtype=np.float32) * scale
+
+    seen, hit = [], []
+    for f in frames:
+        if should_stop and should_stop():
+            raise InterruptedError("cancelled")
+        d = depth_of(f)
+        keys, v, u = _cubes(d, f, voxel, dec, float(c["vote_depth_max"]))
+        seen.append(np.unique(keys))
+        m = load(ds_dir, f, (d.shape[1], d.shape[0]))
+        if m is not None:
+            hit.append(np.unique(keys[m[::dec, ::dec][v, u]]))
+    if not hit:
+        return None
+    sk, sn = np.unique(np.concatenate(seen), return_counts=True)
+    hk, hn = np.unique(np.concatenate(hit), return_counts=True)
+    views = sn[np.searchsorted(sk, hk)]
+    movers = hk[(hn >= int(c["vote_min_views"])) & (hn >= float(c["vote_frac"]) * views)]
+    added = masked = 0
+    for f in frames:
+        if should_stop and should_stop():
+            raise InterruptedError("cancelled")
+        d = depth_of(f)
+        keys, v, u = _cubes(d, f, voxel, dec, float(c["vote_depth_max"]))
+        low = np.zeros(d[::dec, ::dec].shape, bool)
+        low[v, u] = np.isin(keys, movers)
+        if low.any() and int(c["vote_close_px"]) > 0:
+            # A cube on a surface seen edge-on gets a pixel in few keyframes and misses the
+            # vote, while its neighbours pass: the holes that leaves inside an object close.
+            from scipy import ndimage
+            n = int(c["vote_close_px"])
+            low = ndimage.binary_closing(np.pad(low, n), iterations=n)[n:-n, n:-n]
+        p = mask_path(ds_dir, f)
+        had = p.is_file()
+        masked += had or bool(low.any())
+        if not low.any():
+            continue
+        w, h = Image.open(ds_dir / f["file_path"]).size
+        full = grow(np.asarray(Image.fromarray(low).resize((w, h), Image.NEAREST)), int(c["grow_px"]))
+        if had:
+            # Added to what the detector found here, never instead of it: a pose a few cm
+            # off puts part of a chair in the next cube over, and that part must stay masked.
+            full = full | load(ds_dir, f, (w, h))
+        Image.fromarray(full.astype(np.uint8) * 255).save(p)
+        added += not had
+    log(f"  vote: {len(movers)} cubes of {voxel * 100:.0f} cm are movers; "
+        f"{added} keyframes masked that the detector missed")
+    return {"voxels": int(len(movers)), "frames_added": int(added), "masked": int(masked)}
 
 
 def open_models(cfg: dict | None = None):
@@ -173,6 +268,10 @@ def build(ds_dir: Path, cfg: dict | None = None, log=print, should_stop=None, mo
             "pixels_frac": round(pixels / total, 4) if total else 0.0,
             "classes": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
             "asked": list(c["classes"])}
+    v = vote(ds_dir, c, log=log, should_stop=should_stop) if c["vote"] and masked else None
+    if v:
+        info["vote"] = {k: v[k] for k in ("voxels", "frames_added")}
+        info["detected"], info["masked"] = masked, v["masked"]
     (ds_dir / INFO_NAME).write_text(json.dumps(info, indent=1))
     return info
 
