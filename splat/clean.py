@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -83,9 +84,16 @@ DEFAULTS = {
     "fill_cell_m": 0.04,     # one patch per cell of this size
     "fill_alpha": 0.30,      # a floor gaussian this opaque covers its cell
     "fill_reach_m": 1.5,     # no patch further than this from floor that was seen
+    # which side was seen (sides())
+    "sided": True,
+    "side_flat_ratio": 0.5,  # thinnest / middle axis under this: flat enough to have a side
+    "side_range_m": 6.0,     # a camera further off than this did not see it (depth_max + slack)
+    "side_fov_deg": 50.0,    # ...nor one it is this far off the axis of
+    "side_both_frac": 0.2,   # this share of the views from the other side: seen from both
 }
 RULES = ("near", "band", "opacity", "size", "needle")
 OUT_NAME = "model.clean.splat"
+INFO_NAME = "clean.json"     # the summary, beside it: the worker reads `sided` from here
 
 
 class CleanError(RuntimeError):
@@ -221,6 +229,106 @@ def floor_patches(kept: np.ndarray, outline: Outline, floor_z: float, cfg: dict)
     return out
 
 
+def _quat(splat: np.ndarray) -> np.ndarray:
+    q = (splat["rot"].astype(np.float64) - 128.0) / 128.0
+    return q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-9)
+
+
+def _axes(q: np.ndarray) -> np.ndarray:
+    """wxyz quaternions -> rotation matrices; column j is the gaussian's axis j in the map."""
+    w, x, y, z = q.T
+    return np.stack([
+        np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], 1),
+        np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], 1),
+        np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], 1)], 1)
+
+
+def _qmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    aw, ax, ay, az = a.T
+    bw, bx, by, bz = b.T
+    return np.stack([aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
+                     aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw], 1)
+
+
+def side_normals(splat: np.ndarray, flat_ratio: float = DEFAULTS["side_flat_ratio"]):
+    """What the viewer reads back out of a sided splat: (unit normals, one-sided mask).
+
+    The normal is the thinnest axis as the quaternion has it; one-sided is w >= 0 on a
+    gaussian flat enough to have a side. operator_splat.js does the same sums."""
+    q = _quat(splat)
+    s = np.sort(splat["scale"].astype(np.float64), axis=1)
+    k = np.argmin(splat["scale"], axis=1)
+    n = _axes(q)[np.arange(len(splat)), :, k]
+    flat = s[:, 0] <= flat_ratio * s[:, 1]
+    return n, flat & (splat["rot"][:, 0] >= 128)
+
+
+def sides(splat: np.ndarray, c2w: np.ndarray, cfg: dict | None = None) -> tuple[np.ndarray, int]:
+    """Write into each gaussian's quaternion which side of it the cameras saw.
+
+    The robot looks at a wall, a cabinet or a chair back from where it drove, and the
+    trainer only ever had to make the gaussians look right from there. Seen from behind
+    they are whatever was left over: smears and needles, which is all an orbit round the
+    outside of the room showed (2026-12-07). Nothing was measured from there, so the
+    honest picture is nothing: the viewer drops a gaussian it is behind, and the room
+    opens up like a doll's house.
+
+    No bytes to spare in the .splat, and none needed. A gaussian is the same turned half
+    round one of its own axes, so its thinnest axis can be made to point AT the cameras
+    that saw it; and q and -q are the same rotation, so the sign of w is free to say
+    whether there is a side at all: w >= 0 one-sided, w < 0 seen from both sides, or too
+    round to have one, or seen by no camera we know of. Returns (splat, how many one-sided).
+    """
+    c = {**DEFAULTS, **(cfg or {})}
+    out = splat.copy()
+    q = _quat(out)
+    k = np.argmin(out["scale"], axis=1)
+    s = np.sort(out["scale"].astype(np.float64), axis=1)
+    n = _axes(q)[np.arange(len(out)), :, k]
+    cam, fwd = c2w[:, :3, 3], c2w[:, :3, 2]                 # OpenCV: z looks forward
+    cos_fov = math.cos(math.radians(float(c["side_fov_deg"])))
+    front, back = np.zeros(len(out)), np.zeros(len(out))
+    pos = out["pos"].astype(np.float64)
+    for a in range(0, len(out), 20000):                     # N x K at once is gigabytes
+        v = cam[None] - pos[a:a + 20000, None]              # gaussian -> camera
+        d = np.linalg.norm(v, axis=2)
+        v /= np.maximum(d, 1e-6)[..., None]
+        saw = (d < float(c["side_range_m"])) & (-(v * fwd[None]).sum(2) > cos_fov)
+        w = saw / np.maximum(d, 0.3) ** 2                   # a close look counts for more
+        f = (v * n[a:a + 20000, None]).sum(2)
+        front[a:a + 20000] = (w * (f > 0)).sum(1)
+        back[a:a + 20000] = (w * (f < 0)).sum(1)
+    seen = front + back
+    flip = back > front
+    one = (s[:, 0] <= float(c["side_flat_ratio"]) * s[:, 1]) & (seen > 0) \
+        & (np.minimum(front, back) <= float(c["side_both_frac"]) * seen)
+    # Half a turn about another of its own axes: the thinnest now points the other way.
+    turn = np.zeros((len(out), 4))
+    turn[np.arange(len(out)), 1 + (k + 1) % 3] = 1.0
+    q = np.where((flip & one)[:, None], _qmul(q, turn), q)
+    b = np.clip(np.rint(q * 128.0 + 128.0), 0, 255)
+    neg = np.clip(256.0 - b, 0, 255)                        # -q, as bytes
+    b = np.where(((b[:, 0] >= 128) != one)[:, None], neg, b)
+    b[~one & (b[:, 0] >= 128), 0] = 127                     # w = 0 exactly: its own negative
+    out["rot"] = b.astype(np.uint8)
+    return out, int(one.sum())
+
+
+def read_cameras(job_dir: Path) -> np.ndarray | None:
+    """The keyframes' c2w, (K, 4, 4): as training corrected them, else the dataset's when
+    the job kept it; None when the job has neither (then nothing is given a side)."""
+    for f, pick in ((job_dir / "keyframe_poses.json", lambda d: d),
+                    (job_dir / "dataset" / "transforms.json",
+                     lambda d: [x["transform_matrix"] for x in d["frames"]])):
+        try:
+            m = np.asarray(pick(json.loads(f.read_text())), dtype=np.float64)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if m.ndim == 3 and m.shape[1:] == (4, 4) and len(m):
+            return m
+    return None
+
+
 def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | None = None):
     """-> (kept gaussians in their original order, then any floor patches; summary)."""
     c = {**DEFAULTS, **(cfg or {})}
@@ -259,6 +367,14 @@ def build(job_dir: Path, cfg: dict | None = None, log=print) -> dict:
     out, summary = clean(splat, centres, float(meta["floor_z"]), cfg)
     if not len(out):
         raise CleanError("no gaussian is near the drop model (is it the same map and frame?)")
+    c = {**DEFAULTS, **(cfg or {})}
+    cams = read_cameras(job_dir) if c["sided"] else None
+    summary["sided"] = 0
+    if cams is not None:
+        out, summary["sided"] = sides(out, cams, c)
+        log(f"  clean: {summary['sided']} of {len(out)} gaussians seen from one side only")
+    # The summary first: a viewer told "sided" must never get a file that is not.
+    (job_dir / INFO_NAME).write_text(json.dumps(summary))
     write_splat(job_dir / OUT_NAME, out)
     r = summary["removed"]
     log(f"  clean: kept {summary['kept']} of {summary['gaussians']} gaussians "

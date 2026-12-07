@@ -69,6 +69,15 @@ function makeSplat(n) {
   return buf;
 }
 const SPLAT = makeSplat(N_GAUSSIANS);
+// One flat red gaussian standing in the y-z plane at (2, 3, 1), its thin axis (+x, identity
+// quaternion, w >= 0) the side it was seen from: what splat/clean.py sides() writes.
+const ONE_SIDED = (() => {
+  const b = makeSplat(1);
+  b.writeFloatLE(2, 0); b.writeFloatLE(3, 4); b.writeFloatLE(1, 8);
+  b.writeFloatLE(0.004, 12); b.writeFloatLE(0.4, 16); b.writeFloatLE(0.4, 20);
+  b[24] = 255; b[25] = 0; b[26] = 0; b[27] = 255;
+  return b;
+})();
 
 const tmpDirs = [];
 const tmpDir = (prefix) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
@@ -214,7 +223,7 @@ function startFakeWorker() {
     }
     if (url.pathname.startsWith(`/splats/${MAP}/`)) {
       worker.splatRequests.push(url.pathname);
-      const body = url.pathname.endsWith('.clean.splat') ? SPLAT.subarray(0, 32 * N_CLEAN) : SPLAT;
+      const body = url.pathname.includes('sided') ? ONE_SIDED : url.pathname.endsWith('.clean.splat') ? SPLAT.subarray(0, 32 * N_CLEAN) : SPLAT;
       res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream', 'Content-Length': body.length });
       return res.end(body);
     }
@@ -430,6 +439,38 @@ async function browserChecks() {
   await page.eval(`(() => { const p = document.getElementById('splat-pick'); p.value = p.options[0].value; p.dispatchEvent(new Event('change')); })()`);
   await waitFor(() => infoHas(N_CLEAN), { what: 'cleaned splat again' });
   check('the choice is kept across splats', last().endsWith('.clean.splat'), last());
+
+  // C3. a cleaned copy whose gaussians carry the side they were seen from: drawn from that
+  // side, not from behind. The same bytes in a file not marked sided show from both.
+  const RED = `(() => { const c = document.querySelector('#cloud canvas.splat-canvas'); const gl = c.getContext('webgl2');
+    const px = new Uint8Array(c.width * c.height * 4); gl.readPixels(0, 0, c.width, c.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let n = 0; for (let i = 0; i < px.length; i += 4) if (px[i] > 120 && px[i + 1] < 60) n++; return n; })()`;
+  const lookFrom = async (x) => {
+    await page.eval(`(() => { const c = window.sortbotsCloud.camera, k = window.sortbotsCloud.controls;
+      k.target.set(2, 3, 1); c.position.set(${x}, 3, 1.2); k.update(); k.dispatchEvent({ type: 'change' }); })()`);
+    await sleep(700);
+    return page.eval(RED);
+  };
+  for (const [job, sided] of [['plain', false], ['sided', true]]) {
+    worker.splats.unshift({ ...worker.splats[0], job: `${MAP}-${job}`, url: `/splats/${MAP}/${MAP}-${job}-sided.splat`,
+      clean_url: `/splats/${MAP}/${MAP}-${job}-sided.clean.splat`, clean_gaussians: 1, clean_sided: sided });
+  }
+  await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
+  await page.eval(`document.querySelector('#cl-mode [data-m="splat"]').click()`);
+  const pickJob = async (job) => {
+    await waitFor(() => page.eval(`[...document.querySelectorAll('#splat-pick option')].some((o) => o.value.includes('${job}-sided'))`), { what: `${job} in the list` });
+    const n0 = worker.splatRequests.length;
+    await page.eval(`(() => { const p = document.getElementById('splat-pick'); p.value = [...p.options].find((o) => o.value.includes('${job}-sided')).value; p.dispatchEvent(new Event('change')); })()`);
+    await waitFor(() => worker.splatRequests.length > n0, { what: `${job} to load` });
+    await sleep(500);
+  };
+  await pickJob('sided');
+  const front = await lookFrom(6), behind = await lookFrom(-2);
+  check('a one-sided gaussian is drawn from the side it was seen from', front > 200, `${front} red px`);
+  check('...and not from behind', behind === 0, `${behind} red px`);
+  await pickJob('plain');
+  const pf = await lookFrom(6), pb = await lookFrom(-2);
+  check('a splat not marked sided is drawn from both sides', pf > 200 && pb > 200, `${pf} / ${pb} red px`);
 
   // D. back to the point cloud: splat hidden, polls stop, the cloud subscribed again.
   await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);

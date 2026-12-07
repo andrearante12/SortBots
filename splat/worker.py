@@ -377,6 +377,12 @@ class Worker:
                 if c.is_file():
                     s["clean_url"] = f"/splats/{j.map}/{j.id}.clean.splat"
                     s["clean_gaussians"] = c.stat().st_size // 32
+                    # Its gaussians carry which side the cameras saw (clean.sides): the
+                    # viewer may hide one it is behind. From clean.json, written with it.
+                    try:
+                        s["clean_sided"] = bool(json.loads((j.dir / clean.INFO_NAME).read_text()).get("sided"))
+                    except (OSError, ValueError):
+                        s["clean_sided"] = False
                 out.append(s)
         return out
 

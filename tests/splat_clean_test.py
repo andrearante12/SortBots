@@ -118,7 +118,7 @@ def test_build_writes_beside_the_raw_splat(tmp_path):
     raw.tofile(tmp_path / "model.splat")
     lines = []
     s = C.build(tmp_path, NO_FILL, log=lines.append)
-    assert s == {"gaussians": 2, "kept": 1, "floor_patches": 0,
+    assert s == {"gaussians": 2, "kept": 1, "floor_patches": 0, "sided": 0,
                  "removed": {"near": 1, "band": 0, "opacity": 0, "size": 0, "needle": 0}}
     assert (tmp_path / "model.clean.splat").stat().st_size == 32
     assert (tmp_path / "model.splat").read_bytes() == raw.tobytes()      # untouched
@@ -224,3 +224,71 @@ def test_the_wider_cube_set_is_used_when_the_model_has_one(tmp_path):
     rec["ix"], rec["iy"], rec["iz"] = 12, 12, 14           # a cube at the shelf, in the wide set only
     np.concatenate([np.fromfile(tmp_path / "drop.bin", BIN_DTYPE), rec]).tofile(tmp_path / WIDE_NAME)
     assert C.build(tmp_path, NO_FILL, log=lambda m: None)["kept"] == 2
+
+
+# -- which side the cameras saw (clean.sides) ------------------------------------------------
+
+def camera(pos, look_at):
+    """An OpenCV c2w at pos, z towards look_at."""
+    pos, look_at = np.asarray(pos, float), np.asarray(look_at, float)
+    z = (look_at - pos) / np.linalg.norm(look_at - pos)
+    x = np.cross(z, [0, 0, 1.0]); x /= np.linalg.norm(x)
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = x, np.cross(z, x), z, pos
+    return m
+
+
+def wall(pos, rot=(255, 128, 128, 128)):
+    """A flat gaussian standing in the y-z plane: its thin axis is x (identity rotation)."""
+    g = gaussian(pos, scale=(0.005, 0.05, 0.05))
+    g["rot"] = rot
+    return g
+
+
+WALL = (2.0, 0.0, 1.0)
+INSIDE = [camera((0.0, y, 1.1), WALL) for y in (-0.5, 0.0, 0.5)]      # the room side: -x
+OUTSIDE = [camera((4.0, y, 1.1), WALL) for y in (-0.5, 0.0, 0.5)]
+
+
+def test_a_wall_gets_the_side_the_cameras_were_on():
+    # Whichever way its quaternion happened to have the thin axis, it ends up pointing
+    # at the cameras, and the gaussian itself is the same gaussian.
+    for rot in ((255, 128, 128, 128), (128, 128, 255, 128)):          # identity; half a turn about y
+        g = wall(WALL, rot)
+        out, n = C.sides(g, np.array(INSIDE))
+        normal, one = C.side_normals(out)
+        assert n == 1 and one[0] and normal[0, 0] < -0.99, (rot, normal, out["rot"])
+        cov = lambda s: (lambda R: R @ np.diag(s["scale"][0].astype(float) ** 2) @ R.T)(C._axes(C._quat(s))[0])
+        assert np.allclose(cov(out), cov(g), atol=1e-6)
+        assert (out["pos"] == g["pos"]).all() and (out["rgba"] == g["rgba"]).all()
+    out, _ = C.sides(wall(WALL), np.array(OUTSIDE))
+    assert C.side_normals(out)[0][0, 0] > 0.99
+
+
+def test_seen_from_both_sides_round_or_unseen_has_no_side():
+    both, n = C.sides(wall(WALL), np.array(INSIDE + OUTSIDE))
+    assert n == 0 and not C.side_normals(both)[1][0] and both["rot"][0, 0] < 128
+    ball = gaussian(WALL, scale=(0.05, 0.05, 0.04))
+    assert C.sides(ball, np.array(INSIDE))[1] == 0
+    far = [camera((40.0, 0.0, 1.1), WALL)]                            # out of range
+    assert C.sides(wall(WALL), np.array(far))[1] == 0
+    away = [camera((0.0, 0.0, 1.1), (-5.0, 0.0, 1.1))]                # looking the other way
+    assert C.sides(wall(WALL), np.array(away))[1] == 0
+    # One stray view from behind among many from the front is not "both".
+    out, n = C.sides(wall(WALL), np.array(INSIDE * 3 + OUTSIDE[:1]))
+    assert n == 1 and C.side_normals(out)[0][0, 0] < -0.99
+
+
+def test_build_marks_sides_only_when_the_job_has_its_cameras(tmp_path):
+    write_drop(tmp_path, floor_cubes())
+    np.concatenate([gaussian(ON_FLOOR)]).tofile(tmp_path / "model.splat")
+    s = C.build(tmp_path, NO_FILL, log=lambda m: None)
+    assert s["sided"] == 0 and json.loads((tmp_path / C.INFO_NAME).read_text())["sided"] == 0
+    (tmp_path / "keyframe_poses.json").write_text(json.dumps(
+        [camera((0.0, 0.0, 1.1), ON_FLOOR).tolist(), camera((1.0, 0.0, 1.1), ON_FLOOR).tolist()]))
+    s = C.build(tmp_path, NO_FILL, log=lambda m: None)
+    out = np.fromfile(tmp_path / C.OUT_NAME, SPLAT_DTYPE)
+    normal, one = C.side_normals(out)
+    assert s["sided"] == 1 and one[0] and normal[0, 2] > 0.99          # the floor faces up
+    assert json.loads((tmp_path / C.INFO_NAME).read_text())["sided"] == 1
+    assert C.build(tmp_path, {**NO_FILL, "sided": False}, log=lambda m: None)["sided"] == 0

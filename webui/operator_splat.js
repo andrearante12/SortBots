@@ -20,6 +20,13 @@
 // low-pass so it renders like it trained, and rendering is on demand only —
 // the page shares the GPU with Isaac Sim on the workstation.
 //
+// A "sided" splat (splat/clean.py sides(), 2026-12-07) says in each quaternion which side of
+// a flat gaussian the cameras saw: its thinnest axis points at them, and w >= 0 means it has
+// one side. Such a gaussian is not drawn from behind. The robot never looked at the back of a
+// wall or a cabinet, so what is there is leftover smear; hidden, the room is seen INTO from
+// outside instead of through its own back. Only for a file the worker says is sided: in any
+// other the sign of w and the way the axis points are whatever training left.
+//
 // The splat is trained post-run by splat/worker.py on the WORKSTATION, never on the
 // Jetson. This page may be served by the Jetson's serve.py, so the worker is another
 // origin: its URL is ?splat_worker= or /api/splat/config, and every request is CORS.
@@ -30,7 +37,7 @@
 (function () {
   const WORKER_SRC = `
   "use strict";
-  let buffer = null, count = 0, f32 = null, u8 = null, lastView = null, sorting = false, pendingView = null;
+  let buffer = null, count = 0, f32 = null, u8 = null, lastView = null, sorting = false, pendingView = null, sided = false;
 
   function packHalf2x16(x, y) {
     return (toHalf(x) | (toHalf(y) << 16)) >>> 0;
@@ -74,7 +81,7 @@
         (u8[32 * i + 28 + 0] - 128) / 128, (u8[32 * i + 28 + 1] - 128) / 128,
         (u8[32 * i + 28 + 2] - 128) / 128, (u8[32 * i + 28 + 3] - 128) / 128,
       ];
-      const M = [
+      const R = [
         1.0 - 2.0 * (rot[2] * rot[2] + rot[3] * rot[3]),
         2.0 * (rot[1] * rot[2] + rot[0] * rot[3]),
         2.0 * (rot[1] * rot[3] - rot[0] * rot[2]),
@@ -84,7 +91,22 @@
         2.0 * (rot[1] * rot[3] + rot[0] * rot[2]),
         2.0 * (rot[2] * rot[3] - rot[0] * rot[1]),
         1.0 - 2.0 * (rot[1] * rot[1] + rot[2] * rot[2]),
-      ].map((k, j) => k * scale[Math.floor(j / 3)]);
+      ];
+      const M = R.map((k, j) => k * scale[Math.floor(j / 3)]);
+      // The side it was seen from, in the centre texel's spare word: bit 30, then the
+      // normal (the thinnest axis, as stored) at 10 bits a component. Same test as
+      // clean.side_normals: w >= 0 and thinnest <= half the middle axis.
+      if (sided && u8[32 * i + 28] >= 128) {
+        let k = 0;
+        if (scale[1] < scale[k]) k = 1;
+        if (scale[2] < scale[k]) k = 2;
+        const mid = scale[0] + scale[1] + scale[2] - scale[k] - Math.max(scale[0], scale[1], scale[2]);
+        const n = [R[3 * k], R[3 * k + 1], R[3 * k + 2]], len = Math.hypot(n[0], n[1], n[2]);
+        if (scale[k] <= 0.5 * mid && len > 1e-6) {
+          const p = (v) => Math.max(0, Math.min(1023, Math.round((v / len + 1) * 511.5)));
+          texdata[8 * i + 3] = ((1 << 30) | p(n[0]) | (p(n[1]) << 10) | (p(n[2]) << 20)) >>> 0;
+        }
+      }
       const s = [
         M[0] * M[0] + M[3] * M[3] + M[6] * M[6],
         M[0] * M[1] + M[3] * M[4] + M[6] * M[7],
@@ -152,6 +174,7 @@
       f32 = new Float32Array(buffer, 0, count * 8);
       u8 = new Uint8Array(buffer, 0, count * 32);
       lastView = null;
+      sided = !!m.sided;
       buildTexture();
     } else if (m.type === "view") {
       // Coalesce: views that queued up behind a running sort just overwrite
@@ -172,12 +195,21 @@
   uniform mat4 projection, view;
   uniform vec2 focal;
   uniform vec2 viewport;
+  uniform vec3 camPos;
   in vec2 position;
   in int index;
   out vec4 vColor;
   out vec2 vPosition;
   void main () {
     uvec4 cen = texelFetch(u_texture, ivec2((uint(index) & 0x3ffu) << 1, uint(index) >> 10), 0);
+    float side = 1.0;
+    if ((cen.w >> 30) == 1u) {
+      // One-sided, and we may be behind it. Faded over a few degrees, not cut: an orbit
+      // past a wall's plane should not pop it.
+      vec3 n = vec3(float(cen.w & 0x3ffu), float((cen.w >> 10) & 0x3ffu), float((cen.w >> 20) & 0x3ffu)) / 511.5 - 1.0;
+      side = smoothstep(-0.30, -0.05, dot(n, normalize(camPos - uintBitsToFloat(cen.xyz))));
+      if (side <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+    }
     vec4 cam = view * vec4(uintBitsToFloat(cen.xyz), 1);
     vec4 pos2d = projection * cam;
     float clip = 1.2 * pos2d.w;
@@ -208,6 +240,7 @@
     vec2 minorAxis = min(sqrt(2.0 * lambda2), 1024.0) * vec2(diagonalVector.y, -diagonalVector.x);
     vColor = clamp(pos2d.z / pos2d.w + 1.0, 0.0, 1.0) *
       vec4((cov.w) & 0xffu, (cov.w >> 8) & 0xffu, (cov.w >> 16) & 0xffu, (cov.w >> 24) & 0xffu) / 255.0;
+    vColor.a *= side;
     vPosition = position;
     vec2 vCenter = vec2(pos2d) / pos2d.w;
     gl_Position = vec4(vCenter + position.x * majorAxis / viewport + position.y * minorAxis / viewport, 0.0, 1.0);
@@ -256,7 +289,7 @@
       gl.useProgram(prog);
       this.prog = prog;
       this.u = {};
-      for (const n of ["projection", "view", "focal", "viewport", "u_texture"]) {
+      for (const n of ["projection", "view", "focal", "viewport", "camPos", "u_texture"]) {
         this.u[n] = gl.getUniformLocation(prog, n);
       }
       this.vao = gl.createVertexArray();
@@ -300,8 +333,9 @@
       this.canvas.style.display = on ? "block" : "none";
     }
 
-    // Fetch a .splat and upload it. onProgress(fraction) while downloading.
-    async load(url, onProgress) {
+    // Fetch a .splat and upload it. onProgress(fraction) while downloading. sided: the
+    // worker says this file's gaussians carry the side they were seen from (see the top).
+    async load(url, onProgress, sided = false) {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
       const total = Number(res.headers.get("Content-Length")) || 0;
@@ -326,7 +360,7 @@
       return new Promise((resolve) => {
         this._loaded = resolve;
         this.drawCount = 0;
-        this.worker.postMessage({ type: "load", buffer: copy }, [copy]);
+        this.worker.postMessage({ type: "load", buffer: copy, sided }, [copy]);
       });
     }
 
@@ -396,6 +430,8 @@
       gl.uniformMatrix4fv(this.u.view, false, v);
       gl.uniform2fv(this.u.focal, new Float32Array([fx, fy]));
       gl.uniform2fv(this.u.viewport, new Float32Array([w, h]));
+      const cw = camera.matrixWorld.elements;
+      gl.uniform3f(this.u.camPos, cw[12], cw[13], cw[14]);
       gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, this.drawCount);
     }
   }
@@ -502,7 +538,7 @@
       ui.pick.textContent = "";
       cleanUrls.clear();
       for (const sp of splats) {
-        if (sp.clean_url) cleanUrls.set(sp.url, { url: sp.clean_url, gaussians: sp.clean_gaussians });
+        if (sp.clean_url) cleanUrls.set(sp.url, { url: sp.clean_url, gaussians: sp.clean_gaussians, sided: !!sp.clean_sided });
         const o = document.createElement("option");
         o.value = sp.url;
         const when = sp.finished ? new Date(sp.finished * 1000).toLocaleString() : "";
@@ -566,7 +602,7 @@
       status("loading…");
       message("");
       try {
-        const { count, bounds } = await view.load(url, (f) => status(`loading ${Math.round(f * 100)}%`));
+        const { count, bounds } = await view.load(url, (f) => status(`loading ${Math.round(f * 100)}%`), !!(cleaned && cleaned.sided));
         const sel = ui.pick.selectedOptions[0];
         const total = Number((sel && sel.dataset.gaussians) || 0);
         hooks.setInfo(cleaned && total > count
@@ -665,14 +701,14 @@
       let splats;
       try { ({ splats } = await wfetch("/api/splats")); } catch (e) { return null; }
       const sp = splats.find((s) => s.map === map);   // newest first
-      return sp ? (await workerUrl()) + (sp.clean_url || sp.url) : null;
+      return sp ? { url: (await workerUrl()) + (sp.clean_url || sp.url), sided: !!(sp.clean_url && sp.clean_sided) } : null;
     }
     async function backdrop(map) {
-      const url = await backdropUrl(map);
+      const { url, sided } = (await backdropUrl(map)) || {};
       if (!url || !ensureView()) return false;
       if (url !== loadedUrl) {
         loadedUrl = url;
-        try { await view.load(url); } catch (e) { loadedUrl = null; return false; }
+        try { await view.load(url, null, sided); } catch (e) { loadedUrl = null; return false; }
       }
       view.canvas.classList.add("backdrop");
       view.setVisible(true);
