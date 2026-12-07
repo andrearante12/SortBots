@@ -296,9 +296,14 @@ SPOT_HOVER_M = 0.04
 # held at the pick's own tilt (guided demo, 2026-12-07).
 KNOWN_HOVER_M = 0.02
 KNOWN_BELOW_M = 0.01
-# ...and a table too high for the flat magnet: these magnet pitches (deg, the pick's convention),
-# least tilt first. The guided place solved only at -24 or more; -33 is as far as it was taken.
-PLACE_TILT_DEGS = (-15.0, -21.0, -27.0, -33.0)
+# ...and a table too high for the magnet face-down: the side place (place_mode "side"), the
+# operator's second guided place on table B (2026-12-07). The box, held by its top, is turned
+# over in the air so the magnet faces out from the arm (the side pick's pose: flange along the
+# inward radial, cfg.side_pitch_deg), the box sticking out beyond it, and is lowered onto a side
+# face. The magnet's centre heights over the table: in from SIDE_HOVER_M, felt down to
+# SIDE_FLOOR_M, solving at least to SIDE_CONTACT_M. The guided one let go at 7 cm.
+SIDE_HOVER_M, SIDE_CONTACT_M, SIDE_FLOOR_M = 0.11, 0.07, 0.03
+SIDE_TURN_UP_M = 0.05     # the turn-over pose: this far over the hover, clear of the table
 SPOT_FRAMES = 3                  # depth frames the survey takes the median of (D435 speckle)
 SPOT_LOOK_BELOW_M = 0.08         # no look point given: this far under the table pose's magnet
 SPOT_LOOK_AHEAD_M = (0.30, 0.0, -0.10)   # ...and no table pose either: in front, below the arm
@@ -2117,15 +2122,26 @@ class PickCore:
     def _spot_ik(self, p, seeds, roll):
         """The magnet face on p, pointing down at the pick's taught pitch (the package hangs as
         it was picked), roll fixed; None."""
-        pitch = getattr(self, "place_pitch", None)
+        if getattr(self, "place_mode", None) == "side":
+            # the box sticks out beyond the magnet by its height: the magnet goes half of it
+            # nearer the arm, so the box's middle lands on p
+            p = np.asarray(p, float)
+            r = head_cam.arm_radial(p)
+            h = head_cam.PACKAGE_HEIGHTS_M.get(int(self.place_box), 0.0)
+            t = p - np.array([r[0], r[1], 0.0]) * h / 2.0
+            return self._ik(self.kin, t, list(seeds) + list(self.side_seeds), self.lo, self.hi,
+                            self.hc.magnet_m, roll, tilt_tol_deg=3.0, pitch_deg=self.cfg.side_pitch_deg,
+                            axis=-np.array([r[0], r[1], 0.0]))
         return self._ik(self.kin, p, seeds, self.lo, self.hi, self.hc.magnet_m, roll, tilt_tol_deg=3.0,
-                        pitch_deg=self.cfg.pitch_deg if pitch is None else pitch)
+                        pitch_deg=self.cfg.pitch_deg)
 
     def place_heights(self):
         """(hover, contact, floor) heights over a table plane for the box held now: its own
         height when the registry has one, else the tallest/shortest package bounds."""
         # the box Unload was asked for (place_box), not marker_id: an Unload of "any box" plans
         # the table before it knows which box it will take out
+        if getattr(self, "place_mode", None) == "side":
+            return SIDE_HOVER_M, SIDE_CONTACT_M, SIDE_FLOOR_M
         box = getattr(self, "place_box", None)
         h = None if box is None else head_cam.PACKAGE_HEIGHTS_M.get(int(box))
         if h is None:
@@ -2311,21 +2327,17 @@ class PickCore:
         if len(ii):
             c = np.mean([surface_spot.cell_xyz(s, i, j) for i, j in zip(ii, jj)], 0)
             brg = math.atan2(c[1], c[0] - head_cam.PAN_AXIS_X_M)
-            self.place_pitch = None
+            self.place_mode = None
             band = self.place_band(s["z"], brg, roll)
-            # Too high to set the box down flat, and its height known: tilted, as the operator did
-            # (place_heights). The planner's flat magnet tops out ~16 cm up in the arm's frame;
-            # the guided place on table B (+15 cm) held it ~27 deg nose-down, magnet at +20 cm.
-            # The box's low edge lands first, the feel lets go on contact, and it settles flat.
+            # Too high to set the box down face-down (the magnet down tops out ~16 cm up in the
+            # arm's frame; table B is +15 cm) and the box's height known: the side place
             if band is None and getattr(self, "place_box", None) in head_cam.PACKAGE_HEIGHTS_M:
-                for tilt in PLACE_TILT_DEGS:
-                    self.place_pitch = tilt
-                    band = self.place_band(s["z"], brg, roll)
-                    if band is not None:
-                        self.say(f"the table is high: setting the box down tilted {tilt:+.0f} deg", 8.0)
-                        break
+                self.place_mode = "side"
+                band = self.place_band(s["z"], brg, roll)
+                if band is not None:
+                    self.say("the table is high: turning the box over to set it down on its side", 8.0)
                 else:
-                    self.place_pitch = None
+                    self.place_mode = None
         else:
             band = None
 
@@ -2416,14 +2428,23 @@ class PickCore:
             if not self.move_to(q_u, "MOVING", dps=20.0):
                 return False
             st["lift_tilt_rad"] = 0.0
-        carry_dps = SIDE_CARRY_DPS if st["face"] == "side" else PICK_DPS
+        side = getattr(self, "place_mode", None) == "side"
+        carry_dps = SIDE_CARRY_DPS if st["face"] == "side" or side else PICK_DPS
         if st["rest_q"] is not None and not self.move_to(st["rest_q"], "MOVING", dps=carry_dps):
             return False
-        roll = self.place_roll(spot, float(self.arm_q()[4]))
+        roll = float(self.arm_q()[4]) if side else self.place_roll(spot, float(self.arm_q()[4]))
         path = self.spot_path(spot, roll) or self.spot_path(spot)
         if path is None:
             self.say("the free spot doesn't solve from above any more: Release by hand", 1e9)
             return False
+        if side:
+            # turned over high, then down to the hover: the box swings round in the air, not
+            # into the table's edge (the guided one turned it over at the top of its lift)
+            up = self._spot_ik(np.asarray(spot, float) + [0.0, 0.0, path[0][0] + SIDE_TURN_UP_M],
+                               [path[0][1]], roll)
+            self.say("turning the box over to set it down on its side", 8.0)
+            if up is not None and not self.move_to(up[0], "MOVING", dps=carry_dps):
+                return False
         if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
             return False
         self.torque_limit(cfg.press_torque)
@@ -3020,7 +3041,7 @@ class PickCore:
         ids = tuple(head_cam.PACKAGE_TARGETS_M) if marker_id is None else (int(marker_id),)
         self.marker_id, self.find_ids = ids[0], (ids if len(ids) > 1 else None)
         self.place_box = None if marker_id is None else int(marker_id)
-        self.place_pitch = None
+        self.place_mode = None
         self.place_after = True
         self.abort.clear()
         st["state"], st["plan"], st["visible"] = "lock", None, {}
