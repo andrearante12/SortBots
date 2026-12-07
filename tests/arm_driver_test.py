@@ -562,7 +562,7 @@ def test_the_final_approach_turns_first_then_drives_onto_the_waypoint():
     b = (-2.264, 0.321, math.radians(92))
     turn, dx, dy = ad.approach_move(b, (-2.18, -0.19, math.radians(125)))
     assert turn == pytest.approx(-33, abs=0.5)
-    # in B's own frame: half a metre forward, a few cm to the right
+    # in B's own frame: half a metre forward, a few cm to the left
     assert dx == pytest.approx(0.51, abs=0.02) and dy == pytest.approx(0.07, abs=0.02)
     assert ad.approach_move(b, (b[0], b[1] - 0.02, b[2])) is None   # close enough already
     # a heading-"any" waypoint keeps the robot's heading
