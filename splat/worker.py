@@ -38,7 +38,7 @@ HTTP (default :8082):
   GET  /api/jobs                    newest first
   GET  /api/jobs/<id>               one job
   GET  /api/jobs/<id>/log?offset=N  log tail, same shape as serve.py's session log
-  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?}
+  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?, mask?}
   POST /api/jobs/<id>/cancel
   GET  /api/splats                  finished models, newest first
   GET  /splats/<map>/<job|latest>.splat
@@ -222,7 +222,7 @@ def anchor_scene(manifest: dict, platform: str) -> str:
 class Job:
     def __init__(self, root: Path, map_name: str, source: str, iters: int | None,
                  force: bool, job_id: str | None = None, kind: str = "splat",
-                 refine: bool | None = None):
+                 refine: bool | None = None, mask: bool | None = None):
         self.id = job_id or f"{map_name}-{utcstamp()}"
         self.map = map_name
         self.source = source
@@ -230,6 +230,7 @@ class Job:
         self.iters = iters
         self.force = force
         self.refine = refine            # None: as configs/splat.yaml refine.enabled says
+        self.mask = mask                # None: as mask.enabled says
         self.dir = root / map_name / self.id
         self.state = "queued"
         self.error: str | None = None
@@ -248,7 +249,7 @@ class Job:
             "id": self.id, "map": self.map, "source": self.source, "kind": self.kind,
             "state": self.state,
             "error": self.error, "created": self.created, "finished": self.finished,
-            "iters": self.iters, "result": self.result, "refine": self.refine,
+            "iters": self.iters, "result": self.result, "refine": self.refine, "mask": self.mask,
         }
         prog = self.dir / "progress.json"
         if self.state == "training" and prog.is_file():
@@ -316,7 +317,7 @@ class Worker:
     # -- API -------------------------------------------------------------
 
     def submit(self, map_name, source="local", iters=None, force=False, kind="splat",
-               refine=None) -> Job:
+               refine=None, mask=None) -> Job:
         if not isinstance(map_name, str) or not NAME_RX.match(map_name):
             raise JobError(f"map name {map_name!r} does not match {NAME_RX.pattern}")
         if kind not in KINDS:
@@ -327,14 +328,16 @@ class Worker:
                 raise JobError("iters must be an integer in [100, 100000]")
         if refine is not None and not isinstance(refine, bool):
             raise JobError("refine must be true or false")
+        if mask is not None and not isinstance(mask, bool):
+            raise JobError("mask must be true or false")
         with self.cv:
             for j in [self.current, *self.queue]:
                 if j is not None and j.map == map_name and j.source == source and j.kind == kind:
                     raise JobError(f"{map_name} is already queued or building ({j.id})")
-            job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine)
+            job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask)
             while job.id in self.jobs:   # two submits in the same second
                 time.sleep(1.0)
-                job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine)
+                job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask)
             self.jobs[job.id] = job
             self.queue.append(job)
             job.persist()
@@ -573,11 +576,14 @@ class Worker:
         # (splat/movers.py): the drop model, the trainer and refine all honour the masks.
         # Never a reason to fail the job: without the models the build is what it was.
         mcfg = dict(self.cfg.get("mask") or {})
-        if mcfg.pop("enabled", False):
+        masks = {}     # into job.result again after training: progress.json replaces it
+        if job.mask if job.mask is not None else mcfg.get("enabled", False):
+            mcfg.pop("enabled", None)
             log("masks (splat/movers.py)")
             try:
                 m = movers.build(ds_dir, mcfg, log=log, should_stop=lambda: job.cancel_requested)
-                job.result = {**job.result, "masks": {k: m[k] for k in ("masked", "frames", "classes")}}
+                masks = {"masks": {k: m[k] for k in ("masked", "frames", "classes")}}
+                job.result = {**job.result, **masks}
                 log(f"masks: {m['masked']}/{m['frames']} keyframes, "
                     + (", ".join(f"{k} {v}" for k, v in m["classes"].items()) or "nothing found"))
             except InterruptedError:
@@ -784,7 +790,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 job = WORKER.submit(body.get("map"), body.get("source") or "local",
                                     body.get("iters"), bool(body.get("force")),
-                                    body.get("kind") or "splat", body.get("refine"))
+                                    body.get("kind") or "splat", body.get("refine"),
+                                    body.get("mask"))
             except JobError as e:
                 self._error(400, str(e))
                 return
