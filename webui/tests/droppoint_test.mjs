@@ -144,7 +144,19 @@ function pureChecks() {
 
 // ---------------------------------------------------------------- fake worker
 
-const worker = { posts: [], jobs: [], polls: 0, dropRequests: [],
+// A few gaussians over the table, in the .splat layout (32 bytes each): the picture behind the model.
+function makeSplat(n) {
+  const buf = Buffer.alloc(32 * n);
+  for (let i = 0; i < n; i++) {
+    const o = 32 * i;
+    buf.writeFloatLE(1.2 + 0.6 * ((i * 7) % n) / n, o); buf.writeFloatLE(0.6 + 0.6 * ((i * 3) % n) / n, o + 4); buf.writeFloatLE(0.76, o + 8);
+    for (let k = 0; k < 3; k++) buf.writeFloatLE(0.05, o + 12 + 4 * k);
+    buf.set([200, 60, 60, 255, 255, 128, 128, 128], o + 24);
+  }
+  return buf;
+}
+const SPLAT = makeSplat(400);
+const worker = { posts: [], jobs: [], polls: 0, dropRequests: [], splats: [], splatRequests: [],
   drops: [{ map: MAP, job: `${MAP}-20261009T120000Z`, source: 'local', kind: 'drop', finished: 1791500000,
             count: MODEL.meta.count, surfaces: 1, url: `/drops/${MAP}/${MAP}-20261009T120000Z.json` }] };
 // A NEWER model of another map, listed first: the page must still open the map last looked at.
@@ -158,7 +170,12 @@ function startFakeWorker() {
     const json = (obj, code = 200) => { res.writeHead(code, { ...cors, 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
     const url = new URL(req.url, 'http://x');
     if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
-    if (url.pathname === '/api/splats') return json({ splats: [] });
+    if (url.pathname === '/api/splats') return json({ splats: worker.splats });
+    if (url.pathname.startsWith('/splats/')) {
+      worker.splatRequests.push(url.pathname);
+      res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream', 'Content-Length': SPLAT.length });
+      return res.end(SPLAT);
+    }
     if (url.pathname === '/api/drops') return json({ drops: worker.drops });
     if (url.pathname === '/api/jobs' && req.method === 'GET') {
       worker.polls++;
@@ -525,6 +542,52 @@ async function browserChecks() {
   check('Point cloud gets its orbit limits back', lim2.max === 'Infinity' && lim2.ssp === true, JSON.stringify(lim2));
   check('Point cloud stops polling the worker', worker.polls === p0, `${worker.polls - p0} polls after leaving`);
   check('Point cloud subscribes the live cloud again', s.cloudSubs === 1, s.cloudSubs);
+
+  // The map's splat as the picture behind the model.
+  const LOOK = `(() => { const q = (s) => document.querySelector(s); const d = window.sortbotsCloud.drop; const sc = q('#cloud canvas.splat-canvas');
+    return { seg: !q('#drop3d-look').hidden, on: (q('#drop3d-look button.active') || {}).textContent, behind: d.splatBehind,
+      canvas: !!sc && sc.style.display !== 'none', under: !!sc && sc.classList.contains('backdrop'),
+      z: sc ? getComputedStyle(sc).zIndex : null, surfaces: d.surfaces.length,
+      opacity: d.surfaces.length ? d.surfaces[0].material.opacity : null }; })()`;
+  await page.eval(`document.querySelector('#cl-mode [data-m="drop"]').click()`);
+  await waitFor(() => page.eval(`window.sortbotsCloud.drop.surfaces.length > 0`), { what: 'drop model again' });
+  await sleep(400);
+  let k = await page.eval(LOOK);
+  check('a map with no splat offers no Splat look', !k.seg && !k.behind && !k.canvas, JSON.stringify(k));
+  worker.splats = [{ map: 'other_map', job: 'other_map-20261011T000000Z', gaussians: 400, url: '/splats/other_map/other_map-20261011T000000Z.splat' },
+    { map: MAP, job: `${MAP}-20261009T130000Z`, gaussians: 400, url: `/splats/${MAP}/${MAP}-20261009T130000Z.splat`,
+      clean_url: `/splats/${MAP}/${MAP}-20261009T130000Z.clean.splat`, clean_gaussians: 400 }];
+  await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
+  await page.eval(`document.querySelector('#cl-mode [data-m="drop"]').click()`);
+  await waitFor(() => page.eval(`!document.querySelector('#drop3d-look').hidden`), { what: 'the Splat / Voxels choice' });
+  k = await page.eval(LOOK);
+  check('with a splat of the map the look can be chosen; on software GL it starts on Voxels', k.seg && k.on === 'Voxels' && !k.behind && worker.splatRequests.length === 0, JSON.stringify(k));
+  await page.eval(`document.querySelector('#drop3d-look [data-l="splat"]').click()`);
+  await waitFor(() => page.eval(`window.sortbotsCloud.drop.splatBehind`), { what: 'the splat behind the model' });
+  await sleep(500);
+  k = await page.eval(LOOK);
+  check('Splat draws the map\'s cleaned splat under the model', k.behind && k.canvas && k.under && k.z === '-1'
+        && worker.splatRequests.length === 1 && worker.splatRequests[0] === `/splats/${MAP}/${MAP}-20261009T130000Z.clean.splat`, `${JSON.stringify(k)} ${worker.splatRequests}`);
+  const splatLit = await page.eval(`(() => { const c = document.querySelector('#cloud canvas.splat-canvas'); const gl = c.getContext('webgl2');
+    const px = new Uint8Array(c.width * c.height * 4); gl.readPixels(0, 0, c.width, c.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let n = 0; for (let i = 0; i < px.length; i += 4) if (px[i] > 100) n++; return n; })()`);
+  check('the splat renders behind', splatLit > 50, `${splatLit} px`);
+  const over = await page.eval(LIT_PIXELS);
+  check('the voxels stop drawing colour, the surfaces still draw', over > 20 && over < lit / 2, `${over} lit px, ${lit} as voxels`);
+  await page.eval(`window.sortbotsCloud.drop.pickSurface(0, 1.5, 0.9)`);
+  check('a surface is still what a click hits', (await page.eval(STATE)).pop);
+  await page.eval(`document.querySelector('#drop3d-cancel').click()`);
+  await page.eval(`document.querySelector('#drop3d-look [data-l="voxels"]').click()`);
+  await sleep(300);
+  k = await page.eval(LOOK);
+  check('Voxels puts the model back', !k.behind && !k.canvas && Math.abs(k.opacity - 0.55) < 1e-6 && (await page.eval(LIT_PIXELS)) > 2000, JSON.stringify(k));
+  await page.eval(`document.querySelector('#drop3d-look [data-l="splat"]').click()`);
+  await waitFor(() => page.eval(`window.sortbotsCloud.drop.splatBehind`), { what: 'the splat behind again' });
+  await page.eval(`document.querySelector('#cl-mode [data-m="splat"]').click()`);
+  await sleep(300);
+  k = await page.eval(LOOK);
+  check('Splat mode gets its canvas back on top', k.canvas && !k.under && !k.behind, JSON.stringify(k));
+  await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
 
   check('no uncaught page errors', pageErrors.length === 0, pageErrors.join(' | '));
   fake.close();

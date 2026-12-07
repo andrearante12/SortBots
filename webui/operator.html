@@ -426,7 +426,7 @@
   .float { position: absolute; background: var(--float); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 8px var(--shadow); }
   #tools button { padding: 5px 11px; font-size: .95rem; line-height: 1.2; }
   #view { flex-wrap: nowrap; }
-  #cloud { position: absolute; inset: 0; background: #0a0c10; }
+  #cloud { position: absolute; inset: 0; background: #0a0c10; isolation: isolate; }
   #cloud canvas { width: 100%; height: 100%; display: block; }
   #simview { position: absolute; inset: 0; background: #0a0c10; }
   #simview .pic { position: absolute; inset: 0; background: center / contain no-repeat; }
@@ -483,6 +483,8 @@
   #splat-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   #splat-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
   #cloud canvas.splat-canvas { position: absolute; inset: 0; pointer-events: none; }
+  /* Behind the three.js canvas, in Drop point mode: #cloud isolates, so -1 is still over its own background. */
+  #cloud canvas.splat-canvas.backdrop { z-index: -1; }
   /* Drop point mode (operator_droppoint.js): the model's controls in the bar, the confirm
      at the clicked surface, and a hint on the dark scene. */
   #drop3d-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -998,6 +1000,10 @@
       </div>
       <span id="drop3d-ctl" hidden>
         <select id="drop3d-pick" aria-label="Drop model to show" title="Finished drop models on the splat worker, newest first"></select>
+        <div class="seg" id="drop3d-look" role="group" aria-label="What the model is drawn as" hidden>
+          <button type="button" data-l="splat" class="active" title="The map's splat as the picture, with the drop surfaces over it">Splat</button>
+          <button type="button" data-l="voxels" title="The voxel model itself: what a drop point is checked against">Voxels</button>
+        </div>
         <span class="sep" aria-hidden="true"></span>
         <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a drop model from"></select>
         <button type="button" class="btn small" id="drop3d-build" title="Build a drop model from this saved map on the splat worker (about a minute, no GPU)">Build</button>

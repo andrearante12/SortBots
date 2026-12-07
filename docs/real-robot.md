@@ -471,6 +471,13 @@ same spot within 30 cm of height count as one, the bigger; a top must survive lo
 the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
 task_manager uses `x, y, cls`. A click off every top does nothing.
 
+When the map also has a splat, the bar offers **Splat / Voxels**. Splat (the default, except
+on a browser without GPU WebGL) draws the map's cleaned splat as the picture and the tops
+and waypoints over it; the cubes are still there, unseen, hiding what is behind a wall, and
+the tops built from them are still the only thing a click hits. Voxels shows the cubes
+themselves: the model a drop is checked against. The two can disagree by a few cm where the
+splat's pose correction moved a keyframe.
+
 The model comes from a `kind: "drop"` job: **Build** in the Drop point bar, or
 `curl -X POST -d '{"map": "NAME", "kind": "drop"}' http://<workstation>:8082/api/jobs`. No
 GPU, no Isaac wait. A splat job builds one too (`configs/splat.yaml` `drop.with_splat`).

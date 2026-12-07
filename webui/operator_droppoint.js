@@ -13,6 +13,13 @@
 // under the floor, and it can't zoom out further than the whole map. Nothing outside the
 // model exists in this view, so there is nothing noisy to zoom out to.
 //
+// What it LOOKS like is the splat (2026-12-07): 4 cm cubes read as a blocky sketch with holes
+// next to the splat of the same map, and since splat/clean.py the splat no longer has the fog.
+// So when the map has a splat, it is drawn behind (hooks.backdrop, operator_cloud.js) and the
+// cubes are drawn to the depth buffer only: they still hide a surface behind a wall, and the
+// surfaces, which come from the cubes, are still the only thing a click hits. "Voxels" in the
+// bar shows the cubes themselves, which is the model the robot's drop is checked against.
+//
 // A confirmed click becomes the same task as the 2D map's Drop tool (task_manager's drop
 // task, {drop: {x, y, cls}}), plus the surface's height and id for the operator's record.
 //
@@ -130,9 +137,9 @@
     varying vec3 vColor;
     void main() { gl_FragColor = vec4(vColor, 1.0); }`;
 
-  // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, mapSel, build,
+  // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, look, mapSel, build,
   // status, msg, pop, popAt, popCls, popWho, popGo, popCancel, hint, wpAdd, wpop, wpTitle,
-  // wpName, wpHead, wpPlace, wpClear, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t),
+  // wpName, wpHead, wpPlace, wpClear, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t), backdrop: {has(map), show(map), hide(), slow} | null,
   // workerUrl() -> Promise<string|null>, sourceFor(base), ops} where ops is the operator view's
   // {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop, park?), waypoints(),
   // nextWaypointName(), saveWaypoint(wp, prevName)}.
@@ -144,6 +151,12 @@
     let model = null, loadedUrl = null, points = null, timer = null, active = false;
     let reachable = null, hover = null, picked = null, press = null, savedLimits = null;
     const surfMeshes = [];
+    let modelMap = null, lookSeq = 0, splatBehind = false;
+    let wantSplat = !(hooks.backdrop && hooks.backdrop.slow);
+    try {
+      const l = localStorage.getItem("sortbots.dropLook");
+      if (l === "splat" || l === "voxels") wantSplat = l === "splat";
+    } catch (e) { /* the default */ }
     const seen = new Map(); // job id -> state, to notice "done"
     const ray = new THREE.Raycaster();
     const pin = makePin();
@@ -269,7 +282,9 @@
       try {
         const meta = await (await fetch(url)).json();
         const buf = await (await fetch(url.replace(/\.json$/, ".bin"))).arrayBuffer();
+        modelMap = (ui.pick.selectedOptions[0] && ui.pick.selectedOptions[0].dataset.map) || null;
         show3d(parseModel(meta, buf));
+        syncLook();
         status("");
         message(model.meta.surfaces.length ? "" : "This map has no flat surfaces between "
           + `${model.meta.params.min_height} and ${model.meta.params.max_height} m to drop on.`);
@@ -307,6 +322,36 @@
       drawWaypoints();
       hooks.requestRender();
     }
+
+    // Splat behind, or the cubes themselves. The cubes show until the splat is in (a few
+    // seconds of download), so the view is never empty.
+    function applyLook(on) {
+      splatBehind = on;
+      if (points) points.material.colorWrite = !on;
+      // A little fainter over the splat: the real table top should show through its highlight.
+      for (const m of surfMeshes) m.material.opacity = on ? 0.42 : 0.55;
+      hooks.requestRender();
+    }
+    async function syncLook() {
+      const bd = hooks.backdrop, seq = ++lookSeq;
+      const has = !!(bd && model && modelMap && await bd.has(modelMap));
+      if (seq !== lookSeq) return;
+      if (ui.look) {
+        ui.look.hidden = !has;
+        for (const b of ui.look.querySelectorAll("button")) b.classList.toggle("active", (b.dataset.l === "splat") === wantSplat);
+      }
+      if (!has || !wantSplat || !active) { if (bd) bd.hide(); applyLook(false); return; }
+      const ok = await bd.show(modelMap);
+      if (seq !== lookSeq) return;
+      applyLook(ok && active);
+    }
+    if (ui.look) ui.look.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-l]");
+      if (!b || (b.dataset.l === "splat") === wantSplat) return;
+      wantSplat = b.dataset.l === "splat";
+      try { localStorage.setItem("sortbots.dropLook", wantSplat ? "splat" : "voxels"); } catch (err) { /* this page only */ }
+      syncLook();
+    });
 
     function clearModel() {
       closePop(); closeWpPop();
@@ -874,7 +919,7 @@
       loadRobot();
       if (hooks.ops && hooks.ops.waypoints) setWaypoints(hooks.ops.waypoints());
       setTool("drop");
-      if (model) { applyLimits(); frame(); hooks.setInfo(`drop model · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
+      if (model) { syncLook(); applyLimits(); frame(); hooks.setInfo(`drop model · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
       else hooks.setInfo("drop model");
       if (!timer) {
         refreshLists().then((ok) => { if (ok && active) loadPicked(); });
@@ -888,6 +933,9 @@
       root.visible = false;
       ui.ctl.hidden = true; ui.hint.hidden = true;
       closePop(); closeWpPop(); setHover(null);
+      lookSeq++;
+      if (hooks.backdrop) hooks.backdrop.hide();
+      applyLook(false);
       wpDrag = null; rotDrag = false; controls.enabled = true;
       restoreLimits();
       if (timer) { clearInterval(timer); timer = null; }
@@ -898,6 +946,7 @@
       show, hide, resize: scaleUniform, setWaypoints,
       get waypointObjects() { return wpGroup.children; },
       get tool() { return tool; },
+      get splatBehind() { return splatBehind; },
       get model() { return model; },
       get surfaces() { return surfMeshes; },
       get picked() { return picked; },

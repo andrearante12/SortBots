@@ -35,7 +35,8 @@
   // the last choice, except on software GL, where splat is never restored by itself (below).
   const QS = new URLSearchParams(location.search);
   let mode = ["splat", "drop"].includes(QS.get("recon")) ? QS.get("recon") : "cloud";
-  let splat = null, softwareGL = false, lastBounds = null;
+  let splat = null, softwareGL = false, lastBounds = null, grid = null, backdropOn = false;
+  const BG = 0x0a0c10;
 
   // A software rasteriser (SwiftShader / llvmpipe: the Jetson's snap Chromium) blends a
   // million translucent quads per frame on the CPU the robot's SLAM needs. Never the
@@ -59,7 +60,8 @@
     if (typeof THREE === "undefined") { info.textContent = "3D view unavailable (three.js didn't load)"; return; }
     // No WebGL (GPU-less browser, acceleration off) throws here. Say so instead of
     // leaving a blank pane that reads like a dead topic (see app.js, same trap).
-    try { renderer = new THREE.WebGLRenderer({ antialias: true }); } catch (e) {
+    // alpha: the Drop point mode's splat shows through this canvas (showBackdrop).
+    try { renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); } catch (e) {
       info.textContent = "3D view needs WebGL, which this browser isn't providing. Check chrome://gpu.";
       renderer = null; return;
     }
@@ -67,7 +69,7 @@
     container.insertBefore(renderer.domElement, info);
 
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0a0c10);
+    scene.background = new THREE.Color(BG);
     camera = new THREE.PerspectiveCamera(60, 1, 0.05, 500);
     camera.up.set(0, 0, 1); // map frame is z-up
     camera.position.set(-6, -6, 8);
@@ -76,7 +78,7 @@
     controls.maxPolarAngle = Math.PI / 2 - 0.02; // never swing under the floor
     controls.addEventListener("change", () => { needsRender = true; });
 
-    const grid = new THREE.GridHelper(60, 60, 0x2a2e35, 0x1c1f24);
+    grid = new THREE.GridHelper(60, 60, 0x2a2e35, 0x1c1f24);
     grid.rotation.x = Math.PI / 2;
     scene.add(grid);
 
@@ -115,7 +117,7 @@
     if (window.sortbotsDrop && $("#drop3d-ctl")) {
       drop = window.sortbotsDrop.createPanel(
         { THREE, scene, camera, controls, canvas: renderer.domElement, renderer },
-        { ctl: $("#drop3d-ctl"), pick: $("#drop3d-pick"), mapSel: $("#drop3d-map"), build: $("#drop3d-build"),
+        { ctl: $("#drop3d-ctl"), pick: $("#drop3d-pick"), look: $("#drop3d-look"), mapSel: $("#drop3d-map"), build: $("#drop3d-build"),
           status: $("#drop3d-status"), msg: $("#drop3d-msg"), hint: $("#drop3d-hint"),
           pop: $("#drop3d-pop"), popAt: $("#drop3d-at"), popCls: $("#drop3d-cls"), popWho: $("#drop3d-who"),
           popGo: $("#drop3d-go"), popCancel: $("#drop3d-cancel"),
@@ -128,12 +130,37 @@
           workerUrl: () => (window.sortbotsSplat ? window.sortbotsSplat.resolveWorker() : Promise.resolve(null)),
           sourceFor: (base) => (window.sortbotsSplat ? window.sortbotsSplat.sourceFor(base, location) : location.origin),
           ops,
+          // slow: on software GL the splat is never the default look, same reason Splat is
+          // never the default mode there; an explicit click still wins.
+          backdrop: splat ? { has: (map) => splat.hasBackdrop(map), show: showBackdrop, hide: hideBackdrop, slow: softwareGL } : null,
         });
     } else if (dropBtn) dropBtn.hidden = true;
     for (const b of container.querySelectorAll("#cl-mode button")) {
       b.addEventListener("click", () => setMode(b.dataset.m));
     }
     syncMode();
+  }
+
+  // The Drop point mode's picture: the map's splat on its own canvas UNDER this one, which
+  // then clears to transparent and draws only what goes over it. The grid goes too: it sits
+  // at z = 0, not at the map's floor, and over a photoreal floor it is just lines.
+  async function showBackdrop(map) {
+    const ok = await splat.backdrop(map);
+    // The mode may have changed while the splat downloaded.
+    if (!ok || mode !== "drop" || !visible) { if (ok) splat.backdropOff(); return false; }
+    backdropOn = true;
+    scene.background = null; renderer.setClearColor(0x000000, 0);
+    grid.visible = false;
+    needsRender = true;
+    return true;
+  }
+  function hideBackdrop() {
+    if (!backdropOn) return;
+    backdropOn = false;
+    scene.background = new THREE.Color(BG);
+    grid.visible = true;
+    splat.backdropOff();
+    needsRender = true;
   }
 
   function setMode(m) {
@@ -211,7 +238,10 @@
     if (!needsRender) return;
     needsRender = false;
     if (mode === "splat" && splat) splat.render(camera);
-    else renderer.render(scene, camera);
+    else {
+      if (backdropOn) splat.render(camera);
+      renderer.render(scene, camera);
+    }
   }
 
   function b64ToBytes(b64) {

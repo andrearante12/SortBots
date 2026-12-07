@@ -648,11 +648,47 @@
     }
     ui.build.addEventListener("click", build);
 
-    function show() {
-      active = true;
+    function ensureView() {
       if (!view && !viewError) {
         try { view = new SplatView(container, () => hooks.requestRender()); } catch (e) { viewError = String(e.message || e); }
       }
+      return view;
+    }
+
+    // The Drop point mode's picture (2026-12-07): its voxel model is what a click lands on,
+    // but at 4 cm a cube it reads as a blocky sketch next to the splat of the same map. So
+    // that mode draws this panel's splat UNDER the three.js canvas (cleaned copy first: the
+    // camera there looks from far out, where the raw one is floaters) and its own surfaces
+    // and waypoints over it. One SplatView for both modes: a second copy of a million
+    // gaussians is GPU memory the page doesn't have to spend.
+    async function backdropUrl(map) {
+      let splats;
+      try { ({ splats } = await wfetch("/api/splats")); } catch (e) { return null; }
+      const sp = splats.find((s) => s.map === map);   // newest first
+      return sp ? (await workerUrl()) + (sp.clean_url || sp.url) : null;
+    }
+    async function backdrop(map) {
+      const url = await backdropUrl(map);
+      if (!url || !ensureView()) return false;
+      if (url !== loadedUrl) {
+        loadedUrl = url;
+        try { await view.load(url); } catch (e) { loadedUrl = null; return false; }
+      }
+      view.canvas.classList.add("backdrop");
+      view.setVisible(true);
+      hooks.requestRender();
+      return true;
+    }
+    function backdropOff() {
+      if (!view) return;
+      view.canvas.classList.remove("backdrop");
+      if (!active) view.setVisible(false);
+    }
+
+    function show() {
+      active = true;
+      ensureView();
+      if (view) view.canvas.classList.remove("backdrop");
       if (viewError) {
         hooks.setInfo("splat unavailable");
         message(`Splat mode needs WebGL2, which this browser isn't providing (${viewError}).`);
@@ -677,7 +713,8 @@
     }
 
     return {
-      show, hide,
+      show, hide, backdrop, backdropOff,
+      hasBackdrop: async (map) => !!(await backdropUrl(map)),
       render(camera) { if (view) view.render(camera); },
       get bounds() { return view && view.count ? view.bounds : null; },
       get count() { return view ? view.count : 0; },
