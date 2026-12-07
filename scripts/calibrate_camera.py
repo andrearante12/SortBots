@@ -69,6 +69,24 @@ def camera_info_yaml(K: np.ndarray, D: np.ndarray, w: int, h: int, rms: float, n
             + mat("projection_matrix", 3, 4, P))
 
 
+def find_board(gray: np.ndarray, pattern: tuple[int, int]):
+    """Corners (N x 1 x 2 float32) or None. The sector-based detector first: it tolerates the
+    blur of a hand-held board in a dim room and a real chessboard's dark frame touching its
+    dark corner squares, both of which the classic one gave up on (2026-12-06: a wooden board
+    waved for two minutes, not one detection). The classic one + subpixel is the fallback."""
+    import cv2
+    if hasattr(cv2, "findChessboardCornersSB"):
+        ok, corners = cv2.findChessboardCornersSB(gray, pattern, cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY)
+        if ok:
+            return corners.astype(np.float32)
+    ok, corners = cv2.findChessboardCorners(gray, pattern, cv2.CALIB_CB_ADAPTIVE_THRESH
+                                            | cv2.CALIB_CB_NORMALIZE_IMAGE)
+    if not ok:
+        return None
+    return cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1),
+                            (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3))
+
+
 def frames(host: str, port: int):
     sock = socket.create_connection((host, port), timeout=5.0)
     buf = b""
@@ -98,28 +116,31 @@ def main(argv=None) -> int:
     pattern = (a.cols, a.rows)
     obj = board_points(a.cols, a.rows, a.square_mm / 1000.0)
     kept_sigs, img_pts, size = [], [], None
-    last_try = 0.0
+    last_try, tried, found, last_note = 0.0, 0, 0, time.monotonic()
     print(f"looking for a {a.cols}x{a.rows} inner-corner board; keep moving it ({a.frames} views)")
     for jpeg in frames("127.0.0.1", a.port):
         if time.monotonic() - last_try < 0.25:        # the detector is slow on a miss; 4 tries/s
             continue
         last_try = time.monotonic()
+        if last_try - last_note >= 5.0:
+            # Proof of life while nothing is found: frames are arriving, the board just isn't seen.
+            print(f"  ... {tried} frames tried, board found in {found}, {len(img_pts)} views kept", flush=True)
+            last_note = last_try
         gray = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
         if gray is None:
             continue
         size = gray.shape[::-1]
-        ok, corners = cv2.findChessboardCorners(gray, pattern, cv2.CALIB_CB_ADAPTIVE_THRESH
-                                                | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK)
-        if not ok:
+        tried += 1
+        corners = find_board(gray, pattern)
+        if corners is None:
             continue
-        corners = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1),
-                                   (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3))
+        found += 1
         sig = view_signature(corners, *size)
         if not is_new_view(sig, kept_sigs):
             continue
         kept_sigs.append(sig)
         img_pts.append(corners)
-        print(f"  view {len(img_pts)}/{a.frames}: centre ({sig[0]:.2f}, {sig[1]:.2f}) size {sig[2]:.2f}")
+        print(f"  view {len(img_pts)}/{a.frames}: centre ({sig[0]:.2f}, {sig[1]:.2f}) size {sig[2]:.2f}", flush=True)
         if len(img_pts) >= a.frames:
             break
     if len(img_pts) < 8:
