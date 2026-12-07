@@ -107,6 +107,21 @@ def test_depth_decodes_bgra_float_and_16bit_mm():
     np.testing.assert_allclose(R.decode_depth(R.depth_png_mm(d)), d, atol=6e-4)
 
 
+def test_depth_decodes_rtabmap_rvl():
+    # Worked by hand from RTAB-Map's CompressRVL: [0 0 5 3] is runs (2 zeros, 2 nonzeros)
+    # and zigzag deltas 10, 3 -> nibbles 2 2 A 1 3, padded to one word.
+    blob = b"DEPTHRVL" + struct.pack("<iiI", 4, 1, 0x22A13000)
+    np.testing.assert_array_equal(R.decode_rvl(blob), [[0, 0, 5, 3]])
+    rng = np.random.default_rng(3)
+    d = rng.integers(300, 9000, (H, W)).astype(np.uint16)
+    d[rng.random((H, W)) < 0.3] = 0  # holes, as a D435 has
+    d[0, :3] = 0
+    d[-1, -2:] = [65535, 40000]  # values past short: RTAB-Map's deltas wrap
+    blob = R.encode_rvl(d)
+    np.testing.assert_array_equal(R.decode_rvl(blob), d)
+    np.testing.assert_allclose(R.decode_depth(blob), d.astype(np.float32) * 0.001)
+
+
 def test_calibration_blob():
     c = R.parse_calibration(calib_blob())
     assert (c["fx"], c["fy"], c["cx"], c["cy"], c["width"], c["height"]) == (FX, FY, CX, CY, W, H)
@@ -148,6 +163,16 @@ def test_null_transform_links_are_skipped_and_their_node_dropped(tmp_path):
     s = R.export(tmp_path / "m.db", tmp_path / "out", "robot_0", log=lambda m: None)
     assert s["frames"] == 3
     assert not (tmp_path / "out" / "robot_0_rgb" / "2.jpg").exists()
+
+
+def test_largest_piece_wins_over_a_newer_stray_node(tmp_path):
+    # seh6040 (2026-12-04): the newest node was a stray rtabmap added as it died
+    odom = {i: pose(0.5 * i, 0, 0) for i in range(1, 8)}
+    links = chain({k: odom[k] for k in range(1, 6)})  # 1..5 connected; 6, 7 strays
+    make_db(tmp_path / "m.db", odom, links)
+    s = R.export(tmp_path / "m.db", tmp_path / "out", "robot_0", log=lambda m: None)
+    assert s["frames"] == 5
+    assert R.largest_component({1, 2, 3, 4}, [{"from": 1, "to": 2}, {"from": 3, "to": 4}]) == {3, 4}
 
 
 def test_loop_closure_removes_odometry_drift(tmp_path):
