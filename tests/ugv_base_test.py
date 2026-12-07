@@ -54,7 +54,10 @@ def make(tmp_path, **cfg):
     def factory(p):
         links.append(FakeLink(p))
         return links[-1]
-    d = ub.UgvDrive({**CFG, "port": str(port), **cfg}, link_factory=factory, holders_of=lambda p: [])
+    # forward_sign 1 unless a test says otherwise: the repo's config flips it for this rover,
+    # and these tests are about the drive logic, not which end is the front.
+    d = ub.UgvDrive({**CFG, "forward_sign": 1, "port": str(port), **cfg}, link_factory=factory,
+                    holders_of=lambda p: [])
     return d, links
 
 
