@@ -607,10 +607,23 @@ vocabulary (`scripts/dynamic_seg_models.sh export`), NanoSAM's two ONNX files (`
 since 2026-12-07; an older env needs `scripts/install_splat.sh` again). If any is missing
 the job log says so and the build goes on unmasked.
 
-Checked 2026-12-07 on 50 keyframes of seh6040_4, detector and SAM only: 40 had something
-masked, 14% of all pixels, chairs at 0.3 to 0.88. Far chairs and ones in a different
-colour were missed in some frames. **Not yet run: a full build with masks on**, so off by
-default. `python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
+The detector misses a chair in some keyframes, and those few views paint it back: the
+first masked build of seh6040_4 still had nearly every chair. So the masks are then made
+to agree in 3D (`movers.vote`): a 5 cm cube masked in a quarter of the keyframes that saw
+it is masked in all of them.
+
+Run on seh6040_4, 2026-12-07 (`scripts/splat.sh build seh6040_4 --mask`, about 4 minutes
+more than an unmasked build, on CPU): 407 of 419 keyframes masked, 46 of them only by the
+vote, and the chairs and the person at the desk are gone from the splat. What it costs,
+and why it is still off by default:
+
+- where a chair stood there is now loose junk on the floor: nothing was ever asked to
+  explain that spot, and Clean keeps anything at floor height;
+- desk edges and legs right behind a chair are rougher, they were seen less;
+- the main bench's drop surface came out smaller (1.97 m2, from 5.11 unmasked);
+- PSNR reads higher (29.6) only because masked pixels count as perfect.
+
+`python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
 
 ### Drop point: a clean 3D model to click a drop on
 
