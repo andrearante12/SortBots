@@ -455,6 +455,10 @@ the solution still misses by 15 cm. Two more steps tighten what the features lea
 solve holds each keyframe near the first one's height, roll and pitch (the robot drives on
 a floor; `planar`, turn off for a map with a ramp), and keyframes that now overlap have
 their depth images registered directly (point-to-plane ICP; `dense`).
+RTAB-Map's own closures get the same vote first (`prune_rtabmap`): solved with all of
+them, any the graph still misses by 15 cm or 5 deg is dropped, worst first, and the graph
+solved again. If more than half disagree, none is dropped (the graph doesn't fit at all,
+which no vote fixes). The job log's `prune:` line says how many went.
 
 Measured on `seh6040_4` (2026-12-06) on 23 pairs of keyframes that see the same place
 over 30 s apart and were never used as a closure:

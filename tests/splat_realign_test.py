@@ -302,3 +302,67 @@ def test_cloud_normals_face_the_camera_and_skip_depth_edges():
     assert set(np.round(P[:, 0], 3)) == {2.0, 3.0}                # both surfaces are there...
     full, _ = A.cloud(depth, cal, 2, 4.0, False)
     assert len(P) < len(full)                                     # ...minus the points beside the step
+
+
+# -- RTAB-Map's own closures: a false one is voted out ---------------------------------------
+
+def _lap_closures(gt, laps_apart=32, every=4):
+    """True closures from the second lap to the first, as RTAB-Map stores them (new -> old)."""
+    return [(b, b - laps_apart, R.GLOBAL_CLOSURE, np.linalg.inv(gt[b]) @ gt[b - laps_apart])
+            for b in range(laps_apart + 1, 2 * laps_apart + 1, every)]
+
+
+# one false match: lap 2's corner tied to the wrong side of the square
+def _false_closure(gt):
+    return (40, 20, R.GLOBAL_CLOSURE, np.linalg.inv(gt[40]) @ gt[20] @ pose(1.0, 0.0, 0.4))
+
+
+def _solved(tmp_path, name, odom, links, **kw):
+    db = tmp_path / name
+    make_db(db, odom, odom_links(odom) + links)
+    con = R.connect(db)
+    lines = []
+    P, _, s = R.graph_poses(con, log=lines.append, source="optimized", **kw)
+    con.close()
+    return P, s, lines
+
+
+def _max_apart(P, Q):
+    return max(np.linalg.norm(P[i][:3, 3] - Q[i][:3, 3]) for i in P)
+
+
+def test_a_false_rtabmap_closure_is_dropped_and_the_rest_kept(tmp_path):
+    gt, odom = square()
+    good = _lap_closures(gt)
+    ref, _, _ = _solved(tmp_path, "ref.db", odom, good)                     # the true closures only
+    raw, _, _ = _solved(tmp_path, "raw.db", odom, good + [_false_closure(gt)])  # realign off: all kept
+    P, s, lines = _solved(tmp_path, "m.db", odom, good + [_false_closure(gt)], realign=CFG)
+    assert s["rtabmap_closures_dropped"] == 1 and s["loop_closures"] == len(good)
+    assert any("prune: 1 of RTAB-Map's" in ln for ln in lines)
+    assert _max_apart(P, ref) < 1e-3 and _max_apart(raw, ref) > 0.1
+
+
+def test_rtabmap_closures_that_agree_are_all_kept(tmp_path):
+    gt, odom = square()
+    ref, _, _ = _solved(tmp_path, "ref.db", odom, _lap_closures(gt))
+    P, s, _ = _solved(tmp_path, "m.db", odom, _lap_closures(gt), realign=CFG)
+    assert "rtabmap_closures_dropped" not in s and _max_apart(P, ref) < 1e-6
+
+
+def test_pruning_can_be_turned_off(tmp_path):
+    gt, odom = square()
+    _, s, _ = _solved(tmp_path, "m.db", odom, _lap_closures(gt) + [_false_closure(gt)],
+                      realign={**CFG, "prune_rtabmap": False})
+    assert "rtabmap_closures_dropped" not in s
+
+
+def test_more_disagreeing_than_prune_max_frac_drops_none():
+    gt, odom = square()
+    info = np.diag([1000.0] * 3 + [100.0] * 3)
+    links = [{"from": f, "to": t, "type": typ, "T": T, "info": info}
+             for f, t, typ, T in odom_links(odom) + _lap_closures(gt) + [_false_closure(gt)]]
+    P = R.optimize_graph(odom, links, 1)
+    P2, kept, dropped = A.prune_rtabmap_closures(P, links, 1, {"prune_max_frac": 0.0})
+    assert dropped == [] and kept is links and P2 is P
+    _, kept, dropped = A.prune_rtabmap_closures(P, links, 1)
+    assert len(dropped) == 1 and len(kept) == len(links) - 1

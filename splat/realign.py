@@ -122,12 +122,26 @@ DEFAULTS = {
     # gain over where ICP started, or ICP only shuffled the error about.
     "dense_min_inliers": 0.3,
     "dense_min_gain": 0.05,
+    # RTAB-Map's own closures get the same vote as the ones found here (max_residual_m /
+    # _deg), before anything is added: solved with all of them, a closure the rest still
+    # disagrees with is a false match, and the graph is solved again without it. Until
+    # 2026-12-07 every one of RTAB-Map's went in at full weight, and one wrong closure bent
+    # the whole map (Isaac's sat ~10 cm off, docs/real-robot.md). Worst first, a round at a
+    # time: a false closure drags its neighbours' residuals up with it, and they come back
+    # under the line once it is gone. More than prune_max_frac of them disagreeing is not a
+    # few false matches but a graph that doesn't fit at all: then none is dropped.
+    "prune_rtabmap": True,
+    "prune_rounds": 10,
+    "prune_max_frac": 0.5,
 }
 # What RTAB-Map gives its own visual closures in a real DB (median, seh6040_4): sigma
 # 5.4 cm and 5.7 deg. Its neighbour links carry 1000 / 100, so one closure bends the
 # chain a little and thirty agreeing ones a lot.
 INFO = np.diag([340.0] * 3 + [102.0] * 3)
 USER_CLOSURE = 4              # rtabmap_db.USER_CLOSURE, repeated to keep this import-free
+# rtabmap_db's GLOBAL_CLOSURE, LOCAL_SPACE, LOCAL_TIME, USER_CLOSURE: the links RTAB-Map
+# registered between two keyframes, as opposed to the odometry chain (NEIGHBOR*) it measured.
+RTABMAP_CLOSURES = {1, 2, 3, 4}
 
 
 def load_features(con, ids, min_features: int = 30) -> dict:
@@ -242,6 +256,44 @@ def _link_error(P: dict, l: dict):
     D = np.linalg.inv(l["T"]) @ np.linalg.inv(P[l["from"]]) @ P[l["to"]]
     cosang = max(-1.0, min(1.0, (np.trace(D[:3, :3]) - 1.0) / 2.0))
     return float(np.linalg.norm(D[:3, 3])), math.degrees(math.acos(cosang))
+
+
+def prune_rtabmap_closures(poses: dict, links: list, root: int, cfg: dict | None = None,
+                           log=None) -> tuple[dict, list, list]:
+    """RTAB-Map's closures that the graph solved with them still misses by more than
+    max_residual_m / _deg, dropped and the graph solved again (see DEFAULTS, prune_rtabmap).
+    `poses` are the graph solved with every link. -> (poses, links kept, links dropped)."""
+    import rtabmap_db
+
+    c = {**DEFAULTS, **(cfg or {})}
+    log = log or (lambda m: None)
+    closures = [l for l in links if l["type"] in RTABMAP_CLOSURES]
+    if not closures:
+        return poses, links, []
+    P, kept, dropped = poses, list(links), []
+    for _ in range(int(c["prune_rounds"])):
+        cl = [l for l in kept if l["type"] in RTABMAP_CLOSURES]
+        if not cl:
+            break
+        err = np.array([_link_error(P, l) for l in cl])
+        score = np.maximum(err[:, 0] / c["max_residual_m"], err[:, 1] / c["max_residual_deg"])
+        worst = float(score.max())
+        if worst <= 1.0:
+            break
+        # the worst, and any as bad as half of it: one round per false match is slow on a big map
+        out = {id(l) for l, s in zip(cl, score) if s > max(1.0, worst / 2)}
+        dropped += [l for l in cl if id(l) in out]
+        kept = [l for l in kept if id(l) not in out]
+        P = rtabmap_db.optimize_graph(P, kept, root)
+    if len(dropped) > c["prune_max_frac"] * len(closures):
+        log(f"  prune: {len(dropped)} of RTAB-Map's {len(closures)} closures disagree with the rest: "
+            "too many to be false matches, all kept")
+        return poses, links, []
+    if dropped:
+        e = [_link_error(poses, l) for l in dropped]
+        log(f"  prune: {len(dropped)} of RTAB-Map's {len(closures)} closures dropped, the solved graph "
+            f"missed them by {min(x[0] for x in e) * 100:.0f} to {max(x[0] for x in e) * 100:.0f} cm")
+    return P, kept, dropped
 
 
 def find_closures(con, poses: dict, nodes: dict, links: list, cfg: dict | None = None,

@@ -51,6 +51,7 @@ dataset:
     enabled: true
     planar: true           # hold keyframes to the first one's height and tilt: false for a map with a ramp
     dense: true            # then register overlapping keyframes' depth images (ICP): 16 -> 7.5 cm on seh6040_4
+    prune_rtabmap: true    # first drop RTAB-Map's own closures the solved graph still misses by 15 cm / 5 deg
   stride: 1                # keep every Nth keyframe (RTAB-Map already decimates)
   init_points: 300000      # init cloud budget after voxel downsampling
   init_voxel: 0.03         # m

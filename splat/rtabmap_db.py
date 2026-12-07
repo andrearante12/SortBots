@@ -699,8 +699,15 @@ def graph_poses(con, log=None, source: str = "auto", realign=None):
     opt = optimize_graph(odom, links, root) if n_loop else odom
     if realign and (realign is True or realign.get("enabled", True)):
         import realign as realign_mod      # lazy: it imports this module for the solver
-        opt, added, rsum = realign_mod.realign(con, opt, nodes, links, root,
-                                               None if realign is True else realign, log)
+        rcfg = None if realign is True else realign
+        if n_loop and {**realign_mod.DEFAULTS, **(rcfg or {})}["prune_rtabmap"]:
+            # RTAB-Map's false closures out first: realign's own search starts from these poses
+            opt, links, pruned = realign_mod.prune_rtabmap_closures(opt, links, root, rcfg, log)
+            if pruned:
+                n_loop -= len(pruned)
+                summary.update({"links": len(links), "loop_closures": n_loop,
+                                "rtabmap_closures_dropped": len(pruned)})
+        opt, added, rsum = realign_mod.realign(con, opt, nodes, links, root, rcfg, log)
         summary["realign"] = rsum
         if added:
             links = links + added
