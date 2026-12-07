@@ -475,8 +475,11 @@ When the map also has a splat, the bar offers **Splat / Voxels**. Splat (the def
 on a browser without GPU WebGL) draws the map's cleaned splat as the picture and the tops
 and waypoints over it; the cubes are still there, unseen, hiding what is behind a wall, and
 the tops built from them are still the only thing a click hits. Voxels shows the cubes
-themselves: the model a drop is checked against. The two can disagree by a few cm where the
-splat's pose correction moved a keyframe.
+themselves: the model a drop is checked against. Both are built from the same cameras: a
+splat job rebuilds its drop model from the ones training corrected, and a drop job borrows
+the cameras of the map's newest splat (`drop.splat_poses`; `drop.json` says whose in
+`poses`). A model built before the map had a splat is from the dataset's own cameras and
+can sit a few cm off it: press Build again.
 
 The model comes from a `kind: "drop"` job: **Build** in the Drop point bar, or
 `curl -X POST -d '{"map": "NAME", "kind": "drop"}' http://<workstation>:8082/api/jobs`. No

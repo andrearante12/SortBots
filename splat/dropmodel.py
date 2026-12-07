@@ -315,8 +315,42 @@ def _support(occ, cells2, sl, top_k: int, fz: int, c: dict, voxel: float) -> int
     return int((occ[gx0:gx1, gy0:gy1, k0:k1] & m[:, :, None]).sum())
 
 
-def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, should_stop=None) -> dict:
-    """Keyframe set -> drop.json + drop.bin. Returns the summary that drop.json carries."""
+# A corrected pose further than this from the dataset's is not a correction of it: the
+# file is from another recording of the map (train.py moves a keyframe by about half a
+# centimetre and a quarter of a degree, a few cm at most).
+POSE_MAX_M, POSE_MAX_DEG = 0.25, 5.0
+
+
+def load_poses(path: Path, frames: list[dict]) -> list | None:
+    """train.py's corrected cameras (keyframe_poses.json: one c2w per keyframe, in
+    transforms.json order) when they are corrections of THESE frames; else None.
+
+    The splat is trained from the corrected cameras and the cubes used to be built from
+    the dataset's, so in the Drop point view the highlighted top sat a few centimetres off
+    the table the splat draws (2026-12-07). Built from the same cameras, they agree.
+    """
+    try:
+        poses = np.asarray(json.loads(Path(path).read_text()), dtype=np.float64)
+    except (OSError, ValueError):
+        return None
+    if poses.shape != (len(frames), 4, 4):
+        return None
+    ref = np.asarray([f["transform_matrix"] for f in frames], dtype=np.float64)
+    if np.linalg.norm(poses[:, :3, 3] - ref[:, :3, 3], axis=1).max() > POSE_MAX_M:
+        return None
+    rel = np.einsum("nij,nkj->nik", poses[:, :3, :3], ref[:, :3, :3])
+    ang = np.degrees(np.arccos(np.clip((np.trace(rel, axis1=1, axis2=2) - 1) / 2, -1, 1)))
+    if ang.max() > POSE_MAX_DEG:
+        return None
+    return poses.tolist()
+
+
+def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, should_stop=None,
+          poses: list | None = None, poses_from: str | None = None) -> dict:
+    """Keyframe set -> drop.json + drop.bin. Returns the summary that drop.json carries.
+
+    poses: a c2w per frame of transforms.json, used in place of its own (load_poses);
+    poses_from says whose they are, for drop.json."""
     from PIL import Image
 
     c = {**DEFAULTS, **(cfg or {})}
@@ -324,7 +358,12 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     ds_dir, out_dir = Path(ds_dir), Path(out_dir)
     meta = json.loads((ds_dir / "transforms.json").read_text())
     scale = float(meta.get("depth_unit_scale_factor", 0.001))
-    frames = [f for f in meta.get("frames", []) if f.get("depth_file_path")]
+    every = meta.get("frames", [])
+    if poses is not None:
+        if len(poses) != len(every):
+            raise DropModelError(f"{len(poses)} poses for {len(every)} keyframes")
+        every = [{**f, "transform_matrix": p} for f, p in zip(every, poses)]
+    frames = [f for f in every if f.get("depth_file_path")]
     if not frames:
         raise DropModelError("the keyframe set has no depth")
     tally = _Tally()
@@ -387,6 +426,7 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
         "floor_z": round(floor_z, 4),
         "bounds": {"min": (lo * voxel).round(4).tolist(), "max": (hi * voxel).round(4).tolist()},
         "keyframes": len(frames),
+        "poses": (poses_from or "corrected") if poses is not None else "dataset",
         "params": {k: c[k] for k in DEFAULTS},
         "surfaces": surfaces,
     }

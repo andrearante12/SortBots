@@ -79,6 +79,11 @@ drop:
   # `kind: drop` job builds only this (no GPU, about a minute); a splat job builds
   # it too unless with_splat is false.
   with_splat: true
+  # Build the cubes from the cameras the splat's training corrected (train.pose_opt), so
+  # the tops lie on the tables the splat draws: a splat job rebuilds its model after
+  # training, a drop job takes the cameras of the map's newest splat when they fit its
+  # keyframes. false: always the dataset's own cameras.
+  splat_poses: true
   voxel_m: 0.04
   depth_max: 5.0       # m: not less, or a level head camera never sees the floor (dropmodel.DEFAULTS)
   min_views: 3         # keyframes that must see a cube: one frame's noise is in one frame

@@ -375,9 +375,9 @@ def test_dataset_poses_reaches_the_export(env):
 
 def fake_dropmodel(monkeypatch, calls):
     """Stand-in for dropmodel.build: the export here is fake PNGs, nothing to back-project."""
-    def build(ds_dir, out_dir, cfg=None, log=print, should_stop=None):
+    def build(ds_dir, out_dir, cfg=None, log=print, should_stop=None, poses=None, poses_from=None):
         assert (Path(ds_dir) / "transforms.json").is_file()   # the keyframe set, before cleanup
-        calls.append(dict(cfg or {}))
+        calls.append({**(cfg or {}), **({"poses_from": poses_from} if poses is not None else {})})
         out_dir = Path(out_dir)
         (out_dir / "drop.bin").write_bytes(bytes(10 * 3))
         s = {"schema": 1, "count": 3, "voxel": 0.04, "floor_z": 0.04, "surfaces": [{"id": 0}]}
@@ -422,6 +422,39 @@ def test_splat_job_builds_a_drop_model_too(env, monkeypatch):
     assert (job.dir / "model.splat").is_file() and (job.dir / "drop.json").is_file()
     assert job.result["psnr"] == 30.0                      # train.py's result, not overwritten
     assert len(calls) == 1
+
+
+def test_the_drop_model_is_rebuilt_from_the_cameras_training_corrected(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    # A train.py that moved every camera 1 cm, as train.pose_opt does.
+    script = env["root"].parent / "pose_train.py"
+    script.write_text(FAKE_TRAIN + """
+for f in t["frames"]:
+    f["transform_matrix"][0][3] += 0.01
+(out / "keyframe_poses.json").write_text(json.dumps([f["transform_matrix"] for f in t["frames"]]))
+""")
+    w = W.Worker(env["cfg"], env["root"], isaac_check=lambda: False,
+                 train_argv=lambda ds, job: [sys.executable, str(script), str(ds), str(job.dir)])
+    w.submit("warehouse")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    # Once before training, from the dataset's cameras; once after, from the corrected.
+    assert [c.get("poses_from") for c in calls] == [None, job.id]
+    assert job.result["psnr"] == 30.0 and job.result["surfaces"] == 1
+    # A drop job of the same map takes that splat's cameras: its tops go under that splat.
+    w.submit("warehouse", kind="drop")
+    drop = run_next(w)
+    assert drop.state == "done", drop.error
+    assert calls[-1].get("poses_from") == job.id
+    assert f"cameras as corrected by {job.id}" in drop.log_path.read_text()
+    # ...unless told not to.
+    env["cfg"]["drop"] = {"splat_poses": False}
+    w = W.Worker(env["cfg"], env["root"], isaac_check=lambda: False,
+                 train_argv=lambda ds, job: [sys.executable, str(script), str(ds), str(job.dir)])
+    w.submit("warehouse", kind="drop", force=True)
+    assert run_next(w).state == "done" and "poses_from" not in calls[-1] and "splat_poses" not in calls[-1]
 
 
 def test_splat_job_without_drop_when_with_splat_is_false(env, monkeypatch):

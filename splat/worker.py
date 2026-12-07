@@ -414,6 +414,15 @@ class Worker:
                         "url": f"/drops/{j.map}/{j.id}.json"})
         return out
 
+    def _splat_poses(self, map_name: str, frames: list[dict]) -> tuple[list | None, str | None]:
+        """The corrected cameras of the map's newest finished splat that fit these frames."""
+        for j in sorted(self.jobs.values(), key=lambda j: -j.created):
+            if j.map == map_name and j.state == "done" and (j.dir / "model.splat").is_file():
+                poses = dropmodel.load_poses(j.dir / "keyframe_poses.json", frames)
+                if poses:
+                    return poses, j.id
+        return None, None
+
     def drop_file(self, map_name: str, which: str, ext: str) -> Path | None:
         if not NAME_RX.match(map_name) or ext not in ("json", "bin"):
             return None
@@ -555,12 +564,20 @@ class Worker:
         # -- modeling ----------------------------------------------------
         drop_cfg = dict(self.cfg.get("drop") or {})
         with_splat = drop_cfg.pop("with_splat", True)
+        splat_poses = drop_cfg.pop("splat_poses", True)
         if job.kind == "drop" or with_splat:
             self._set(job, "modeling")
             log("drop model (splat/dropmodel.py)")
+            # A drop job has no training of its own: the cameras of the map's newest splat,
+            # so its tops lie on the tables that splat draws behind them.
+            poses, whose = (self._splat_poses(job.map, t["frames"]) if job.kind == "drop" and splat_poses
+                            else (None, None))
+            if poses:
+                log(f"  cameras as corrected by {whose}")
             try:
                 s = dropmodel.build(ds_dir, job.dir, drop_cfg, log=log,
-                                    should_stop=lambda: job.cancel_requested)
+                                    should_stop=lambda: job.cancel_requested,
+                                    poses=poses, poses_from=whose)
                 job.result = {**job.result, "voxels": s["count"],
                               "surfaces": len(s["surfaces"]), "floor_z": s["floor_z"]}
                 log(f"drop model: {s['count']} voxels, {len(s['surfaces'])} surfaces")
@@ -626,6 +643,25 @@ class Worker:
                     job.result = json.loads(prog.read_text())
                 except ValueError:
                     pass
+
+        # -- modeling again, from the cameras training settled on -----------
+        # The first drop model seeded nothing the trainer used, and the trainer has since
+        # moved the cameras (train.pose_opt): rebuilt from those, the cubes sit where the
+        # splat is, which is what both Clean and the Drop point view compare them on.
+        if splat_poses and (job.dir / "drop.json").is_file() and not job.cancel_requested:
+            poses = dropmodel.load_poses(job.dir / "keyframe_poses.json", t["frames"])
+            if poses:
+                log("drop model again, from the corrected cameras")
+                try:
+                    s = dropmodel.build(ds_dir, job.dir, drop_cfg, log=log,
+                                        should_stop=lambda: job.cancel_requested,
+                                        poses=poses, poses_from=job.id)
+                    job.result = {**job.result, "voxels": s["count"],
+                                  "surfaces": len(s["surfaces"]), "floor_z": s["floor_z"]}
+                except InterruptedError:
+                    raise Cancelled()
+                except (dropmodel.DropModelError, ValueError, OSError) as e:
+                    log(f"drop model from the corrected cameras failed ({e}); the first one stays")
 
         # -- cleaning ----------------------------------------------------
         # The same splat with everything the drop model's cubes don't vouch for taken

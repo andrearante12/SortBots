@@ -261,3 +261,42 @@ def test_cubes_above_the_floor_need_more_views_and_the_floor_does_not(tmp_path):
     assert (b["iz"] <= fl + 1).sum() == (a["iz"] <= fl + 1).sum() > 1000       # the floor: untouched
     assert (b["iz"] > fl + 1).sum() < 0.8 * (a["iz"] > fl + 1).sum()            # the table: thinned
     assert strict["params"]["min_views_above"] == 12
+
+
+def test_corrected_cameras_move_the_model_to_where_the_splat_is(tmp_path):
+    # A keyframe set whose poses are all 8 cm off in x (two cubes), and the corrected ones.
+    ds = make_dataset(tmp_path / "ds")
+    meta = json.loads((ds / "transforms.json").read_text())
+    true = [f["transform_matrix"] for f in meta["frames"]]
+    for f in meta["frames"]:
+        f["transform_matrix"] = [row[:] for row in f["transform_matrix"]]
+        f["transform_matrix"][0][3] += 0.08
+    (ds / "transforms.json").write_text(json.dumps(meta))
+    (tmp_path / "poses.json").write_text(json.dumps(true))
+    centre = lambda s: next(x for x in s["surfaces"] if abs(x["z"] - 0.72) <= 0.05)["center"][0]
+    off = D.build(ds, tmp_path / "off", CFG, log=lambda m: None)
+    poses = D.load_poses(tmp_path / "poses.json", meta["frames"])
+    assert poses is not None
+    on = D.build(ds, tmp_path / "on", CFG, log=lambda m: None, poses=poses, poses_from="job-1")
+    assert off["poses"] == "dataset" and on["poses"] == "job-1"
+    assert abs(centre(off) - 0.98) < 0.03 and abs(centre(on) - 0.9) < 0.03, (centre(off), centre(on))
+
+
+def test_cameras_of_another_recording_are_refused(tmp_path):
+    ds = make_dataset(tmp_path / "ds")
+    frames = json.loads((ds / "transforms.json").read_text())["frames"]
+    true = [f["transform_matrix"] for f in frames]
+    pf = tmp_path / "poses.json"
+    assert D.load_poses(pf, frames) is None                       # no file
+    pf.write_text(json.dumps(true[:-1]))
+    assert D.load_poses(pf, frames) is None                       # another count
+    far = [[row[:] for row in m] for m in true]
+    far[3][1][3] += 0.5
+    pf.write_text(json.dumps(far))
+    assert D.load_poses(pf, frames) is None                       # half a metre is not a correction
+    turned = [[row[:] for row in m] for m in true]
+    turned[5] = (np.array(true[5]) @ np.diag([-1.0, 1.0, -1.0, 1.0])).tolist()   # facing backwards
+    pf.write_text(json.dumps(turned))
+    assert D.load_poses(pf, frames) is None
+    with pytest.raises(D.DropModelError):
+        D.build(ds, tmp_path / "out", CFG, log=lambda m: None, poses=true[:-1])
