@@ -270,6 +270,8 @@ def seen_weight(params, kf: "Keyframes", viewmat_of) -> tuple[torch.Tensor, torc
     """(unmasked, total) blending weight per gaussian, in pixels, over all keyframes.
     Rendered with a colour per gaussian that has a gradient: d(sum of a channel)/d(colour)
     is exactly that gaussian's weight in the picture, occlusion included."""
+    from gsplat import rasterization   # here, as in train(): the import needs the GPU build
+
     n = len(params["means"])
     unmasked = torch.zeros(n, device=params["means"].device)
     total = torch.zeros_like(unmasked)
@@ -415,12 +417,16 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
         # stood, in white, pink and red (2026-12-07).
         vm = (lambda i: pose.viewmat(kf.viewmat[i], i).detach()) if pose is not None \
             else (lambda i: kf.viewmat[i:i + 1])
-        unmasked, total = seen_weight(params, kf, vm)
-        gone = never_seen(unmasked, total, float(cfg.get("mask_min_px", 4.0)),
-                          float(cfg.get("mask_min_frac", 0.05)))
-        dropped = int(gone.sum())
-        params = {k: v.detach()[~gone] for k, v in params.items()}
-        print(f"masks: {dropped} gaussians only ever seen where keyframes are masked, removed", flush=True)
+        try:
+            unmasked, total = seen_weight(params, kf, vm)
+            gone = never_seen(unmasked, total, float(cfg.get("mask_min_px", 4.0)),
+                              float(cfg.get("mask_min_frac", 0.05)))
+            dropped = int(gone.sum())
+            params = {k: v.detach()[~gone] for k, v in params.items()}
+            print(f"masks: {dropped} gaussians only ever seen where keyframes are masked, removed", flush=True)
+        except RuntimeError as e:
+            # Fifteen minutes of training are not thrown away for the tidy-up after them.
+            print(f"masks: prune failed ({e}); exporting as trained", flush=True)
     n = export(params, out_dir, final=True)
     moved = None
     if pose is not None:
