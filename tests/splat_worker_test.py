@@ -566,3 +566,65 @@ def test_http_clean_route(env, monkeypatch):
         assert _get(f"{base}/splats/..%2Fx/latest.clean.splat")[0] == 404
     finally:
         srv.shutdown()
+
+
+# --------------------------------------------------------------------------
+# Refine: more training on fixed views, only when asked for
+# --------------------------------------------------------------------------
+
+FAKE_REFINE = """
+import json, sys, pathlib
+out = pathlib.Path(sys.argv[2])
+if (out / "fail").exists() or not (pathlib.Path(sys.argv[1]) / "transforms.json").is_file():
+    sys.exit(2)
+(out / "model.splat").write_bytes(bytes(32 * 7))
+p = json.loads((out / "progress.json").read_text())
+(out / "progress.json").write_text(json.dumps({**p, "gaussians": 7, "refine": {"psnr_after": 29.0}}))
+"""
+
+
+def refine_worker(env, tmp_path, cfg_refine=None):
+    script = tmp_path / "fake_refine.py"
+    script.write_text(FAKE_REFINE)
+    w = env["make"]()
+    if cfg_refine is not None:
+        w.cfg = {**w.cfg, "refine": cfg_refine}
+    w.refine_argv = lambda ds, job: [sys.executable, str(script), str(ds), str(job.dir)]
+    return w
+
+
+def test_refine_runs_only_when_the_job_or_the_config_asks(env, tmp_path):
+    seed_map(env["maps"], "wh")
+    w = refine_worker(env, tmp_path)
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done" and "refine" not in job.result
+    assert (job.dir / "model.splat").stat().st_size == 32 * 2          # as trained
+
+    w.submit("wh", refine=True)
+    job = run_next(w)
+    assert job.state == "done" and job.result["refine"] == {"psnr_after": 29.0}
+    assert (job.dir / "model.splat").stat().st_size == 32 * 7          # the refined one
+    assert "refine (splat/refine.py)" in job.log_path.read_text()
+    assert job.to_dict()["refine"] is True
+
+    w = refine_worker(env, tmp_path, {"enabled": True})
+    w.submit("wh")
+    assert "refine" in run_next(w).result
+    w.submit("wh", refine=False)                                         # the job overrides the file
+    assert "refine" not in run_next(w).result
+
+    with pytest.raises(W.JobError, match="refine must be"):
+        w.submit("wh", refine="yes")
+
+
+def test_a_failed_refine_leaves_the_splat_as_trained(env, tmp_path):
+    seed_map(env["maps"], "wh")
+    w = refine_worker(env, tmp_path)
+    job = w.submit("wh", refine=True)
+    job.dir.mkdir(parents=True, exist_ok=True)
+    (job.dir / "fail").write_text("")
+    job = run_next(w)
+    assert job.state == "done" and "refine" not in job.result
+    assert (job.dir / "model.splat").stat().st_size == 32 * 2
+    assert "the splat stays as trained" in job.log_path.read_text()

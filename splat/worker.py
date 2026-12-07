@@ -38,7 +38,7 @@ HTTP (default :8082):
   GET  /api/jobs                    newest first
   GET  /api/jobs/<id>               one job
   GET  /api/jobs/<id>/log?offset=N  log tail, same shape as serve.py's session log
-  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?}
+  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?}
   POST /api/jobs/<id>/cancel
   GET  /api/splats                  finished models, newest first
   GET  /splats/<map>/<job|latest>.splat
@@ -220,13 +220,15 @@ def anchor_scene(manifest: dict, platform: str) -> str:
 
 class Job:
     def __init__(self, root: Path, map_name: str, source: str, iters: int | None,
-                 force: bool, job_id: str | None = None, kind: str = "splat"):
+                 force: bool, job_id: str | None = None, kind: str = "splat",
+                 refine: bool | None = None):
         self.id = job_id or f"{map_name}-{utcstamp()}"
         self.map = map_name
         self.source = source
         self.kind = kind
         self.iters = iters
         self.force = force
+        self.refine = refine            # None: as configs/splat.yaml refine.enabled says
         self.dir = root / map_name / self.id
         self.state = "queued"
         self.error: str | None = None
@@ -245,7 +247,7 @@ class Job:
             "id": self.id, "map": self.map, "source": self.source, "kind": self.kind,
             "state": self.state,
             "error": self.error, "created": self.created, "finished": self.finished,
-            "iters": self.iters, "result": self.result,
+            "iters": self.iters, "result": self.result, "refine": self.refine,
         }
         prog = self.dir / "progress.json"
         if self.state == "training" and prog.is_file():
@@ -273,12 +275,13 @@ class Worker:
     only fight over it (and over 8 GB of VRAM)."""
 
     def __init__(self, cfg: dict, root: Path | None = None, *,
-                 isaac_check=isaac_running, train_argv=None):
+                 isaac_check=isaac_running, train_argv=None, refine_argv=None):
         self.cfg = cfg
         self.root = root or splat_root(cfg)
         self.root.mkdir(parents=True, exist_ok=True)
         self.isaac_check = isaac_check
         self.train_argv = train_argv or self._default_train_argv
+        self.refine_argv = refine_argv or self._default_refine_argv
         self.jobs: dict[str, Job] = {}
         self.queue: list[Job] = []
         self.current: Job | None = None
@@ -311,7 +314,8 @@ class Worker:
 
     # -- API -------------------------------------------------------------
 
-    def submit(self, map_name, source="local", iters=None, force=False, kind="splat") -> Job:
+    def submit(self, map_name, source="local", iters=None, force=False, kind="splat",
+               refine=None) -> Job:
         if not isinstance(map_name, str) or not NAME_RX.match(map_name):
             raise JobError(f"map name {map_name!r} does not match {NAME_RX.pattern}")
         if kind not in KINDS:
@@ -320,14 +324,16 @@ class Worker:
         if iters is not None:
             if not isinstance(iters, int) or not (100 <= iters <= 100_000):
                 raise JobError("iters must be an integer in [100, 100000]")
+        if refine is not None and not isinstance(refine, bool):
+            raise JobError("refine must be true or false")
         with self.cv:
             for j in [self.current, *self.queue]:
                 if j is not None and j.map == map_name and j.source == source and j.kind == kind:
                     raise JobError(f"{map_name} is already queued or building ({j.id})")
-            job = Job(self.root, map_name, source, iters, bool(force), kind=kind)
+            job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine)
             while job.id in self.jobs:   # two submits in the same second
                 time.sleep(1.0)
-                job = Job(self.root, map_name, source, iters, bool(force), kind=kind)
+                job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine)
             self.jobs[job.id] = job
             self.queue.append(job)
             job.persist()
@@ -595,6 +601,32 @@ class Worker:
         if not (job.dir / "model.splat").is_file():
             raise JobError("training finished without writing model.splat")
 
+        # -- refining ----------------------------------------------------
+        # More training, on views a diffusion model has repainted (splat/refine.py). Off
+        # unless asked for: it needs the fixer host, and it is the one step that invents.
+        # It writes model.ply / model.splat only when it finishes, so a failure (the host
+        # is off, the tunnel dropped) leaves the splat as trained, and that is not a
+        # reason to fail a job that trained.
+        want = job.refine if job.refine is not None \
+            else bool((self.cfg.get("refine") or {}).get("enabled", False))
+        if want and not job.cancel_requested:
+            argv = self.refine_argv(ds_dir, job)
+            log("refine (splat/refine.py)")
+            log("$ " + " ".join(map(str, argv)))
+            job.proc = subprocess.Popen(argv, stdout=logf, stderr=subprocess.STDOUT,
+                                        cwd=str(REPO_ROOT))
+            rc = job.proc.wait()
+            job.proc = None
+            if job.cancel_requested:
+                raise Cancelled()
+            if rc != 0:
+                log(f"refine exited {rc}; the splat stays as trained")
+            elif prog.is_file():
+                try:
+                    job.result = json.loads(prog.read_text())
+                except ValueError:
+                    pass
+
         # -- cleaning ----------------------------------------------------
         # The same splat with everything the drop model's cubes don't vouch for taken
         # out (splat/clean.py). Beside model.splat, never instead of it, and never a
@@ -613,6 +645,9 @@ class Worker:
         if job.iters:
             argv += ["--iters", str(job.iters)]
         return argv
+
+    def _default_refine_argv(self, ds_dir: Path, job: Job) -> list[str]:
+        return [sys.executable, str(HERE / "refine.py"), str(ds_dir), str(job.dir)]
 
     @staticmethod
     def _cleanup(job: Job, keep: bool) -> None:
@@ -688,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 job = WORKER.submit(body.get("map"), body.get("source") or "local",
                                     body.get("iters"), bool(body.get("force")),
-                                    body.get("kind") or "splat")
+                                    body.get("kind") or "splat", body.get("refine"))
             except JobError as e:
                 self._error(400, str(e))
                 return

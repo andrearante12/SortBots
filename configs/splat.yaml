@@ -80,6 +80,22 @@ drop:
   max_height: 1.6
   min_area: 0.06       # m^2 (~25 x 25 cm): a smaller top won't hold a package
 
+refine:
+  # After training: more steps on views NVIDIA's Fixer has repainted (splat/refine.py;
+  # every key of refine.DEFAULTS may be set here). Fewer streaks and smoother walls when
+  # the camera leaves the recorded path, for ~0.5 dB on the real keyframes: part of
+  # what it shows was painted, not seen. Off by default; one job at a time with
+  # `scripts/splat.sh build NAME --refine`. Needs the fixer host set up once
+  # (scripts/fixer.sh install; SORTBOTS_FIXER_HOST, default thor).
+  enabled: false
+  fixer_cmd: scripts/fixer.sh run   # + IN_DIR OUT_DIR
+  rounds: 1            # a second round added little on seh6040_4
+  views: 160           # off-path views rendered per round
+  keep_frac: 0.7       # train on the views Fixer changed least; the rest it invented
+  iters: 5000          # per round
+  view_frac: 0.35      # of those steps, on a fixed view; the rest on real keyframes
+  weight: 0.5          # loss weight of a fixed view
+
 clean:
   # The cleaned copy of a trained splat (splat/clean.py; every key of clean.DEFAULTS
   # may be set here): model.clean.splat beside model.splat, what the Splat view shows

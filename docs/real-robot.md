@@ -402,8 +402,35 @@ that was seen, no further than `fill_reach_m` from it (seh6040_4: ~42,000 patche
 plane is measured; the colour is a guess, so a rug or a marking the camera never saw is
 not there. Raw has no patches. Nothing else is filled, and nothing is sharpened.
 
+**Refine (optional): NVIDIA Fixer.** Clean takes out what should not be there; it
+cannot move a gaussian that is in the wrong place, and off the recorded path that is
+what streaks and smear are. `scripts/splat.sh build NAME --refine` (or `refine.enabled`
+in `configs/splat.yaml`) adds a stage between training and Clean (`splat/refine.py`):
+render 160 views a step off the path (a keyframe moved up to 40 cm sideways, turned up
+to 25 degrees, tilted down up to 20), have [Fixer](https://github.com/nv-tlabs/Fixer)
+repaint them, keep the 70% it changed least, and train 5,000 more steps on the real
+keyframes plus those views at half weight.
+
+| | seh6040_4, 2026-12-06 |
+|---|---|
+| Fixer on a view that is mostly right | floaters and streaks gone, edges straightened |
+| Fixer on a view that is garbage | invention (shelving became grey mush): why the most-changed 30% are dropped |
+| After training them in | fewer streaks, smoother walls off the path; clutter seen from one side stays clutter |
+| A second round | little more |
+| Cost | ~0.5 dB on the real keyframes (26.4 to 25.9): part of the picture is now painted, not seen |
+
+Fixer does not fit beside training on the workstation's 8 GB card, so it runs on another
+machine, by default the Jetson Thor over Tailscale SSH (`scripts/fixer.sh`,
+`SORTBOTS_FIXER_HOST`). Set it up once from the workstation with `scripts/fixer.sh
+install` (~10 GB in `~/sortbots-fixer` on that host; `scripts/fixer.sh status` checks
+it). It is not NVIDIA's container, which needs an NGC login: it reuses an image the
+Thor already has and keeps Fixer's dependencies in that one directory. Weights are
+under the NVIDIA Open Model License. If the host is off or the step fails, the job
+still finishes with the splat as trained, and the job log says so. The drop model is
+built before any of this and never sees a painted pixel.
+
 ```bash
-/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean (no GPU)
+/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine (no GPU)
 node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
 node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
 ```
