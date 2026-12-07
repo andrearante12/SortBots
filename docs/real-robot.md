@@ -457,13 +457,17 @@ source of that fog removed:
 | depth 0.3 to 5 m | the noisiest D435 depth (not 3 m: a level head camera first sees the floor ~3.1 m out) |
 | second-difference edge test | "flying pixels" strung between a near and a far surface |
 | seen from 3+ keyframes (4 cm cubes) | one frame's noise; a real surface is in every frame that looks at it |
+| seen from 6+ keyframes above the floor (`min_views_above`) | an object's halo: the same chair where a second lap put it, a few cm over. The floor keeps 3: it is seen from far off by few, and thinning it leaves holes where a waypoint goes. Clean still uses the wider set (`drop.wide.bin`) |
 | floor to 2.4 m above it | the roof, and anything under the floor |
 | clusters under 40 cubes | floaters the rest let through |
 
 The camera is held to the model (the orbit point stays over its floor plan, it stays above
 the floor, it zooms out no further than the whole map), so there is nothing noisy to zoom
-out to. The flat tops a package can sit on (0.15 to 1.6 m up, 0.06 m² or more, standing on
-legs or sides) are highlighted. Select the robot, click a top, confirm: the same drop task as
+out to. The flat tops a package can sit on (0.3 to 1.6 m up, 0.12 m² or more, standing on
+legs or sides) are highlighted. They are found one 6 cm height band at a time, so a bench
+with monitors and boxes on it is still one top (the free part of it); two tops over the
+same spot within 30 cm of height count as one, the bigger; a top must survive losing
+12 cm off every edge; and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). Select the robot, click a top, confirm: the same drop task as
 the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
 task_manager uses `x, y, cls`. A click off every top does nothing.
 

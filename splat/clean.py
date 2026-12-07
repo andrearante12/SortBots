@@ -62,7 +62,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from convert import SPLAT_DTYPE, write_splat  # noqa: E402
-from dropmodel import BIN_DTYPE  # noqa: E402
+from dropmodel import BIN_DTYPE, WIDE_NAME  # noqa: E402
 
 CONFIG = HERE.parent / "configs" / "splat.yaml"
 
@@ -103,7 +103,11 @@ def read_drop(job_dir: Path) -> tuple[np.ndarray, dict]:
     """drop.json + drop.bin -> (cube centres in the map frame, the summary)."""
     try:
         meta = json.loads((job_dir / "drop.json").read_text())
-        rec = np.fromfile(job_dir / "drop.bin", dtype=BIN_DTYPE)
+        # The wider set when the model has one: the view's own cubes are thinned above
+        # the floor (dropmodel min_views_above) to look clean, and a gaussian on a
+        # surface few keyframes saw is still on a surface.
+        wide = job_dir / WIDE_NAME
+        rec = np.fromfile(wide if wide.is_file() else job_dir / "drop.bin", dtype=BIN_DTYPE)
     except (OSError, ValueError) as e:
         raise CleanError(f"no drop model in {job_dir}: {e}") from e
     voxel = float(meta["voxel"])

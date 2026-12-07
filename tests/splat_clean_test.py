@@ -211,3 +211,16 @@ def test_a_covered_floor_gets_no_patches():
     seen = np.concatenate([gaussian(((a + 0.5) * VOXEL, (b + 0.5) * VOXEL, 0.0)) for a, b in zip(ix.ravel(), iy.ravel())])
     out, s = C.clean(seen, (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, None)
     assert s["floor_patches"] == 0 and len(out) == len(seen)
+
+
+def test_the_wider_cube_set_is_used_when_the_model_has_one(tmp_path):
+    # dropmodel thins the view's cubes above the floor; clean keeps to what was seen at all
+    from dropmodel import WIDE_NAME
+    write_drop(tmp_path, floor_cubes())
+    shelf = gaussian((0.5, 0.5, 0.6))
+    np.concatenate([gaussian(ON_FLOOR), shelf]).tofile(tmp_path / "model.splat")
+    assert C.build(tmp_path, NO_FILL, log=lambda m: None)["kept"] == 1
+    rec = np.zeros(1, BIN_DTYPE)
+    rec["ix"], rec["iy"], rec["iz"] = 12, 12, 14           # a cube at the shelf, in the wide set only
+    np.concatenate([np.fromfile(tmp_path / "drop.bin", BIN_DTYPE), rec]).tofile(tmp_path / WIDE_NAME)
+    assert C.build(tmp_path, NO_FILL, log=lambda m: None)["kept"] == 2

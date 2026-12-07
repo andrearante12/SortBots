@@ -80,6 +80,7 @@ DEFAULTS = {
 FRAME_REDUCE = 40           # keyframes between merges of the running voxel tally
 BIN_DTYPE = np.dtype([("ix", "<i2"), ("iy", "<i2"), ("iz", "<i2"),
                       ("r", "u1"), ("g", "u1"), ("b", "u1"), ("pad", "u1")])
+WIDE_NAME = "drop.wide.bin"   # every cube min_views saw, positions only (for splat/clean.py)
 OFFSET = 1 << 20            # key packing: 21 bits per axis, +-40 km at 4 cm
 
 
@@ -351,6 +352,12 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     # keyframes each, and thinning it leaves holes where a waypoint goes; an object is
     # seen from close by many, and the cubes only a few saw are its halo: the same chair
     # where a second lap put it, a few centimetres over (seh6040_4, 2026-12-06).
+    # The looser set is still written, as drop.wide.bin: splat/clean.py keeps a gaussian
+    # that is near a cube, and for that a halo cube is evidence of a surface, not noise.
+    wide_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
+    wide = ijk[(ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= wide_iz)]
+    wide, _ = _drop_small_clusters(wide, np.zeros((len(wide), 3)), int(c["min_cluster"]),
+                                   int(c["max_grid_cells"]), lambda m: None)
     solid = (ijk[:, 2] <= floor_iz + 1) | (views >= int(c["min_views_above"]))
     ijk, rgb = ijk[solid], rgb[solid]
     log(f"  {int(solid.sum())} left with {c['min_views_above']}+ keyframes above the floor")
@@ -387,6 +394,12 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     tmp = out_dir / ".drop.bin.tmp"
     rec.tofile(tmp)
     os.replace(tmp, out_dir / "drop.bin")
+    wrec = np.zeros(len(wide), BIN_DTYPE)
+    if len(wide) and np.abs(wide).max() < 32767:
+        wrec["ix"], wrec["iy"], wrec["iz"] = wide.T
+    tmp = out_dir / ".drop.wide.bin.tmp"
+    wrec.tofile(tmp)
+    os.replace(tmp, out_dir / WIDE_NAME)
     tmp = out_dir / ".drop.json.tmp"
     tmp.write_text(json.dumps(summary, separators=(",", ":")))
     os.replace(tmp, out_dir / "drop.json")
