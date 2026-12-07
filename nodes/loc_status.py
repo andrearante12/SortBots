@@ -1,0 +1,67 @@
+"""Is the robot localized in its saved map? The operator card's colour chip.
+
+RTAB-Map's /<id>/info says so only for an instant: loop_closure_id or
+proximity_detection_id is non-zero on the one update that matched the map
+(nodes/map_handoff.py has the same rule). The page can't watch that itself: a
+throttled rosbridge subscription drops exactly that update, and an unthrottled one
+moves ~15 kB per update per page. So the robot keeps the verdict and repeats it on
+/<id>/loc_status (std_msgs/String JSON) every couple of seconds:
+
+    {"state": "not_localized" | "localized" | "drifting" | "mapping" | "no_slam",
+     "since_m": 0.9, "ago_s": 12.0}
+
+`since_m` is RTAB-Map's own Loop/Distance_since_last_loc/m: how far the robot has
+dead-reckoned since the last match. It is counted from the start too, so it can't
+tell "never matched" from "just matched": the latch here can.
+
+Mapping vs localizing comes from rtabmap's Mem/IncrementalMemory (false =
+localizing on a saved map): in a mapping run nothing is "not localized".
+Pure logic, no rclpy: task_manager feeds it.
+"""
+from __future__ import annotations
+
+# Dead reckoning since the last match beyond this reads amber, not green: past ~1.5 m
+# the visual-odometry drift is the size of the 0.3 m goal tolerance (seh3040, 2026-12-07,
+# matches came every 0.5-1 m while driving in view of the mapped tables).
+DRIFT_M = 1.5
+# No /info for this long: RTAB-Map isn't running (or is saving), so no verdict.
+INFO_TTL_S = 10.0
+DIST_KEY = "Loop/Distance_since_last_loc/m"
+
+
+def incremental_from_param(value) -> bool | None:
+    """Mem/IncrementalMemory as rtabmap declares it: a string "true"/"false"."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return None
+
+
+class LocTracker:
+    def __init__(self) -> None:
+        self.incremental: bool | None = None  # None = not read yet
+        self.info_at: float | None = None
+        self.matched_at: float | None = None
+        self.since_m: float | None = None
+
+    def on_info(self, loop_id: int, prox_id: int, stats: dict, now: float) -> None:
+        self.info_at = now
+        if loop_id > 0 or prox_id > 0:
+            self.matched_at = now
+        d = stats.get(DIST_KEY)
+        if isinstance(d, (int, float)):
+            self.since_m = float(d)
+
+    def status(self, now: float) -> dict:
+        if self.info_at is None or now - self.info_at > INFO_TTL_S:
+            return {"state": "no_slam"}
+        if self.incremental is True:
+            return {"state": "mapping"}
+        if self.matched_at is None:
+            return {"state": "not_localized"}
+        out = {"ago_s": round(now - self.matched_at, 1)}
+        if self.since_m is not None:
+            out["since_m"] = round(self.since_m, 2)
+        out["state"] = "drifting" if (self.since_m or 0.0) > DRIFT_M else "localized"
+        return out

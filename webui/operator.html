@@ -417,6 +417,14 @@
   .robot .batt + .tag { margin-left: 8px; }
   .robot .l1 .batt { margin-left: auto; }
   .pill.exploring { --tc: #8a5cf0; } .pill.failed { --tc: var(--stop); } .pill.off { --tc: var(--faint); }
+  /* What the robot is doing right now, under its status line: localized or not, nav/manip mode,
+     and the task's current step in words (renderFleet's flagsOf). */
+  .robot .flags { margin: 4px 0 0 18px; display: flex; flex-wrap: wrap; gap: 4px; }
+  .robot .flag { --tc: var(--muted); color: var(--tc); background: color-mix(in srgb, var(--tc) 12%, var(--surface));
+                 border: 1px solid color-mix(in srgb, var(--tc) 30%, transparent); border-radius: 9px;
+                 padding: 0 7px; font-size: .72rem; font-weight: 600; white-space: nowrap; }
+  .robot .flag.ok { --tc: var(--go); } .robot .flag.warn { --tc: #b88a00; } .robot .flag.bad { --tc: var(--stop); }
+  .robot .flag.info { --tc: var(--info); } .robot .flag.doing { --tc: var(--ink, var(--muted)); font-weight: 500; }
   .more .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px; margin: 0; }
   .more .facts .wide { grid-column: span 2; }
   .more .facts .full { grid-column: 1 / -1; }

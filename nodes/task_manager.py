@@ -133,7 +133,10 @@ from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
 from std_msgs.msg import String
 
 from explorer_handoff import ExplorerHandoff
+from loc_status import LocTracker, incremental_from_param
 from waypoints import Waypoint, load_waypoints, nav_waypoints_file
+
+STATUS_HEARTBEAT_S = 2.0
 
 # Named destinations: the working waypoint set the operator edits live on the
 # map (data/nav_waypoints.json) — nodes/waypoints.py, shared with fleet_tasks.
@@ -338,6 +341,10 @@ class TaskManager(Node):
         # learn what this node is still doing after a restart of its own (a
         # fleet task with the load on board is adopted, anything else of the
         # fleet's is cancelled so it gets re-auctioned).
+        # While a task runs, task_status repeats every STATUS_HEARTBEAT_S even with nothing new:
+        # it is otherwise sent only on change, and a 40 s nav leg went quiet long enough for the
+        # operator card to call the robot "Idle" mid-task (2026-12-07).
+        self._status_at = 0.0
         self.status_pub = self.create_publisher(
             String, f"/{robot_id}/task_status",
             QoSProfile(depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
@@ -397,6 +404,25 @@ class TaskManager(Node):
 
         self._nav_goal_handle = None
         self._nav_result_future = None
+
+        # Localized or not, for the operator card (nodes/loc_status.py says why the robot
+        # keeps this verdict and not the page). rtabmap_msgs is optional: without it there
+        # is simply no chip.
+        self.loc = LocTracker()
+        self._loc_at = 0.0
+        self.loc_pub = self.create_publisher(String, f"/{robot_id}/loc_status", 10)
+        try:
+            from rtabmap_msgs.msg import Info
+            self.create_subscription(Info, f"/{robot_id}/info", self._on_info, 10)
+        except ImportError:
+            pass
+        self._mem_client = None
+        try:
+            from rclpy.parameter_client import AsyncParameterClient
+            self._mem_client = AsyncParameterClient(self, f"/{robot_id}/rtabmap")
+        except ImportError:
+            pass
+        self._mem_future = None
 
         # Picks up the next queued task when IDLE, and expires the PICKING /
         # PLACING dwells. NavigateToPose transitions are event-driven
@@ -585,6 +611,10 @@ class TaskManager(Node):
         # A package task that starts with a pick has no Nav2 leg to wait for (the
         # controller docks on its own), so it runs even when Nav2 is not up at all.
         now = time.monotonic()
+        if self.current_task is not None and now - self._status_at >= STATUS_HEARTBEAT_S:
+            self._publish_status()
+        if now - self._loc_at >= STATUS_HEARTBEAT_S:
+            self._publish_loc(now)
         if self._mode_wait is not None:
             w = self._mode_wait
             if self.robot_mode == "nav":
@@ -1019,6 +1049,32 @@ class TaskManager(Node):
         status = self._publish_status()
         self.get_logger().info(f"state -> {state} ({status})")
 
+    def _on_info(self, msg) -> None:
+        self.loc.on_info(msg.loop_closure_id, msg.proximity_detection_id,
+                         dict(zip(msg.stats_keys, msg.stats_values)), time.monotonic())
+
+    def _publish_loc(self, now: float) -> None:
+        self._loc_at = now
+        # Mapping or localizing: asked of rtabmap once it answers, then again only if it
+        # restarts (a run switches mode by restarting the stack, and /info goes quiet).
+        if self._mem_client is not None and self.loc.info_at is not None:
+            f = self._mem_future
+            if f is not None and f.done():
+                try:
+                    vals = f.result().values
+                    self.loc.incremental = incremental_from_param(vals[0].string_value if vals[0].type == 4 else vals[0].bool_value)
+                except Exception:
+                    pass
+                self._mem_future = None
+            elif f is None and self.loc.incremental is None and self._mem_client.services_are_ready():
+                self._mem_future = self._mem_client.get_parameters(["Mem/IncrementalMemory"])
+        st = self.loc.status(now)
+        if st["state"] == "no_slam":
+            self.loc.incremental = None
+        msg = String()
+        msg.data = json.dumps(st)
+        self.loc_pub.publish(msg)
+
     def _publish_status(self, **extra) -> dict:
         # `queue` lists what is waiting, in run order, so the dashboard can
         # show (and cancel) queued tasks it didn't dispatch itself.
@@ -1036,6 +1092,7 @@ class TaskManager(Node):
         msg = String()
         msg.data = json.dumps(status)
         self.status_pub.publish(msg)
+        self._status_at = time.monotonic()
         return status
 
 
