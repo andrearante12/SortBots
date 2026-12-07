@@ -71,7 +71,9 @@ install), looped in place at the actor's speed while the world moves them.
 **Objective scores, not only pass/fail.** `reaction` (ground truth only) opens an
 *encounter* when an actor is within 4 m, ahead, and on a constant-velocity collision
 course, and scores time to halve speed, time to stop, braking distance, hardest
-deceleration, minimum time-to-collision, yield time and closest gap. `goals` v2 adds the
+deceleration, minimum time-to-collision, yield time and closest gap. v2 adds the
+robot's speed when the encounter opened (`mean_onset_speed_mps`,
+`min_onset_speed_mps`). `goals` v2 adds the
 detour ratio and mean speed; `clearance` v2 takes `peers: true` for robot-to-robot gaps.
 `prediction` scores the Kalman tracker's `trk` stream: association and moving recall,
 position/velocity RMSE, look-ahead error at each horizon (ADE/FDE) against the analytic
@@ -84,6 +86,27 @@ point of a test and leave the rest reported: a clean head-on pass need not slow 
 velocity, which the LOCAL costmap reads as `predicted_scan`. Flip `predict_cloud` in
 `configs/obstacle_detector.yaml` and `scripts/simtest.py report A B` to compare runs with
 and without it.
+
+**Sharing tracks between robots.** `blind_corner_share` (world `blind_corner`) is the
+beyond-line-of-sight case of issue #62. robot_1 parks on the apron where it can watch
+the floor south of the racks; robot_0 drives out of its aisle past a crate wall that
+hides that floor; a worker crosses robot_0's route just past the corner. It has two
+variants, `share_off` and `share_on`, on the `share_tracks` override, and the worker's
+timing is the same in both. Each variant passes on safety alone (no contact, a gap,
+both goals). What sharing buys is read across the two rows of the report:
+
+- `reaction_early` uses an onset far enough out (6 m, 8 s) that neither arm can have
+  reacted yet, so `time_to_slow_s` is measured from the same moment in both.
+- `reaction` keeps the stock onset. With sharing the robot may already be slow when
+  the encounter opens (`min_onset_speed_mps`), or it may never open.
+- `clearance` `min_m` is the closest the two ever got.
+
+The worker's `start_at_s` and robot_0's `at_s` hold are estimates until the first live
+run; tune them together in `configs/worlds/blind_corner.yaml`. Not run live yet.
+
+**The gallery.** The Tests tab has a Gallery view: every test's clip side by side,
+recorded ones first, and a placeholder for a test with none. Record a clip with
+`scripts/simtest.py run NAME --clip` (kept only if the run passes) or `--preview`.
 
 **First live results (2026-11-06, `crossing_yield` person, RTX 4070 laptop).** Prediction
 off: 5 contacts, goal in 57 s, 7 encounters. On: 4 contacts, goal in 34.5 s, detour 1.04,

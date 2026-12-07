@@ -88,7 +88,8 @@ would have.
 | Node | Job |
 |---|---|
 | `dynamic_obstacle_filter.py` | Masks moving pixels, plus pixels within 0.5 m of a peer's reported pose, out of depth → `depth_static` (keeps movers out of SLAM) and `dynamic_obstacles` (to Nav2). Sim only. |
-| `obstacle_detector.py` | Geometric clusters above the floor, tracked in odom by a constant-velocity Kalman filter with a `moving` flag and a 0.5–1.5 s look-ahead → `/<id>/obstacle_tracks` (JSON: `pos_w`, `vel`, `cov`, `pred`), `obstacle_points`, `obstacles_viz`, and `predicted_obstacles` (moving tracks' footprints swept 1.5 s ahead, a local-costmap source). No classifier: geometry catches anything with physical extent, at about 13 ms/frame. Runs on both platforms. Tuning: `configs/obstacle_detector.yaml`. |
+| `obstacle_detector.py` | Geometric clusters above the floor, tracked in odom by a constant-velocity Kalman filter with a `moving` flag and a 0.5–1.5 s look-ahead → `/<id>/obstacle_tracks` (JSON: `pos_w`, `vel`, `cov`, `pred`, and `coasted` for movers that just left view), `obstacle_points`, `obstacles_viz`, and `predicted_obstacles` (moving tracks' footprints swept 1.5 s ahead, a local-costmap source). No classifier: geometry catches anything with physical extent, at about 13 ms/frame. Runs on both platforms. Tuning: `configs/obstacle_detector.yaml`. |
+| `track_share.py` | Sends this robot's moving tracks to its peers on `/fleet/tracks` (in `map`, 2 Hz) and turns the tracks it receives into `/<id>/shared_obstacles`, a local-costmap source, so a robot can slow for a mover it cannot see yet. Sim only. Tuning: `configs/track_share.yaml`. |
 | `obstacle_cloud.py` | The real robot's raw live obstacle cloud when SLAM is offloaded. |
 | RTAB-Map | One per robot (`launch/sortbots_rtabmap_robot.launch.py`). Started with `MALLOC_ARENA_MAX=2`, which cut its memory growth by about half. |
 | `recon_cloud_relay.py` | Caps `cloud_map` at 200k points so rosbridge and the browser can keep up. |
@@ -110,6 +111,38 @@ collision monitor on `depth_static` stays the safety floor. Scored by the simtes
 tracked at 5 m and called moving at 4 m, 5 s before the robot brakes onto their line —
 the avoidance gap is in Nav2's response, not in perception.
 
+**Sharing tracks beyond line of sight (issue #62).** Each track also carries the
+filter's full covariance (`cov4`) and the covariance of every look-ahead point
+(`pred_cov`). A moving track that gets no detection is reported for `coast_s` more under
+`coasted`, predicted forward with a growing covariance: the walker who has just stepped
+behind a rack end.
+
+`nodes/track_share.py` takes a robot's confirmed moving tracks and its coasted ones,
+converts them from its odom frame to `map` with its own localisation, and broadcasts
+them on `/fleet/tracks` at 2 Hz. It leaves out any track within `peer_radius_m` of a
+peer's `/fleet/status` pose, since that "obstacle" is the peer. One track is about
+135 bytes and a message at most eight tracks.
+
+The receiving robot ages each track to the present with the same constant-velocity
+model the sender's filter used, so its uncertainty grows with the time since the
+estimate was made. That uncertainty is the staleness rule: a track is dropped when its
+position sigma passes `max_sigma_m` (about 1.3 s after the estimate) or it is older than
+`ttl_s`. Nothing else removes one. A lost, late or empty message never clears a track,
+because silence is not evidence that the floor is clear. A track on top of the
+receiver's own pose is a peer tracking the receiver, and is not marked.
+
+Live tracks become `/<id>/shared_obstacles`: each one's footprint, widened by its
+sigma, swept 1.5 s along its velocity. The local costmap reads it as `shared_scan`
+under the same contract as `predicted_scan` (base_link, a cloud every tick, empty when
+nothing is live, marking only). It biases the plan and nothing more: the robot's own
+depth and the collision monitor do not read it. `/<id>/shared_tracks` reports the live
+tracks and the age of each sender's last message.
+
+Sharing is on by default in the sim; `run_demo.sh --no-share-tracks` (scenario override
+`share_tracks: false`) turns it off. It does not run on the real robots, which have no
+map alignment between them yet. Scored by `blind_corner_share` (`docs/testing.md`); its
+cost on the mesh is in `docs/commsim.md`.
+
 Sim topics live under `/<id>/`: `camera/{rgb,depth,camera_info}`, `imu`, `odom`,
 `cmd_vel`. TF frames are prefixed (`robot_0/base_link`) on the shared `/tf`.
 
@@ -129,6 +162,7 @@ Sim topics live under `/<id>/`: `camera/{rgb,depth,camera_info}`, `imu`, `odom`,
   frontier it was heading to gets revealed en route. It also has an escape /
   backtrack / stuck watchdog and a startup spin. Fleet deconfliction uses
   `/fleet/intent` (goal and corridor; lower priority yields) and `/fleet/status`.
+  `/fleet/tracks` carries the moving obstacles each robot has seen (above).
 - **Steering:** `<id>/explore_hint` `{"x","y"[,"append"]}` locks the explorer onto
   the frontier nearest the click until that area is mapped, `steer_ttl_s` expires,
   or the frontier proves unreachable.

@@ -24,6 +24,29 @@ give (`sim.py` `udp_liveness`, not yet in fleet_udp): without it a robot hears t
 few peers for the quorum and drops its tasks. The deployed relay sends Status to
 every peer, so it doesn't need it, but that caps it near 12-18 robots.
 
+**Shared obstacle tracks** (`/fleet/tracks`, `nodes/track_share.py`, issue #62) are
+modelled in the HW variant as `ObstacleTracks`: best effort, one unicast per peer per
+snapshot. The budget is the `fleet_tracks` block of `configs/base.yaml`: at most 2
+snapshots a second of at most 8 tracks, 66 bytes of envelope plus 135 a track
+(measured from the encoder, kept equal by `commsim/tests/des_test.py`), and only while a
+robot has a moving track to report. `link_loss` and `degraded`, HW, n=10, 3 seeds,
+2026-12-06:
+
+| Load | Airtime share | busy (2.4 GHz) | Control p95 | Status delivery | Scenarios passed |
+|---|---|---|---|---|---|
+| tracks off | 0 | 0.19–0.20 | 15 ms | 0.99 | 5 / 6 |
+| typical (30 % of the time, 2 tracks) | 10 % | 0.20 | 14 ms | 0.97–0.98 | 6 / 6 |
+| the cap (every robot, 8 tracks, always) | 45 % | 0.33–0.38 | 25–83 ms | 0.92–0.99 | 4 / 6 |
+
+At the typical load tracks arrive 97–99 % of the time with a p95 of 15 ms. `link_loss`
+at n=10 already fails one seed in three with no tracks at all, so the pass counts are
+noisy; the trend that is not noise is the airtime. Message size is not the lever (3
+tracks instead of 8 still takes 30 %), because the cost is one unicast per peer per
+snapshot, the same n² that caps Status. Halving the rate is what brings the cap back
+inside (4 tracks at 1 Hz: 21 %, 6 / 6). Past about ten robots, lower `hz` or share by
+region first. Each scenario row now also records `tracks_delivery`, `tracks_p95_ms` and
+`tracks_airtime`.
+
 | Fix (now the default) | Problem it solved |
 |---|---|
 | leases renewed by a fleet-wide beacon | robots reclaimed tasks still being carried |
@@ -68,7 +91,8 @@ gateway, dual band), `hw_measured.yaml` (lab router measurements, layered last),
 7. `scripts/jetson.sh bridge start BUNDLE` on a robot, or
    `scripts/fleet_bridge.sh start BUNDLE` on the gateway, puts only `/fleet/*`
    on the mesh. `nodes/fleet_udp.py` carries them as UDP. Status is best effort,
-   newest wins. Tasks and intent are acked, resent and delivered in order.
+   newest wins, and so are shared obstacle tracks (`/fleet/tracks`). Tasks and
+   intent are acked, resent and delivered in order.
    zenoh-bridge-ros2dds runs only for a bundle generated with
    `tasks_transport: tcp` or `status_transport: tcp`. Bridge 1.5.1 stopped
    delivering after a peer restart or a stalled reroute, and 1.6+ duplicates
