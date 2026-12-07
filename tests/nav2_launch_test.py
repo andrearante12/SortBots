@@ -1,0 +1,60 @@
+"""launch/sortbots_nav2.launch.py's pure helpers and the real robot's Nav2 overlay, without
+ROS: the helpers are pulled out of the file by name (as tests/realsense_launch_test.py does),
+so `launch` need not import."""
+import ast
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent
+LAUNCH = REPO / "launch" / "sortbots_nav2.launch.py"
+WANT = ("LIFECYCLE_NODES", "managed_nodes", "_deep_merge", "_substitute_robot_0")
+
+
+def _helpers() -> dict:
+    tree = ast.parse(LAUNCH.read_text())
+    keep = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in WANT)
+            or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) in WANT)]
+    ns: dict = {}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), str(LAUNCH), "exec"), ns)
+    return ns
+
+
+H = _helpers()
+
+
+def _params(real: bool) -> dict:
+    data = yaml.safe_load((REPO / "configs" / "nav2_params.yaml").read_text())
+    if real:
+        data = H["_deep_merge"](data, yaml.safe_load((REPO / "configs" / "nav2_real.yaml").read_text()))
+    return data
+
+
+def test_without_the_smoother_the_rest_are_managed_in_the_same_order():
+    every = H["LIFECYCLE_NODES"]
+    assert H["managed_nodes"](True) == every
+    lean = H["managed_nodes"](False)
+    assert "smoother_server" not in lean and lean == [n for n in every if n != "smoother_server"]
+    # the velocity chain's last hop is still activated last (the file's header says why)
+    assert lean[-1] == "collision_monitor" and lean[-2] == "velocity_smoother"
+
+
+def test_nothing_asks_for_a_smoothed_path():
+    """Why the real robot can run without smoother_server: a BT node for a server that
+    isn't up throws when the tree loads, and bt_navigator then never activates."""
+    bt = (REPO / "configs" / "bt" / "navigate_to_pose_reactive.xml").read_text()
+    tree = bt[bt.index("<root"):]                # the header comment may name anything
+    assert "SmoothPath" not in tree
+    for src in [*(REPO / "nodes").glob("*.py"), *(REPO / "webui").glob("*.js"), *(REPO / "webui").glob("*.py")]:
+        assert "smooth_path" not in src.read_text(errors="replace"), src
+
+
+def test_the_real_overlay_names_only_nodes_the_sim_file_configures():
+    """A node key the overlay gets wrong (`/**/colision_monitor`) merges in as a new block
+    that no node reads: every value under it silently does nothing."""
+    over = yaml.safe_load((REPO / "configs" / "nav2_real.yaml").read_text())
+    assert set(over) <= set(_params(False))
+    for node, block in over.items():
+        assert node.startswith("/**/"), node         # a bare name no-ops under a namespace
+        assert isinstance(block, dict) and block

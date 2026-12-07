@@ -433,6 +433,9 @@ def _make_per_robot_actions(
             nav2_args["overlay_file"] = os.path.join(REPO_ROOT, "configs", "nav2_real.yaml")
             nav2_args["node_prefix"] = "nice -n 10"
             nav2_args["depth_to_cloud"] = "false"
+            # No smoother_server: nothing calls it (sortbots_nav2.launch.py says where that
+            # was checked), and idle it still cost the Orin a costmap copy and a /tf decode.
+            nav2_args["smoother"] = "false"
         actions.append(IncludeLaunchDescription(
             _include("sortbots_nav2.launch.py"),
             launch_arguments=nav2_args.items(),
