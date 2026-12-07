@@ -182,3 +182,21 @@ def test_record_bag_runs_the_full_recording_on_the_robot(tmp_path, monkeypatch, 
     cmd = started[0][-1]
     assert script in cmd and str(tmp_path / sub) in cmd
     assert (extra in cmd) if extra else ("recording.py" not in cmd)
+
+
+def test_real_camera_fps_flag():
+    # 15 is d435_real.yaml's own rate: no flag, so every older scenario's argv is unchanged
+    assert sm.build_argv({"camera_fps": "15"}, "real") == []
+    assert sm.build_argv({"camera_fps": "30"}, "real") == ["--camera-fps", "30"]
+    assert sm.build_argv({"camera_fps": 30}, "real") == ["--camera-fps", "30"]   # bare YAML int
+    with pytest.raises(sm.ScenarioError):
+        sm.build_argv({"camera_fps": "60"}, "real")
+    assert "--camera-fps" not in sm.build_argv(sm.REAL_RUN_DEFAULTS, "real")
+
+
+def test_the_recording_scenario_records_at_30_fps_with_nothing_else_on():
+    sc = sm.get_scenario("real_map_record")
+    argv = sm.launcher_argv(sc, sc["run"])
+    assert argv[argv.index("--camera-fps") + 1] == "30"
+    assert "--nav" not in argv and "--dynamic-seg" not in argv
+    assert sc["capture"]["bag"] is True

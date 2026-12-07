@@ -15,7 +15,7 @@
 #   scripts/run_robot.sh [--robot-id robot_0] [--localize | --resume]
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
 #                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
-#                        [--odometry rtabmap|cuvslam] [--fleet] [--fleet-tasks]
+#                        [--odometry rtabmap|cuvslam] [--camera-fps 15|30] [--fleet] [--fleet-tasks]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -35,6 +35,10 @@
 # --odometry cuvslam tracks the camera on the GPU instead of rgbd_odometry on the CPU:
 # nodes/gpu_odometry.py here, the tracker in scripts/cuvslam_server.py on the Jetson HOST
 # (scripts/jetson.sh vo start; `jetson.sh console` starts it). Same /odom, TF and services.
+#
+# --camera-fps 30 runs the D435 at 30 fps instead of d435_real.yaml's 15: half the turn
+# between frames for odometry and loop matching, twice the bag. Only with the CPU to spare
+# (nav and the segmenter off): real_map_record.
 #
 # --nav adds Nav2, the explorer and task_manager (configs/nav2_real.yaml,
 # explorer_real.yaml): the operator view's Explore button, click-to-go and the Tasks
@@ -118,7 +122,7 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 
 ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
-DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap
+DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap; CAMERA_FPS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -136,6 +140,8 @@ while [[ $# -gt 0 ]]; do
                 RECON_SOURCE="$2"; shift 2;;
     --odometry) [[ "$2" =~ ^(rtabmap|cuvslam)$ ]] || { echo "[run_robot] --odometry is rtabmap or cuvslam, not: $2"; exit 2; }
                 ODOMETRY="$2"; shift 2;;
+    --camera-fps) [[ "$2" =~ ^(15|30)$ ]] || { echo "[run_robot] --camera-fps is 15 or 30, not: $2"; exit 2; }
+                CAMERA_FPS="$2"; shift 2;;
     --nav)      NAV=true; shift;;
     --fleet)    FLEET=true; shift;;
     --fleet-tasks) FLEET_TASKS=true; shift;;
@@ -223,7 +229,7 @@ setsid bash -c "$ROS_ENV; \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE \
        dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE \
-       fleet_radio:=$FLEET odometry:=$ODOMETRY" \
+       fleet_radio:=$FLEET odometry:=$ODOMETRY camera_fps:='$CAMERA_FPS'" \
   >"$BRINGUP_LOG" 2>&1 &
 
 # Wait for the camera for real rather than sleeping a fixed time: the D435

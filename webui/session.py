@@ -371,6 +371,11 @@ REAL_RUN_FLAGS = {
     # What tracks the camera: rtabmap = rgbd_odometry on the CPU, cuvslam = the Jetson's GPU
     # (nodes/gpu_odometry.py + the host's scripts/cuvslam_server.py, jetson.sh vo start).
     "odometry": _omit_at("rtabmap", _choice("--odometry", {"rtabmap", "cuvslam"})),
+    # The D435's frame rate (configs/sensors/d435_real.yaml is 15, cut for CPU with Nav2 up).
+    # 30 halves the turn between frames for odometry and loop matching, and doubles the bag:
+    # the recording scenario (real_map_record) asks for it with nav and the segmenter off.
+    # YAML reads a bare 30 as an int, the launch form sends "30": both are the same rate.
+    "camera_fps": _omit_at("15", lambda v, b=_choice("--camera-fps", {"15", "30"}): b(str(v))),
     # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
     # bids and the gateway's board shows it win; nothing drives the task. --nav runs
     # fleet_tasks anyway, beside task_manager.
@@ -401,7 +406,8 @@ REAL_RUN_FLAGS = {
 # hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
 # is down, so a missing server costs the GPU, not the odometry.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
-    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False}
+    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False,
+    "camera_fps": "15"}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
