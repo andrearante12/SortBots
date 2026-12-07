@@ -1046,7 +1046,8 @@
       let m;
       try { m = JSON.parse(msg.data); } catch (e) { return; }
       const was = r.mode && r.mode.mode, wasNote = r.mode && r.mode.note;
-      r.mode = m;
+      r.mode = m; r.modeAt = performance.now();
+      if (m.mode !== was) renderFleet();
       if (m.note && m.note !== wasNote) toast(`${nameOf(id)}: ${m.note}`);
       const c = cams.get(id);
       if (c && m.mode !== was) { c.padMode = m.mode === "manip" ? "arm" : "drive"; applyPadMode(c); }
@@ -1054,10 +1055,21 @@
       if (m.mode !== was) drawCamObstacles(id);   // clear or restore the boxes now, not on the next obstacle message
       if (c) syncPickLine(c);
     });
+    // Localized in the saved map or not (task_manager's loc_status, nodes/loc_status.py): the
+    // card's coloured chip. Repeated every 2 s, so silence means no verdict.
+    sub(`/${id}/loc_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
+      let l;
+      try { l = JSON.parse(msg.data); } catch (e) { return; }
+      const was = r.loc && r.loc.state;
+      r.loc = l; r.locAt = performance.now();
+      if (was && was !== l.state && l.state === "localized" && was === "not_localized") toast(`${nameOf(id)}: localized in the map`);
+      renderFleet();
+    });
     sub(`/${id}/pick_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
       const was = cargoText(r.pick);
       try { r.pick = JSON.parse(msg.data); } catch (e) { /* keep the last one */ }
-      if (cargoText(r.pick) !== was) renderFleet();
+      r.pickAt = performance.now();
+      renderFleet();   // cheap when nothing on the card changed (renderFleet's signature)
       const c = cams.get(id);
       if (c) { syncPickLine(c); syncSample(c, r.pick); }
     });
@@ -1140,6 +1152,8 @@
     const now = performance.now();
     // DONE / FAILED are one-message transients task_manager publishes just before IDLE.
     const busy = r.task && r.task.state && !FINISHED.includes(r.task.state) && r.task.state !== "IDLE";
+    // task_manager repeats a running task's status every 2 s (STATUS_HEARTBEAT_S); an older one
+    // without the heartbeat sends it only on change, which is what made a long leg read "Idle".
     if (busy && now - r.taskAt < EXPLORE_TTL_MS * 4) {
       const goal = r.task.task && r.task.task.goto;
       return { tag: "on a task", detail: r.task.state === "NAV_TO_GOAL" && goal ? `Going to ${goal}` : TASK_PHASE[r.task.state] || r.task.state };
@@ -1405,6 +1419,65 @@
     return { cls: "idle", title: "No task", sub: (r.queueDepth ? `${r.queueDepth} waiting` : "Ready for work") };
   }
 
+  // The card's flags (2026-12-07): what exactly the robot is doing, beyond the pill. Localized
+  // (loc_status), nav or manip (robot_mode), and the task's current step in words, from the
+  // finest live source: the arm's pick phase while it picks or places, else task_manager's step.
+  const LOC_TTL_MS = 6000, MODE_TTL_MS = 15000, PICK_TTL_MS = 15000;
+  const LOC_FLAG = {
+    localized: ["ok", "Localized"], drifting: ["warn", "Localized"], not_localized: ["bad", "Not localized"], mapping: ["", "Mapping"],
+  };
+  const PICK_DOING = {
+    STARTING: "starting the arm", SEARCHING: "looking for the package", LOOKING: "looking for the package",
+    LOCKED: "locked on", PLANNED: "planning the reach", MOVING: "reaching", HOVERING: "lining up over it",
+    DESCENDING: "lowering onto it", PRESSING: "pressing the magnet on", LIFTING: "lifting it", HOLDING: "holding it", HELD: "holding it",
+    FREE: "letting go", PLACED: "placed", PICKED: "picked up", FAILED: "pick failed", ABORTED: "pick aborted",
+  };
+  const PLACE_DOING = {
+    STARTING: "starting the arm", SEARCHING: "looking for a free spot", LOOKING: "looking for a free spot", PLANNED: "planning the reach",
+    MOVING: "reaching over the table", HOVERING: "lining up", DESCENDING: "lowering onto the table", PRESSING: "touching down",
+    FREE: "letting go", LIFTING: "lifting away", PLACED: "placed",
+  };
+  function doingOf(r, st) {
+    const s = r.task, now = performance.now();
+    if (st.tag !== "on a task" || !s) return "";
+    const p = r.pick && now - (r.pickAt || 0) < PICK_TTL_MS ? r.pick : null;
+    const armStep = s.step === "pick" || s.step === "place" || s.state === "PICKING" || s.state === "PLACING";
+    if (armStep && p && p.phase) {
+      const placing = s.step === "place" || s.state === "PLACING";
+      let w = (placing ? PLACE_DOING : PICK_DOING)[p.phase];
+      if (p.phase === "LOCKED") {
+        const b = (Array.isArray(p.boxes) ? p.boxes : []).find((x) => x.state === "next" || x.state === "picking");
+        w = b ? `locked on box ${b.id}` : "locked on the package";
+      }
+      if (w) return w;
+    }
+    if (s.step === "survey") return "surveying the zone";
+    if (s.step === "nav_mode") return "switching to nav mode";
+    if (/^NAV_TO/.test(s.state)) {
+      const tw = r.odom && now - r.odomAt < ODOM_TTL_MS ? r.odom : null;
+      const still = tw && Math.hypot(tw.linear.x, tw.linear.y) < 0.02 && Math.abs(tw.angular.z) < 0.05;
+      return still ? "navigating · stopped" : "navigating";
+    }
+    return s.step && TASK_STEP[s.step] ? TASK_STEP[s.step] : "";
+  }
+  function flagsOf(r, st) {
+    if (!online(r)) return [];
+    const now = performance.now(), out = [];
+    if (r.loc && now - r.locAt < LOC_TTL_MS && LOC_FLAG[r.loc.state]) {
+      const [tone, label] = LOC_FLAG[r.loc.state], l = r.loc;
+      const tip = l.state === "localized" || l.state === "drifting"
+        ? `Last matched the saved map ${Math.round(l.ago_s || 0)} s ago${l.since_m != null ? `, ${l.since_m.toFixed(1)} m of dead reckoning since` : ""}`
+        : l.state === "not_localized" ? "RTAB-Map hasn't matched the saved map yet: drive it past somewhere it mapped" : "Building a new map, not localizing in a saved one";
+      out.push({ tone, text: l.state === "drifting" ? `${label} ${l.since_m.toFixed(1)} m ago` : label, tip });
+    }
+    if (r.mode && r.mode.mode && now - (r.modeAt || 0) < MODE_TTL_MS) {
+      out.push({ tone: "info", text: r.mode.mode === "manip" ? "Manip mode" : "Nav mode", tip: r.mode.mode === "manip" ? "Manipulation mode: the arm is in charge, mapping paused" : "Navigation mode: the base drives, mapping runs" });
+    }
+    const d = doingOf(r, st);
+    if (d) out.push({ tone: "doing", text: d, tip: r.pick && r.pick.note ? r.pick.note : "" });
+    return out;
+  }
+
   // Live numbers, patched in place every tick (see renderFleet for why not rebuilt).
   function factsOf(r) {
     const now = performance.now(), st = statusOf(r);
@@ -1464,7 +1537,7 @@
       for (const dd of el.querySelectorAll("dd[data-f]")) if (dd.textContent !== f[dd.dataset.f]) dd.textContent = f[dd.dataset.f];
     }
     const rows = list.map((r) => ({ r, st: statusOf(r), isOpen: open.has(r.id), tile: tileOf(r) }));
-    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick)])]);
+    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st)])]);
     if (sig === lastFleetSig) return;
     lastFleetSig = sig;
     const onlineN = list.filter(online).length;
@@ -1475,6 +1548,7 @@
       <div class="robot ${isOpen ? "sel" : ""} ${r.id === selected ? "active" : ""} ${online(r) ? "" : "offline"}" data-id="${esc(r.id)}" style="--c:${r.color}">
         <div class="l1" tabindex="0" role="button" aria-expanded="${isOpen}"><span class="sw"></span><span class="name">${esc(nameOf(r.id))}</span>${r.id === selected && open.size > 1 ? `<span class="ctl" title="Map clicks and waypoint sends go to this robot">controls</span>` : ""}${battOf(r) == null ? "" : `<span class="batt ${battOf(r) < LOW_BATTERY_PCT ? "low" : ""}" title="Battery${battOf(r) < LOW_BATTERY_PCT ? ": below the reserve, so it won't bid for new tasks" : ""}">${battOf(r).toFixed(0)}%</span>`}<span class="tag pill ${tile.cls}">${esc(st.tag)}</span></div>
         <div class="l2">${st.tag === "on a task" ? tile.title + (tile.sub ? ` · ${tile.sub}` : "") : esc(st.detail) + (r.queueDepth ? ` · ${r.queueDepth} waiting` : "")}</div>
+        ${(() => { const fl = flagsOf(r, st); return fl.length ? `<div class="flags">${fl.map((f) => `<span class="flag ${f.tone}"${f.tip ? ` title="${esc(f.tip)}"` : ""}>${esc(f.text)}</span>`).join("")}</div>` : ""; })()}
         ${cargoText(r.pick) ? `<div class="l3" title="What it carries: the magnet's box, and the basket's (remembered across restarts)">${esc(cargoText(r.pick))}</div>` : ""}
         ${isOpen ? `<div class="more">
           <div class="cam-slot" data-cam="${esc(r.id)}"></div>

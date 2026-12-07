@@ -51,6 +51,12 @@
     ros__parameters:
       update_frequency: 2.0
       footprint: "[[0.225, 0.2], [0.225, -0.2], [-0.225, -0.2], [-0.225, 0.2]]"
+      # 2.0 m, not the local costmap's 3.5 (2026-12-07, seh3040): from waypoint B the D435's
+      # far floor, 3+ m out, put noise above the 0.12 m band and speckled ~3 m^2 of lethal
+      # cells over waypoint A, which the saved map has as open floor. /robot_0/obstacles carries
+      # only in-band points, so clearing rays run only toward obstacles: floor speckle in the
+      # global costmap is never cleared, and every replan to A failed (error 208). Near range
+      # is where the depth is trustworthy; the local costmap still sees 3.5 m for avoidance.
       obstacle_layer:
         observation_sources: obstacles
         obstacles:
@@ -60,8 +66,8 @@
           clearing: true
           max_obstacle_height: 1.5
           min_obstacle_height: 0.12
-          obstacle_max_range: 3.5
-          raytrace_max_range: 4.0
+          obstacle_max_range: 2.0
+          raytrace_max_range: 2.5
 
 /**/behavior_server:
   ros__parameters:
