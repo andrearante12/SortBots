@@ -56,6 +56,19 @@ deadlines on SIM time and answers `failed` itself when it can't do the job, so a
 plate out of reach ends the task in seconds, not minutes. A nav-only dispatch
 never touches any of this.
 
+A DROP task (`{"drop": {"x", "y", "cls"}}`, the operator view's Drop tool on the real
+robot) sets the package in the body down on a table pinned on the map: the approach pose
+beside the table's edge nearest the pin comes from /map (nodes/drop_approach.py), Nav2
+drives there, then the arm finds a free spot on the table and places it (nodes/arm_driver.py):
+
+    NAV_TO_DROPOFF -> PLACING -> DONE
+    task_manager --[[/<robot>/arm_task: {"cmd": "drop", "task_id", "x", "y", "cls"}]]--> arm_driver
+    arm_driver   --[[/<robot>/pick_result: {"task_id", "result"}]]--> task_manager
+
+Its own topic, not pick_request: there arm_driver takes {"cmd": "cancel"} from anyone and the
+operator's own picks share it, so a task's cancel aborted whatever the arm was doing. On
+arm_task a cancel names its task, and arm_driver stops only that one.
+
 Talks to two things:
   - Nav2 (`launch/sortbots_nav2.launch.py`) via the `navigate_to_pose` action.
   - `nodes/explorer.py`, if it's running (optional; nothing below breaks if
@@ -106,7 +119,7 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
@@ -241,8 +254,10 @@ class Task:
     def __init__(self, kind: str, stops: list[Waypoint | None], task_id: str | None = None,
                  carrying: bool = False, package: str | None = None,
                  place: dict | None = None, cargo: dict | None = None,
-                 marker: int | None = None, survey: bool = True):
+                 marker: int | None = None, survey: bool = True, drop: dict | None = None):
         self.task_id = task_id or uuid.uuid4().hex[:8]
+        # a drop task: {x, y, cls}, the pin in the map; its one leg is filled in at the start
+        self.drop = drop if kind == "drop" else None
         self.kind = kind
         self.stops = stops
         # The load is already on board (nodes/fleet_tasks.py re-dispatches a
@@ -264,6 +279,8 @@ class Task:
         self.first_try: float | None = None   # monotonic; see NAV_STARTUP_GRACE_SEC
 
     def summary(self) -> dict:
+        if self.kind == "drop":
+            return {"task_id": self.task_id, "kind": "drop", "drop": dict(self.drop)}
         if self.kind == "goto":
             return {"task_id": self.task_id, "kind": "goto", "goto": self.stops[0].name}
         name = lambda s: s.name if s is not None else "here"  # noqa: E731
@@ -276,6 +293,8 @@ class Task:
     def first_leg_needs_nav(self) -> bool:
         """Does popping this task need Nav2? Not when it starts with a pick that has no
         leg to drive (the controller docks itself), so a package task runs without it."""
+        if self.kind == "drop":
+            return True
         if self.carrying:
             return self.stops[1] is not None
         return self.stops[0] is not None
@@ -345,6 +364,12 @@ class TaskManager(Node):
         self._retargeted = False
         self._nav_seq = 0                 # a replaced or cancelled goal's late answers are ignored
         self._mode_wait: dict | None = None       # {deadline, sent, then}: waiting for nav mode
+        # Drop tasks: the arm on the robot (nodes/arm_driver.py), and the map the approach pose
+        # is chosen on (latched, as the explorer reads it).
+        self.arm_task_pub = self.create_publisher(String, f"/{robot_id}/arm_task", 10)
+        self._map = None
+        self.create_subscription(OccupancyGrid, "/map", self._on_map, QoSProfile(
+            depth=1, reliability=QoSReliabilityPolicy.RELIABLE, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL))
 
         self.create_subscription(
             String, f"/{robot_id}/dispatch_task", self._on_dispatch, 10
@@ -395,6 +420,9 @@ class TaskManager(Node):
                 return None
         return out
 
+    def _on_map(self, msg) -> None:
+        self._map = msg
+
     def _on_dispatch(self, msg: String) -> None:
         try:
             payload = json.loads(msg.data)
@@ -402,6 +430,20 @@ class TaskManager(Node):
             package = payload.get("package")
             if self.real and package is None and isinstance(payload.get("marker"), int):
                 package = str(payload["marker"])     # the real pick names a box by its marker
+            if "drop" in payload:
+                d = payload["drop"]
+                if not (isinstance(d, dict) and all(isinstance(d.get(k), (int, float)) for k in ("x", "y"))
+                        and isinstance(d.get("cls", "table"), str)):
+                    self._reject(task_id, "a drop task needs drop {x, y, cls}: the pin on the map")
+                    return
+                task = Task("drop", [None], task_id=task_id,
+                            drop={"x": float(d["x"]), "y": float(d["y"]), "cls": d.get("cls", "table")})
+                self.queue.append(task)
+                self.get_logger().info(f"queued drop task {task.task_id}: {task.drop} (queue depth {len(self.queue)})")
+                self._publish_status()
+                if self.explorer.on_task_queued():
+                    self._explore_cmd("stop")
+                return
             if "goto" in payload:
                 kind, names = "goto", [payload["goto"]]
             elif package:
@@ -482,7 +524,9 @@ class TaskManager(Node):
             self.get_logger().info(f"cancelling running task {self.current_task.task_id}")
             if self._nav_goal_handle is not None:
                 self._nav_goal_handle.cancel_goal_async()
-            if self._pick_deadline is not None:        # mid pick/place: stop the arm, magnet off
+            if self._pick_deadline is not None and self.current_task.kind == "drop":
+                self._send_arm_task({"cmd": "cancel", "task_id": self.current_task.task_id})
+            elif self._pick_deadline is not None:      # mid pick/place: stop the arm, magnet off
                 self._send_pick_request({"cmd": "cancel"})
             if self._survey is not None:               # mid survey: the head goes back to nav
                 self._send(self.survey_pub, {"cmd": "cancel"})
@@ -540,7 +584,9 @@ class TaskManager(Node):
             task = self.current_task
 
             def first_leg():
-                if task.kind == "goto":
+                if task.kind == "drop":
+                    self._begin_drop()
+                elif task.kind == "goto":
                     self._start_nav(task.stops[0], next_state="NAV_TO_GOAL")
                 elif task.carrying:
                     if task.stops[1] is None:
@@ -551,9 +597,9 @@ class TaskManager(Node):
                     self._arrived("pick")
                 else:
                     self._start_nav(task.stops[0], next_state="NAV_TO_PICKUP")
-            # A real package task on a robot an operator left in manipulation mode: nav first,
-            # so the head is on its pose and mapping runs before anything drives
-            if self.real and task.package and self.robot_mode == "manip":
+            # A real package (or drop) task on a robot an operator left in manipulation mode: nav
+            # first, so the head is on its pose and mapping runs before anything drives
+            if self.real and (task.package or task.kind == "drop") and self.robot_mode == "manip":
                 self._to_nav_mode(first_leg)
             else:
                 first_leg()
@@ -570,7 +616,10 @@ class TaskManager(Node):
             self.get_logger().error(
                 f"no pick_result in {PICK_TIMEOUT_SEC:.0f}s ({self.state}) for task "
                 f"{self.current_task.task_id if self.current_task else None} — giving up")
-            self._send_pick_request({"cmd": "cancel"})   # arm stops, magnet off
+            if self.current_task is not None and self.current_task.kind == "drop":
+                self._send_arm_task({"cmd": "cancel", "task_id": self.current_task.task_id})
+            else:
+                self._send_pick_request({"cmd": "cancel"})   # arm stops, magnet off
             self._end_task("FAILED", brief=f"{'pick' if self.state == 'PICKING' else 'unload'} timeout",
                            reason=f"no pick_result in {PICK_TIMEOUT_SEC:.0f} s")
 
@@ -723,6 +772,8 @@ class TaskManager(Node):
 
         if self.state == "NAV_TO_PICKUP":
             self._arrived("pick") if task.package else self._begin_dwell("PICKING")
+        elif self.state == "NAV_TO_DROPOFF" and task.kind == "drop":
+            self._begin_arm_drop()
         elif self.state == "NAV_TO_DROPOFF":
             self._arrived("drop") if task.package else self._begin_dwell("PLACING")
         elif self.state == "NAV_TO_GOAL":
@@ -820,11 +871,59 @@ class TaskManager(Node):
             self._send_pick_request({"cmd": "detach", "package": task.package,
                                      "task_id": task.task_id, "place": task.place, **task.cargo})
 
+    def _send_arm_task(self, body: dict) -> None:
+        msg = String()
+        msg.data = json.dumps(body)
+        self.arm_task_pub.publish(msg)
+
+    def _begin_drop(self) -> None:
+        """A drop task's start: the approach pose beside the pinned table, from the map now."""
+        import drop_approach   # numpy: only a drop task needs it
+        task = self.current_task
+        m = self._map
+        if m is None:
+            return self._fail(task, "no /map yet to choose where to park beside the table")
+        grid = {"data": m.data, "width": m.info.width, "height": m.info.height, "resolution": m.info.resolution,
+                "origin": (m.info.origin.position.x, m.info.origin.position.y)}
+        pose, edge, why = drop_approach.approach_pose(grid, (task.drop["x"], task.drop["y"]),
+                                                      drop_approach.load_config())
+        if pose is None:
+            return self._fail(task, why)
+        task.stops = [Waypoint({"name": "drop", "x": pose[0], "y": pose[1], "yaw": pose[2]})]
+        self.get_logger().info(f"drop {task.task_id}: parking at {tuple(round(v, 2) for v in pose)} "
+                               f"beside the table edge at {tuple(round(v, 2) for v in edge)}")
+        self._start_nav(task.stops[0], next_state="NAV_TO_DROPOFF")
+
+    def _begin_arm_drop(self) -> None:
+        task = self.current_task
+        self._set_state("PLACING")
+        self._pick_deadline = time.monotonic() + PICK_TIMEOUT_SEC
+        self._send_arm_task({"cmd": "drop", "task_id": task.task_id, **task.drop})
+
+    def _fail(self, task, reason: str) -> None:
+        self._end_task("FAILED", brief="drop failed", reason=reason)
+
     def _on_pick_result(self, msg: String) -> None:
         """The controller's answer. Only meaningful while this task is in the matching
-        state: a late `picked` from a cancelled task must not advance the next one."""
-        result = msg.data.strip()
+        state: a late `picked` from a cancelled task must not advance the next one. The arm on
+        the robot answers {"task_id", "result"} (drop tasks); the sim's controller a bare word."""
+        raw = msg.data.strip()
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
         task = self.current_task
+        if isinstance(body, dict):
+            if task is None or task.kind != "drop" or self._pick_deadline is None or body.get("task_id") != task.task_id:
+                return
+            if body.get("result") == "placed":
+                if self.real:
+                    self._send(self.mode_pub, {"mode": "nav"})   # the drop's pick left it in manip
+                self._end_task("DONE")
+            else:
+                self._fail(task, f"the arm said {body.get('result')!r}: {body.get('note', '')}".rstrip(": "))
+            return
+        result = raw
         if task is None or not task.package or self._pick_deadline is None:
             return
         if result == "failed":
