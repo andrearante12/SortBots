@@ -2536,7 +2536,10 @@ class PickCore:
         st = self.st
         by = {}
         for e in seen:
-            if e.get("centre") is not None and int(e["id"]) in head_cam.PACKAGE_LOCATORS:
+            # a side marker in the robot's own basket is a box it already carries, as for the
+            # top markers do_lock reads: never "driven up to" (2026-12-07)
+            if e.get("centre") is not None and int(e["id"]) in head_cam.PACKAGE_LOCATORS \
+                    and (self.unloading or not self.in_basket(e)):
                 by.setdefault(head_cam.PACKAGE_LOCATORS[int(e["id"])], []).append(e)
         if not by:
             return self.locate_any(seen, T)
