@@ -69,6 +69,11 @@ CURRENT_POINTER = SESSIONS_DIR / "current.json"
 RUN_DEMO = REPO_ROOT / "scripts" / "run_demo.sh"
 RUN_ROBOT = REPO_ROOT / "scripts" / "run_robot.sh"
 RECORD_BAG = REPO_ROOT / "scripts" / "record_explore_bag.sh"
+# A real run's "record bag" is the full recording instead: raw RGB-D and every topic, the
+# graph's parameters and QoS, system load and the machine's specs (scripts/recording.py),
+# so the run can be worked on offline. The sim keeps the lean explore bag: Isaac's camera
+# topics at sim length would be tens of GB, and its runs are reproducible anyway.
+RECORDING = REPO_ROOT / "scripts" / "recording.py"
 MAPS_SH = REPO_ROOT / "scripts" / "maps.sh"
 ROS_SETUP = "/opt/ros/jazzy/setup.bash"
 # Stands in for `bash` wherever ROS gets sourced: plain bash with ROS on the
@@ -400,6 +405,11 @@ REAL_RUN_FLAGS = {
     # What tracks the camera: rtabmap = rgbd_odometry on the CPU, cuvslam = the Jetson's GPU
     # (nodes/gpu_odometry.py + the host's scripts/cuvslam_server.py, jetson.sh vo start).
     "odometry": _omit_at("rtabmap", _choice("--odometry", {"rtabmap", "cuvslam"})),
+    # The D435's frame rate (configs/sensors/d435_real.yaml is 15, cut for CPU with Nav2 up).
+    # 30 halves the turn between frames for odometry and loop matching, and doubles the bag:
+    # the recording scenario (real_map_record) asks for it with nav and the segmenter off.
+    # YAML reads a bare 30 as an int, the launch form sends "30": both are the same rate.
+    "camera_fps": _omit_at("15", lambda v, b=_choice("--camera-fps", {"15", "30"}): b(str(v))),
     # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
     # bids and the gateway's board shows it win; nothing drives the task. --nav runs
     # fleet_tasks anyway, beside task_manager.
@@ -443,7 +453,7 @@ REAL_RUN_FLAGS = {
 # is down, so a missing server costs the GPU, not the odometry.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
     "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False,
-    "sensors": "camera", "fleet": False, "mono_map": False}
+    "sensors": "camera", "fleet": False, "mono_map": False, "camera_fps": "15"}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
@@ -1334,7 +1344,8 @@ class SessionManager:
                 "exit_code": None,
                 "error": None,
                 "capture_bag": scenario["capture"]["bag"],
-                "bag_dir": str(session_dir / "bag") if scenario["capture"]["bag"] else None,
+                "bag_dir": (str(session_dir / ("recording" if scenario["platform"] == "real" else "bag"))
+                            if scenario["capture"]["bag"] else None),
             }
 
             log_fh = open(log_path, "wb")
@@ -1568,11 +1579,18 @@ class SessionManager:
         clean env rather than inheriting ours.
         """
         session = self._session
+        if session.get("platform") == "real":
+            record = (f"exec python3 {shlex.quote(str(RECORDING))} record "
+                      f"--output {shlex.quote(session['bag_dir'])} "
+                      f"--robot-id {shlex.quote(session['run']['robot_id'])} "
+                      f"--session-dir {shlex.quote(session['dir'])}")
+        else:
+            record = f"exec {shlex.quote(str(RECORD_BAG))} --output {shlex.quote(session['bag_dir'])}"
         cmd = (
             f"source {shlex.quote(ROS_SETUP)}; "
             f"export PATH={shlex.quote(SYSTEM_PATH)}:\"$PATH\"; "
             f"export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID={_domain()}; "
-            f"exec {shlex.quote(str(RECORD_BAG))} --output {shlex.quote(session['bag_dir'])}"
+            f"{record}"
         )
         env = clean_env()
         env["ROBOT_ID"] = session["run"]["robot_id"]
@@ -1586,19 +1604,26 @@ class SessionManager:
         finally:
             log_fh.close()
 
-    def _stop_bag(self) -> None:
+    def _stop_bag(self) -> subprocess.Popen | None:
+        """SIGINT the recorder; returns it for _wait_bag, which runs outside the lock."""
         proc = self._bag_proc
         self._bag_proc = None
         if proc is None or proc.poll() is not None:
-            return
+            return None
         # SIGINT, not SIGTERM: rosbag2 only closes and indexes the file on a
         # clean interrupt. Signal the group because it runs under `bash -c`.
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGINT)
         except (ProcessLookupError, PermissionError):
+            return None
+        return proc
+
+    @staticmethod
+    def _wait_bag(proc: subprocess.Popen | None, timeout: float) -> None:
+        if proc is None:
             return
         try:
-            proc.wait(timeout=20)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
 
@@ -1612,7 +1637,13 @@ class SessionManager:
             launcher = LAUNCHERS[self._session.get("platform", "sim")]
             self._session["state"] = "stopping"
             self._persist()
-            self._stop_bag()
+            bag = self._stop_bag()
+            real = self._session.get("platform") == "real"
+        # Outside the lock, so the operator view keeps getting status while it finishes, and
+        # before the stack stops: the full recording's last steps (the end graph snapshot, the
+        # map database copy) need the pipeline still up. rosbag2 closing a split, the graph
+        # and a large RTAB-Map DB on the Orin's SD card can take a minute or two.
+        self._wait_bag(bag, 180 if real else 20)
 
         # --keep-console: spare rosbridge / web_video_server / serve.py, which
         # are the console this request arrived on.

@@ -22,9 +22,15 @@ max_prompts: 8
 track_ttl_s: 10.0
 blob_max_age_s: 0.5     # motion/conflict blobs older than this vs the rgb frame are ignored
 
+# Surfaces a package can be set down on (the free-spot place's /<id>/surface_query, the operator
+# view's Drop tool): not masked out of the map, only answered when asked. One general "table" for
+# every table-like top (asked for 2026-11-28). Appended to the vocabulary AFTER the mover classes:
+# an engine exported before keeps working on its first nine, and finds no table until re-export.
+surface_classes: [table]
+
 detector:
   model: models/yolo_world.onnx    # the class list in the same order as the export
-  classes: [person, forklift, pallet jack, robot, box, cart, pallet, trolley, bin]
+  classes: [person, forklift, pallet jack, robot, box, cart, pallet, trolley, bin, table]
   size: 640
 segmenter:
   # NanoSAM with the PPHGV2-B1 encoder (huggingface.co/dragonSwing/nanosam,

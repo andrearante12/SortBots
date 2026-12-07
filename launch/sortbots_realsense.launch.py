@@ -12,7 +12,8 @@ container (scripts/jetson.sh shell):
 
     ros2 launch ./launch/sortbots_realsense.launch.py robot_id:=robot_0
 
-Tuning lives in configs/sensors/d435_real.yaml (profile, mount, filters).
+Tuning lives in configs/sensors/d435_real.yaml (profile, color exposure, mount, filters);
+camera_fps:=30 overrides the profile's rate for one run.
 """
 import os
 
@@ -25,6 +26,33 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG = os.path.join(REPO_ROOT, "configs", "sensors", "d435_real.yaml")
 
 
+def profile_with_fps(profile: str, fps: str) -> str:
+    """d435_real.yaml's "W,H,FPS" with the rate swapped for `fps` (camera_fps:=, empty = keep).
+    Color and depth share it: align_depth needs both streams at one rate."""
+    if not str(fps).strip():
+        return profile
+    if str(fps).strip() not in ("6", "15", "30"):
+        raise ValueError(f"camera_fps:={fps!r}: the D435 runs 848x480 at 6, 15 or 30")
+    w, h, _ = (p.strip() for p in profile.split(","))
+    return f"{w},{h},{str(fps).strip()}"
+
+
+def color_params(color: dict | None) -> dict:
+    """d435_real.yaml `color:` as realsense2_camera parameters. No block = the driver's own
+    auto exposure, as before 2026-12-07."""
+    if not color:
+        return {}
+    out = {"rgb_camera.enable_auto_exposure": bool(color.get("auto_exposure", True))}
+    if "auto_exposure_priority" in color:
+        out["rgb_camera.auto_exposure_priority"] = bool(color["auto_exposure_priority"])
+    if not out["rgb_camera.enable_auto_exposure"]:
+        # only with auto off: set while auto is on, the driver takes them and the camera ignores them
+        for key in ("exposure", "gain"):
+            if key in color:
+                out[f"rgb_camera.{key}"] = int(color[key])
+    return out
+
+
 def _actions(context):
     rid = context.launch_configurations["robot_id"]
     with open(CONFIG) as f:
@@ -32,6 +60,8 @@ def _actions(context):
     xyz = [float(v) for v in cfg["mount"]["xyz"]]
     rpy = [float(v) for v in cfg["mount"]["rpy"]]
     filters = cfg.get("filters") or {}
+    profile = profile_with_fps(cfg["profile"], context.launch_configurations.get("camera_fps", ""))
+    color = color_params(cfg.get("color"))
 
     # Node `camera` in namespace <rid> publishes /<rid>/camera/<stream>/...;
     # the remaps below rename those onto the sim's names. Full resolved names
@@ -53,9 +83,9 @@ def _actions(context):
             "tf_prefix": f"{rid}/",
             "enable_color": True,
             "enable_depth": True,
-            "rgb_camera.color_profile": cfg["profile"],
+            "rgb_camera.color_profile": profile,
             "rgb_camera.color_format": "RGB8",
-            "depth_module.depth_profile": cfg["profile"],
+            "depth_module.depth_profile": profile,
             # Aligned depth shares color's intrinsics, so ONE camera_info
             # serves both — exactly the sim's single-camera_info layout.
             "align_depth.enable": True,
@@ -73,6 +103,7 @@ def _actions(context):
             # keep retrying rather than dying and taking SLAM's input with it.
             "wait_for_device_timeout": -1.0,
             "reconnect_timeout": 6.0,
+            **color,
         }],
         remappings=[
             (f"{base}/color/image_raw", f"{base}/rgb"),
@@ -112,6 +143,11 @@ def generate_launch_description():
             default_value="static",
             description="static: publish the fixed mount from d435_real.yaml. live: don't; "
                         "arm_driver publishes it from the head's angles.",
+        ),
+        DeclareLaunchArgument(
+            "camera_fps",
+            default_value="",
+            description="Override d435_real.yaml's frame rate (6, 15 or 30); empty keeps it.",
         ),
         OpaqueFunction(function=_actions),
     ])

@@ -168,3 +168,19 @@ def test_waypoint_policy(lib, policy, expected):
     mgr.platform = "sim"
     mgr._apply_waypoint_policy(sm.config_to_run({"map": "wh", "waypoints": policy}))
     assert [w["name"] for w in maps_lib.read_working_waypoints("sim")] == expected
+
+
+def test_waypoint_place_is_kept_and_checked():
+    # The 3D Drop point mode's "place on a nearby surface" (operator_droppoint.js).
+    out = maps_lib.validate_waypoints([
+        {"name": "A", "x": 1, "y": 2, "yaw": 0.5,
+         "place": {"x": 1.4, "y": 2.3, "z": 0.7234, "cls": "table", "height": 0.68, "junk": 1}},
+        {"name": "B", "x": 0, "y": 0, "yaw": 0},
+    ])
+    assert out[0]["place"] == {"x": 1.4, "y": 2.3, "z": 0.723, "cls": "table", "height": 0.68}
+    assert "place" not in out[1]
+    assert maps_lib.validate_waypoints([{"name": "C", "x": 0, "y": 0, "yaw": 0, "place": None}]) == \
+        [{"name": "C", "x": 0.0, "y": 0.0, "yaw": 0.0}]
+    for bad in ({"x": 1, "y": 1}, {"x": "a", "y": 0, "z": 0}, "shelf", {"x": 5, "y": 0, "z": 0.5}):
+        with pytest.raises(maps_lib.MapError):
+            maps_lib.validate_waypoints([{"name": "D", "x": 0, "y": 0, "yaw": 0, "place": bad}])

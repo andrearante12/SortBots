@@ -1,17 +1,20 @@
 // 3D view for the operator map (webui/operator.html): the fused fleet point cloud
 // (/fleet/recon_cloud, nodes/recon_cloud_merge.py) with a marker per robot, as the
-// alternative to the 2D map. Two modes, switched by the bar over the view:
+// alternative to the 2D map. Three modes, switched by the bar over the view:
 //   cloud  the live fused point cloud: points only (no voxels), because this is for
 //          "where is everything", not for inspecting the reconstruction;
 //   splat  a Gaussian splat of a SAVED map, trained post-run on the workstation
 //          (operator_splat.js, splat/worker.py). Photoreal, but never live.
+//   drop   a clean voxel model of a SAVED map with its flat surfaces, to click a drop
+//          point on (operator_droppoint.js, splat/dropmodel.py): what the splat can't do.
 //
 // The cloud is subscribed ONLY while the 3D view is showing in cloud mode. It is up to a
 // few MB of base64 per message, so a hidden view (or one covered by the splat) must not
 // keep rosbridge encoding it.
 //
-// window.sortbotsCloud = { mount(container, ros), show(), hide(), setRobots(list), setMode(m), mode }
-// where list is [{id, color, pose: {x, y, yaw} | null}].
+// window.sortbotsCloud = { mount(container, ros, ops), show(), hide(), setRobots(list), setMode(m), mode, drop }
+// where list is [{id, color, pose: {x, y, yaw} | null}] and ops is what the Drop point mode
+// needs from the operator view (operator_droppoint.js createPanel's hooks.ops).
 
 (() => {
   "use strict";
@@ -23,15 +26,17 @@
   const THROTTLE_MS = 8000;
   const MAX_POINTS = 400000;         // decimate above this, same budget as app.js
 
-  let container = null, ros = null, info = null;
+  let container = null, ros = null, info = null, ops = null, drop = null;
+  const MODES = ["cloud", "splat", "drop"];
   let renderer = null, scene, camera, controls, points = null, sub = null;
   let needsRender = true, fitted = false, visible = false;
   const markers = new Map(); // robot id -> Mesh
-  // ?recon=splat opens straight into splat mode (as on the old dashboard); otherwise the
-  // last choice, except on software GL, where splat is never restored by itself (below).
+  // ?recon=splat (or =drop) opens straight into that mode (as on the old dashboard); otherwise
+  // the last choice, except on software GL, where splat is never restored by itself (below).
   const QS = new URLSearchParams(location.search);
-  let mode = QS.get("recon") === "splat" ? "splat" : "cloud";
-  let splat = null, softwareGL = false, lastBounds = null;
+  let mode = ["splat", "drop"].includes(QS.get("recon")) ? QS.get("recon") : "cloud";
+  let splat = null, softwareGL = false, lastBounds = null, grid = null, backdropOn = false;
+  const BG = 0x0a0c10;
 
   // A software rasteriser (SwiftShader / llvmpipe: the Jetson's snap Chromium) blends a
   // million translucent quads per frame on the CPU the robot's SLAM needs. Never the
@@ -46,8 +51,8 @@
     } catch (e) { return false; }
   }
 
-  function mount(el, rosConn) {
-    container = el; ros = rosConn;
+  function mount(el, rosConn, opsHooks) {
+    container = el; ros = rosConn; ops = opsHooks || null;
     info = document.createElement("div");
     info.className = "cloud-info";
     info.textContent = "Waiting for the point cloud…";
@@ -55,7 +60,8 @@
     if (typeof THREE === "undefined") { info.textContent = "3D view unavailable (three.js didn't load)"; return; }
     // No WebGL (GPU-less browser, acceleration off) throws here. Say so instead of
     // leaving a blank pane that reads like a dead topic (see app.js, same trap).
-    try { renderer = new THREE.WebGLRenderer({ antialias: true }); } catch (e) {
+    // alpha: the Drop point mode's splat shows through this canvas (showBackdrop).
+    try { renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); } catch (e) {
       info.textContent = "3D view needs WebGL, which this browser isn't providing. Check chrome://gpu.";
       renderer = null; return;
     }
@@ -63,7 +69,7 @@
     container.insertBefore(renderer.domElement, info);
 
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0a0c10);
+    scene.background = new THREE.Color(BG);
     camera = new THREE.PerspectiveCamera(60, 1, 0.05, 500);
     camera.up.set(0, 0, 1); // map frame is z-up
     camera.position.set(-6, -6, 8);
@@ -72,7 +78,7 @@
     controls.maxPolarAngle = Math.PI / 2 - 0.02; // never swing under the floor
     controls.addEventListener("change", () => { needsRender = true; });
 
-    const grid = new THREE.GridHelper(60, 60, 0x2a2e35, 0x1c1f24);
+    grid = new THREE.GridHelper(60, 60, 0x2a2e35, 0x1c1f24);
     grid.rotation.x = Math.PI / 2;
     scene.add(grid);
 
@@ -92,11 +98,14 @@
       splatBtn.title = "This browser renders on the CPU (no GPU WebGL), so a splat is very slow here and competes with the robot's SLAM. View it from the workstation or a laptop";
     }
     if (!QS.has("recon")) {
-      try { if (localStorage.getItem("sortbots.cloudMode") === "splat" && !softwareGL) mode = "splat"; } catch (e) { /* cloud */ }
+      try {
+        const m = localStorage.getItem("sortbots.cloudMode");
+        if ((m === "splat" && !softwareGL) || m === "drop") mode = m;
+      } catch (e) { /* cloud */ }
     }
     if (window.sortbotsSplat) {
       splat = window.sortbotsSplat.createPanel(container, {
-        pick: $("#splat-pick"), mapSel: $("#splat-map"), build: $("#splat-build"),
+        pick: $("#splat-pick"), clean: $("#splat-clean"), mapSel: $("#splat-map"), build: $("#splat-build"),
         status: $("#splat-status"), msg: $("#splat-msg"),
       }, {
         requestRender: () => { needsRender = true; },
@@ -104,18 +113,62 @@
         setInfo: (t) => { if (mode === "splat") { info.textContent = t; info.hidden = false; } },
       });
     } else if (splatBtn) splatBtn.hidden = true;
+    const dropBtn = $('#cl-mode [data-m="drop"]');
+    if (window.sortbotsDrop && $("#drop3d-ctl")) {
+      drop = window.sortbotsDrop.createPanel(
+        { THREE, scene, camera, controls, canvas: renderer.domElement, renderer },
+        { ctl: $("#drop3d-ctl"), pick: $("#drop3d-pick"), look: $("#drop3d-look"), mapSel: $("#drop3d-map"), build: $("#drop3d-build"),
+          status: $("#drop3d-status"), msg: $("#drop3d-msg"), hint: $("#drop3d-hint"),
+          pop: $("#drop3d-pop"), popAt: $("#drop3d-at"), popCls: $("#drop3d-cls"), popWho: $("#drop3d-who"),
+          popGo: $("#drop3d-go"), popCancel: $("#drop3d-cancel"),
+          wpAdd: $("#drop3d-wp"), wpop: $("#drop3d-wpop"), wpTitle: $("#drop3d-wp-title"), wpName: $("#drop3d-wp-name"),
+          wpHead: $("#drop3d-wp-head"), wpPlace: $("#drop3d-wp-place"), wpClear: $("#drop3d-wp-clear"), wpCls: $("#drop3d-wp-cls"),
+          wpSave: $("#drop3d-wp-save"), wpCancel: $("#drop3d-wp-cancel"), wpDrop: $("#drop3d-wp-drop") },
+        {
+          requestRender: () => { needsRender = true; },
+          setInfo: (t) => { if (mode === "drop") { info.textContent = t; info.hidden = false; } },
+          workerUrl: () => (window.sortbotsSplat ? window.sortbotsSplat.resolveWorker() : Promise.resolve(null)),
+          sourceFor: (base) => (window.sortbotsSplat ? window.sortbotsSplat.sourceFor(base, location) : location.origin),
+          ops,
+          // slow: on software GL the splat is never the default look, same reason Splat is
+          // never the default mode there; an explicit click still wins.
+          backdrop: splat ? { has: (map) => splat.hasBackdrop(map), show: showBackdrop, hide: hideBackdrop, slow: softwareGL } : null,
+        });
+    } else if (dropBtn) dropBtn.hidden = true;
     for (const b of container.querySelectorAll("#cl-mode button")) {
       b.addEventListener("click", () => setMode(b.dataset.m));
     }
     syncMode();
   }
 
+  // The Drop point mode's picture: the map's splat on its own canvas UNDER this one, which
+  // then clears to transparent and draws only what goes over it. The grid goes too: it sits
+  // at z = 0, not at the map's floor, and over a photoreal floor it is just lines.
+  async function showBackdrop(map) {
+    const ok = await splat.backdrop(map);
+    // The mode may have changed while the splat downloaded.
+    if (!ok || mode !== "drop" || !visible) { if (ok) splat.backdropOff(); return false; }
+    backdropOn = true;
+    scene.background = null; renderer.setClearColor(0x000000, 0);
+    grid.visible = false;
+    needsRender = true;
+    return true;
+  }
+  function hideBackdrop() {
+    if (!backdropOn) return;
+    backdropOn = false;
+    scene.background = new THREE.Color(BG);
+    grid.visible = true;
+    splat.backdropOff();
+    needsRender = true;
+  }
+
   function setMode(m) {
-    if (m !== "splat" && m !== "cloud") return;
-    if (m === "splat" && !splat) m = "cloud";
+    if (!MODES.includes(m)) return;
+    if ((m === "splat" && !splat) || (m === "drop" && !drop)) m = "cloud";
     // Back from a splat the camera stands inside the room it framed: look at the cloud
     // from its overview corner again.
-    if (m === "cloud" && mode === "splat" && lastBounds) fit(lastBounds.min, lastBounds.max);
+    if (m === "cloud" && mode !== "cloud" && lastBounds) fit(lastBounds.min, lastBounds.max);
     mode = m;
     try { localStorage.setItem("sortbots.cloudMode", m); } catch (e) { /* this tab only */ }
     syncMode();
@@ -125,7 +178,7 @@
   // a splat is a saved map, so no robot has to be online for it to be worth looking at.
   function markStage() {
     const stage = container && container.parentElement;
-    if (stage) stage.classList.toggle("splatting", visible && mode === "splat" && !!splat);
+    if (stage) stage.classList.toggle("splatting", visible && ((mode === "splat" && !!splat) || (mode === "drop" && !!drop)));
   }
 
   function syncMode() {
@@ -136,11 +189,18 @@
     const ctl = container.querySelector("#splat-ctl");
     if (ctl) ctl.hidden = !on;
     if (!visible) return;
+    // Hide what's leaving before showing what's coming: the drop panel puts the orbit
+    // limits it changed back on hide, and the others must not inherit them.
+    if (mode !== "drop" && drop) drop.hide();
+    if (mode !== "splat" && splat) splat.hide();
+    if (points) points.visible = mode === "cloud" && !!lastBounds;
     if (on) {
       unsubscribe();
       splat.show();
+    } else if (mode === "drop") {
+      unsubscribe();
+      drop.show();
     } else {
-      if (splat) splat.hide();
       subscribe();
       info.textContent = lastBounds ? info.dataset.cloud || "" : "Waiting for the point cloud…";
     }
@@ -167,6 +227,7 @@
     const w = container.clientWidth || 1, h = container.clientHeight || 1;
     renderer.setSize(w, h, false);
     camera.aspect = w / h; camera.updateProjectionMatrix();
+    if (drop) drop.resize();
     needsRender = true;
   }
 
@@ -177,7 +238,10 @@
     if (!needsRender) return;
     needsRender = false;
     if (mode === "splat" && splat) splat.render(camera);
-    else renderer.render(scene, camera);
+    else {
+      if (backdropOn) splat.render(camera);
+      renderer.render(scene, camera);
+    }
   }
 
   function b64ToBytes(b64) {
@@ -218,7 +282,8 @@
     geom.setAttribute("color", new THREE.BufferAttribute(col.subarray(0, k * 3), 3));
     // Fixed PIXEL size: sized in metres (app.js's 3 cm), points framed from high enough
     // to see a whole warehouse are far below a pixel and the view reads as empty.
-    if (points) { points.geometry.dispose(); points.geometry = geom; points.visible = true; }
+    // A message already on its way when the mode changed must not show over a splat or model.
+    if (points) { points.geometry.dispose(); points.geometry = geom; points.visible = mode === "cloud"; }
     else { points = new THREE.Points(geom, new THREE.PointsMaterial({ size: 2.5, sizeAttenuation: false, vertexColors: true })); scene.add(points); }
     info.dataset.cloud = `${k.toLocaleString()} points${stride > 1 ? ` (1 in ${stride})` : ""}`;
     lastBounds = { min, max };
@@ -273,7 +338,11 @@
     markStage();
     unsubscribe();
     if (splat) splat.hide(); // stops polling the worker
+    if (drop) drop.hide();
   }
 
-  window.sortbotsCloud = { mount, show, hide, setRobots, setMode, get mode() { return mode; } };
+  // camera / controls: for the offline tests (webui/tests/droppoint_test.mjs), which project
+  // the scene to the screen to click it for real.
+  window.sortbotsCloud = { mount, show, hide, setRobots, setMode, get mode() { return mode; }, get drop() { return drop; },
+    get camera() { return camera; }, get controls() { return controls; } };
 })();

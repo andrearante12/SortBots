@@ -20,6 +20,14 @@
 // low-pass so it renders like it trained, and rendering is on demand only —
 // the page shares the GPU with Isaac Sim on the workstation.
 //
+// A "sided" splat (splat/clean.py sides(), 2026-12-07) carries, in the lowest byte of each
+// scale float, the direction each gaussian was seen from (round(127 v) + 128 a component,
+// all zero for none; length 1 for a flat gaussian's normal, 0.5 for a blob's mean view).
+// Such a gaussian is not drawn from behind. The robot never looked at the back of a wall
+// or a cabinet, so what is there is leftover smear; hidden, the room is seen INTO from
+// outside instead of through its own back. Only for a file the worker says is sided: in
+// any other those bytes are just the scale.
+//
 // The splat is trained post-run by splat/worker.py on the WORKSTATION, never on the
 // Jetson. This page may be served by the Jetson's serve.py, so the worker is another
 // origin: its URL is ?splat_worker= or /api/splat/config, and every request is CORS.
@@ -30,7 +38,7 @@
 (function () {
   const WORKER_SRC = `
   "use strict";
-  let buffer = null, count = 0, f32 = null, u8 = null, lastView = null, sorting = false, pendingView = null;
+  let buffer = null, count = 0, f32 = null, u8 = null, lastView = null, sorting = false, pendingView = null, sided = false;
 
   function packHalf2x16(x, y) {
     return (toHalf(x) | (toHalf(y) << 16)) >>> 0;
@@ -74,7 +82,7 @@
         (u8[32 * i + 28 + 0] - 128) / 128, (u8[32 * i + 28 + 1] - 128) / 128,
         (u8[32 * i + 28 + 2] - 128) / 128, (u8[32 * i + 28 + 3] - 128) / 128,
       ];
-      const M = [
+      const R = [
         1.0 - 2.0 * (rot[2] * rot[2] + rot[3] * rot[3]),
         2.0 * (rot[1] * rot[2] + rot[0] * rot[3]),
         2.0 * (rot[1] * rot[3] - rot[0] * rot[2]),
@@ -84,7 +92,14 @@
         2.0 * (rot[1] * rot[3] + rot[0] * rot[2]),
         2.0 * (rot[2] * rot[3] - rot[0] * rot[1]),
         1.0 - 2.0 * (rot[1] * rot[1] + rot[2] * rot[2]),
-      ].map((k, j) => k * scale[Math.floor(j / 3)]);
+      ];
+      const M = R.map((k, j) => k * scale[Math.floor(j / 3)]);
+      // The side it was seen from, into the centre texel's spare word: bit 30, then the
+      // three bytes as they are (see the top of this file).
+      if (sided) {
+        const a = u8[32 * i + 12], b = u8[32 * i + 16], c = u8[32 * i + 20];
+        if (a | b | c) texdata[8 * i + 3] = ((1 << 30) | a | (b << 8) | (c << 16)) >>> 0;
+      }
       const s = [
         M[0] * M[0] + M[3] * M[3] + M[6] * M[6],
         M[0] * M[1] + M[3] * M[4] + M[6] * M[7],
@@ -152,6 +167,7 @@
       f32 = new Float32Array(buffer, 0, count * 8);
       u8 = new Uint8Array(buffer, 0, count * 32);
       lastView = null;
+      sided = !!m.sided;
       buildTexture();
     } else if (m.type === "view") {
       // Coalesce: views that queued up behind a running sort just overwrite
@@ -172,12 +188,24 @@
   uniform mat4 projection, view;
   uniform vec2 focal;
   uniform vec2 viewport;
+  uniform vec3 camPos;
   in vec2 position;
   in int index;
   out vec4 vColor;
   out vec2 vPosition;
   void main () {
     uvec4 cen = texelFetch(u_texture, ivec2((uint(index) & 0x3ffu) << 1, uint(index) >> 10), 0);
+    float side = 1.0;
+    if ((cen.w >> 30) == 1u) {
+      // It has a side, and we may be behind it. Faded over a few degrees, not cut: an
+      // orbit past a wall's plane should not pop it. A blob (half length) only says
+      // roughly where it was seen from, so it goes later: well round the back.
+      vec3 n = (vec3(float(cen.w & 0xffu), float((cen.w >> 8) & 0xffu), float((cen.w >> 16) & 0xffu)) - 128.0) / 127.0;
+      float len = length(n);
+      float lo = len > 0.75 ? -0.30 : -0.60;
+      side = smoothstep(lo, lo + 0.25, dot(n / len, normalize(camPos - uintBitsToFloat(cen.xyz))));
+      if (side <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+    }
     vec4 cam = view * vec4(uintBitsToFloat(cen.xyz), 1);
     vec4 pos2d = projection * cam;
     float clip = 1.2 * pos2d.w;
@@ -208,6 +236,7 @@
     vec2 minorAxis = min(sqrt(2.0 * lambda2), 1024.0) * vec2(diagonalVector.y, -diagonalVector.x);
     vColor = clamp(pos2d.z / pos2d.w + 1.0, 0.0, 1.0) *
       vec4((cov.w) & 0xffu, (cov.w >> 8) & 0xffu, (cov.w >> 16) & 0xffu, (cov.w >> 24) & 0xffu) / 255.0;
+    vColor.a *= side;
     vPosition = position;
     vec2 vCenter = vec2(pos2d) / pos2d.w;
     gl_Position = vec4(vCenter + position.x * majorAxis / viewport + position.y * minorAxis / viewport, 0.0, 1.0);
@@ -256,7 +285,7 @@
       gl.useProgram(prog);
       this.prog = prog;
       this.u = {};
-      for (const n of ["projection", "view", "focal", "viewport", "u_texture"]) {
+      for (const n of ["projection", "view", "focal", "viewport", "camPos", "u_texture"]) {
         this.u[n] = gl.getUniformLocation(prog, n);
       }
       this.vao = gl.createVertexArray();
@@ -300,8 +329,9 @@
       this.canvas.style.display = on ? "block" : "none";
     }
 
-    // Fetch a .splat and upload it. onProgress(fraction) while downloading.
-    async load(url, onProgress) {
+    // Fetch a .splat and upload it. onProgress(fraction) while downloading. sided: the
+    // worker says this file's gaussians carry the side they were seen from (see the top).
+    async load(url, onProgress, sided = false) {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
       const total = Number(res.headers.get("Content-Length")) || 0;
@@ -326,7 +356,7 @@
       return new Promise((resolve) => {
         this._loaded = resolve;
         this.drawCount = 0;
-        this.worker.postMessage({ type: "load", buffer: copy }, [copy]);
+        this.worker.postMessage({ type: "load", buffer: copy, sided }, [copy]);
       });
     }
 
@@ -396,6 +426,8 @@
       gl.uniformMatrix4fv(this.u.view, false, v);
       gl.uniform2fv(this.u.focal, new Float32Array([fx, fy]));
       gl.uniform2fv(this.u.viewport, new Float32Array([w, h]));
+      const cw = camera.matrixWorld.elements;
+      gl.uniform3f(this.u.camPos, cw[12], cw[13], cw[14]);
       gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, this.drawCount);
     }
   }
@@ -413,17 +445,50 @@
     return wh === ph || (loopback(wh) && loopback(ph)) ? "local" : loc.origin;
   }
 
+  // The splat worker's base URL: ?splat_worker=, else configs/splat.yaml's worker_url via
+  // serve.py. Shared with the Drop point mode (operator_droppoint.js), which uses the same
+  // worker. Only a found URL is kept: with none configured, the next call asks again.
+  let workerFound = null;
+  async function resolveWorker() {
+    if (workerFound) return workerFound;
+    let url = new URLSearchParams(location.search).get("splat_worker");
+    if (!url) {
+      try {
+        const res = await fetch("/api/splat/config");
+        if (res.ok) url = (await res.json()).worker_url;
+      } catch (e) { /* older serve.py: no endpoint */ }
+    }
+    workerFound = url ? String(url).replace(/\/+$/, "") : null;
+    return workerFound;
+  }
+
   const TERMINAL = ["done", "failed", "cancelled"];
   const POLL_MS = 3000;
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
 
-  // ui: {pick, mapSel, build, status, msg} elements; container: where the splat canvas goes.
+  // ui: {pick, clean, mapSel, build, status, msg} elements; container: where the splat canvas goes.
   // hooks: requestRender(), frame(bounds) (camera fit), setInfo(text), softwareGL.
   function createPanel(container, ui, hooks) {
     const QS = new URLSearchParams(location.search);
     let view = null, viewError = null, worker = null, loadedUrl = null, timer = null;
     let active = false, reachable = null;
     const seen = new Map(); // job id -> state, to notice "done"
+    // Clean vs Raw. A splat job leaves two files: the splat as trained, and the same one
+    // with everything the map's depth doesn't vouch for taken out (splat/clean.py). Clean
+    // is the default, because zoomed out the raw one is mostly floaters; Raw stays one
+    // click away, because Clean also drops real surfaces the depth camera missed. The
+    // picker's values stay the raw URLs; cleanUrls maps one to its cleaned copy.
+    const cleanUrls = new Map(); // raw url -> { url, gaussians }
+    let wantClean = true;
+    try { wantClean = localStorage.getItem("sortbots.splatClean") !== "raw"; } catch (e) { /* clean */ }
+
+    function syncClean() {
+      if (!ui.clean) return;
+      ui.clean.hidden = !cleanUrls.has(ui.pick.value);
+      for (const b of ui.clean.querySelectorAll("button")) {
+        b.classList.toggle("active", (b.dataset.c === "clean") === wantClean);
+      }
+    }
 
     // hidden follows emptiness, so an empty status or message takes no room whichever
     // way the markup starts out.
@@ -433,15 +498,7 @@
     const message = (text) => { ui.msg.textContent = text || ""; ui.msg.hidden = !text; };
 
     async function workerUrl() {
-      if (worker) return worker;
-      let url = QS.get("splat_worker");
-      if (!url) {
-        try {
-          const res = await fetch("/api/splat/config");
-          if (res.ok) url = (await res.json()).worker_url;
-        } catch (e) { /* older serve.py: no endpoint */ }
-      }
-      worker = url ? String(url).replace(/\/+$/, "") : null;
+      if (!worker) worker = await resolveWorker();
       return worker;
     }
 
@@ -475,13 +532,16 @@
       setReachable(true);
       const keep = ui.pick.value;
       ui.pick.textContent = "";
+      cleanUrls.clear();
       for (const sp of splats) {
+        if (sp.clean_url) cleanUrls.set(sp.url, { url: sp.clean_url, gaussians: sp.clean_gaussians, sided: !!sp.clean_sided });
         const o = document.createElement("option");
         o.value = sp.url;
         const when = sp.finished ? new Date(sp.finished * 1000).toLocaleString() : "";
         const g = sp.gaussians >= 1e6 ? `${(sp.gaussians / 1e6).toFixed(2)}M`
           : `${Math.max(1, Math.round(sp.gaussians / 1e3))}k`;
         o.textContent = `${sp.map} · ${g}`;
+        o.dataset.gaussians = sp.gaussians;
         o.title = `${sp.job}${sp.psnr ? ` · ${sp.psnr} dB` : ""} · ${when} · from ${sp.source}`;
         ui.pick.appendChild(o);
       }
@@ -492,6 +552,7 @@
       } else if (keep && [...ui.pick.options].some((o) => o.value === keep)) {
         ui.pick.value = keep;
       }
+      syncClean();
       // The maps a build can start from: this page's own library (/api/maps on the host
       // serving it, the Jetson on the robot), complete DBs only — a "pending" entry has
       // no pose graph yet, and serve.py refuses to stream one anyway.
@@ -524,19 +585,27 @@
       return true;
     }
 
-    async function loadPicked() {
-      const rel = ui.pick.value;
-      if (!rel || !view) return;
+    // reframe: false for a Clean/Raw flip, which is the same scene and must not move the camera.
+    async function loadPicked({ reframe = true } = {}) {
+      syncClean();
+      const raw = ui.pick.value;
+      if (!raw || !view) return;
+      const cleaned = wantClean && cleanUrls.get(raw);
+      const rel = cleaned ? cleaned.url : raw;
       const url = (await workerUrl()) + rel;
       if (url === loadedUrl) return;
       loadedUrl = url;
       status("loading…");
       message("");
       try {
-        const { count, bounds } = await view.load(url, (f) => status(`loading ${Math.round(f * 100)}%`));
-        hooks.setInfo(`splat · ${count.toLocaleString()} gaussians`);
+        const { count, bounds } = await view.load(url, (f) => status(`loading ${Math.round(f * 100)}%`), !!(cleaned && cleaned.sided));
+        const sel = ui.pick.selectedOptions[0];
+        const total = Number((sel && sel.dataset.gaussians) || 0);
+        hooks.setInfo(cleaned && total > count
+          ? `splat · ${count.toLocaleString()} gaussians · ${(total - count).toLocaleString()} cleaned out`
+          : `splat · ${count.toLocaleString()} gaussians`);
         status("");
-        if (bounds) hooks.frame(bounds);
+        if (bounds && reframe) hooks.frame(bounds);
         hooks.requestRender();
       } catch (e) {
         loadedUrl = null;
@@ -599,14 +668,59 @@
       }
     }
 
-    ui.pick.addEventListener("change", loadPicked);
+    ui.pick.addEventListener("change", () => loadPicked());
+    if (ui.clean) {
+      ui.clean.addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-c]");
+        if (!b || (b.dataset.c === "clean") === wantClean) return;
+        wantClean = b.dataset.c === "clean";
+        try { localStorage.setItem("sortbots.splatClean", wantClean ? "clean" : "raw"); } catch (err) { /* this page only */ }
+        loadPicked({ reframe: false });
+      });
+    }
     ui.build.addEventListener("click", build);
 
-    function show() {
-      active = true;
+    function ensureView() {
       if (!view && !viewError) {
         try { view = new SplatView(container, () => hooks.requestRender()); } catch (e) { viewError = String(e.message || e); }
       }
+      return view;
+    }
+
+    // The Drop point mode's picture (2026-12-07): its voxel model is what a click lands on,
+    // but at 4 cm a cube it reads as a blocky sketch next to the splat of the same map. So
+    // that mode draws this panel's splat UNDER the three.js canvas (cleaned copy first: the
+    // camera there looks from far out, where the raw one is floaters) and its own surfaces
+    // and waypoints over it. One SplatView for both modes: a second copy of a million
+    // gaussians is GPU memory the page doesn't have to spend.
+    async function backdropUrl(map) {
+      let splats;
+      try { ({ splats } = await wfetch("/api/splats")); } catch (e) { return null; }
+      const sp = splats.find((s) => s.map === map);   // newest first
+      return sp ? { url: (await workerUrl()) + (sp.clean_url || sp.url), sided: !!(sp.clean_url && sp.clean_sided) } : null;
+    }
+    async function backdrop(map) {
+      const { url, sided } = (await backdropUrl(map)) || {};
+      if (!url || !ensureView()) return false;
+      if (url !== loadedUrl) {
+        loadedUrl = url;
+        try { await view.load(url, null, sided); } catch (e) { loadedUrl = null; return false; }
+      }
+      view.canvas.classList.add("backdrop");
+      view.setVisible(true);
+      hooks.requestRender();
+      return true;
+    }
+    function backdropOff() {
+      if (!view) return;
+      view.canvas.classList.remove("backdrop");
+      if (!active) view.setVisible(false);
+    }
+
+    function show() {
+      active = true;
+      ensureView();
+      if (view) view.canvas.classList.remove("backdrop");
       if (viewError) {
         hooks.setInfo("splat unavailable");
         message(`Splat mode needs WebGL2, which this browser isn't providing (${viewError}).`);
@@ -631,12 +745,13 @@
     }
 
     return {
-      show, hide,
+      show, hide, backdrop, backdropOff,
+      hasBackdrop: async (map) => !!(await backdropUrl(map)),
       render(camera) { if (view) view.render(camera); },
       get bounds() { return view && view.count ? view.bounds : null; },
       get count() { return view ? view.count : 0; },
     };
   }
 
-  window.sortbotsSplat = { SplatView, WORKER_SRC, createPanel, sourceFor };
+  window.sortbotsSplat = { SplatView, WORKER_SRC, createPanel, sourceFor, resolveWorker };
 })();

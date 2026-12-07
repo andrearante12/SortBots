@@ -159,3 +159,44 @@ def test_real_odometry_flag():
     assert sm.build_argv({"odometry": "cuvslam"}, "real") == ["--odometry", "cuvslam"]
     with pytest.raises(sm.ScenarioError):
         sm.build_argv({"odometry": "orb"}, "real")
+
+
+@pytest.mark.parametrize("platform, script, extra", [
+    ("real", "scripts/recording.py record --output", "--session-dir"),
+    ("sim", "scripts/record_explore_bag.sh --output", None),
+])
+def test_record_bag_runs_the_full_recording_on_the_robot(tmp_path, monkeypatch, platform, script, extra):
+    started = []
+
+    class FakePopen:
+        def __init__(self, argv, **kw):
+            started.append(argv)
+            self.pid = 1
+
+    monkeypatch.setattr(sm.subprocess, "Popen", FakePopen)
+    mgr = sm.SessionManager(platform)
+    sub = "recording" if platform == "real" else "bag"
+    mgr._session = {"platform": platform, "dir": str(tmp_path), "run": {"robot_id": "robot_0"},
+                    "bag_dir": str(tmp_path / sub)}
+    mgr._start_bag()
+    cmd = started[0][-1]
+    assert script in cmd and str(tmp_path / sub) in cmd
+    assert (extra in cmd) if extra else ("recording.py" not in cmd)
+
+
+def test_real_camera_fps_flag():
+    # 15 is d435_real.yaml's own rate: no flag, so every older scenario's argv is unchanged
+    assert sm.build_argv({"camera_fps": "15"}, "real") == []
+    assert sm.build_argv({"camera_fps": "30"}, "real") == ["--camera-fps", "30"]
+    assert sm.build_argv({"camera_fps": 30}, "real") == ["--camera-fps", "30"]   # bare YAML int
+    with pytest.raises(sm.ScenarioError):
+        sm.build_argv({"camera_fps": "60"}, "real")
+    assert "--camera-fps" not in sm.build_argv(sm.REAL_RUN_DEFAULTS, "real")
+
+
+def test_the_recording_scenario_records_with_nothing_else_on():
+    sc = sm.get_scenario("real_map_record")
+    argv = sm.launcher_argv(sc, sc["run"])
+    assert "--camera-fps" not in argv      # 15: 30 fps outran the SD card (2026-12-07)
+    assert "--nav" not in argv and "--dynamic-seg" not in argv
+    assert sc["capture"]["bag"] is True

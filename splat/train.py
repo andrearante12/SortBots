@@ -107,6 +107,44 @@ class Keyframes:
         return float((c - c.mean(0)).norm(dim=1).max()) * 1.1
 
 
+class PoseDelta(torch.nn.Module):
+    """A small correction per keyframe, in its own camera frame, trained with the splat.
+
+    The poses come from a pose graph: good to a few centimetres, and after
+    splat/realign.py has pulled two laps together, 5-7 cm between them (seh6040_4,
+    2026-12-06). To the trainer that is the same table edge in two places, and it
+    paints both, faintly: the smear around every object seen on both laps. The
+    photometric and depth losses know where each camera really was; this lets them say
+    so. gsplat's rasterizer is differentiable in the view matrix.
+    """
+
+    def __init__(self, n: int, device):
+        super().__init__()
+        self.t = torch.nn.Parameter(torch.zeros(n, 3, device=device))    # m
+        self.r = torch.nn.Parameter(torch.zeros(n, 3, device=device))    # axis-angle, rad
+
+    def delta(self, i: int) -> torch.Tensor:
+        """4x4 D with c2w' = c2w @ D."""
+        r = self.r[i]
+        z = torch.zeros((), device=r.device)
+        skew = torch.stack([torch.stack([z, -r[2], r[1]]),
+                            torch.stack([r[2], z, -r[0]]),
+                            torch.stack([-r[1], r[0], z])])
+        D = torch.eye(4, device=r.device)
+        D = D.clone()
+        D[:3, :3] = torch.linalg.matrix_exp(skew)
+        D[:3, 3] = self.t[i]
+        return D
+
+    def viewmat(self, viewmat: torch.Tensor, i: int) -> torch.Tensor:
+        """The corrected world-to-camera matrix, 1x4x4."""
+        return (torch.linalg.inv(self.delta(i)) @ viewmat)[None]
+
+    @torch.no_grad()
+    def c2w(self, viewmats: torch.Tensor) -> torch.Tensor:
+        return torch.stack([torch.linalg.inv(viewmats[i]) @ self.delta(i) for i in range(len(viewmats))])
+
+
 # --------------------------------------------------------------------------
 # Model
 # --------------------------------------------------------------------------
@@ -228,6 +266,15 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
     # Mean position LR decays 100x over the run, as in the 3DGS paper.
     sched = torch.optim.lr_scheduler.ExponentialLR(optimizers["means"], gamma=0.01 ** (1.0 / iters))
 
+    pose = pose_opt = pose_sched = None
+    if cfg.get("pose_opt", False):
+        pose = PoseDelta(len(kf), device)
+        pose_opt = torch.optim.Adam(pose.parameters(), lr=float(cfg.get("pose_lr", 5e-5)))
+        pose_sched = torch.optim.lr_scheduler.ExponentialLR(pose_opt, gamma=0.01 ** (1.0 / iters))
+    # Not before the scene has a shape to register against: on the first steps the
+    # gradient w.r.t. a pose is noise from a cloud of grey blobs.
+    pose_start = int(cfg.get("pose_start_iter", 1000))
+
     strategy = DefaultStrategy(refine_stop_iter=int(iters * 0.5), verbose=False)
     strategy.check_sanity(params, optimizers)
     state = strategy.initialize_state(scene_scale=scene_scale)
@@ -255,7 +302,9 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
             means=params["means"], quats=params["quats"],
             scales=torch.exp(params["scales"]), opacities=torch.sigmoid(params["opacities"]),
             colors=params["sh0"], sh_degree=0,
-            viewmats=kf.viewmat[i:i + 1], Ks=kf.K[i:i + 1], width=kf.w, height=kf.h,
+            viewmats=(pose.viewmat(kf.viewmat[i], i) if pose is not None and step >= pose_start
+                      else kf.viewmat[i:i + 1]),
+            Ks=kf.K[i:i + 1], width=kf.w, height=kf.h,
             render_mode="RGB+ED", packed=False,
         )
         rgb = renders[..., :3].clamp(0, 1)
@@ -281,6 +330,10 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
             opt.step()
             opt.zero_grad(set_to_none=True)
         sched.step()
+        if pose_opt is not None:
+            pose_opt.step()
+            pose_opt.zero_grad(set_to_none=True)
+            pose_sched.step()
         strategy.step_post_backward(params, optimizers, state, step, info, packed=False)
         # Densification would happily grow past the card; freeze it at the cap.
         if len(params["means"]) >= max_g and strategy.refine_stop_iter > step:
@@ -309,9 +362,23 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
             print(f"snapshot at step {step}: {n} gaussians", flush=True)
 
     n = export(params, out_dir, final=True)
+    moved = None
+    if pose is not None:
+        # What the cameras turned out to be, for whatever trains on this model next
+        # (splat/refine.py): with the dataset's poses it would be fitting the smear back.
+        c2w = pose.c2w(kf.viewmat)
+        (out_dir / "keyframe_poses.json").write_text(json.dumps(c2w.cpu().numpy().round(7).tolist()))
+        t = pose.t.detach().norm(dim=1)
+        r = torch.rad2deg(pose.r.detach().norm(dim=1))
+        moved = {"median_cm": round(float(t.median()) * 100, 2), "max_cm": round(float(t.max()) * 100, 2),
+                 "median_deg": round(float(r.median()), 3), "max_deg": round(float(r.max()), 3)}
+        print(f"pose correction: median {moved['median_cm']} cm / {moved['median_deg']} deg, "
+              f"max {moved['max_cm']} cm / {moved['max_deg']} deg", flush=True)
     result = {"step": step + 1, "iters": iters, "gaussians": n,
               "psnr": round(psnr_ema or 0, 2), "elapsed_s": round(time.monotonic() - t0, 1),
               "stopped": _stop}
+    if moved:
+        result["pose_correction"] = moved
     write_progress(out_dir, {**result, "loss": round(loss_ema or 0, 5), "eta_s": 0})
     print(f"done: {n} gaussians, psnr {result['psnr']}", flush=True)
     return result

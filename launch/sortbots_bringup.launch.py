@@ -215,7 +215,8 @@ def _make_per_robot_actions(
         if platform == "real":
             actions.append(IncludeLaunchDescription(
                 _include("sortbots_realsense.launch.py"),
-                launch_arguments={"robot_id": rid, "head_tf": head_tf}.items(),
+                launch_arguments={"robot_id": rid, "head_tf": head_tf,
+                                  "camera_fps": context.launch_configurations.get("camera_fps", "")}.items(),
             ))
 
         # On the real robot the dashboard extras and the obstacle tracker run at nice 10 (as
@@ -851,6 +852,14 @@ def generate_launch_description():
                 "platform:=real only — rtabmap: rgbd_odometry on the CPU. cuvslam: "
                 "nodes/gpu_odometry.py, tracked on the Jetson's GPU by "
                 "scripts/cuvslam_server.py on the host (scripts/jetson.sh vo start)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "camera_fps",
+            default_value="",
+            description=(
+                "platform:=real only — the D435's frame rate for this run (6, 15 or 30); "
+                "empty keeps configs/sensors/d435_real.yaml's (15)."
             ),
         ),
         DeclareLaunchArgument(

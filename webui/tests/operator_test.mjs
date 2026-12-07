@@ -74,6 +74,8 @@ window.fetch = (url, opts) => {
   if (u.startsWith('/api/session') && !u.startsWith('/api/session/') && window.__fakeSession) return json(window.__fakeSession);
   if (u.startsWith('/api/version') && window.__fakeVersion) return json(window.__fakeVersion);
   if (u.startsWith('/api/consoles') && window.__fakeConsoles) return json(window.__fakeConsoles);
+  // The Drop tool's surface classes: serve.py's real answer unless a check sets one.
+  if (u.startsWith('/api/surface_classes') && window.__fakeSurfaces) return json(window.__fakeSurfaces);
   if (u.startsWith('/api/robots') && window.__fakeRobots) return json({ default: window.__fakeRobots[0], robots: window.__fakeRobots });
   // The Boxes popover: an in-memory registry, never the real serve.py (it would rewrite the
   // committed configs/packages.yaml). Refuses a marker used twice the way box_registry does.
@@ -971,6 +973,56 @@ async function main() {
     await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: null, state: 'IDLE', queue_depth: 0, queue: [], rejected: { task_id: 'ext1', reason: "unknown waypoint 'Z'" } }) });
     await sleep(200);
     check(`${vp.label}: a rejected task is marked failed`, await page.eval(`window.__operator.tasks.find((t) => t.id === 'ext1').state === 'FAILED'`));
+
+    // -- Drop tool (2026-11-28): set the carried package down on a table clicked on the map ------
+    const realSurf = await (await fetch(`http://127.0.0.1:${PORT}/api/surface_classes`)).json();
+    check(`${vp.label}: serve.py lists the segmenter's surface classes`, Array.isArray(realSurf.classes) && realSurf.classes.includes('table'), JSON.stringify(realSurf));
+    await page.eval(`window.__operator.select(${JSON.stringify(r1)}); window.__fakeSurfaces = { classes: ['table', 'shelf'] }`);
+    await click('#tools [data-t="drop"]'); await sleep(200);
+    check(`${vp.label}: Drop is a map tool`, await page.eval(`window.__operator.tool === 'drop' && document.querySelector('#tools [data-t="drop"]').classList.contains('active')`));
+    await mapPointer(1.5, -3);
+    const dropOpts = await page.eval(`[...document.querySelectorAll('#drop-cls option')].map((o) => o.value).join(',')`);
+    check(`${vp.label}: clicking the map opens the drop confirm`, await visible('#drop-pop'), JSON.stringify(await page.eval(`window.__operator.dropAt`)));
+    check(`${vp.label}: ... its classes come from /api/surface_classes`, dropOpts === 'table,shelf', dropOpts);
+    check(`${vp.label}: ... two classes are a choice, so the row shows`, !(await page.eval(`document.getElementById('drop-cls').closest('label').hidden`)));
+    check(`${vp.label}: ... and it sends nothing before the confirm`, !(await page.eval(`JSON.stringify(window.__published)`)).includes('"drop"'));
+    await shot(`${vp.label}-drop-confirm`);
+    await page.eval(`window.__published.length = 0; document.getElementById('drop-cls').value = 'shelf'`);
+    await click('#drop-go'); await sleep(150);
+    const dropPub = JSON.parse(await page.eval(`JSON.stringify(window.__published)`)).filter((x) => /\/dispatch_task$/.test(x.topic));
+    const dp = dropPub[0] && JSON.parse(dropPub[0].msg.data);
+    check(`${vp.label}: Drop publishes {task_id, drop: {x, y, cls}} on the robot's dispatch_task`,
+          dropPub.length === 1 && dropPub[0].topic === `/${r1}/dispatch_task` && typeof dp.task_id === 'string' && dp.task_id.length > 0 &&
+          Math.abs(dp.drop.x - 1.5) < 0.1 && Math.abs(dp.drop.y + 3) < 0.1 && dp.drop.cls === 'shelf' &&
+          JSON.stringify(Object.keys(dp).sort()) === '["drop","task_id"]' && JSON.stringify(Object.keys(dp.drop).sort()) === '["cls","x","y"]', JSON.stringify(dp));
+    check(`${vp.label}: ... the confirm closes, back to Drive (one package, one drop)`, !(await visible('#drop-pop')) && (await page.eval(`window.__operator.dropAt`)) === null
+          && (await page.eval(`window.__operator.tool`)) === 'select');
+    check(`${vp.label}: ... and the drop is listed with its surface`, /Drop on shelf \(1\.5, -3\.0\)/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 160));
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: dp.task_id, state: 'NAV_TO_DROPOFF', queue_depth: 0,
+      task: { task_id: dp.task_id, kind: 'drop', drop: dp.drop }, queue: [] }) });
+    await sleep(200);
+    const dropRow = await page.eval(`document.querySelector('#fleet .robot[data-id="${r1}"] .l2').textContent`);
+    check(`${vp.label}: task_manager's drop summary reads sensibly on the robot row`, /Drop on shelf/.test(dropRow), dropRow);
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: dp.task_id, state: 'DONE', queue_depth: 0, queue: [] }) });
+    await sleep(200);
+    check(`${vp.label}: ... and finishes like any task`, await page.eval(`window.__operator.tasks.find((t) => t.id === ${JSON.stringify(dp.task_id)}).state === 'DONE'`));
+    // Esc closes the confirm, then the mode; the button toggles it off; an empty answer falls back to table.
+    await page.eval(`window.__fakeSurfaces = { classes: [] }`);
+    await click('#tools [data-t="drop"]'); await sleep(250);
+    check(`${vp.label}: an empty class list falls back to table`, (await page.eval(`[...document.querySelectorAll('#drop-cls option')].map((o) => o.value).join(',')`)) === 'table');
+    check(`${vp.label}: one class is no choice, so its row is hidden`, await page.eval(`document.getElementById('drop-cls').closest('label').hidden`));
+    await mapPointer(1.5, -3);
+    const esc = () => page.eval(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await esc(); await sleep(100);
+    check(`${vp.label}: Esc closes the drop confirm, keeping the tool`, !(await visible('#drop-pop')) && (await page.eval(`window.__operator.tool`)) === 'drop');
+    await esc(); await sleep(100);
+    check(`${vp.label}: ... and a second Esc leaves Drop`, (await page.eval(`window.__operator.tool`)) === 'select');
+    await click('#tools [data-t="drop"]'); await sleep(100);
+    check(`${vp.label}: the button turns Drop on`, (await page.eval(`window.__operator.tool`)) === 'drop');
+    await click('#tools [data-t="drop"]'); await sleep(100);
+    check(`${vp.label}: clicking Drop again cancels the mode`, (await page.eval(`window.__operator.tool`)) === 'select');
+    check(`${vp.label}: Drop never sent a nav goal of its own`, !(await page.eval(`window.__ops.some((o) => o.op === 'send_action_goal' && JSON.stringify(o.args).includes('1.5'))`)));
+    await page.eval(`window.__fakeSurfaces = null`);
 
     // -- fleet auction board ------------------------------------------------------------------------
     // nodes/fleet_tasks.py --gateway's /fleet/task_board: liveness by the fleet's own

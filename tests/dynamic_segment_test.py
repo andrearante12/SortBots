@@ -269,3 +269,49 @@ def test_remote_session_against_a_fake_server():
 def test_remote_session_says_how_to_start_the_server():
     with pytest.raises(RuntimeError, match="jetson.sh seg start"):
         ds.RemoteSession("yolo_world", port=1, timeout_s=0.5)
+
+
+def test_surface_query_masks_the_class_from_the_same_frames_detections():
+    rgb = np.zeros((H, W, 3), np.uint8)
+    table = {"bbox": [200, 250, 700, 470], "cls": "table", "score": 0.7}
+    person = {"bbox": [100, 50, 140, 200], "cls": "person", "score": 0.8}
+
+    class Counting(FakeDetector):
+        n = 0
+
+        def detect(self, rgb):
+            Counting.n += 1
+            return super().detect(rgb)
+    p = ds.Pipeline(Counting([table, person]), FakeSegmenter(), {})
+    mover, _ = p.step(rgb, [], 0.0)
+    assert not mover[300:400, 300:600].any()          # a table is never masked out of the map
+    mask, found = p.query(rgb, "table")
+    assert mask[300:400, 300:600].all() and not mask[60:190, 110:130].any()
+    assert found == [{"bbox": [200.0, 250.0, 700.0, 470.0], "score": 0.7}]
+    assert Counting.n == 1                             # the detector didn't run again
+    assert not p.query(rgb, "desk")[0].any()
+
+
+def test_surface_query_embeds_the_frame_when_no_mover_did():
+    seg = FakeSegmenter()
+    p = ds.Pipeline(FakeDetector([{"bbox": [200, 250, 700, 470], "cls": "table", "score": 0.7}]), seg, {})
+    p.step(np.zeros((H, W, 3), np.uint8), [], 0.0)    # no prompts: SAM never set_image'd
+    assert p.query(np.zeros((H, W, 3), np.uint8), "table")[0].any()
+
+
+def test_an_engine_exported_before_a_class_was_appended_still_detects_the_rest():
+    class Sess:
+        input_names = ["images"]
+
+        def run(self, feeds):
+            return {"out": _yolo_out([([100, 50, 140, 200], "person", 0.9)])}   # the 9-class export
+    det = ds.Detector(Sess(), CLASSES + ["table"], 640, 0.25, 0.5)
+    dets = det.detect(np.zeros((H, W, 3), np.uint8))
+    assert [d["cls"] for d in dets] == ["person"]
+
+
+def test_surface_classes_are_in_the_export_after_the_movers():
+    pytest.importorskip("yaml")
+    cfg = ds.load_config(ds.DEFAULT_CONFIG, "real")
+    vocab = cfg["detector"]["classes"]
+    assert vocab[:len(CLASSES)] == CLASSES and set(cfg["surface_classes"]) <= set(vocab[len(CLASSES):])

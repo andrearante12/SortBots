@@ -32,6 +32,13 @@ and a servo board takes one owner: anything that moves either goes through here.
                                               {"cmd": "rest"} back to the taught rest pose,
                                               releasing the magnet first if it's on;
                                               {"cmd": "cancel"} holds the arm where it is
+    /<id>/arm_task     std_msgs/String (JSON) task_manager's drop task: {"cmd": "drop",
+                                              "task_id", "x", "y", "cls"} sets the package in
+                                              the body down on a free spot of the table at that
+                                              map point (pick_core.unload with a look point);
+                                              {"cmd": "cancel", "task_id"} aborts that task's
+                                              run only (an operator's own pick is never hit)
+    /<id>/pick_result  std_msgs/String (JSON)  a drop task's end: {"task_id", "result", "note"}
     /<id>/pick_status  std_msgs/String (JSON, latched) phase/busy/note/result, the keys the
                                               sim's magnet_pick.py publishes
     /<id>/pick_trace   std_msgs/String (JSON)  during a pick only, at the state rate: "phase",
@@ -1099,26 +1106,64 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         t.linear.x, t.linear.y, t.angular.z = float(x), float(y), float(w)
         vel_pub.publish(t)
 
-    def start_pick(action="auto"):
+    result_pub = node.create_publisher(String, f"/{robot_id}/pick_result", 10)
+    query_pub = node.create_publisher(String, f"/{robot_id}/surface_query", 10)
+
+    def drop_result(task, result, note=""):
+        """A drop task's answer to task_manager: JSON by its id (a late one is told apart), where a
+        package task's is a bare word (reply_task). Not named task_result: that is the module's
+        word mapping, and a closure of the same name shadowed it in reply_task (2026-12-04)."""
+        if task:
+            result_pub.publish(String(data=json.dumps({"task_id": task.get("task_id"), "result": result,
+                                                       "note": note})))
+
+    def lookup_once(target, source, timeout_s=3.0):
+        """One TF lookup, then the listener goes: a Python TF listener decodes ALL of /tf, which
+        is why this node has none (obstacle_cloud follows the head from /camera_mount instead).
+        A drop needs map -> camera_link once, at the table. -> 4x4 or None."""
+        import rclpy.time
+        import pick_ros
+        from tf2_ros import Buffer, TransformListener
+        tmp = rclpy.create_node(f"arm_driver_{robot_id}_tf_once")
+        buf = Buffer()
+        tfl = TransformListener(buf, tmp, spin_thread=True)
+        try:
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < timeout_s:
+                try:
+                    return pick_ros.tf_matrix(buf.lookup_transform(target, source, rclpy.time.Time()))
+                except Exception:  # noqa: BLE001 - tf2 raises several types while it fills
+                    time.sleep(0.1)
+            return None
+        finally:
+            tfl.unregister() if hasattr(tfl, "unregister") else None
+            tmp.destroy_node()
+
+    def start_pick(action="auto", task=None):
         """action "auto": the one-button pick and place. "rest": handeye's Go to rest (the old
-        page's reset button), the same thread and pausing, so a pad touch interrupts it too."""
+        page's reset button), the same thread and pausing, so a pad touch interrupts it too.
+        "drop" (task: arm_task's drop): Unload onto a free spot of the table at a map pin."""
         import pick_core
         import pick_ros
         pick_core.cargo_attach(cargo_path)
+
+        def refuse(phase, note, **kw):
+            drop_result(task, "failed", note)
+            return pick_status(phase, note, **kw)
         if pick["thread"] is not None:
-            return pick_status("BUSY", "a pick is already running", busy=True)
+            return refuse("BUSY", "a pick is already running", busy=True)
         if arm is None or magnet is None:
-            return pick_status("FAILED", "the pick needs the arm and the magnet (configs/arm_board.yaml)")
+            return refuse("FAILED", "the pick needs the arm and the magnet (configs/arm_board.yaml)")
         now = time.monotonic()
         if head.bus is None:
             head._open(now)
         if head.bus is None:
-            return pick_status("FAILED", f"arm board not available: {head.message}")
+            return refuse("FAILED", f"arm board not available: {head.message}")
         if pick["robot"] is None:
             try:
                 pick["robot"] = pick_core.load_robot()
             except (OSError, RuntimeError, ValueError) as e:
-                return pick_status("FAILED", f"calibration: {e}")
+                return refuse("FAILED", f"calibration: {e}")
         kin, hc, poses = pick["robot"]
         io = pick_ros.BusArmIO(head.bus, head.cal, arm.cal)
         pick["io"] = io
@@ -1128,6 +1173,15 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             node.create_subscription(Image, f"/{robot_id}/camera/depth", cam.on_depth, qos_profile_sensor_data),
             node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
         ]
+        seg = None
+        if action == "drop":
+            # the segmenter's surface masks (nodes/dynamic_segment.py), subscribed only while this runs
+            seg = pick_ros.SurfaceQuery(lambda text: query_pub.publish(String(data=text)))
+            pick["subs"] += [
+                node.create_subscription(String, f"/{robot_id}/surface_query/result", seg.on_result, 10),
+                node.create_subscription(Image, f"/{robot_id}/camera/surface_seg", seg.on_mask, 10),
+            ]
+        pick["task"] = task
         abort = pick["abort"]
         base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"])
 
@@ -1151,7 +1205,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         over = {k: v for k, v in (cfg.get("pick") or {}).items() if k in fields}
         core_ref = []
         core = pick_core.PickCore(io, cam, pick_ros.MagnetIO(magnet), base, kin, hc, poses,
-                                  cfg=pick_core.PickConfig(**over), abort=abort, report=report)
+                                  cfg=pick_core.PickConfig(**over), abort=abort, report=report, seg=seg)
         core_ref.append(core)
         args = dict(pick["args"])
 
@@ -1220,6 +1274,20 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     # (core.start() would turn it), the pick takes it from the arm's pose
                     core.head_goal = core.head_now()
                     result = core.pick_from_here()
+                elif action == "drop":
+                    core.start()
+                    # the pin in the arm's frame: map -> camera_link once, at the table, then the
+                    # head model (the live head TF is made from it too)
+                    hp = core.head_now()
+                    T = lookup_once("map", f"{robot_id}/camera_link")
+                    if T is None:
+                        note = "no map -> camera_link transform: is the robot localized?"
+                    else:
+                        T_ma = pick_ros.arm_in_map(T, hc, hp["head_pan"], hp["head_tilt"])
+                        look = pick_ros.pin_in_arm(T_ma, (task["x"], task["y"]), core.look_point()[2])
+                        log.info(f"drop {task.get('task_id')}: pin ({task['x']:.2f}, {task['y']:.2f}) in the map "
+                                 f"is {[round(float(v), 3) for v in look]} m in the arm's frame")
+                        result = core.unload(look=look, want=look[:2], cls=task.get("cls"))
                 else:
                     start_pose = odom_state["o"]      # where Nav2 parked it (retreat_move)
                     core.start()
@@ -1236,6 +1304,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                 log.error(f"pick crashed: {note}")
             # The pick's own last words say WHY ("magnet is ON: release before going to rest");
             # a bare "failed" in their place told the operator nothing (2026-11-16).
+            drop_result(task, result, note or said["text"] or result)
             pick["held"] = core.marker_id if core.st["state"] == "holding" else None
             pick["result"] = result
             pick_status(result.upper(), note or said["text"] or result, busy=False, result=result,
@@ -1248,7 +1317,8 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         pick["thread"] = threading.Thread(target=run, daemon=True)
         log.info(f"pick: starting {action}")
         pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table",
-                                 "finish": "taking the package from here"}.get(action, "pick and place"),
+                                 "finish": "taking the package from here",
+                                 "drop": "setting the package down on the table"}.get(action, "pick and place"),
                     busy=True)
         pick["thread"].start()
 
@@ -1314,8 +1384,8 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
 
     # task_manager's half of a package task (task_manager.py, the real robot): a request that
     # carries a task_id is answered on /pick_result once the pick's thread has ended, so the
-    # nav mode task_manager asks for next isn't refused as "a pick is running".
-    result_pub = node.create_publisher(String, f"/{robot_id}/pick_result", 10)
+    # nav mode task_manager asks for next isn't refused as "a pick is running". (result_pub: the
+    # one /pick_result publisher, made above with the drop task's.)
 
     def reply_task(cmd, result):
         if cmd.get("task_id") is not None:
@@ -1378,6 +1448,27 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         pick_status("SAVED", f"{what} pose saved: release the magnet, then Rest", busy=False)
 
     node.create_subscription(String, f"/{robot_id}/pick_request", on_pick_request, 10)
+
+    def on_arm_task(msg):
+        cmd = _json(msg.data) or {}
+        if cmd.get("cmd") == "drop":
+            if not all(isinstance(cmd.get(k), (int, float)) for k in ("x", "y")):
+                return drop_result(cmd, "failed", "a drop needs x, y (the map pin)")
+            if estop["on"]:
+                drop_result(cmd, "failed", "e-stop is latched")
+                return pick_status("FAILED", "e-stop is latched: release it first")
+            set_mode("manip")
+            if pick["thread"] is None:
+                # its own args, no task_id: pick_finished's reply_task answers pick["args"], and
+                # the last pick_request's would get a second, stale answer (2026-12-04). The drop
+                # answers by drop_result instead.
+                pick["args"] = {"cmd": "drop"}
+            start_pick("drop", task=cmd)
+        elif cmd.get("cmd") == "cancel":
+            running = pick.get("task") if pick["thread"] is not None else None
+            if running and running.get("task_id") == cmd.get("task_id"):
+                pick["abort"].set()
+    node.create_subscription(String, f"/{robot_id}/arm_task", on_arm_task, 10)
 
     def pick_finished():
         """Back from a pick: drop the camera, and let the pads continue from where the arm and

@@ -149,6 +149,14 @@
   #platform-pop .console[data-platform="sim"] b { color: var(--info); }
   #platform-pop .console .url { font-size: .76rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #platform-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
+  #drop-pop { position: absolute; z-index: 4; width: 220px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+              box-shadow: 0 6px 24px var(--shadow); padding: 10px 12px; }
+  #drop-pop h3 { margin: 0 0 8px; font-size: .9rem; }
+  #drop-pop h3 .muted { font-weight: 400; color: var(--muted); font-size: .8rem; }
+  #drop-pop label { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop-pop select { flex: 1; min-width: 0; padding: 3px 6px; }
+  #drop-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
+  #drop-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
   #maps-btn { padding: 3px 10px; font-size: .84rem; }
   #maps-pop { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 6; width: 380px; max-width: calc(100vw - 24px);
               background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px var(--shadow); padding: 12px; }
@@ -450,7 +458,7 @@
   .float { position: absolute; background: var(--float); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 8px var(--shadow); }
   #tools button { padding: 5px 11px; font-size: .95rem; line-height: 1.2; }
   #view { flex-wrap: nowrap; }
-  #cloud { position: absolute; inset: 0; background: #0a0c10; }
+  #cloud { position: absolute; inset: 0; background: #0a0c10; isolation: isolate; }
   #cloud canvas { width: 100%; height: 100%; display: block; }
   #simview { position: absolute; inset: 0; background: #0a0c10; }
   #simview .pic { position: absolute; inset: 0; background: center / contain no-repeat; }
@@ -507,6 +515,40 @@
   #splat-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   #splat-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
   #cloud canvas.splat-canvas { position: absolute; inset: 0; pointer-events: none; }
+  /* Behind the three.js canvas, in Drop point mode: #cloud isolates, so -1 is still over its own background. */
+  #cloud canvas.splat-canvas.backdrop { z-index: -1; }
+  /* Drop point mode (operator_droppoint.js): the model's controls in the bar, the confirm
+     at the clicked surface, and a hint on the dark scene. */
+  #drop3d-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #drop3d-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  #drop3d-status:empty, #drop3d-msg:empty { display: none; }
+  #drop3d-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  #drop3d-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
+  #drop3d-hint { position: absolute; bottom: 14px; right: 14px; color: #8b95a0; font-size: .8rem; pointer-events: none; z-index: 1; }
+  #drop3d-pop { position: absolute; z-index: 4; width: 260px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+                box-shadow: 0 6px 24px var(--shadow); padding: 10px 12px; }
+  #drop3d-pop h3 { margin: 0 0 8px; font-size: .9rem; }
+  #drop3d-pop h3 .muted { display: block; font-weight: 400; color: var(--muted); font-size: .78rem; margin-top: 2px; }
+  #drop3d-pop label { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop3d-pop select { flex: 1; min-width: 0; padding: 3px 6px; }
+  #drop3d-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
+  #drop3d-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+  #drop3d-wp.active { background: var(--accent, #f5a524); color: #111; border-color: transparent; }
+  /* Docked top right, not at the pointer: open, it waits for a click on a surface near the
+     waypoint, and beside the pointer it covered exactly that surface. */
+  #drop3d-wpop { position: absolute; top: 64px; right: 14px; z-index: 4; width: 280px; max-width: calc(100% - 28px); box-sizing: border-box; grid-template-columns: minmax(0, 1fr); background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+                 box-shadow: 0 6px 24px var(--shadow); padding: 10px 12px; display: grid; gap: 8px; }
+  #drop3d-wpop[hidden] { display: none; }
+  #drop3d-wpop h3 { margin: 0; font-size: .9rem; }
+  #drop3d-wpop .muted { display: block; font-weight: 400; color: var(--muted); font-size: .78rem; margin-top: 2px; }
+  #drop3d-wpop label { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop3d-wpop label > span { width: 64px; flex: none; color: var(--muted); }
+  #drop3d-wpop input, #drop3d-wpop select { flex: 1; min-width: 0; width: 0; box-sizing: border-box; padding: 3px 6px; }
+  #drop3d-wpop .row { display: flex; gap: 8px; justify-content: flex-end; }
+  #drop3d-wpop .place { display: flex; align-items: center; gap: 8px; font-size: .86rem; }
+  #drop3d-wpop .place .k { width: 64px; flex: none; color: var(--muted); }
+  #drop3d-wpop #drop3d-wp-place { flex: 1; min-width: 0; color: var(--muted); font-style: italic; }
+  #drop3d-wpop #drop3d-wp-place.set { color: var(--ink); font-style: normal; }
   #comms { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   /* An on/off switch, not a button: it layers the model over the map, it doesn't
      change view, so it must not read as a third tab next to Map / 3D cloud. */
@@ -883,6 +925,7 @@
     <div class="seg" id="tools" role="toolbar" aria-label="Map tools">
       <button data-t="select" class="active" aria-label="Drive" title="Drive (V). Drag a robot to send it driving there (drop on a pin to use it); click a robot for its camera; drag the map to pan"><span class="ic">&#8598;</span><span class="lbl">Drive</span></button>
       <button data-t="tp" hidden aria-label="Teleport" title="Teleport (T), sim only. Drag a robot and drop it to move it there instantly (drop on a pin to take its heading). For setting a scene up; localization follows"><span class="ic">&#10070;</span><span class="lbl">Teleport</span></button>
+      <button data-t="drop" aria-label="Drop" title="Drop (P). Click the table the selected robot should set its package down on, pick the surface, confirm. Click again (or Esc) to cancel"><span class="ic">&#8615;</span><span class="lbl">Drop</span></button>
     </div>
     <span id="coverage" hidden title="Area of the map the fleet has seen"><b id="cov-n"></b> mapped</span>
     <!-- The live map: save it to the library, load one, or start over, all while the stack
@@ -970,6 +1013,15 @@
 <main id="stage">
   <canvas id="map"></canvas>
   <canvas id="comms" hidden></canvas>
+  <!-- The Drop tool's confirm (2026-11-28): opens at the clicked point. No marker at a drop
+       station: the robot drives there and finds a free spot on that surface class in depth
+       (task_manager's drop task, /<id>/surface_query), so the class is all it is told. -->
+  <div id="drop-pop" hidden role="dialog" aria-label="Drop the package here">
+    <h3>Drop here <span id="drop-at" class="muted"></span></h3>
+    <label>On <select id="drop-cls" aria-label="Surface to set it down on"></select></label>
+    <p class="hint" id="drop-who"></p>
+    <div class="row end"><button class="btn small" type="button" id="drop-cancel">Cancel</button><button class="btn small primary" type="button" id="drop-go">Drop</button></div>
+  </div>
   <!-- Map orientation gizmo (2026-11-20): the map frame's x (red) and y (green) axes as they
        lie on screen, z (blue) out of it. Drag around the ring to turn the 2D map about z, so the
        map and costmap line up with the room as you see it. The view only: the map, its frame
@@ -999,9 +1051,27 @@
       <div class="seg" id="cl-mode" role="group" aria-label="3D view mode">
         <button type="button" data-m="cloud" class="active" title="The fleet's live point cloud (/fleet/recon_cloud)">Point cloud</button>
         <button type="button" data-m="splat" title="A photoreal Gaussian splat of a saved map, trained on the workstation's GPU after the run">Splat</button>
+        <button type="button" data-m="drop" title="A clean model of a saved map: click a table or shelf top to set a drop point for the selected robot">Drop point</button>
       </div>
+      <span id="drop3d-ctl" hidden>
+        <select id="drop3d-pick" aria-label="Drop model to show" title="Finished drop models on the splat worker, newest first"></select>
+        <div class="seg" id="drop3d-look" role="group" aria-label="What the model is drawn as" hidden>
+          <button type="button" data-l="splat" class="active" title="The map's splat as the picture, with the drop surfaces over it">Splat</button>
+          <button type="button" data-l="voxels" title="The voxel model itself: what a drop point is checked against">Voxels</button>
+        </div>
+        <span class="sep" aria-hidden="true"></span>
+        <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a drop model from"></select>
+        <button type="button" class="btn small" id="drop3d-build" title="Build a drop model from this saved map on the splat worker (about a minute, no GPU)">Build</button>
+        <span class="sep" aria-hidden="true"></span>
+        <button type="button" class="btn small" id="drop3d-wp" aria-pressed="false" title="Add a waypoint: click the floor where the robot should stand, drag to set its heading, then pick a nearby surface for it to place on">+ Waypoint</button>
+        <span id="drop3d-status"></span>
+      </span>
       <span id="splat-ctl" hidden>
         <select id="splat-pick" aria-label="Splat to show" title="Finished splats on the splat worker, newest first"></select>
+        <div class="seg" id="splat-clean" role="group" aria-label="Splat cleanup" hidden>
+          <button type="button" data-c="clean" class="active" title="Floaters and fog removed: only gaussians on surfaces the map's depth confirms (splat/clean.py)">Clean</button>
+          <button type="button" data-c="raw" title="The splat as trained. Includes surfaces the depth camera missed (glass, shiny or far things), and the floaters">Raw</button>
+        </div>
         <span class="sep" aria-hidden="true"></span>
         <select id="splat-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a splat from"></select>
         <button type="button" class="btn small" id="splat-build" title="Train a splat from this saved map on the workstation's GPU (a few minutes)">Build</button>
@@ -1009,6 +1079,25 @@
       <span id="splat-status"></span>
     </div>
     <div id="splat-msg"></div>
+    <div id="drop3d-msg"></div>
+    <div id="drop3d-hint" hidden>Click a highlighted surface to drop there · drag to orbit · right-drag to slide · scroll to zoom</div>
+    <!-- Drop point confirm (operator_droppoint.js): opens at the clicked surface. Same task
+         as the 2D map's Drop tool, so the same choice: which surface class to look for. -->
+    <!-- Waypoint in 3D (operator_droppoint.js): the same waypoint list as the map's, plus an
+         optional place on a nearby surface (maps_lib.validate_waypoints `place`). -->
+    <div id="drop3d-wpop" hidden role="dialog" aria-label="Waypoint">
+      <h3><span id="drop3d-wp-title">New waypoint</span> <span id="drop3d-wp-head" class="muted"></span></h3>
+      <label><span>Name</span><input id="drop3d-wp-name" maxlength="32" aria-label="Waypoint name"></label>
+      <div class="place"><span class="k">Place on</span><span id="drop3d-wp-place" aria-live="polite" title="Click a surface in the view, within 2 m: where the arm sets a package down from here">Click a surface in the view</span><button class="btn small" type="button" id="drop3d-wp-clear" hidden title="No place: the waypoint is only a pose">Clear</button></div>
+      <label><span>Class</span><select id="drop3d-wp-cls" aria-label="Surface class to look for"></select></label>
+      <div class="row"><button class="btn small" type="button" id="drop3d-wp-cancel">Cancel</button><button class="btn small" type="button" id="drop3d-wp-drop" hidden title="Save the waypoint, then send the selected robot: it parks here, facing this way, and sets its package down on the chosen surface">Drop here</button><button class="btn small primary" type="button" id="drop3d-wp-save">Save</button></div>
+    </div>
+    <div id="drop3d-pop" hidden role="dialog" aria-label="Drop the package here">
+      <h3>Drop here <span id="drop3d-at" class="muted"></span></h3>
+      <label>On <select id="drop3d-cls" aria-label="Surface to set it down on"></select></label>
+      <p class="hint" id="drop3d-who"></p>
+      <div class="row end"><button class="btn small" type="button" id="drop3d-cancel">Cancel</button><button class="btn small primary" type="button" id="drop3d-go">Drop</button></div>
+    </div>
   </div>
   <!-- The Sim view: Isaac's own render of the floor, /sim/view/rgb via /snapshot polls.
        Isaac renders that camera only while this view sends its heartbeat (operator.js). -->
@@ -1129,7 +1218,7 @@
 <div id="keys-dlg" class="veil" hidden>
   <div class="card" role="dialog" aria-labelledby="kd-title">
     <h3 id="kd-title">Keyboard shortcuts <button class="x" id="kd-x" type="button" title="Close (Esc)" aria-label="Close">&times;</button></h3>
-    <h4>Robot (click its card first)</h4><table><tr><td><kbd>W</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>D</kbd></td><td>drive forward, back, left, right</td></tr><tr><td><kbd>Q</kbd> <kbd>E</kbd></td><td>turn left, right</td></tr><tr><td><kbd>M</kbd></td><td>switch Nav / Manip</td></tr><tr><td><kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></td><td>head left, down, up, right (in Nav, mapping pauses while it's turned)</td></tr><tr><td><kbd>C</kbd></td><td>head back: the nav pose in Nav (mapping resumes), else centred</td></tr><tr><td><kbd>1</kbd>&ndash;<kbd>4</kbd></td><td>speed of the pad showing</td></tr><tr><td><kbd>Space</kbd></td><td>stop the base, arm and head</td></tr></table><h4>Manip</h4><table><tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>arm away, toward</td></tr><tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>arm left, right</td></tr><tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>arm up, down</td></tr><tr><td><kbd>Z</kbd> <kbd>X</kbd></td><td>wrist up, down</td></tr></table><h4>Map</h4><table><tr><td><kbd>V</kbd></td><td>drive tool</td></tr><tr><td><kbd>F</kbd></td><td>add waypoint</td></tr><tr><td><kbd>R</kbd></td><td>place the gateway</td></tr><tr><td><kbd>T</kbd></td><td>teleport (sim)</td></tr><tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>collapse or reopen the robot list, task list</td></tr><tr><td><kbd>{</kbd> <kbd>}</kbd></td><td>turn the 2D map 15° left, right (or drag the dial, bottom-right; double-click it to reset)</td></tr><tr><td><kbd>Esc</kbd></td><td>close, or deselect the robot</td></tr><tr><td><kbd>?</kbd></td><td>this list</td></tr></table>
+    <h4>Robot (click its card first)</h4><table><tr><td><kbd>W</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>D</kbd></td><td>drive forward, back, left, right</td></tr><tr><td><kbd>Q</kbd> <kbd>E</kbd></td><td>turn left, right</td></tr><tr><td><kbd>M</kbd></td><td>switch Nav / Manip</td></tr><tr><td><kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></td><td>head left, down, up, right (in Nav, mapping pauses while it's turned)</td></tr><tr><td><kbd>C</kbd></td><td>head back: the nav pose in Nav (mapping resumes), else centred</td></tr><tr><td><kbd>1</kbd>&ndash;<kbd>4</kbd></td><td>speed of the pad showing</td></tr><tr><td><kbd>Space</kbd></td><td>stop the base, arm and head</td></tr></table><h4>Manip</h4><table><tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>arm away, toward</td></tr><tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>arm left, right</td></tr><tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>arm up, down</td></tr><tr><td><kbd>Z</kbd> <kbd>X</kbd></td><td>wrist up, down</td></tr></table><h4>Map</h4><table><tr><td><kbd>V</kbd></td><td>drive tool</td></tr><tr><td><kbd>F</kbd></td><td>add waypoint</td></tr><tr><td><kbd>R</kbd></td><td>place the gateway</td></tr><tr><td><kbd>T</kbd></td><td>teleport (sim)</td></tr><tr><td><kbd>P</kbd></td><td>drop the carried package on a table</td></tr><tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>collapse or reopen the robot list, task list</td></tr><tr><td><kbd>{</kbd> <kbd>}</kbd></td><td>turn the 2D map 15° left, right (or drag the dial, bottom-right; double-click it to reset)</td></tr><tr><td><kbd>Esc</kbd></td><td>close, or deselect the robot</td></tr><tr><td><kbd>?</kbd></td><td>this list</td></tr></table>
   </div>
 </div>
 <div id="session" hidden>
@@ -1184,7 +1273,7 @@
             <label class="lf-check" data-field="chase_cam" title="Cosmetic 3rd-person view. Each one is another render product: ~30% of real-time factor (0.47x -> 0.33x, scripts/bench_sim.sh)"><input type="checkbox" id="lf-chase_cam"> chase cam</label>
             <select id="lf-chase_cam_robots" data-field="chase_cam_robots" title="How many robots get a chase cam"></select>
             <label class="lf-check" data-field="teleop"><input type="checkbox" id="lf-teleop"> teleop</label>
-            <label class="lf-check" data-field="bag" title="Record a rosbag into the session directory for the life of the run (large)"><input type="checkbox" id="lf-bag"> record bag</label>
+            <label class="lf-check" data-field="bag" title="Record the run into the session directory. On the robot: every topic incl. raw RGB-D, parameters, system load and specs, for offline work (scripts/recording.py, ~1 GB/min). In the sim: the lean explore bag"><input type="checkbox" id="lf-bag"> record bag</label>
           </div>
           <div class="lf-row" data-field="render_every">
             <span class="lf-k" title="Render the cameras on every Nth 60 Hz physics step (1-4; 1 = every step). 2 matches the D435's 30 Hz, so the head cams lose no frames, while /clock, odom and TF drop to 30 Hz sim-time. ~2x real-time factor on a GPU-bound machine, little on a CPU-bound one (scripts/bench_sim.sh).">Render every</span>
@@ -1260,6 +1349,7 @@
 <script src="vendor/OrbitControls.js"></script>
 <!-- Splat renderer + controls for the 3D view; before operator_cloud.js, which uses it. -->
 <script src="operator_splat.js"></script>
+<script src="operator_droppoint.js"></script>
 <script src="operator_cloud.js"></script>
 <script src="operator_comms.js"></script>
 <script src="operator.js"></script>
