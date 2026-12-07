@@ -216,6 +216,9 @@ def fake_entries(bus, p_base, normal=(0.0, 0.0, 1.0), visible=lambda: True):
 
 
 def make_core(q_deg=None, head=pc.PICK_HEAD, magnet_confirms=True, place=True, rest=True, **cfg):
+    # TARGET predates the basket and sits 5 cm from the place pose, where the real basket is: the
+    # basket rule (skip_basket) only in the tests about it
+    cfg.setdefault("skip_basket", False)
     bus = FakeBus(q_deg, head)
     log = bus.log
     mag = FakeMagnet(log, magnet_confirms)
@@ -348,7 +351,7 @@ def test_consolidate_recovers_the_target():
 def test_pieces_match_handeyes_closures():
     run = HandeyeRun(keys=[[]], q_deg=np.degrees(POSES.rest_q)).run()
     L, st = run.locals, run.locals["st"]
-    core, bus, _, _ = make_core(q_deg=np.degrees(POSES.rest_q))
+    core, bus, _, _ = make_core(q_deg=np.degrees(POSES.rest_q), fast_ik=False, rest_dps=pc.PICK_DPS)  # handeye's own solves
     rng = np.random.default_rng(7)
     # aim_corrected / classify_face: top, side facing the arm, side turned away, slanted
     for _ in range(30):
@@ -455,6 +458,8 @@ def _pick_pair(target=TARGET, **core_kw):
     run.entries = fake_entries(run.bus, target)
     run.run(base_back_cm=core_kw.get("base_back_cm", 0.0))
     he_log = run.log[:run.snap]
+    # handeye's own solves and rest speed: the speed-ups (fast_ik, rest_dps) are PickCore's alone
+    core_kw = {"fast_ik": False, "rest_dps": pc.PICK_DPS, **core_kw}
     core, bus, mag, _ = make_core(q_deg=q0, head=(0.0, 0.0), **core_kw)
     core.entries = fake_entries(bus, target)
     bus.log.append(("magnet", "off"))  # cmd_pick switches the magnet off as it opens it
@@ -505,6 +510,56 @@ def test_unload_looks_into_the_body_and_places_on_the_table():
     kinds = [x[1] for x in bus.log if x[0] == "magnet"]
     assert "on" in kinds and kinds[-1] == "off"
     assert core.unloading is False
+
+
+def test_the_cargo_remembers_the_basket_across_a_restart_and_unload_empties_it():
+    # asked for 2026-11-29: the robot knows which box it carries, and a restart (which forgot the
+    # box in the basket and stacked the next on it) doesn't wipe that
+    tmp = Path(tempfile.mkdtemp()) / "cargo.json"
+    pc._CARGO_FILE[0] = None
+    pc.cargo_attach(tmp)
+    pc.cargo_clear()
+    try:
+        core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+        core.go_rest()
+        assert core.auto_pick(10) == "placed", reports[-3:]
+        assert pc.cargo() == [{"id": 10, "spot": 0}]
+        # a restart: the module forgets, the file doesn't
+        pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None
+        pc.cargo_attach(tmp)
+        assert pc.cargo() == [{"id": 10, "spot": 0}] and pc._FILLED_SPOTS == {0}
+        core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0),
+                                            place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+        core.st["table_q"] = POSES.place_q.copy()
+        core.start()
+        core.go_rest()
+        assert core.unload(10) == "placed", reports[-3:]
+        assert core.unload_spot == 0
+        assert pc.cargo() == [] and pc._FILLED_SPOTS == set()
+        assert json.loads(tmp.read_text()) == {"cargo": []}
+    finally:
+        pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None
+
+
+def test_unload_all_takes_every_listed_box_out_last_in_first():
+    pc._CARGO_FILE[0] = None
+    pc._CARGO[:] = [{"id": 4, "spot": 0}, {"id": 10, "spot": 1}]
+    try:
+        core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0))
+        core.st["table_q"] = POSES.place_q.copy()
+        asked = []
+        unload = core.unload
+        core.unload = lambda mid=None: (asked.append(mid), pc.cargo_remove(mid), "placed")[2]
+        assert core.unload_all() == "placed"
+        assert asked == [10, 4] and pc.cargo() == []
+        assert "unloaded 2 boxes" in reports[-1][1]
+        # one that can't be found stops the run with its own result
+        pc._CARGO[:] = [{"id": 4, "spot": 0}, {"id": 10, "spot": 1}]
+        core.unload = lambda mid=None: (asked.append(mid), "failed")[1]
+        assert core.unload_all() == "failed"
+        core.unload = unload
+    finally:
+        pc._CARGO.clear(); pc._FILLED_SPOTS.clear()
 
 
 def test_unload_steps_the_arm_aside_instead_of_sweeping_the_head():
@@ -739,7 +794,7 @@ def test_the_second_box_goes_in_the_other_half_of_the_basket():
     other = _second_target()
     spots = ((0.0, 0.0), (0.8, 15.5))
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=spots)
     core.go_rest()
     world = TwoBoxes(bus, {10: other, 4: TARGET, 5: TARGET + [0.0, 0.0, 0.0]})
@@ -776,13 +831,13 @@ def test_the_second_box_goes_in_the_other_half_of_the_basket():
     world.picked.discard(5)
     assert core.auto_pick(5) == "placed", reports[-4:]
     assert released[2][2] > right[2] + 0.06 and np.linalg.norm(released[2][:2] - left[:2]) < 0.01
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_a_half_filled_earlier_is_tried_last():
     # 2026-11-28: the right half filled by the last pick, the next box goes straight to the left
     # (still felt for: no box was really there in this fake, so it lands on the floor)
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     pc._FILLED_SPOTS.add(0)
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
@@ -794,13 +849,13 @@ def test_a_half_filled_earlier_is_tried_last():
     assert core.auto_pick(10) == "placed"
     assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
     assert pc._FILLED_SPOTS == {0, 1}
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_a_half_with_a_box_seen_in_it_is_tried_last():
     # place_look (asked for 2026-11-28): the camera sees a box's marker in the right half, so the
     # new one goes straight to the left (nothing is really there in this fake: no touch needed)
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_look=True,
                                         place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
@@ -823,13 +878,13 @@ def test_a_half_with_a_box_seen_in_it_is_tried_last():
     assert core.auto_pick(10) == "placed", reports[-3:]
     assert core.st["spots_seen_taken"] == {0}
     assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_a_box_with_no_marker_in_view_is_seen_by_depth():
     # 2026-11-29: a box set down by its side face showed no marker, the look said "none taken"
     # and the next box was dropped on it. The depth camera sees it standing in the right half.
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_look=True,
                                         place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
@@ -867,12 +922,37 @@ def test_a_box_with_no_marker_in_view_is_seen_by_depth():
     assert core.auto_pick(10) == "placed", reports[-3:]
     assert core.st["spots_seen_taken"] == {0}
     assert np.linalg.norm(released[-1][:2] - (place[:2] + [0.008, 0.155])) < 0.01
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
+
+
+def test_the_basket_look_puts_the_head_back_and_the_fast_drop_isnt_felt():
+    # 2026-11-29, both from one run: the head left on the basket lost the next box of the run, and
+    # the drop into an empty half, felt at speed, "landed" 10 cm up and let the box go there
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
+    core, bus, mag, reports = make_core(place_hover=True, place_look=True,
+                                        place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+    core.go_rest()
+    before = dict(core.head_now())
+    q_pl = POSES.place_q
+    core.basket_depth = lambda fr, tool: [(0.0, -0.05), (0.0, -0.05)]   # both halves empty
+    assert core.look_in_basket(q_pl) == set()
+    assert all(abs(core.head_now()[m] - before[m]) < 0.5 for m in before), (core.head_now(), before)
+    calls = []
+    move_path = core.move_path
+    core.move_path = lambda zq, label, mps, stop_when=None: (calls.append((mps, stop_when is not None)),
+                                                              move_path(zq, label, mps, stop_when=stop_when))[1]
+    assert core.auto_pick(10) == "placed", reports[-3:]
+    fast = [felt for mps, felt in calls if mps == pc.DESCEND_MPS]
+    slow = [felt for mps, felt in calls if mps == pc.PLACE_FEEL_MPS]
+    assert fast and not any(fast), calls     # down fast, unfelt
+    assert slow and all(slow), calls         # the last few cm felt
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
+    pc._CARGO.clear()
 
 
 def test_place_release_cm_lets_go_lower():
     # asked for 2026-11-29: the 6 cm hover dropped boxes too far
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
     place = KIN.tool_point(POSES.place_q, HC.magnet_m)
     core, bus, mag, reports = make_core(place_hover=True, place_release_cm=2.0)
     core.go_rest()
@@ -882,7 +962,7 @@ def test_place_release_cm_lets_go_lower():
                                   magnet_set(on))[1]
     assert core.auto_pick(10) == "placed"
     assert abs(released[-1][2] - place[2] - 0.02) < 0.005, released[-1][2] - place[2]
-    pc._FILLED_SPOTS.clear()
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
 
 
 def test_one_box_seen_is_picked_alone():
@@ -1246,6 +1326,70 @@ def test_any_marker_in_view_is_driven_up_to_when_asked():
     world = FarBoxWorld(bus, box, 4, 23)
     core.base, core.entries = world, world.entries
     assert core.auto_pick() == "failed" and world.moves == [] and world.turns == []
+
+
+def test_the_robots_own_marker_is_no_box_to_drive_up_to():
+    # 2026-11-29: marker 1, on the robot 16 cm from the arm, stopped the head search and was
+    # "driven up to" (a 101 deg turn, twice: it went along). The box was further round.
+    core, bus, mag, reports = make_core(align_base=True, align_turn=True, approach_any_marker=True)
+    core.go_rest()
+    pan0 = bus.pos["head_pan"]
+    own = np.array([0.15, 0.06, -0.05])          # on the robot: where it is whatever the base does
+    moves = []
+    core.base = types.SimpleNamespace(move=lambda *a: moves.append(a) or True,
+                                      move_xy=lambda *a: moves.append(a) or True,
+                                      turn=lambda *a: moves.append(a) or True)
+
+    def entries(marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        out = []
+        for k in range(n):
+            if pc.ANY_MARKER in ids:
+                out.append(marker_entry(bus, own, k=k, marker_id=1))
+            if (10 in ids or pc.ANY_MARKER in ids) and abs(bus.pos["head_pan"] - pan0) > 20:
+                out.append(marker_entry(bus, TARGET, k=k, marker_id=10))
+        return out
+    core.entries = entries
+    assert core.auto_pick(10) == "placed", reports[-4:]
+    assert not any("marker 1 (not a package's)" in note for _, note in reports)
+    assert moves == [], moves
+
+
+def test_pick_leaves_the_box_in_its_own_basket_and_finds_the_one_its_arm_hides():
+    # 2026-11-29: Pick's search found box 10 in the basket and moved it to the other half; the
+    # box the arm hid at rest was never looked for
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
+    core, bus, mag, reports = make_core(skip_basket=True)
+    core.go_rest()
+    pan0 = bus.pos["shoulder_pan"]
+    in_basket = KIN.tool_point(POSES.place_q, HC.magnet_m) + [0.0, 0.0, 0.01]
+
+    def entries(marker_id, n=10, timeout=4.0, give_up_s=1.5):
+        ids = (marker_id,) if isinstance(marker_id, (int, np.integer)) else tuple(marker_id)
+        out = []
+        for k in range(n):
+            if 4 in ids or pc.ANY_MARKER in ids:
+                out.append(marker_entry(bus, in_basket, k=k, marker_id=4))
+            if (10 in ids or pc.ANY_MARKER in ids) and abs(bus.pos["shoulder_pan"] - pan0) > 20:
+                out.append(marker_entry(bus, outside, k=k, marker_id=10))
+        return out
+    outside = np.array([0.236, 0.023, 0.194])   # test_a_high_grab's box: well clear of the basket
+    core.entries = entries
+    assert core.auto_pick() == "placed", reports[-4:]
+    assert core.marker_id == 10
+    assert not any("marker 4 in view" in note or "LOCKED" in note and "4" == str(core.marker_id)
+                   for _, note in reports)
+    assert [e["id"] for e in pc.cargo()] == [10]
+    pc._FILLED_SPOTS.clear(); pc._CARGO.clear()
+
+
+def test_a_box_is_listed_in_one_place_only():
+    pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None
+    pc.cargo_add(10, 0)
+    pc.cargo_add(4, 1)
+    pc.cargo_add(10, 1)      # box 10 picked up again and put in the other half
+    assert pc.cargo() == [{"id": 4, "spot": 1}, {"id": 10, "spot": 1}] and pc._FILLED_SPOTS == {1}
+    pc._CARGO.clear(); pc._FILLED_SPOTS.clear()
 
 
 class FlickerWorld(StrafeWorld):

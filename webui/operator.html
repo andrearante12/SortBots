@@ -171,6 +171,26 @@
   #maps-pop li .sub { font-size: .76rem; color: var(--muted); white-space: nowrap; }
   #maps-pop .hint { margin: 8px 0 0; font-size: .8rem; color: var(--muted); }
   #maps-pop .hint.bad { color: var(--stop); }
+  /* The pick's boxes (serve.py /api/packages -> configs/packages.yaml), from the arm pad's ⋯ menu */
+  #boxes-pop { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 7; width: 400px; max-width: calc(100vw - 24px);
+               max-height: calc(100vh - 70px); overflow: auto;
+               background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 24px var(--shadow); padding: 12px; }
+  #boxes-pop h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: .9rem; }
+  #boxes-pop h3 .muted { flex: 1; font-weight: 400; color: var(--muted); font-size: .76rem; }
+  #boxes-pop ul { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 2px; max-height: 32vh; overflow: auto; }
+  #boxes-pop li { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; }
+  #boxes-pop li:hover, #boxes-pop li.editing { background: var(--hover2); }
+  #boxes-pop li .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #boxes-pop li .nm b { font: 600 .8rem ui-monospace, monospace; margin-right: 6px; }
+  #boxes-pop li .sub { font: .74rem ui-monospace, monospace; color: var(--muted); white-space: nowrap; }
+  #boxes-pop .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; }
+  #boxes-pop label { display: flex; flex-direction: column; gap: 2px; font-size: .74rem; color: var(--muted); }
+  #boxes-pop input { min-width: 0; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; font-size: .84rem; }
+  #boxes-pop input[aria-invalid="true"] { border-color: var(--stop); }
+  #boxes-pop .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+  #boxes-pop .hint { margin: 6px 0 0; font-size: .76rem; color: var(--muted); }
+  #boxes-pop .hint.bad { color: var(--stop); }
+  #boxes-pop .hint.warn { color: var(--warnink); }
   #alarms { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
   #alarms .dot { background: var(--faint); }
   #alarms.on { color: var(--stop); border-color: var(--stopb); font-weight: 600; }
@@ -250,6 +270,7 @@
   .robot .sw { width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
   .robot .name { font-weight: 600; }
   .robot .tag { margin-left: auto; font-size: .8rem; color: var(--muted); }
+  .robot .l3 { margin: 2px 0 0 18px; font-size: .8rem; color: var(--go); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .robot .l2 { margin: 2px 0 0 18px; font-size: .84rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .more { margin: 10px 0 2px 18px; display: grid; gap: 10px; }
   .more { cursor: default; }
@@ -303,6 +324,8 @@
   .cam .pickline[data-tone="bad"] b { color: #ff7a6e; }
   .cam .pickline[data-tone="warn"] b { color: #f0c36a; }
   .cam .pickline { flex-wrap: wrap; }
+  .cam .pickline .pcargo { flex-basis: 100%; font-size: .7rem; color: #9fd8b8; }
+  .cam .pickline .pcargo[hidden] { display: none; }
   .cam .pickline .pboxes { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px; }
   .cam .pickline .pboxes[hidden] { display: none; }
   .cam .pickline .pboxes em { font: 600 .64rem ui-monospace, monospace; font-style: normal; padding: 1px 6px; border-radius: 4px;
@@ -336,6 +359,12 @@
   .cam .armpad .ax.t { top: 3px; left: 50%; transform: translateX(-50%); } .cam .armpad .ax.b { bottom: 3px; left: 50%; transform: translateX(-50%); }
   .cam .armpad .ax.l { left: 3px; top: 50%; transform: translateY(-50%); } .cam .armpad .ax.r { right: 3px; top: 50%; transform: translateY(-50%); }
   .cam .armpad .side { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+  .cam .armpad .unl { position: relative; display: flex; }
+  .cam .armpad .unl > button { flex: 1; }
+  .cam .armpad .umenu { position: absolute; left: 0; bottom: calc(100% + 3px); z-index: 2; display: flex; flex-direction: column; gap: 3px;
+    padding: 3px; min-width: 110px; border: 1px solid rgba(255,255,255,.28); border-radius: 6px; background: rgba(10,12,16,.9); }
+  .cam .armpad .umenu[hidden] { display: none; }
+  .cam .armpad .umenu button { text-align: left; }
   .cam .armpad .restrow { display: flex; gap: 3px; align-items: stretch; min-width: 0; }
   .cam .armpad .restrow [data-arm-act="rest"] { flex: 1 1 auto; min-width: 0; }
   .cam .armpad .armmore { position: relative; display: flex; flex: 0 0 auto; }
@@ -599,6 +628,12 @@
   .wp .del { padding-right: 6px; }
   .wp .del:hover { color: var(--stop); } .wp .ren:hover { color: var(--ink); }
   .wp .ren { opacity: 0; } .wp:hover .ren, .wp .ren:focus-visible { opacity: 1; }
+  /* arrival heading: the chip's second button, and its inline editor (operator.js startHeading) */
+  .wp .hd { background: none; border: none; color: var(--muted); padding: 0 3px; font-variant-numeric: tabular-nums; font-size: 11px; }
+  .wp .hd:hover { color: var(--ink); }
+  .wp .hdedit { display: inline-flex; align-items: center; gap: 2px; }
+  .wp .hdedit input { width: 4.2em; font: inherit; font-size: 11px; }
+  .wp .hdedit .any { font: inherit; font-size: 11px; padding: 0 5px; }
   .wp input { width: 9em; border: 1px solid var(--info); border-radius: 4px; padding: 0 4px; background: var(--surface); font-size: .84rem; }
   .tk .x { grid-column: 3; grid-row: 1 / 3; align-self: center; background: none; border: none; color: var(--faint); font-size: 1.1rem; padding: 0 2px; }
   .tk .x:hover { color: var(--stop); }
@@ -911,6 +946,23 @@
     <div class="row end"><button class="btn small stop" id="maps-clear" type="button" title="Wipe the live map and restart odometry at the origin. What isn't saved is lost">Clear map</button></div>
     <p id="maps-msg" class="hint" hidden></p>
   </div>
+  <div id="boxes-pop" hidden role="dialog" aria-label="Boxes">
+    <h3>Boxes <span class="muted">what Pick looks for, by ArUco id</span><button class="btn small" id="boxes-close" type="button" aria-label="Close">&times;</button></h3>
+    <p id="boxes-problem" class="hint warn" hidden></p>
+    <ul id="boxes-list"></ul>
+    <form id="boxes-form" novalidate>
+      <div class="grid">
+        <label>Marker id<input name="id" type="number" min="0" max="49" step="1" inputmode="numeric" title="The ArUco id of the marker on the box's top face (DICT_4X4_50: 0-49)"></label>
+        <label>Label<input name="label" type="text" maxlength="32" autocomplete="off" placeholder="optional, e.g. white"></label>
+        <label>mm right<input name="right_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is right of the magnet disc's centre (negative: left)"></label>
+        <label>mm above<input name="above_mm" type="number" step="0.01" title="How far the midpoint of the marker's top black edge is above the magnet disc's centre (negative: below)"></label>
+        <label>Locator ids<input name="locators" type="text" autocomplete="off" placeholder="optional, e.g. 0, 7" title="Markers on the box's other faces: seen alone they bring the robot over to read the top marker"></label>
+      </div>
+      <p class="hint">Measure from the magnet disc's centre to the midpoint of the marker's top black edge, in the marker's axes as printed. Changes count from the next Pick.</p>
+      <div class="row"><button class="btn small" id="boxes-cancel" type="button" hidden>Cancel</button><button class="btn small primary" id="boxes-save" type="submit">Add box</button></div>
+    </form>
+    <p id="boxes-msg" class="hint" hidden></p>
+  </div>
   <span class="spacer"></span>
 <div id="test-chip" hidden title="A scored test is driving the sim"><span class="tp-dot"></span><span class="k">Test</span>
     <button type="button" class="name" id="tc-name" title="Open the Tests tab"></button><span id="tc-time" class="muted"></span>
@@ -1135,6 +1187,9 @@
       <form class="fields" id="task-form" style="margin:0" hidden>
         <label>Pick up at<select id="nt-from"></select></label>
         <label>Drop off at<select id="nt-to"></select></label>
+        <!-- A box (configs/packages.yaml, by its top marker) makes it a package task on the real
+             robot: survey, Pick into the basket, drive, survey, Unload. None: the two pauses. -->
+        <label>Box<select id="nt-box" title="A box makes it a real pick and Unload (the robot finds it by its top marker); none: drive and pause"><option value="">None: pause only</option></select></label>
         <button class="btn primary" type="submit" id="nt-add">Add task</button>
       </form>
     </div>
@@ -1215,7 +1270,7 @@
             <label class="lf-check" data-field="chase_cam" title="Cosmetic 3rd-person view. Each one is another render product: ~30% of real-time factor (0.47x -> 0.33x, scripts/bench_sim.sh)"><input type="checkbox" id="lf-chase_cam"> chase cam</label>
             <select id="lf-chase_cam_robots" data-field="chase_cam_robots" title="How many robots get a chase cam"></select>
             <label class="lf-check" data-field="teleop"><input type="checkbox" id="lf-teleop"> teleop</label>
-            <label class="lf-check" data-field="bag" title="Record a rosbag into the session directory for the life of the run (large)"><input type="checkbox" id="lf-bag"> record bag</label>
+            <label class="lf-check" data-field="bag" title="Record the run into the session directory. On the robot: every topic incl. raw RGB-D, parameters, system load and specs, for offline work (scripts/recording.py, ~1 GB/min). In the sim: the lean explore bag"><input type="checkbox" id="lf-bag"> record bag</label>
           </div>
           <div class="lf-row" data-field="render_every">
             <span class="lf-k" title="Render the cameras on every Nth 60 Hz physics step (1-4; 1 = every step). 2 matches the D435's 30 Hz, so the head cams lose no frames, while /clock, odom and TF drop to 30 Hz sim-time. ~2x real-time factor on a GPU-bound machine, little on a CPU-bound one (scripts/bench_sim.sh).">Render every</span>

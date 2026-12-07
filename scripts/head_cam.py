@@ -24,6 +24,9 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
+import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -226,24 +229,73 @@ def fit(samples, kin, pan_axis=None, tilt_fwd=0.02, magnet_m=MAGNET_FACE_M, fit_
 # 47.93 mm below the MIDPOINT OF THE MARKER'S TOP BLACK EDGE, in the marker's own axes as
 # printed (x right, y up; OpenCV's marker frame, corner 0 top-left). Same layout on every package.
 TARGET_FROM_TOP_EDGE_M = (-0.03568, -0.04793)
-# Packages whose layout differs, by ArUco id, measured the same way. Box 4 (2026-11-28): the
-# marker's top-edge midpoint is 30.95 mm right of and 44.04 mm above the magnet circle's centre.
-# Box 6 (added 2026-11-29): its marker sits where box 10's does over the magnet.
-PACKAGE_TARGETS_M = {10: TARGET_FROM_TOP_EDGE_M, 4: (-0.03095, -0.04404), 6: TARGET_FROM_TOP_EDGE_M}
-
-
+# The packages, by ArUco id, measured the same way, live in configs/packages.yaml (scripts/
+# box_registry.py; the operator view's Boxes popover edits it) and are read by refresh_packages.
+# These are the defaults it falls back to when the file is missing or invalid, and the values
+# before it is read. Box 4 (2026-11-28): the marker's top-edge midpoint is 30.95 mm right of and
+# 44.04 mm above the magnet circle's centre. Box 6 (added 2026-11-29): placed like box 10's.
+# box_registry.DEFAULT_BOXES says the same in mm (tests/box_registry_test.py keeps them equal).
+DEFAULT_PACKAGE_TARGETS_M = {10: TARGET_FROM_TOP_EDGE_M, 4: (-0.03095, -0.04404), 6: TARGET_FROM_TOP_EDGE_M}
 # Markers on a package's other faces, by ArUco id -> the package (its top marker's id). They carry
 # no magnet target: seen alone they say where the box is, so the robot can drive up and read the
 # top marker, which a metre off is ~10 px and decodes in some frames, not others, while a front
 # marker seen face-on reads every frame (2026-11-28). Box 10 (white): 0 on its front; box 4
 # (brown): 7 on its front and 5 on another side (read beside 4 and 7; unknown, it sent the robot
 # after box 4 once that was in the basket).
-PACKAGE_LOCATORS = {0: 10, 7: 4, 5: 4}
+DEFAULT_PACKAGE_LOCATORS = {0: 10, 7: 4, 5: 4}
+
+# What the pick uses. Filled IN PLACE, never rebound, so every `head_cam.PACKAGE_*` reader (pick_core
+# reads them at call time) sees a reload.
+PACKAGE_TARGETS_M = dict(DEFAULT_PACKAGE_TARGETS_M)
+PACKAGE_LOCATORS = dict(DEFAULT_PACKAGE_LOCATORS)
+_registry = {"key": None, "problem": None}
+
+
+def refresh_packages(path=None, force=False):
+    """Re-read configs/packages.yaml into PACKAGE_TARGETS_M / PACKAGE_LOCATORS if it changed.
+
+    Called at import and by PickCore.__init__, i.e. at the start of every pick: arm_driver builds
+    a PickCore per pick, so a box added from the operator view counts from the next Pick with no
+    stack restart and no extra "reload" command for the page to forget to send. Per pick, not per
+    frame: one pick never sees two registries (the box it is after can't change under it). The
+    check is one stat; the file is parsed only when its path, mtime or size changed. Returns the
+    problem with the file (None when it was used); the dicts then hold the defaults above."""
+    try:
+        import box_registry
+    except ImportError as e:   # no PyYAML in this env: the built-in boxes, said once
+        problem = f"package registry unavailable ({e}): the built-in boxes"
+        key = ("import", None, None)
+        box_registry = None
+    if box_registry is not None:
+        p = Path(path or box_registry.REGISTRY)
+        try:
+            st = os.stat(p)
+            key = (str(p), st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = (str(p), None, None)
+    if key == _registry["key"] and not force:
+        return _registry["problem"]
+    targets, locs = DEFAULT_PACKAGE_TARGETS_M, DEFAULT_PACKAGE_LOCATORS
+    if box_registry is not None:
+        boxes, problem = box_registry.load(p)
+        if problem is None:
+            targets, locs = box_registry.targets_m(boxes), box_registry.locators(boxes)
+    PACKAGE_TARGETS_M.clear()
+    PACKAGE_TARGETS_M.update(targets)
+    PACKAGE_LOCATORS.clear()
+    PACKAGE_LOCATORS.update(locs)
+    if problem and problem != _registry["problem"]:
+        print(f"head_cam: {problem}", file=sys.stderr)
+    _registry.update(key=key, problem=problem)
+    return problem
 
 
 def target_offset(marker_id):
     """The magnet target's offset from marker `marker_id`'s top-edge midpoint (x right, y up, m)."""
     return PACKAGE_TARGETS_M.get(int(marker_id), TARGET_FROM_TOP_EDGE_M)
+
+
+refresh_packages()
 
 
 def target_in_marker(marker_m, from_top_edge=TARGET_FROM_TOP_EDGE_M):
@@ -428,8 +480,15 @@ def _flange_many_exact(kin):
 
 
 def ik_down_batch(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=0.0,
-                  pos_tol_m=0.002, tilt_tol_deg=2.0, pitch_deg=0.0, axis=None):
-    """ik_down, every seed's solve at once: the same arguments, the same result bit for bit."""
+                  pos_tol_m=0.002, tilt_tol_deg=2.0, pitch_deg=0.0, axis=None, chunk=None):
+    """ik_down, every seed's solve at once: the same arguments, the same result bit for bit.
+
+    chunk (not ik_down's): the seeds whose magnet lands nearest the target first, `chunk` at a
+    time, stopping at the first group with an answer in tolerance. For "does this pose solve at
+    all": pick_core's line-up asks it of 33 poses x ~90 seeds, 7-9 s on the Jetson per look
+    (2026-11-29). A reachable pose is nearly always solved by its nearest seeds; an unreachable
+    one still tries them all, so the yes/no is the full search's. Which solution comes back can
+    differ from the full search's: never use it for a move."""
     face_target = np.asarray(face_target, float)
     up = face_normal_trimmed(arm_radial(face_target), axis, pitch_deg)
     tool = np.array([0.0, 0.0, -magnet_m, 1.0])
@@ -441,19 +500,27 @@ def ik_down_batch(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=
         face = (F @ tool)[:, :3]
         return np.concatenate([face - face_target, DOWN_W * (F[:, :3, 2] - up)], axis=1)
 
-    best = None
-    for x, r in lm_many(res_many, [s[:4] for s in seeds], iters=120):
-        x = np.array(x, float)
-        F = kin.flange(np.array([*x, roll]))
-        pos_err = float(np.linalg.norm(r[:3]))
-        tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(F[:3, 2] @ up)))))
-        inside = bool(np.all(x >= lo[:4]) and np.all(x <= hi[:4]))
-        score = (not inside, pos_err + DOWN_W * math.radians(tilt))
-        if best is None or score < best[0]:
-            best = (score, np.array([*x, roll]), pos_err, tilt, inside)
-    if best is None:
-        return None
-    _, q, pos_err, tilt, inside = best
-    if not inside or pos_err > pos_tol_m or tilt > tilt_tol_deg:
-        return None
-    return q, pos_err, tilt
+    starts = [s[:4] for s in seeds]
+    groups = [starts]
+    if chunk and len(starts) > chunk:
+        Q = np.array([[*x0, roll] for x0 in starts])
+        F0 = kin.flange_many(Q) if exact else np.array([kin.flange(q) for q in Q])
+        order = np.argsort(np.linalg.norm((F0 @ tool)[:, :3] - face_target, axis=1), kind="stable")
+        groups = [[starts[i] for i in order[j:j + chunk]] for j in range(0, len(order), chunk)]
+    for group in groups:
+        best = None
+        for x, r in lm_many(res_many, group, iters=120):
+            x = np.array(x, float)
+            F = kin.flange(np.array([*x, roll]))
+            pos_err = float(np.linalg.norm(r[:3]))
+            tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(F[:3, 2] @ up)))))
+            inside = bool(np.all(x >= lo[:4]) and np.all(x <= hi[:4]))
+            score = (not inside, pos_err + DOWN_W * math.radians(tilt))
+            if best is None or score < best[0]:
+                best = (score, np.array([*x, roll]), pos_err, tilt, inside)
+        if best is None:
+            continue
+        _, q, pos_err, tilt, inside = best
+        if inside and pos_err <= pos_tol_m and tilt <= tilt_tol_deg:
+            return q, pos_err, tilt
+    return None

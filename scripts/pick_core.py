@@ -81,6 +81,11 @@ SEARCH_TILT_STEPS = (0, -15, 15)
 SEARCH_DPS, SEARCH_SETTLE_S = 60.0, 0.3
 CLEAR_M = 0.08
 PICK_DPS = 30.0
+# go_rest always runs empty (it refuses with the magnet on): nothing to swing off the magnet, so
+# faster than a carry; at PICK_DPS the trip back from the basket was ~6 s of every box (2026-11-29)
+REST_DPS = 45.0
+# face_ik(quick=True): seeds per group, nearest the target first (head_cam.ik_down_batch chunk)
+IK_QUICK_CHUNK = 8
 DESCEND_MPS, PRESS_MPS, LIFT_MPS = 0.06, 0.012, 0.06
 LOCK_FRAMES, LOCK_MIN_FRAMES, LOCK_MAX_SPREAD_MM = 20, 12, 8.0
 LOCK_ASIDE_DEG = 40.0
@@ -124,6 +129,15 @@ FIND_SURVEY_FRAMES = 6
 # before saying the top marker won't read.
 LOCATOR_TOP_UP_M, LOCATOR_APPROACHES = 0.03, 2
 ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
+# approach_any_marker: a marker that isn't a package's this near the pan axis is the robot's own
+# (one on its body, 16 cm off and 5 cm under the arm, was "driven up to": a 101 deg turn, and
+# again from there, since it went along; 2026-11-29). In reach, a drive-up couldn't help anyway.
+ANY_MIN_R_M = 0.35
+# A package marker this near a place spot (xy), and under the place pose's magnet + BASKET_UP_M,
+# is in the robot's own basket: Pick leaves it alone (only Unload takes boxes from there). Pick's
+# head search found box 10 in the basket, 16 cm out, and moved it to the other half (2026-11-29).
+BASKET_R_M = 0.12
+BASKET_UP_M = 0.12
 # A package's top marker found smaller than this (px across) is too far to lock: found in a few
 # frames, it gave the lock 0-3 of 20 a metre off (box 4, 8-11 px, 2026-11-28), and stepping the arm
 # aside can't help that. The base drives up to it first (approach), as for a front marker.
@@ -133,6 +147,81 @@ PLACE_FEEL_MPS, PLACE_CONTACT_M = 0.02, 0.006
 # empty half (asked for 2026-11-28). Still felt for, so a half emptied by hand is found; Unload
 # clears it.
 _FILLED_SPOTS = set()
+# What the robot carries, oldest first: [{"id": marker, "spot": place_spots_cm index or None}].
+# Kept on disk (cargo_attach, the arm driver's data/cargo_<robot>.json): a restart forgot the
+# box already in the basket and the next one was dropped on it (2026-11-29). Unload takes a box
+# out of it; it also seeds _FILLED_SPOTS, so a restart still sends the next box to the free half.
+_CARGO = []
+_CARGO_FILE = [None]
+
+
+def cargo_attach(path):
+    """Keep the cargo in `path` (JSON), loading it the first time; the same path again is a no-op."""
+    path = Path(path)
+    if _CARGO_FILE[0] == path:
+        return
+    _CARGO_FILE[0] = path
+    try:
+        raw = json.loads(path.read_text())
+        items = [{"id": int(e["id"]), "spot": None if e.get("spot") is None else int(e["spot"])}
+                 for e in raw.get("cargo", [])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        items = []
+    _CARGO[:] = items
+    _FILLED_SPOTS.clear()
+    _FILLED_SPOTS.update(e["spot"] for e in _CARGO if e["spot"] is not None)
+
+
+def _cargo_save():
+    path = _CARGO_FILE[0]
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"cargo": _CARGO}, indent=1))
+        tmp.replace(path)   # a reader sees the old list or the new one, never half
+    except OSError as e:
+        log.warning("cargo: couldn't save %s: %s", path, e)
+
+
+def cargo():
+    """[{"id", "spot"}], oldest first: a copy."""
+    return [dict(e) for e in _CARGO]
+
+
+def cargo_add(marker_id, spot):
+    """A box is in one place: an older entry for the same id (picked up again from wherever it
+    was, by hand or by Pick) goes first."""
+    left = {e["spot"] for e in _CARGO if e["id"] == int(marker_id)}
+    _CARGO[:] = [e for e in _CARGO if e["id"] != int(marker_id)]
+    # the half it left is free unless another box is listed there (a half felt full stays full)
+    _FILLED_SPOTS.difference_update(left - {e["spot"] for e in _CARGO})
+    _CARGO.append({"id": int(marker_id), "spot": None if spot is None else int(spot)})
+    if spot is not None:
+        _FILLED_SPOTS.add(int(spot))
+    _cargo_save()
+
+
+def cargo_remove(marker_id):
+    """Takes the newest entry for this box out (a stacked box is the one on top). -> its spot
+    entry or None. _FILLED_SPOTS follows what is left."""
+    for i in range(len(_CARGO) - 1, -1, -1):
+        if _CARGO[i]["id"] == int(marker_id):
+            e = _CARGO.pop(i)
+            _FILLED_SPOTS.clear()
+            _FILLED_SPOTS.update(x["spot"] for x in _CARGO if x["spot"] is not None)
+            _cargo_save()
+            return e
+    return None
+
+
+def cargo_clear():
+    _CARGO.clear()
+    _FILLED_SPOTS.clear()
+    _cargo_save()
+
+
 PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means a box is there
 # place_look by depth, not only markers: a box set down by its side face lies with its marker
 # sideways or under it, and the look saw "0 marker sightings" over a full half (2026-11-29). The
@@ -142,6 +231,14 @@ PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means 
 PLACE_DEPTH_R_M = 0.035
 PLACE_DEPTH_BELOW_M = 0.01
 PLACE_DEPTH_FRAC = 0.4
+# Only points a box could be: higher than this over the place pose's magnet is the robot itself
+# (its arm or mast in the look: "spot 1 87% up, top +22.7 cm" on an empty half, 2026-11-29).
+PLACE_DEPTH_ABOVE_M = 0.12
+# A half the depth calls empty (under PLACE_DEPTH_EMPTY_FRAC up, its top below the place pose's
+# magnet less PLACE_DEPTH_BELOW_M) is gone down into fast to PLACE_FAST_ABOVE_M over the release
+# height, then felt for the last few cm: the whole 14 cm at PLACE_FEEL_MPS took ~7 s a box.
+PLACE_DEPTH_EMPTY_FRAC = 0.1
+PLACE_FAST_ABOVE_M = 0.03
 # align_turn: the base also turns, so the face ends up in front of the arm (align_face_pan_deg)
 # rather than beside it. A strafe alone left the box ~90 deg of pan off to the side, and the arm
 # swung the whole way round holding it on the way to the place pose (2026-11-28). The turn is
@@ -195,6 +292,13 @@ class PickConfig:
     side_feel_mm: float = 0.0       # not handeye's: press a side face until it touches, up to this far past it
     place_spots_cm: tuple = ((0.0, 0.0),)   # place_hover's spots: (dx, dy) cm from the place pose, in order
     place_look: bool = False   # not handeye's: look in the basket before placing (look_in_basket)
+    # not handeye's (2026-11-29, for speed): yes/no reach checks by the quick IK search and paths
+    # solved on from their last pose (face_ik), and go_rest at rest_dps. Off, every solve and the
+    # trip to rest are handeye's own (the tests that hold PickCore to handeye's writes).
+    # not handeye's (2026-11-29): Pick leaves a package in the robot's own basket alone (in_basket)
+    skip_basket: bool = True
+    fast_ik: bool = True
+    rest_dps: float = REST_DPS
     place_release_cm: float | None = None   # place_hover lets go this high over the place pose (None: the hover)
     approach_any_marker: bool = False   # not handeye's: any ArUco marker, not a package's, is driven up to
     # not handeye's: let the wheels square the base up to a side face (cmd_vel, strafing; off
@@ -549,6 +653,9 @@ class PickCore:
 
     def __init__(self, io, cam, magnet, base, kin, headcam, poses, cfg=None, *, abort=None, report=None,
                  clock=time, detector=None, seg=None):
+        # configs/packages.yaml, re-read (if it changed) once per pick: arm_driver builds a
+        # PickCore per pick, so a box added from the operator view needs no restart
+        head_cam.refresh_packages()
         self.io, self.cam, self.base, self.kin, self.hc = io, cam, base, kin, headcam
         self.seg = seg   # not handeye's: SurfaceSeg, seg.mask(cls) -> (HxW bool or None, why)
         self.cfg = cfg or PickConfig()
@@ -577,6 +684,7 @@ class PickCore:
                    "lift_tilt_rad": 0.0, "table_q": poses.table_q, "boxes": {}}
         self.head_goal = None
         self.unloading = False   # unload(): no pull-in, the table pose, no base move
+        self.unload_spot = None   # unload(): the place spot the cargo says the box is in
         self._reported = None
         self._ik_memo = {}
 
@@ -716,9 +824,9 @@ class PickCore:
         reach search already solved (2026-11-16: 3 of 28 solves). The key is every input's exact
         bytes, so a hit is the very call it stands for; joint arrays go out as copies."""
         arr = lambda v: None if v is None else np.asarray(v, float).tobytes()  # noqa: E731
-        kw = {"pos_tol_m": 0.002, "tilt_tol_deg": 2.0, "pitch_deg": 0.0, "axis": None, **kw}  # ik_down's defaults
+        kw = {"pos_tol_m": 0.002, "tilt_tol_deg": 2.0, "pitch_deg": 0.0, "axis": None, "chunk": None, **kw}  # ik_down's defaults
         key = (id(kin), arr(target), tuple(arr(s) for s in seeds), arr(lo), arr(hi), float(magnet_m), float(roll),
-               float(kw["pos_tol_m"]), float(kw["tilt_tol_deg"]), float(kw["pitch_deg"]), arr(kw["axis"]))
+               float(kw["pos_tol_m"]), float(kw["tilt_tol_deg"]), float(kw["pitch_deg"]), arr(kw["axis"]), kw["chunk"])
         if key not in self._ik_memo:
             if len(self._ik_memo) > 512:
                 self._ik_memo.clear()
@@ -735,19 +843,34 @@ class PickCore:
         F, tool = self.kin.flange(q), self.kin.tool_point(q, self.hc.magnet_m)
         return head_cam.face_pitch(F[:3, 2], head_cam.arm_radial(tool), self.st["axis"])
 
-    def face_ik(self, target, seeds_, roll, pitch=None, tol=None):
-        """cmd_pick.face_ik"""
+    def face_ik(self, target, seeds_, roll, pitch=None, tol=None, quick=False):
+        """cmd_pick.face_ik. quick (not handeye's): only whether it solves, nearest seeds first
+        (head_cam.ik_down_batch chunk): for the line-up's reach checks, never for a move."""
         st, cfg = self.st, self.cfg
+        quick = quick and cfg.fast_ik
         if st["face"] == "top" and pitch is None and tol is None:
             if st.get("pitch_top") is not None and st["pitch_top"] != cfg.pitch_deg:
                 return self._ik(self.kin, target, seeds_, self.lo, self.hi, self.hc.magnet_m, roll,
-                                pitch_deg=st["pitch_top"])
+                                pitch_deg=st["pitch_top"], chunk=IK_QUICK_CHUNK if quick else None)
+            if quick:
+                return self._ik(self.kin, target, seeds_, self.lo, self.hi, self.hc.magnet_m, roll,
+                                pitch_deg=cfg.pitch_deg, chunk=IK_QUICK_CHUNK)
             return self.down_ik(target, seeds_, roll)
         side = st["face"] == "side"
+        if side and len(seeds_) == 1 and not quick and cfg.fast_ik:
+            # A path solved a centimetre at a time from the last step's pose (do_plan's steps,
+            # lift_path, pull_in_path): that pose alone first. With side_seeds' 48 added to every
+            # step, each solved 49 starts, most of do_plan's 3 s on the Jetson (2026-11-29), and
+            # could hop to another branch mid-path. The full set only where that one fails.
+            r = self._ik(self.kin, target, list(seeds_), self.lo, self.hi, self.hc.magnet_m, roll,
+                         tilt_tol_deg=tol or 2.0, pitch_deg=cfg.side_pitch_deg if pitch is None else pitch,
+                         axis=st["axis"])
+            if r is not None:
+                return r
         return self._ik(self.kin, target, list(seeds_) + (self.side_seeds if side else []), self.lo,
                         self.hi, self.hc.magnet_m, roll, tilt_tol_deg=tol or 2.0,
                         pitch_deg=(cfg.side_pitch_deg if side else cfg.pitch_deg) if pitch is None else pitch,
-                        axis=st["axis"] if side else None)
+                        axis=st["axis"] if side else None, chunk=IK_QUICK_CHUNK if quick else None)
 
     def along(self, d):
         """cmd_pick.along"""
@@ -856,11 +979,14 @@ class PickCore:
         if self.find_ids and not st.get("visible"):
             # several packages and none chosen yet (find_marker saw none, e.g. the arm hid the
             # body): which one is seen from here
-            seen = self.entries(self.find_ids, n=3, timeout=1.5, give_up_s=1.0)
+            seen = [e for e in self.entries(self.find_ids, n=3, timeout=1.5, give_up_s=1.0)
+                    if self.unloading or not self.in_basket(e)]
             if seen:
                 hp = self.head_now()
                 self.choose(seen, self.hc.matrix(hp["head_pan"], hp["head_tilt"]))
-        ents = self.entries(self.marker_id, n=LOCK_FRAMES, timeout=6.0)
+        # Pick never locks a box already in the basket (in_basket): that one is Unload's
+        ents = [e for e in self.entries(self.marker_id, n=LOCK_FRAMES, timeout=6.0)
+                if self.unloading or not self.in_basket(e)]
         pts = np.array([m["target_pt"] for m in ents]).reshape(-1, 3)
         cons = (consolidate(ents, cfg.marker_m, head_cam.target_offset(self.marker_id))
                 if len(ents) >= LOCK_MIN_FRAMES else None)
@@ -943,7 +1069,7 @@ class PickCore:
         seeds = self.seeds
         if st["face"] == "top":
             def at(pitch, d_):
-                return self.face_ik(self.along(d_), seeds + [q_now], roll, pitch=pitch, tol=2.0) is not None
+                return self.face_ik(self.along(d_), seeds + [q_now], roll, pitch=pitch, tol=2.0, quick=True) is not None
             st["pitch_top"] = next((cfg.pitch_deg + d for d in (0,) + PITCH_FALLBACK_DEG
                                     if at(cfg.pitch_deg + d, 0.0)), cfg.pitch_deg)
             if st["pitch_top"] != cfg.pitch_deg:
@@ -969,12 +1095,18 @@ class PickCore:
         # place, knocking packages over (2026-11-28).
         cands = tuple(c for c in SIDE_STAGE_CANDS_M if c > hv_m) if st["face"] == "side" else (hi_m,)
         for hi_m in cands:
+            # each stand-off is a yes/no, the quick search's (face_ik quick); only "high" is moved
+            # to, so the full search solves it once, for the stand-off taken
             sols = {n: self.face_ik(self.along(dz), seeds + [q_now], roll, pitch=pa if n != "contact" else None,
-                                    tol=2.0 if pa is not None and n != "contact" else None)
+                                    tol=2.0 if pa is not None and n != "contact" else None, quick=True)
                     for n, dz in (("high", hi_m), ("hover", hv_m), ("contact", 0.0))}
             bad = [n for n, v_ in sols.items() if v_ is None]
             if bad and bad != ["high"]:
                 break    # the hover or the contact: no stand-off helps
+            if not bad:
+                sols["high"] = self.face_ik(self.along(hi_m), seeds + [q_now], roll, pitch=pa,
+                                            tol=2.0 if pa is not None else None)
+                bad = [] if sols["high"] is not None else ["high"]
             if bad:
                 continue
             steps, seed = [], [sols["high"][0]]
@@ -1093,7 +1225,7 @@ class PickCore:
         if kin.tool_point(q, mm)[2] < z_rest - 0.02 and np.max(np.abs(q - rest_q)) > math.radians(5):
             if not self.raise_to(z_rest, quiet=True) and st["flag"] == "ABORTED":
                 return False
-        if not self.move_to(rest_q, "MOVING"):
+        if not self.move_to(rest_q, "MOVING", dps=self.cfg.rest_dps):
             return False
         st["state"], st["plan"], st["flag"] = "lock", None, "HELD"
         self.say("at rest. PICK when the package is in place", 20.0)
@@ -1390,8 +1522,8 @@ class PickCore:
             for r in ALIGN_RADII_M:
                 st["face"], st["axis"] = "side", axis
                 st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r, float(p[2])])
-                if all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0) is not None
-                       for d in (SIDE_HIGH_M, SIDE_HOVER_M, 0.0)):
+                if all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0, quick=True) is not None
+                       for d in (0.0, SIDE_HOVER_M, SIDE_HIGH_M)):   # contact first: it fails most
                     run.append(r)
                 elif run:
                     runs.append(run)
@@ -1482,7 +1614,7 @@ class PickCore:
             st["face"], st["axis"] = "top", np.array([0.0, 0.0, 1.0])
             for r in ALIGN_RADII_M:
                 st["locked"] = np.array([head_cam.PAN_AXIS_X_M + u[0] * r, u[1] * r, float(z)])
-                if any(all(self.face_ik(self.along(h), self.seeds, roll, pitch=pa, tol=2.0) is not None
+                if any(all(self.face_ik(self.along(h), self.seeds, roll, pitch=pa, tol=2.0, quick=True) is not None
                            for h in (0.0, TOP_HOVER_CANDS_M[-1] / 2, TOP_HOVER_CANDS_M[-1])) for pa in pitches):
                     run.append(r)
                 elif run:
@@ -1670,6 +1802,7 @@ class PickCore:
         # place_hover: let go up there (the descent pressed the box onto the place spot, 2026-11-28),
         # felt for from higher up so a box already there is landed on; an unload still sets it
         # down on the table
+        placed_spot = None
         if cfg.place_hover and not self.unloading:
             h_rel = path[0][0]
             if cfg.place_release_cm is not None:   # lower than the hover: path solved all the way down
@@ -1710,9 +1843,23 @@ class PickCore:
                 tried += 1
                 if not self.move_to(above[0][1], "MOVING", dps=carry_dps):
                     return False
+                # a half the depth saw empty: fast down to a few cm over the release, felt the rest
+                dk = st.get("spots_depth") or []
+                dep = dk[k] if k < len(dk) else None
+                empty = (dep is not None and dep[0] is not None and dep[0] < PLACE_DEPTH_EMPTY_FRAC
+                         and dep[1] < -PLACE_DEPTH_BELOW_M)
+                down = above[1:]
+                fast = [pt for pt in down if pt[0] >= h_rel + PLACE_FAST_ABOVE_M] if empty else []
                 self.torque_limit(cfg.press_torque)
                 try:
-                    if not self.move_path(above[1:], "DESCENDING", PLACE_FEEL_MPS, stop_when=self._contact_watch()):
+                    if fast:
+                        # Not felt: the servos lag further behind as they speed up, and the felt
+                        # descent at this speed read that as landing 10-12 cm up and let the box go
+                        # there over an empty basket (2026-11-29). The depth said empty down to
+                        # here, the torque is the press's, and the slow feel below has the last cm.
+                        if not self.move_path(fast, "DESCENDING", DESCEND_MPS):
+                            return False
+                    if not self.move_path(down[len(fast):], "DESCENDING", PLACE_FEEL_MPS, stop_when=self._contact_watch()):
                         return False
                 finally:
                     self.torque_limit(FULL_TORQUE)
@@ -1728,6 +1875,7 @@ class PickCore:
                 log.info("place: releasing %.1f cm above the place pose at spot %d (%s)", z * 100, k + 1,
                          "on top of a box: every spot taken" if taken else "nothing under it")
                 _FILLED_SPOTS.add(k)
+                placed_spot = k
                 break
         elif not self.move_to(path[0][1], "MOVING", dps=carry_dps) or \
                 not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
@@ -1738,6 +1886,8 @@ class PickCore:
             return False
         self.clock.sleep(0.3)
         st["state"], st["flag"] = "lock", "HELD"
+        if not self.unloading:   # in the basket now (an unload's box leaves it in unload())
+            cargo_add(self.marker_id, placed_spot)
         self.say("placed: back to rest", 8.0)
         self.go_rest()
         if backed:
@@ -1762,6 +1912,9 @@ class PickCore:
             pts = [(T @ np.append(e["centre"], 1.0))[:3] for e in ents if e.get("centre") is not None]
             fr = self.cam.latest() if self.cam is not None else None
         finally:
+            # Back where it was: the next box of a run is locked from there, straight away. Left on
+            # the basket to save a second, the next box was "seen in 0/20 frames" from either
+            # side and given up on (2026-11-29).
             self.move_head(*back)
         taken = set()
         for k, (dx, dy) in enumerate(cfg.place_spots_cm):
@@ -1769,6 +1922,7 @@ class PickCore:
             if any(np.linalg.norm(p[:2] - c[:2]) < PLACE_TAKEN_R_M and -0.08 < p[2] - c[2] < 0.25 for p in pts):
                 taken.add(k)
         deep = self.basket_depth(fr, tool)
+        self.st["spots_depth"] = deep
         for k, (frac, top) in enumerate(deep or ()):
             if frac is not None and frac > PLACE_DEPTH_FRAC:
                 taken.add(k)
@@ -1797,6 +1951,7 @@ class PickCore:
         for dx, dy in self.cfg.place_spots_cm:
             c = tool[:2] + [dx / 100.0, dy / 100.0]
             h = P[np.linalg.norm(P[:, :2] - c, axis=1) < PLACE_DEPTH_R_M, 2] - tool[2]
+            h = h[h < PLACE_DEPTH_ABOVE_M]
             out.append((None, None) if len(h) < 30 else
                        (float(np.mean(h > -PLACE_DEPTH_BELOW_M)), float(np.percentile(h, 90))))
         return out
@@ -2168,7 +2323,18 @@ class PickCore:
         locs = tuple(i for i, b in head_cam.PACKAGE_LOCATORS.items() if b in want)
         anym = (ANY_MARKER,) if self.cfg.approach_any_marker and not self.unloading else ()
         look = (want + locs + anym) if (locs or anym or len(want) > 1) else self.marker_id
-        seen = self.entries(look, n=3, timeout=1.5, give_up_s=1.0)
+
+        def near_hint(e):   # a marker that's no package's, in reach: the robot's own (ANY_MIN_R_M)
+            if int(e.get("id", self.marker_id)) in want + locs or e.get("centre") is None:
+                return False
+            hd = e.get("head_deg") or (self.head_now()["head_pan"], self.head_now()["head_tilt"])
+            p = (self.hc.matrix(*hd) @ np.append(e["centre"], 1.0))[:3]
+            return float(np.hypot(p[0] - head_cam.PAN_AXIS_X_M, p[1])) < ANY_MIN_R_M
+
+        def glance(**kw):
+            return [e for e in self.entries(look, **kw)
+                    if not (anym and near_hint(e)) and not (not self.unloading and self.in_basket(e))]
+        seen = glance(n=3, timeout=1.5, give_up_s=1.0)
         if not seen and not search:
             st["flag"] = "HELD"
             return True
@@ -2189,7 +2355,7 @@ class PickCore:
                 tried.add(key)
                 if not self.move_head(pan, tilt):
                     return False
-                seen = self.entries(look, n=3, timeout=1.2, give_up_s=0.8)
+                seen = glance(n=3, timeout=1.2, give_up_s=0.8)
                 if seen:
                     break
             if not seen:
@@ -2240,6 +2406,20 @@ class PickCore:
             return True
         self.say(f"marker {self.marker_id} in view, head {hg['head_pan']:+.0f}/{hg['head_tilt']:+.0f}", 8.0)
         return True
+
+    def in_basket(self, e):
+        """A package marker's sighting that sits in the robot's own basket (BASKET_R_M of a place
+        spot, under the place pose's magnet + BASKET_UP_M). False without a place pose."""
+        q_pl = self.st.get("place_q")
+        if not self.cfg.skip_basket or q_pl is None or e.get("centre") is None:
+            return False
+        hd = e.get("head_deg") or (self.head_now()["head_pan"], self.head_now()["head_tilt"])
+        p = (self.hc.matrix(*hd) @ np.append(e["centre"], 1.0))[:3]
+        tool = self.kin.tool_point(q_pl, self.hc.magnet_m)
+        if p[2] > tool[2] + BASKET_UP_M:
+            return False
+        return any(float(np.hypot(p[0] - tool[0] - dx / 100.0, p[1] - tool[1] - dy / 100.0)) < BASKET_R_M
+                   for dx, dy in (self.cfg.place_spots_cm or [(0.0, 0.0)]))
 
     def locate(self, seen, T):
         """find_marker saw only front markers: st["approach"] = (box, where its top is, arm
@@ -2427,7 +2607,8 @@ class PickCore:
             if look is not None and not self.move_head(*look):
                 return ()
             locs = tuple(i for i, b in head_cam.PACKAGE_LOCATORS.items() if b in ids)
-            seen = self.entries(tuple(ids) + locs, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+            seen = [e for e in self.entries(tuple(ids) + locs, n=FIND_SURVEY_FRAMES, timeout=2.0, give_up_s=1.0)
+                    if self.unloading or not self.in_basket(e)]
             for e in seen:   # a front marker stands for its box, where the box's centre is
                 b = head_cam.PACKAGE_LOCATORS.get(int(e.get("id", -1)))
                 if b is not None and e.get("centre") is not None:
@@ -2587,7 +2768,12 @@ class PickCore:
         self.abort.clear()
         st["state"], st["plan"], st["visible"] = "lock", None, {}
         self.head_goal = self.head_now()
-        _FILLED_SPOTS.clear()   # a box is coming out: which half is left isn't known; feel again
+        # A box the cargo knows is looked for in its own half; one it doesn't (put in by hand, or
+        # before the cargo was kept) leaves the halves unknown: felt for again, as before.
+        known = [e for e in _CARGO if marker_id is not None and e["id"] == int(marker_id)]
+        self.unload_spot = known[-1]["spot"] if known else None
+        if not _CARGO:
+            _FILLED_SPOTS.clear()
         # the table first, the arm at rest and nothing held: a refusal leaves the box in the body
         drop = look is not None
         if cfg.unload_target == "free_spot" or drop:
@@ -2606,11 +2792,34 @@ class PickCore:
             result = self._chain(unload=True)
         finally:
             self.unloading = False
+        if result in ("placed", "picked"):
+            cargo_remove(self.marker_id)
         if self.abort.is_set():
             return "aborted"
         if result == "picked" and st["table_q"] is None:
             self.say("holding it: drive the arm over the table with the pad, then Save table", 1e9)
         return result
+
+    def unload_all(self, most=4):
+        """Unload every box the cargo lists, the last one in first (a stacked box is on top); with
+        none listed, Unload any box until one isn't found, at most `most`. Each goes to the table
+        pose. -> "placed" when at least one came out and the run ended on an empty body,
+        else the failing unload's result."""
+        todo = [e["id"] for e in reversed(_CARGO)][:most]
+        out = []
+        for mid in (todo or [None] * most):
+            r = self.unload(mid)
+            if r != "placed":
+                if r == "failed" and out and not todo:   # nothing more to find in the body
+                    break
+                if out:   # the failing unload already said why: keep its words on screen
+                    log.info("unload all: box %s out, then %s", ", ".join(map(str, out)), r)
+                return r
+            out.append(self.marker_id)
+        if out:
+            self.say(f"unloaded {len(out)} box{'es' if len(out) > 1 else ''} ({', '.join(map(str, out))})", 1e9)
+            return "placed"
+        return "failed"
 
     def _chain(self, unload=False):
         st = self.st
@@ -2623,7 +2832,11 @@ class PickCore:
         # Unload: the package sits where the place pose's magnet left it; look there first
         if unload:
             st["flag"] = "SEARCHING"
-            if not self.move_head(*self.aim_head_at(self.kin.tool_point(st["place_q"], self.hc.magnet_m))):
+            aim = self.kin.tool_point(st["place_q"], self.hc.magnet_m)
+            spot = getattr(self, "unload_spot", None)
+            if spot is not None and spot < len(self.cfg.place_spots_cm or ()):
+                aim = aim + [self.cfg.place_spots_cm[spot][0] / 100.0, self.cfg.place_spots_cm[spot][1] / 100.0, 0.0]
+            if not self.move_head(*self.aim_head_at(aim)):
                 return "failed"
         # Unload knows where the box is: unseen there, the arm is in the way, and a head sweep
         # can't help (68 s of it before the step-aside, 2026-11-28): straight to the step-aside

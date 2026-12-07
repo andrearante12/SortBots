@@ -57,6 +57,8 @@ import yaml
 import session as session_mod
 # session.py puts scripts/ on sys.path for this; both are ROS-free by design.
 import maps_lib
+# configs/packages.yaml, the pick's boxes (stdlib + PyYAML, like this file): the Boxes popover.
+import box_registry
 # The test layer (simtest/) — session.py already put the repo root on sys.path.
 from simtest import metrics as simtest_metrics
 from simtest import report as simtest_report
@@ -64,6 +66,7 @@ from simtest import spec as simtest_spec
 from simtest import world as simtest_world
 from simtest_runner import SimtestRunner
 from drive_proxy import DriveProxy
+from snapshot_proxy import SnapshotProxy
 
 WEBUI_DIR = Path(__file__).resolve().parent
 DEMO_TASKS_CONFIG = WEBUI_DIR.parent / "configs" / "demo_tasks.yaml"
@@ -87,6 +90,10 @@ COMMSIM_OPS = {"move", "obstacle", "link", "node", "send", "range", "layout", "g
                "speed", "pause", "reset"}
 _HUB = None
 _HUB_LOCK = threading.Lock()
+
+# Camera tiles fetch through here, never from web_video_server directly: 3.1.0
+# deadlocks with ~4 /snapshot requests in flight (2026-11-28, webui/snapshot_proxy.py).
+SNAPSHOTS = SnapshotProxy(os.environ.get("SORTBOTS_VIDEO_URL", "http://127.0.0.1:8080"))
 
 
 def _git(*args: str) -> str:
@@ -226,6 +233,22 @@ def _validate_gateway(raw):
     return {"x": round(x, 3), "y": round(y, 3)}
 
 
+# The pick's boxes (configs/packages.yaml). SORTBOTS_PACKAGES points the page test at a copy: the
+# real file is committed, and a test run must never rewrite it.
+PACKAGES_FILE = Path(os.environ["SORTBOTS_PACKAGES"]) \
+    if os.environ.get("SORTBOTS_PACKAGES") else box_registry.REGISTRY
+_PACKAGES_LOCK = threading.Lock()
+
+
+def _load_packages() -> dict:
+    """GET /api/packages: the boxes, and `problem` when the file wasn't used (missing or
+    invalid; the pick is then on box_registry.DEFAULT_BOXES, which is what is listed)."""
+    boxes, problem = box_registry.load(PACKAGES_FILE)
+    return {"boxes": boxes, "problem": problem, "file": str(PACKAGES_FILE.relative_to(box_registry.REPO))
+            if PACKAGES_FILE.is_relative_to(box_registry.REPO) else str(PACKAGES_FILE),
+            "id_range": [box_registry.DICT_IDS.start, box_registry.DICT_IDS.stop - 1], "max_mm": box_registry.MAX_MM}
+
+
 def _session_robot_ids(roster: list[str]) -> list[str] | None:
     if SESSIONS is None:
         return None
@@ -282,6 +305,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_json(_load_comms_gateway())
         elif route == "/api/consoles":
             self._serve_json({"platform": PLATFORM, "consoles": _load_consoles()})
+        elif route == "/api/packages":
+            self._serve_json(_load_packages())
         elif route == "/api/surface_classes":
             self._serve_json(_load_surface_classes())
         elif route == "/api/version":
@@ -310,6 +335,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_drive_state()
         elif route == "/api/drive/frame":
             self._with_drive(self._serve_drive_frame)
+        elif route == "/api/snapshot":
+            self._serve_snapshot()
         elif route == "/":
             # The operator view is the only GUI (the per-robot dashboard,
             # index.html + app.js, was removed 2026-10-23).
@@ -332,6 +359,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._save_nav_waypoints()
         elif route == "/api/comms_gateway":
             self._save_comms_gateway()
+        elif route == "/api/packages":
+            self._save_package()
         elif route == "/api/commsim/cmd":
             self._commsim_cmd()
         elif route == "/api/launch/preview":
@@ -401,6 +430,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         jpeg = DRIVE.frame()
         if jpeg is None:
             self._serve_error(503, "no camera frame")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(jpeg)))
+        self.end_headers()
+        self.wfile.write(jpeg)
+
+    def _serve_snapshot(self):
+        topic = parse_qs(urlsplit(self.path).query).get("topic", [""])[0]
+        if not SNAPSHOTS.valid_topic(topic):
+            self._serve_error(400, "bad topic")
+            return
+        jpeg = SNAPSHOTS.get(topic)
+        if jpeg is None:
+            # The tile's onerror retries in 3 s; 502 says it's upstream, not us.
+            self._serve_error(502, "no frame from web_video_server")
             return
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
@@ -548,6 +593,37 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_error(500, f"failed to save the gateway: {exc}")
             return
         self._serve_json(_load_comms_gateway())
+
+    def _save_package(self):
+        # One box per request ({op: upsert, box, was?} or {op: delete, id}), not the whole list
+        # like the waypoints: two operators adding different boxes must not drop each other's.
+        # Not behind --control either: it rewrites one config file and no process starts. The
+        # lock makes read-modify-write one step (ThreadingHTTPServer); box_registry.write is a
+        # rename, so a pick reading it meanwhile sees the old file or the new one.
+        body = self._read_json_body()
+        if body is None:
+            return
+        with _PACKAGES_LOCK:
+            try:
+                boxes = box_registry.read(PACKAGES_FILE)
+            except FileNotFoundError:
+                boxes = [dict(b) for b in box_registry.DEFAULT_BOXES]
+            except (OSError, box_registry.RegistryError) as exc:
+                # a hand edit that doesn't validate: saving on top would replace it with the
+                # defaults plus this one change, and the operator would never know
+                self._serve_error(409, f"{PACKAGES_FILE.name} doesn't validate ({exc}): fix it by hand first")
+                return
+            try:
+                boxes = box_registry.apply(boxes, body.get("op"), body.get("box"),
+                                           body.get("id"), body.get("was"))
+                box_registry.write(boxes, PACKAGES_FILE)
+            except box_registry.RegistryError as exc:
+                self._serve_error(400, str(exc))
+                return
+            except OSError as exc:
+                self._serve_error(500, f"failed to save {PACKAGES_FILE.name}: {exc}")
+                return
+        self._serve_json(_load_packages())
 
     # -- comms overlay: the commsim model (commsim/viz/demo.py) ------------
     # Server-Sent Events out, JSON commands in. ThreadingHTTPServer gives each

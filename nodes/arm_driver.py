@@ -859,6 +859,96 @@ def _json(text):
     return v if isinstance(v, dict) else None
 
 
+# Visual odometry paused while the head turns over still wheels (run_node's vo_tick). A turning
+# head is a moving camera on a still body: odometry sees the whole view swing and, with the head
+# TF a servo's lag behind, reads part of the swing as the body's. The robot's pose on the map
+# wandered with every head sweep of a pick or a survey, and odometry lost track 12 times in one
+# survey (Jetson 2026-11-29). Paused, odom -> wheel_odom holds and the wheels keep base_link; on
+# resume odometry tracks the new view or resets to its last pose, both right for a still base.
+VO_TICK_HZ = 20.0
+VO_SETTLE_S = 0.6        # held this long after the head's last change: the servo settles, the TF catches up
+VO_HEAD_STEP_DEG = 0.3   # a smaller change is read jitter, not a turn
+
+
+def vo_should_pause(now: float, head_moved_at: float, wheels_raw) -> bool:
+    """Pause visual odometry: the head changed within VO_SETTLE_S and the wheels are still.
+    wheels_raw is base_driver's last sent speeds (None: no base_status yet, so taken as still);
+    while the wheels drive, odometry must run, whatever the head does."""
+    if wheels_raw and any(wheels_raw):
+        return False
+    return now - head_moved_at < VO_SETTLE_S
+
+
+# A package task's pick backs the robot out to where the pick began before answering (request
+# "return_to_start": true). The line-up drives the base up against the box's table (+28 cm and
+# 43 deg in one run), and Nav2 starting the next leg from there was stopped by the collision
+# monitor and spun into the table for two minutes (Jetson 2026-11-30). Where the pick began is
+# where Nav2 parked it, so it was clear. The sim's pick backs out the same way (pick_planner).
+RETREAT_MPS, RETREAT_DPS = 0.08, 20.0
+RETREAT_MIN_M, RETREAT_MIN_DEG = 0.03, 5.0
+RETREAT_MAX_M = 0.9          # farther than the line-up can have gone: odometry jumped, don't drive it
+
+
+def retreat_move(start, now):
+    """The move back from pose `now` to pose `start` (x, y, yaw rad, odometry frame):
+    (dx forward, dy left in metres in the robot's CURRENT frame, then turn degrees ccw), or None
+    if it's too small to bother. Strafe first, holding the heading, then turn: the reverse of the
+    line-up's turn-then-strafe."""
+    ex, ey = start[0] - now[0], start[1] - now[1]
+    c, s = math.cos(now[2]), math.sin(now[2])
+    dx, dy = c * ex + s * ey, -s * ex + c * ey
+    turn = math.degrees(math.atan2(math.sin(start[2] - now[2]), math.cos(start[2] - now[2])))
+    if math.hypot(dx, dy) < RETREAT_MIN_M and abs(turn) < RETREAT_MIN_DEG:
+        return None
+    return dx, dy, turn
+
+
+# Package watch (2026-11-30): while task_manager drives to a pickup it asks for the box's markers
+# (/package_watch); seen, it is reported in base_link (/package_seen) so the robot can stop and
+# pick from where it is, or re-aim at the box, instead of Nav2's last metre (it turned off its
+# path and dithered by the table there). Cheap on purpose: the pick's ArUco detector with no face
+# fits (want = empty), a few frames a second, and only while asked.
+WATCH_HZ = 3.0
+# camera_link (x forward, y left, z up) <- colour optical (x right, y down, z forward), ROS's
+# convention; the ~1.5 cm between camera_link and the colour imager is below what this needs
+R_LINK_OPT = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+
+
+def marker_in_base(pt_opt, T_base_link):
+    """A marker's point in the colour optical frame -> base_link (x, y, z), given the 4x4
+    base_link <- camera_link (the live head mount)."""
+    p = [sum(R_LINK_OPT[r][c] * pt_opt[c] for c in range(3)) for r in range(3)]
+    return tuple(sum(T_base_link[r][c] * p[c] for c in range(3)) + T_base_link[r][3] for r in range(3))
+
+
+def package_sightings(found: dict, ids, locators: dict) -> list:
+    """The detector's {marker id: entry} -> [(box id, marker id, optical point, size_px)] for the
+    boxes in `ids`: a box's own (top) marker, or one of its locators (a marker on another face)."""
+    out = []
+    for mid, e in found.items():
+        box = int(mid) if int(mid) in ids else locators.get(int(mid))
+        if box is None or box not in ids:
+            continue
+        pt = e.get("depth_pt") or e.get("pnp_pt")
+        if pt is not None:
+            out.append((box, int(mid), pt, float(e.get("size_px", 0.0))))
+    return out
+
+
+def task_result(action, result) -> str:
+    """A package task's answer on /pick_result ("picked" / "placed" / "failed", the words
+    task_manager and the sim's magnet_pick share) from pick_core's result for `action`.
+    Auto's "placed" is the box set down in the robot's own basket: for the task that is the
+    PICK done. A pick left holding the box on the magnet (no place pose, or the place refused)
+    is a failure: it isn't carried across the room on the magnet. Unload's "placed" is on the
+    table: the place done."""
+    if action == "auto":
+        return "picked" if result == "placed" else "failed"
+    if action == "unload":
+        return "placed" if result == "placed" else "failed"
+    return "failed"
+
+
 def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     import rclpy
     from rclpy.clock import Clock, ClockType
@@ -954,14 +1044,58 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     pick_pub = node.create_publisher(String, f"/{robot_id}/pick_status", latched)
     vel_pub = node.create_publisher(Twist, f"/{robot_id}/cmd_vel", 10)
     base_state = {"st": None}
+    # The visual odometry's base pose, for the pick's line-up moves (pick_ros.CmdVelBase odom):
+    # (x, y, yaw, when it arrived), or None while RTAB-Map has lost tracking (it then publishes a
+    # zero pose with a 9999 covariance).
+    from nav_msgs.msg import Odometry
+    odom_state = {"o": None}
+
+    def on_odom(m):
+        if m.pose.covariance[0] >= 1.0:
+            odom_state["o"] = None
+            return
+        q, p_ = m.pose.pose.orientation, m.pose.pose.position
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        odom_state["o"] = (float(p_.x), float(p_.y), yaw, time.monotonic())
+    node.create_subscription(Odometry, f"/{robot_id}/odom", on_odom, 10)
     node.create_subscription(String, f"/{robot_id}/base_status",
                              lambda m: base_state.__setitem__("st", _json(m.data)), 10)
-    pick = {"thread": None, "abort": threading.Event(), "subs": [], "done": False, "robot": None, "last": None}
+    pick = {"thread": None, "abort": threading.Event(), "subs": [], "done": False, "robot": None, "last": None,
+            "args": {}, "held": None}
+    # What the robot carries (pick_core's cargo, kept on disk so a restart remembers the basket)
+    # and which box the magnet holds: on every pick_status, for the page's robot list and the
+    # Unload menu (asked for 2026-11-29).
+    cargo_path = REPO / "data" / f"cargo_{robot_id}.json"
+    spots_cm = list((cfg.get("pick") or {}).get("place_spots_cm") or [])
+
+    def spot_name(k):
+        if k is None or k >= len(spots_cm):
+            return None
+        if len(spots_cm) == 2:   # the basket's two halves: the one further +y (left) is "left"
+            return "left" if spots_cm[k][1] >= spots_cm[1 - k][1] else "right"
+        return f"spot {k + 1}"
+
+    def cargo_now():
+        if "pick_core" in sys.modules:
+            items = sys.modules["pick_core"].cargo()
+        else:   # no pick yet in this process: the file as the last one left it
+            try:
+                items = json.loads(cargo_path.read_text()).get("cargo", [])
+            except (OSError, ValueError, AttributeError):
+                items = []
+        return [{"id": e.get("id"), "spot": e.get("spot"), "where": spot_name(e.get("spot"))} for e in items]
+
+    def held_now():
+        if magnet is None or magnet.board != "ON":
+            pick["held"] = None if magnet is not None and magnet.board == "OFF" else pick["held"]
+            return None
+        return pick["held"]
 
     def pick_status(phase, note="", busy=False, **extra):
         mag = magnet.board if magnet else None
         msg = {"phase": phase, "busy": busy, "mode": "manipulation" if busy else "idle", "marker": 10,
-               "note": note, "cmd": "auto", "target": None, "magnet": extra.pop("magnet", mag), **extra}
+               "note": note, "cmd": "auto", "target": None, "magnet": extra.pop("magnet", mag), **extra,
+               "cargo": cargo_now(), "held": held_now()}
         pick["last"] = String(data=json.dumps(msg, default=str))
         pick_pub.publish(pick["last"])
 
@@ -975,8 +1109,10 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     result_pub = node.create_publisher(String, f"/{robot_id}/pick_result", 10)
     query_pub = node.create_publisher(String, f"/{robot_id}/surface_query", 10)
 
-    def task_result(task, result, note=""):
-        """A drop task's answer to task_manager (by its id: a late one is told apart)."""
+    def drop_result(task, result, note=""):
+        """A drop task's answer to task_manager: JSON by its id (a late one is told apart), where a
+        package task's is a bare word (reply_task). Not named task_result: that is the module's
+        word mapping, and a closure of the same name shadowed it in reply_task (2026-12-04)."""
         if task:
             result_pub.publish(String(data=json.dumps({"task_id": task.get("task_id"), "result": result,
                                                        "note": note})))
@@ -1009,9 +1145,10 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         "drop" (task: arm_task's drop): Unload onto a free spot of the table at a map pin."""
         import pick_core
         import pick_ros
+        pick_core.cargo_attach(cargo_path)
 
         def refuse(phase, note, **kw):
-            task_result(task, "failed", note)
+            drop_result(task, "failed", note)
             return pick_status(phase, note, **kw)
         if pick["thread"] is not None:
             return refuse("BUSY", "a pick is already running", busy=True)
@@ -1046,7 +1183,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             ]
         pick["task"] = task
         abort = pick["abort"]
-        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort)
+        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"])
 
         said = {"text": "", "boxes": None, "marker": None}
 
@@ -1058,14 +1195,37 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             # the packages it has seen and their states, and which marker it is on: the page
             # lists them (operator.js syncPickLine); kept for the final status after the run
             said.update({k: extra[k] for k in ("boxes", "marker") if k in extra})
+            if extra.get("state") == "holding" or core_ref and core_ref[0].st["state"] == "holding":
+                pick["held"] = core_ref[0].marker_id if core_ref else extra.get("marker")
             pick_status(phase, text, busy=True if pick["thread"] else busy,
                         **{k: v for k, v in extra.items() if k in ("state", "magnet", "boxes", "marker")})
 
         # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only).
         fields = {f.name for f in dataclasses.fields(pick_core.PickConfig)}
         over = {k: v for k, v in (cfg.get("pick") or {}).items() if k in fields}
+        core_ref = []
         core = pick_core.PickCore(io, cam, pick_ros.MagnetIO(magnet), base, kin, hc, poses,
                                   cfg=pick_core.PickConfig(**over), abort=abort, report=report, seg=seg)
+        core_ref.append(core)
+        args = dict(pick["args"])
+
+        def back_out(start_pose):
+            """After a task's pick: drive back to where the pick began (retreat_move). The box is
+            already in the basket, so a back-out that can't run is logged, not a failed pick."""
+            now_pose = odom_state["o"]
+            if start_pose is None or now_pose is None:
+                return log.warning("back-out skipped: no odometry pose at the pick's start or end")
+            mv = retreat_move(start_pose, now_pose)
+            if mv is None:
+                return
+            dx, dy, turn = mv
+            if math.hypot(dx, dy) > RETREAT_MAX_M:
+                return log.warning(f"back-out skipped: {math.hypot(dx, dy):.2f} m is more than the line-up "
+                                   "can have moved (odometry jumped?)")
+            report("MOVING", f"BACKING OUT to where the pick began: base {dx * 100:+.0f} cm forward, "
+                             f"{dy * 100:+.0f} cm left, then turning {turn:+.0f} deg")
+            if not base.move_xy(dx, dy, RETREAT_MPS) or not base.turn(turn, RETREAT_DPS):
+                log.warning("back-out stopped short (aborted, or the base didn't drive)")
 
         def run():
             result, note = "failed", ""
@@ -1087,8 +1247,12 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                         raise_result = None
                     result = raise_result or ("rest" if core.go_rest() else ("aborted" if abort.is_set() else "failed"))
                 elif action == "unload":
+                    # {"all": true}: every box in the cargo; {"id": N}: that box; neither: any box
                     core.start()
-                    result = core.unload()
+                    if args.get("all"):
+                        result = core.unload_all()
+                    else:
+                        result = core.unload(None if args.get("id") is None else int(args["id"]))
                 elif action in ("sample_look", "sample_touch"):
                     # hand-eye touch samples without handeye's page (it needs the console down,
                     # and the arm let go): LOOK with the arm clear, TOUCH with the magnet flat on
@@ -1125,8 +1289,14 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                                  f"is {[round(float(v), 3) for v in look]} m in the arm's frame")
                         result = core.unload(look=look, want=look[:2], cls=task.get("cls"))
                 else:
+                    start_pose = odom_state["o"]      # where Nav2 parked it (retreat_move)
                     core.start()
-                    result = core.auto_pick(place=action != "pick_hold")
+                    # {"id": N}: that box only (a package task); none: every package in view
+                    mid = args.get("id")
+                    result = core.auto_pick(marker_id=None if mid is None else int(mid),
+                                            place=action != "pick_hold")
+                    if result == "placed" and args.get("return_to_start") and not abort.is_set():
+                        back_out(start_pose)
                     if action == "pick_hold" and result == "picked":
                         core.say("holding it: drive the arm to the place spot with the pad, then Save place", 1e9)
             except Exception as e:   # the thread must always end in a status, never silently
@@ -1134,7 +1304,9 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                 log.error(f"pick crashed: {note}")
             # The pick's own last words say WHY ("magnet is ON: release before going to rest");
             # a bare "failed" in their place told the operator nothing (2026-11-16).
-            task_result(task, result, note or said["text"] or result)
+            drop_result(task, result, note or said["text"] or result)
+            pick["held"] = core.marker_id if core.st["state"] == "holding" else None
+            pick["result"] = result
             pick_status(result.upper(), note or said["text"] or result, busy=False, result=result,
                         **({"boxes": said["boxes"]} if said["boxes"] else {}),
                         **({"marker": said["marker"]} if said["marker"] is not None else {}))
@@ -1210,13 +1382,35 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                              lambda msg: set_mode((_json(msg.data) or {}).get("mode")), 10)
     publish_mode()
 
+    # task_manager's half of a package task (task_manager.py, the real robot): a request that
+    # carries a task_id is answered on /pick_result once the pick's thread has ended, so the
+    # nav mode task_manager asks for next isn't refused as "a pick is running". (result_pub: the
+    # one /pick_result publisher, made above with the drop task's.)
+
+    def reply_task(cmd, result):
+        if cmd.get("task_id") is not None:
+            out = task_result(cmd.get("cmd"), result)
+            log.info(f"task {cmd['task_id']}: {cmd.get('cmd')} -> {result} -> pick_result {out}")
+            result_pub.publish(String(data=out))
+
     def on_pick_request(msg):
         cmd = _json(msg.data) or {}
         if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish") and estop["on"]:
+            reply_task(cmd, "failed")
             return pick_status("FAILED", "e-stop is latched: release it first")
         if cmd.get("cmd") in ("auto", "rest", "pick_hold", "unload", "finish", "sample_look", "sample_touch"):
             set_mode("manip")
+            if pick["thread"] is None:
+                pick["args"] = cmd
             start_pick(cmd["cmd"])
+            if pick["thread"] is None or pick["args"] is not cmd:
+                reply_task(cmd, "failed")      # refused (busy, no arm, calibration): say so now
+        elif cmd.get("cmd") == "cargo_clear":
+            # the basket was emptied (or filled) by hand: forget what the robot thinks it carries
+            import pick_core
+            pick_core.cargo_attach(cargo_path)
+            pick_core.cargo_clear()
+            pick_status("IDLE", "forgot what's in the basket: the next pick feels both halves again")
         elif cmd.get("cmd") == "save_place":
             save_pose("pick_place_pose.json", "place")
         elif cmd.get("cmd") == "save_table":
@@ -1259,11 +1453,16 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         cmd = _json(msg.data) or {}
         if cmd.get("cmd") == "drop":
             if not all(isinstance(cmd.get(k), (int, float)) for k in ("x", "y")):
-                return task_result(cmd, "failed", "a drop needs x, y (the map pin)")
+                return drop_result(cmd, "failed", "a drop needs x, y (the map pin)")
             if estop["on"]:
-                task_result(cmd, "failed", "e-stop is latched")
+                drop_result(cmd, "failed", "e-stop is latched")
                 return pick_status("FAILED", "e-stop is latched: release it first")
             set_mode("manip")
+            if pick["thread"] is None:
+                # its own args, no task_id: pick_finished's reply_task answers pick["args"], and
+                # the last pick_request's would get a second, stale answer (2026-12-04). The drop
+                # answers by drop_result instead.
+                pick["args"] = {"cmd": "drop"}
             start_pick("drop", task=cmd)
         elif cmd.get("cmd") == "cancel":
             running = pick.get("task") if pick["thread"] is not None else None
@@ -1277,6 +1476,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         for sub in pick["subs"]:
             node.destroy_subscription(sub)
         pick["subs"], pick["thread"] = [], None
+        reply_task(pick["args"], pick.pop("result", "failed"))
         if head.bus is not None:
             try:
                 pos = head._read(head.bus)
@@ -1353,6 +1553,98 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         node.create_timer(1.0 / HEAD_TF_HZ, publish_head_tf, clock=steady)
         log.info(f"head_tf live: base_link -> camera_link from the head at {HEAD_TF_HZ:.0f} Hz"
                  f"{'' if live['hc'] else ' (no head model: fixed mount)'}")
+
+        # Visual odometry held still while the head turns and the wheels don't (vo_should_pause).
+        from std_srvs.srv import Empty as _Empty
+        vo_cli = {"pause": node.create_client(_Empty, f"/{robot_id}/rgbd_odometry/pause_odom"),
+                  "resume": node.create_client(_Empty, f"/{robot_id}/rgbd_odometry/resume_odom")}
+        vo = {"paused": False, "moved_at": -1e9, "last": None}
+
+        def vo_tick():
+            now = time.monotonic()
+            cur = head_deg_now()
+            if cur is not None:
+                c = (float(cur["head_pan"]), float(cur["head_tilt"]))
+                if vo["last"] is None:
+                    vo["last"] = c
+                elif max(abs(c[0] - vo["last"][0]), abs(c[1] - vo["last"][1])) > VO_HEAD_STEP_DEG:
+                    vo["moved_at"], vo["last"] = now, c
+            want = vo_should_pause(now, vo["moved_at"], (base_state["st"] or {}).get("wheels_raw"))
+            if want != vo["paused"]:
+                cli = vo_cli["pause" if want else "resume"]
+                if not cli.service_is_ready():
+                    return
+                cli.call_async(_Empty.Request())
+                vo["paused"] = want
+                log.info("visual odometry " + ("paused: the head is turning, the wheels are still"
+                                               if want else "resumed"))
+        node.create_timer(1.0 / VO_TICK_HZ, vo_tick, clock=steady)
+    # -- package watch while driving to a pickup (task_manager; WATCH_HZ's comment) ----------------
+    import types as _types
+    watch = {"ids": None, "subs": [], "cam": None, "det": None, "seq": -1, "until": 0.0}
+    seen_pub = node.create_publisher(String, f"/{robot_id}/package_seen", 10)
+    with open(REPO / "configs" / "sensors" / "d435_real.yaml") as f:
+        _m = yaml.safe_load(f)["mount"]
+    fixed_mount = rpy_matrix(_m["xyz"], _m["rpy"])
+
+    def watch_stop():
+        for sub in watch["subs"]:
+            node.destroy_subscription(sub)
+        watch.update(ids=None, subs=[], cam=None)
+
+    def on_watch(msg):
+        cmd = _json(msg.data) or {}
+        if not cmd.get("on"):
+            if watch["ids"] is not None:
+                log.info("package watch off")
+            return watch_stop()
+        try:
+            ids = {int(i) for i in cmd.get("ids") or []}
+        except (TypeError, ValueError):
+            return
+        if not ids:
+            return
+        import pick_ros
+        if watch["det"] is None:
+            import pick_core
+            watch["det"] = pick_core.MarkerDetector()
+            watch["det"].want = set()     # sightings only: no face fits
+        if watch["cam"] is None:
+            cam = pick_ros.RosCamera(_types.SimpleNamespace(last={}))
+            watch["subs"] = [
+                node.create_subscription(Image, f"/{robot_id}/camera/rgb", cam.on_rgb, qos_profile_sensor_data),
+                node.create_subscription(Image, f"/{robot_id}/camera/depth", cam.on_depth, qos_profile_sensor_data),
+                node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
+            ]
+            watch["cam"] = cam
+        watch["ids"], watch["until"] = ids, time.monotonic() + float(cmd.get("timeout_s", 600.0))
+        log.info(f"package watch on: boxes {sorted(ids)}")
+
+    def watch_tick():
+        if watch["ids"] is None or pick["thread"] is not None:
+            return                       # a pick has its own camera and detector
+        if time.monotonic() > watch["until"]:
+            log.info("package watch timed out")
+            return watch_stop()
+        fr = watch["cam"].latest()
+        if fr is None or fr["stamp"] == watch["seq"]:
+            return
+        watch["seq"] = fr["stamp"]
+        import head_cam
+        try:
+            found, _, _ = watch["det"].markers(fr["color"], fr["depth"], fr["K"])
+        except Exception as e:  # noqa: BLE001 - a bad frame must not kill the node
+            return log.warning(f"package watch: {e}", throttle_duration_sec=10.0)
+        T = live.get("T") if live.get("on") and live.get("T") is not None else fixed_mount
+        for box, mid, pt, size in package_sightings(found, watch["ids"], head_cam.PACKAGE_LOCATORS):
+            x, y, z = marker_in_base(pt, T)
+            seen_pub.publish(String(data=json.dumps({
+                "id": box, "marker": mid, "x": round(x, 3), "y": round(y, 3), "z": round(z, 3),
+                "dist": round(math.hypot(x, y), 3), "size_px": round(size, 1)})))
+
+    node.create_subscription(String, f"/{robot_id}/package_watch", on_watch, 10)
+    node.create_timer(1.0 / WATCH_HZ, watch_tick, clock=steady)
+
     last = {"t": time.monotonic(), "head": None, "arm": None}
 
     def logged(key, what, state, message):
@@ -1425,6 +1717,11 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         # that subscribes later, so without this the operator view never saw the pick (2026-11-16).
         if now - last.get("pick_pub", 0.0) >= 1.0:
             if pick["last"] is not None:
+                last_msg = _json(pick["last"].data) or {}
+                # the magnet let go, or a box was forgotten, since: the page shouldn't keep it
+                if last_msg.get("cargo") != cargo_now() or last_msg.get("held") != held_now():
+                    last_msg.update(cargo=cargo_now(), held=held_now())
+                    pick["last"] = String(data=json.dumps(last_msg, default=str))
                 pick_pub.publish(pick["last"])
             apply_mode()
             publish_mode()       # latched too, but rosbridge doesn't replay it to a late page

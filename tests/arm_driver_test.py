@@ -507,3 +507,31 @@ def test_live_mount_is_the_measured_mount_at_the_nav_pose_and_follows_the_head()
     for T in (up, down, side):                                      # rigid, and stays on the head
         assert np.allclose(T[:3, :3] @ T[:3, :3].T, np.eye(3), atol=1e-9)
         assert np.linalg.norm(T[:3, 3] - mount[:3, 3]) < 0.15
+
+
+@pytest.mark.parametrize("action,result,want", [
+    ("auto", "placed", "picked"),      # in the basket: the task's pick is done
+    ("auto", "picked", "failed"),      # left holding it on the magnet: not carried like that
+    ("auto", "aborted", "failed"),
+    ("auto", "failed", "failed"),
+    ("unload", "placed", "placed"),    # on the table: the task's place is done
+    ("unload", "picked", "failed"),
+    ("rest", "rest", "failed"),
+])
+def test_task_result_maps_pick_core_onto_the_task_words(action, result, want):
+    assert ad.task_result(action, result) == want
+
+
+def test_package_sightings_take_a_box_or_its_locators():
+    found = {10: {"depth_pt": [0.0, 0.0, 1.0], "size_px": 14.0}, 0: {"pnp_pt": [0.1, 0.0, 1.2], "size_px": 9.0},
+             7: {"depth_pt": [0, 0, 1.0]}, 33: {"depth_pt": [0, 0, 1.0]}}
+    got = ad.package_sightings(found, {10}, {0: 10, 7: 4})
+    assert sorted((b, m) for b, m, _, _ in got) == [(10, 0), (10, 10)]
+
+
+def test_marker_in_base_puts_a_point_ahead_of_a_level_camera_ahead_of_the_robot():
+    T = [[1, 0, 0, -0.12], [0, 1, 0, 0], [0, 0, 1, 1.17], [0, 0, 0, 1]]
+    x, y, z = ad.marker_in_base([0.0, 0.0, 2.0], T)              # 2 m along the optical axis
+    assert (round(x, 3), round(y, 3), round(z, 3)) == (1.88, 0.0, 1.17)
+    x, y, z = ad.marker_in_base([0.5, 0.0, 2.0], T)              # right in the image = -y
+    assert y == -0.5

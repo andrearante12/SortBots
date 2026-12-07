@@ -329,8 +329,24 @@ class Allocator:
         if t is None:
             t = self.tasks[task_id] = TaskView(task_id, tuple(pickup), tuple(dropoff))
             self._open_bidding(t, now)
+        elif t.state in (DONE, CANCELLED):
+            # The announcer thinks it is still open: it missed the end (a
+            # gateway restored from its state file after the task finished, or
+            # one cut off when the Complete went out). Say so, or it re-
+            # announces every reannounce_s until someone runs it again.
+            if not self.is_gateway:
+                self.out.append({"type": "TaskEvent", "task_id": task_id,
+                                 "kind": COMPLETE if t.state == DONE else CANCEL})
+            return
         elif t.pickup is None:  # learned of it from a Status before the announce
             t.pickup, t.dropoff = tuple(pickup), tuple(dropoff)
+        if t.state == OPEN and t.rebid_at is None:
+            # Known, unowned, and no round of ours pending: a robot that
+            # stopped it on lease_lost while isolated, or one whose rebid
+            # rounds ran out. Ignoring the gateway's re-announce left the task
+            # open for good once no peer opened a round (one robot, mesh down
+            # 30 s, 2026-11-13). A pending rebid_at (failed-task backoff) wins.
+            self._open_bidding(t, now)
 
     def on_bid(self, sender: int, task_id: int, cost: float, now: float) -> None:
         self._heard(sender, now)

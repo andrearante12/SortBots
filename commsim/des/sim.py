@@ -12,7 +12,10 @@ Layers modeled (plan §2), each with its main simplification:
   - Middleware: zenohd full mesh of TCP sessions (explicit connect to every
     peer), one copy per subscriber router, TCP with cwnd, delayed ACKs, RTO
     retransmission, in-order delivery, keepalives on idle sessions, and
-    best-effort drop under backlog.
+    best-effort drop under backlog. Or, with tasks_transport "udp" (and
+    status_transport "udp"), no zenoh at all: nodes/fleet_udp.py's best-effort
+    Status and acked, in-order, resent streams (UdpStream), as the robots run
+    it since 2026-11-13.
   - App: the real core.protocol.Allocator per robot (auction, leases), task
     workload, aisle-following motion, status/obstacle/map/link-health traffic.
 
@@ -27,7 +30,7 @@ import random
 import time
 from collections import defaultdict, deque
 
-from commsim.core.protocol import Allocator, Params, CLAIMED
+from commsim.core.protocol import Allocator, Params, BIDDING, CLAIMED, OPEN
 from . import radio as R
 from .layout import LAYOUTS, path_length
 
@@ -57,11 +60,26 @@ VARIANTS = {
     "V5": dict(mesh=True, bands=["g24", "g5"], split=False, neighbor=True, bcast_status=True),
     "V6": dict(mesh=True, bands=["g24", "g5"], split=False, neighbor=True, bcast_status=True,
                flood_obstacles=True),
+    # HW: what the robots run today (2026-11-13), not a design. fleet_udp sends
+    # every fleet message to every peer: Status at fleet_radio's 5 Hz to every
+    # robot and the gateway, bids fleet-wide, JSON sizes measured on the
+    # routers (HW_SIZES). No map, obstacle or link-health traffic crosses the
+    # mesh yet. Status is liveness only: leases renew by LeaseBeacon alone
+    # (nodes/fleet_tasks.py on_peer_status).
+    "HW": dict(mesh=True, bands=["g24", "g5"], split=False, neighbor=False, hw=True),
 }
+# JSON bytes on the wire, nodes/fleet_*.py, median of the 2026-11-13 router runs
+# (Status 180-272, LeaseBeacon 109-146 by owned count). TaskEvent not seen
+# there: estimate, the size of a Claim.
+HW_SIZES = {"Status": 225, "GwStatus": 75, "TaskAnnounce": 183, "Bid": 108, "Claim": 127,
+            "TaskEvent": 127, "LeaseBeacon": 100}
+HW_STATUS_HZ = 5.0            # nodes/fleet_radio.py DEFAULTS status_hz
+REANNOUNCE_S = 5.0            # nodes/fleet_tasks.py DEFAULTS reannounce_s
 CONTROL = {"Status", "Pose", "StatusLite", "PathMsg", "ObstacleList", "Bid", "Claim",
            "ObstacleEvent"}
 STATUS_TYPES = {"Status", "Pose", "StatusLite", "PathMsg"}
-RELIABLE = {"TaskAnnounce", "Bid", "Claim", "TaskEvent", "ObstacleEvent", "LeaseBeacon"}
+RELIABLE = {"TaskAnnounce", "Bid", "Claim", "TaskEvent", "ObstacleEvent", "LeaseBeacon",
+            "GwStatus"}
 
 
 def pct(xs, q):
@@ -219,6 +237,8 @@ def _airtime_label(f) -> str:
         return "seg:" + f.seg.msgs[0]["type"]
     if f.kind == "ack":
         return "tcp_ack"
+    if f.kind == "udata":
+        return "udata:" + f.msg["type"]
     return f.kind
 
 
@@ -412,6 +432,138 @@ class Flow:
 
 
 # ---------------------------------------------------------------------------
+# nodes/fleet_udp.py reliable streams
+
+class UdpStream:
+    """One direction (src -> dst) of nodes/fleet_udp.py's reliable class, its
+    Outbox at src and Inbox at dst. Every message is its own packet and every
+    DATA packet is acked at once (cumulative). After RTO the oldest
+    RESEND_BURST held messages go again; RTO doubles to RTO_MAX_S and an ack
+    resets it. A peer that left a resend unanswered is probed with the oldest
+    message only, and new messages wait in the outbox until it acks (then
+    they all go): without that, every unreachable peer drew a 64-message
+    burst a second, and after a band loss the bursts saturated the remaining
+    band for the whole fleet (DES band_loss, n=15, 2026-11-13). A message unacked MAX_AGE_S is dropped and the receiver skips
+    the gap: each packet carries the oldest seq still held (`first`). No
+    session, no keepalive, no lease: a dead peer costs resends until expiry.
+    A restarted relay (revive fresh) starts a new stream (epoch); the receiver
+    adopts it at its `first`. Constants equal nodes/fleet_udp.py's
+    (commsim/tests/des_test.py checks)."""
+    RTO_MIN_S, RTO_MAX_S, RESEND_BURST, MAX_AGE_S, MAX_HELD = 0.2, 1.0, 64, 10.0, 2000
+    PROBE_AFTER = 2
+
+    def __init__(self, sim, src, dst):
+        self.sim, self.src, self.dst = sim, src, dst
+        self.epoch = 0
+        self.ver = 0
+        self.restart_sender()
+        self.restart_receiver()
+
+    # sender (src)
+    def restart_sender(self):
+        self.epoch += 1
+        self.ver += 1
+        self.next_seq = 1
+        self.held: dict = {}  # seq -> (msg, pushed_at); dicts keep insertion order
+        self.rto = self.RTO_MIN_S
+        self.resend_at = None
+        self.timeouts = 0  # resends since the last ack
+
+    def _arm(self, t):
+        self.ver += 1
+        self.resend_at = t
+        self.sim.at(t, self._due, self.ver)
+
+    def send(self, msg):
+        sim = self.sim
+        seq = self.next_seq
+        self.next_seq += 1
+        self.held[seq] = (msg, sim.now)
+        while len(self.held) > self.MAX_HELD:
+            del self.held[next(iter(self.held))]
+            sim.m["udp_expired"] += 1
+        if self.timeouts < self.PROBE_AFTER or len(self.held) == 1:
+            self._tx(seq)  # while probing, only one with nothing older held (the probe)
+        if self.resend_at is None:
+            self._arm(sim.now + self.rto)
+
+    def _tx(self, seq):
+        msg = self.held[seq][0]
+        f = Frame("udata", R.MAC_OVERHEAD + R.BATMAN_UNICAST + R.IP_UDP + R.FLEET_UDP_DATA
+                  + msg["udp"], self.src, final=self.dst, msg=msg,
+                  ack=(self, self.epoch, seq, next(iter(self.held))))
+        self.sim.net_send(self.src, f)
+
+    def _due(self, ver):
+        if ver != self.ver:
+            return
+        sim, now = self.sim, self.sim.now
+        while self.held and next(iter(self.held.values()))[1] < now - self.MAX_AGE_S:
+            del self.held[next(iter(self.held))]
+            sim.m["udp_expired"] += 1
+        if not self.held:
+            self.resend_at = None
+            return
+        if sim.nodes[self.src].alive:
+            for s in list(self.held)[:self.RESEND_BURST if self.timeouts == 0 else 1]:
+                sim.m["udp_resent"] += 1
+                self._tx(s)
+        self.timeouts += 1
+        self.rto = min(self.rto * 2, self.RTO_MAX_S)
+        self._arm(now + self.rto)
+
+    def on_ack(self, epoch, cum):
+        if epoch != self.epoch:
+            return
+        probing, self.timeouts = self.timeouts >= self.PROBE_AFTER, 0  # any ack: reachable
+        acked = False
+        while self.held and next(iter(self.held)) <= cum:
+            del self.held[next(iter(self.held))]
+            acked = True
+        if acked:
+            self.rto = self.RTO_MIN_S
+        if not self.held:
+            self.ver += 1
+            self.resend_at = None
+        elif probing:
+            self._arm(self.sim.now)  # what waited goes now
+        elif acked:
+            self._arm(self.sim.now + self.rto)
+
+    # receiver (dst)
+    def restart_receiver(self):
+        self.r_epoch = None
+        self.expected = 0
+        self.buf: dict = {}
+        self.app_t = 0.0
+
+    def on_data(self, epoch, seq, first, msg, hops):
+        sim = self.sim
+        if self.r_epoch is None or epoch > self.r_epoch:
+            self.r_epoch, self.expected, self.buf = epoch, first, {}
+        elif epoch < self.r_epoch:
+            return  # late packet from the sender's previous run
+        if first > self.expected:
+            sim.m["udp_skipped"] += first - self.expected
+            self.buf = {s: m for s, m in self.buf.items() if s >= first}
+            self.expected = first
+        if seq < self.expected or seq in self.buf:
+            sim.m["udp_dup"] += 1
+        elif len(self.buf) < self.MAX_HELD:
+            self.buf[seq] = (msg, hops)
+        while self.expected in self.buf:
+            m, h = self.buf.pop(self.expected)
+            self.expected += 1
+            d = STACK_BASE_S + sim.rng.expovariate(1 / STACK_JITTER_S)
+            t = max(sim.now + d, self.app_t + 1e-9)  # the relay publishes in order
+            self.app_t = t
+            sim.at(t, sim.deliver, self.dst, m, h)
+        f = Frame("uack", R.MAC_OVERHEAD + R.BATMAN_UNICAST + R.IP_UDP + R.FLEET_UDP_ACK,
+                  self.dst, final=self.src, ack=(self, epoch, self.expected - 1))
+        sim.net_send(self.dst, f)
+
+
+# ---------------------------------------------------------------------------
 # nodes / app
 
 class Robot:
@@ -515,6 +667,7 @@ class Sim:
                  lease_beacon_hz: float | None = None, transport_liveness: bool = True,
                  single_connect: bool | None = None, status_only: bool = False,
                  status_transport: str | None = None,
+                 tasks_transport: str | None = None,
                  fixed_snr: dict | None = None, positions: list | None = None,
                  track_gaps: bool = False,
                  overrides: dict | None = None):
@@ -539,7 +692,35 @@ class Sim:
         if single_connect is None:
             single_connect = cfg["zenoh"].get("connect", "lower_id") == "lower_id"
         self.status_transport = status_transport or pc.get("status_transport", "tcp")
-        self.transport_liveness = transport_liveness
+        self.hw = bool(self.v.get("hw"))
+        if self.hw:
+            self.status_hz = HW_STATUS_HZ
+        # "udp" = nodes/fleet_udp.py for the task protocol, as deployed
+        # (hardware.ros_bridge.tasks_transport, 2026-11-13); "tcp" = zenoh, the
+        # model every sweep before then ran.
+        self.tasks_transport = tasks_transport or \
+            cfg.get("hardware", {}).get("ros_bridge", {}).get("tasks_transport", "tcp")
+        if self.hw and (self.tasks_transport, self.status_transport) != ("udp", "udp"):
+            raise ValueError("variant HW is fleet_udp: tasks and status transport udp")
+        # Nothing on zenoh at all: no sessions, keepalives or transport liveness.
+        self.zenoh = not (self.tasks_transport == "udp" and self.status_transport == "udp")
+        # nodes/fleet_tasks.py's gateway, which the zenoh-era model left out:
+        # a 1 Hz heartbeat on /fleet/tasks (without zenoh's transport liveness
+        # a robot with no robot in range hears nobody else, calls itself
+        # isolated and stops bidding) and a re-announce of unowned tasks.
+        self.fleet_gw = self.tasks_transport == "udp"
+        self.transport_liveness = transport_liveness and self.zenoh
+        # PROPOSAL, not in nodes/fleet_udp.py: any packet from a peer counts as
+        # hearing it (heard_network, like a live zenoh session did), and a node
+        # that sent a peer nothing for a keepalive period sends it a 4 B
+        # keepalive. Without it, neighbor-only Status (V3+) leaves a robot
+        # hearing too few peers for the quorum, and it drops tasks it owns
+        # with no failure at all (DES 2026-11-13). The robots don't need it
+        # yet: HW sends Status to every peer.
+        self.udp_liveness = bool(self.v.get("udp_liveness")) and not self.zenoh
+        self.udp_last_tx: dict = {}
+        # float = same share on every band (the sweeps); {band: share} = per band,
+        # as the lab measured it (configs/hw_measured.yaml background.busy_share)
         self.bg_share = bg_share
         self.status_only = status_only    # M1 cross-check: Status (+keepalives) only
         self.fixed_snr = fixed_snr        # {(i, j): dB} replaces propagation (cross-check)
@@ -614,6 +795,8 @@ class Sim:
         self.flows = {(a, b): Flow(self, a, b) for a in self.nodes for b in self.nodes if a != b}
         for (a, b), fl in self.flows.items():
             fl.rev = self.flows[(b, a)]
+        self.streams = {(a, b): UdpStream(self, a, b) for a in self.nodes for b in self.nodes
+                        if a != b} if self.tasks_transport == "udp" else {}
         # MEASURED (M1): when both routers `connect` to each other (spec: explicit
         # connect to every peer), a pair holds TWO TCP sessions; data uses one, the
         # other idles on keepalives (+ their ACKs). single_connect = lower id dials.
@@ -773,6 +956,11 @@ class Sim:
         if fresh:  # reboot: empty allocator; tasks re-learned from the fleet
             r.alloc = r.new_allocator(random.Random(self.seed * 7919 + rid + 1))
             r.stop_task()
+            for (a, b), s in self.streams.items():  # its relay restarted too
+                if a == rid:
+                    s.restart_sender()
+                if b == rid:
+                    s.restart_receiver()
 
         def notice():
             self.route_dead.discard(rid)
@@ -823,6 +1011,9 @@ class Sim:
     def net_send(self, node, f: Frame):
         if not self.nodes[node].alive:
             return
+        if self.udp_liveness and f.final is not None and f.src == node \
+                and f.kind in ("udp", "udata", "uack", "ukeep"):
+            self.udp_last_tx[(node, f.final)] = self.now
         h = self.hop(node, f.final, f.prev_band)
         if h is None:
             self.m["no_route"] += 1
@@ -835,6 +1026,11 @@ class Sim:
         if f.seg is not None:
             f.seg.hops += 1
         if node == f.final:
+            if self.udp_liveness and f.kind in ("udp", "udata", "uack", "ukeep"):
+                src = f.ack[0].dst if f.kind == "uack" else f.msg["src"]
+                self.nodes[node].alloc.heard_network(self.now, peer=src)
+            if f.kind == "ukeep":
+                return
             if f.kind == "udp":
                 d = STACK_BASE_S + self.rng.expovariate(1 / STACK_JITTER_S)
                 self.at(self.now + d, self.deliver, node, f.msg, f.hops)
@@ -843,6 +1039,12 @@ class Sim:
             elif f.kind == "ack":
                 fl, ack, epoch = f.ack
                 fl.on_ack(ack, epoch)
+            elif f.kind == "udata":
+                s, epoch, seq, first = f.ack
+                s.on_data(epoch, seq, first, f.msg, f.hops)
+            elif f.kind == "uack":
+                s, epoch, cum = f.ack
+                s.on_ack(epoch, cum)
             return
         self.net_send(node, f)
 
@@ -917,19 +1119,31 @@ class Sim:
     def publish(self, pub_id, typ, size, dsts, data=None, reliable=None):
         msg = {"type": typ, "src": pub_id, "t0": self.now, "data": data,
                "reliable": typ in RELIABLE if reliable is None else reliable,
-               "wire": R.CDR_ENCAP + size + R.ZENOH_PER_MSG}
-        udp = self.status_transport == "udp" and typ in STATUS_TYPES
+               "wire": R.CDR_ENCAP + size + R.ZENOH_PER_MSG,
+               # fleet_udp carries the JSON string as is; the CDR model keeps its encap
+               "udp": size if self.hw else R.CDR_ENCAP + size}
+        if typ in STATUS_TYPES:
+            how = "udp" if self.status_transport == "udp" else "zenoh"
+        elif self.tasks_transport == "udp" and msg["reliable"]:
+            how = "stream"
+        else:
+            # maps and link health have no fleet_udp topic yet; with zenoh gone
+            # they are modeled as best-effort UDP like Status
+            how = "zenoh" if self.zenoh else "udp"
         for d in dsts:
             if d == pub_id:
                 continue
             if typ in ("Status", "Pose") and self.in_window(self.now):
                 self.st_sent[(pub_id, d)] += 1
-            if udp:
-                # PROTOTYPE: best-effort UDP unicast over bat0 — batman still
-                # routes it multi-hop, but no TCP ACK, retransmit or backoff.
-                f = Frame("udp", R.MAC_OVERHEAD + R.BATMAN_UNICAST + R.IP_UDP
-                          + R.UDP_STATUS_OVERHEAD + R.CDR_ENCAP + size, pub_id, final=d, msg=msg)
+            if how == "udp":
+                # best-effort UDP unicast over bat0 — batman still routes it
+                # multi-hop, but no TCP ACK, retransmit or backoff.
+                hdr = R.FLEET_UDP_STATUS if self.hw else R.UDP_STATUS_OVERHEAD
+                f = Frame("udp", R.MAC_OVERHEAD + R.BATMAN_UNICAST + R.IP_UDP + hdr + msg["udp"],
+                          pub_id, final=d, msg=msg)
                 self.net_send(pub_id, f)
+            elif how == "stream":
+                self.streams[(pub_id, d)].send(msg)
             else:
                 self.flows[(pub_id, d)].send(msg)
 
@@ -950,7 +1164,9 @@ class Sim:
         a, d = r.alloc, msg["data"]
         if typ in ("Status", "StatusLite", "Pose"):
             r.last_pose_rx[src] = now
-            if typ != "Pose":
+            if self.hw:
+                a.on_status(src, [], now)  # liveness only (fleet_tasks.py on_peer_status)
+            elif typ != "Pose":
                 if self.v["neighbor"] and not r.is_gw and src not in r.heard_since:
                     # Overheard (V5 broadcast) or a straggler that was in flight
                     # when we unsubscribed: use its leases, but don't restart
@@ -960,6 +1176,8 @@ class Sim:
                     a.on_status(src, d["owned"], now)
         elif typ == "LeaseBeacon":
             a.on_lease_renewal(src, d["owned"], now)
+        elif typ == "GwStatus":
+            a.on_status(src, [], now)
         elif typ == "TaskAnnounce":
             a.on_announce(src, d["task_id"], d["pickup"], d["dropoff"], now)
         elif typ == "Bid":
@@ -979,19 +1197,21 @@ class Sim:
 
     def flush(self, r: Robot):
         out, ev = r.alloc.drain()
+        hw = self.hw
         for m in out:
             t = m["type"]
             if t == "TaskAnnounce":
-                self.publish(r.id, t, 37, self.all_robots(r.id),
+                self.publish(r.id, t, HW_SIZES[t] if hw else 37, self.all_robots(r.id),
                              {k: m[k] for k in ("task_id", "pickup", "dropoff")})
             elif t == "Bid":
-                self.publish(r.id, t, 24, self.bid_dsts(r, m["task_id"]), m)
+                self.publish(r.id, t, HW_SIZES[t] if hw else 24, self.bid_dsts(r, m["task_id"]), m)
             elif t == "Claim":
-                self.publish(r.id, t, 28, self.all_robots(r.id), m)
+                self.publish(r.id, t, HW_SIZES[t] if hw else 28, self.all_robots(r.id), m)
             elif t == "LeaseBeacon":  # fleet-wide, from core.protocol (finding 1 fix)
-                self.publish(r.id, t, 20 + 8 * len(m["owned"]), self.all_robots(r.id), m)
+                self.publish(r.id, t, (HW_SIZES[t] + 13 * len(m["owned"])) if hw
+                             else 20 + 8 * len(m["owned"]), self.all_robots(r.id), m)
             elif t == "TaskEvent":
-                self.publish(r.id, t, 18, self.all_robots(r.id), m)
+                self.publish(r.id, t, HW_SIZES[t] if hw else 18, self.all_robots(r.id), m)
         for e in ev:
             self.on_event(r, e)
 
@@ -1054,6 +1274,8 @@ class Sim:
         r.replanned = False
         # MEASURED CDR: 64 B with one owned task and no path, 144 B with 10 waypoints
         size = 52 + 8 * len(owned) + (80 if path else 0) + 28 * len(r.new_obstacles)
+        if self.hw:  # fleet_radio's JSON: owned ids and battery, no path or obstacles
+            size = HW_SIZES["Status"] + 10 * len(owned)
         r.new_obstacles = []
         data = {"owned": owned}
         if self.v.get("bcast_status"):
@@ -1083,6 +1305,33 @@ class Sim:
                 self.ch[b].enqueue(self.st[(node, b)], Frame("ogm", R.MAC_OVERHEAD + chunk, node))
                 nb -= chunk
             nb = R.OGM_BYTES * len(self.nodes)
+
+    def gateway_tick(self):
+        """nodes/fleet_tasks.py's gateway: heartbeat every 1/gateway_status_hz,
+        re-announce of OPEN/BIDDING tasks every REANNOUNCE_S (the topic is
+        volatile: a robot that missed the announce never hears of it)."""
+        gw = self.nodes[GW]
+        if not gw.alive:
+            return
+        self.publish(GW, "GwStatus", HW_SIZES["GwStatus"], self.all_robots(GW), {"owned": []})
+        if self.now >= self._next_reannounce:
+            self._next_reannounce = self.now + REANNOUNCE_S
+            for t in gw.alloc.tasks.values():
+                if t.state in (OPEN, BIDDING) and t.pickup is not None:
+                    gw.alloc.out.append({"type": "TaskAnnounce", "task_id": t.task_id,
+                                         "pickup": t.pickup, "dropoff": t.dropoff})
+            self.flush(gw)
+
+    def udp_keepalive_tick(self):
+        now = self.now
+        for a in self.nodes:
+            if not self.nodes[a].alive:
+                continue
+            for b in self.nodes:
+                if a != b and now - self.udp_last_tx.get((a, b), -1e9) >= self.ka_s - 1e-9:
+                    self.net_send(a, Frame("ukeep", R.MAC_OVERHEAD + R.BATMAN_UNICAST + R.IP_UDP
+                                           + R.FLEET_UDP_STATUS + 4, a, final=b,
+                                           msg={"src": a}))
 
     def keepalive_tick(self):
         now = self.now
@@ -1178,7 +1427,7 @@ class Sim:
                 t += self.rng.expovariate(rate_hz)
 
     def _publish_obstacle(self, r):
-        if r.alive:
+        if r.alive and not self.hw:
             if self.v["split"]:
                 pass  # V1 sends a periodic ObstacleList instead
             elif self.v.get("flood_obstacles"):
@@ -1302,8 +1551,11 @@ class Sim:
     def background(self, band):
         st = self.st.setdefault((-1, band), Station(-1, band))
         self.ch[band].enqueue(st, Frame("bg", 0, -1))
-        lam = self.bg_share / BG_AIRTIME_S
+        lam = self.bg_for(band) / BG_AIRTIME_S
         self.at(self.now + self.rng.expovariate(lam), self.background, band)
+
+    def bg_for(self, band) -> float:
+        return self.bg_share.get(band, 0.0) if isinstance(self.bg_share, dict) else self.bg_share
 
     # ---- run ---------------------------------------------------------------
 
@@ -1314,7 +1566,14 @@ class Sim:
         self.topo()
         self.every(TOPO_DT, self.topo, TOPO_DT)
         self.every(0.1, self.control_tick, 0.05)
-        self.every(self.ka_s, self.keepalive_tick, 0.25)
+        if self.zenoh:
+            self.every(self.ka_s, self.keepalive_tick, 0.25)
+        if self.udp_liveness:
+            self.every(0.1, self.udp_keepalive_tick, 0.25)
+        if self.fleet_gw and not self.status_only:
+            self._next_reannounce = REANNOUNCE_S
+            self.every(1.0 / self.cfg["protocol"].get("gateway_status_hz", 1.0),
+                       self.gateway_tick, 0.3)
         self.every(1.0, self.sample_tick, 0.5)
         for r in self.nodes.values():
             if self.v["mesh"]:
@@ -1328,6 +1587,8 @@ class Sim:
                 continue
             self.every(1 / self.status_hz, lambda r=r: self.status_tick(r),
                        rng.uniform(0, 1 / self.status_hz))
+            if self.hw:
+                continue  # no map, obstacle or link-health traffic on the mesh yet
             self.every(1.0, lambda r=r: self.publish(r.id, "LinkHealth", 50, [GW], reliable=False),
                        rng.uniform(0, 1))
             self.at(rng.uniform(0, 5), self.map_tick, r)
@@ -1340,8 +1601,8 @@ class Sim:
             self.every(0.1024, beacon, 0.01)
         if not self.status_only and self.task_rate > 0:  # 0 = tasks only on request (demo)
             self.at(rng.uniform(0, 2), self.task_arrival)
-        if self.bg_share > 0:
-            for b in self.bands:
+        for b in self.bands:
+            if self.bg_for(b) > 0:
                 self.at(0.0, self.background, b)
 
     def step(self, until: float) -> int:
@@ -1368,6 +1629,7 @@ class Sim:
         res = {
             "variant": self.variant, "n": self.n, "seed": self.seed, "bg_share": self.bg_share,
             "lease_beacon_hz": self.lease_beacon_hz, "status_transport": self.status_transport,
+            "tasks_transport": self.tasks_transport, "status_hz": self.status_hz,
             "single_connect": self.single_connect,
             "status_timeout_s": self.params.status_timeout_s, "zenoh_lease_s": self.lease_s,
             # effective settings, so a row says what it ran with — scripts once
@@ -1401,7 +1663,8 @@ class Sim:
         }
         for b in ("g24", "g5"):
             res[f"busy_{b}"] = self.ch[b].busy_acc / span if b in self.ch else math.nan
-        for k in ("mac_drops", "q_drops", "be_drops", "no_route", "tcp_retx", "session_down_drops"):
+        for k in ("mac_drops", "q_drops", "be_drops", "no_route", "tcp_retx", "session_down_drops",
+                  "udp_resent", "udp_expired", "udp_skipped", "udp_dup"):
             res[k] = self.m[k]
         for k in sorted(self.lat):
             res[f"p95_{k}_ms"] = pct(self.lat[k], 95) * 1e3

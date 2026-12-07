@@ -15,6 +15,7 @@
 #   scripts/run_robot.sh [--robot-id robot_0] [--localize | --resume]
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
 #                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
+#                        [--odometry rtabmap|cuvslam] [--fleet] [--fleet-tasks]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -31,6 +32,10 @@
 # runs (it is otherwise off on hardware) and nodes/dynamic_segment.py masks
 # what it finds with the TensorRT engines under models/ (docs/mapping-movers.md).
 #
+# --odometry cuvslam tracks the camera on the GPU instead of rgbd_odometry on the CPU:
+# nodes/gpu_odometry.py here, the tracker in scripts/cuvslam_server.py on the Jetson HOST
+# (scripts/jetson.sh vo start; `jetson.sh console` starts it). Same /odom, TF and services.
+#
 # --nav adds Nav2, the explorer and task_manager (configs/nav2_real.yaml,
 # explorer_real.yaml): the operator view's Explore button, click-to-go and the Tasks
 # pane's point-to-point tasks then work as in the sim. Off by default: Nav2 is real CPU
@@ -41,6 +46,10 @@
 # --fleet starts nodes/fleet_radio.py, this robot's mesh heartbeat, for when it has peers.
 # nodes/base_driver.py drives the wheels from /<id>/cmd_vel (the drive pad, or Nav2),
 # capped at configs/drive_base.yaml's ros.speed_level and latched by /<id>/estop.
+# --fleet-tasks starts nodes/fleet_tasks.py without --nav, so the robot bids in the
+# fleet auction and the gateway's board shows what it wins, but nothing drives a won
+# task (it stays claimed until cancelled on the board). With --nav it already runs
+# beside task_manager, which drives the task (2026-11-28, docs/commsim.md "Demo").
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,12 +66,12 @@ CONSOLE_PATTERNS=(rosbridge_websocket web_video_server "webui/serve.py" \
 # the whole `ros2 launch` parent alive into the next run (see run_demo.sh's
 # PIPELINE_PATTERNS for the incident). realsense2_camera_node matters most: a
 # leftover one keeps the D435 claimed and the next run's driver can't open it.
-PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry rtabmap_viz \
+PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry gpu_odometry.py rtabmap_viz \
                    rtabmap_util point_cloud_xyzrgb rviz2 \
                    controller_server planner_server smoother_server behavior_server \
                    bt_navigator waypoint_follower velocity_smoother lifecycle_manager \
                    collision_monitor component_container \
-                   task_manager.py scripted_pick.py magnet_pick.py explorer.py \
+                   task_manager.py zone_survey.py scripted_pick.py magnet_pick.py explorer.py \
                    rtabmap_cloud_pump.py recon_cloud_relay.py \
                    map_merge.py static_transform_publisher \
                    fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py dynamic_segment.py recon_cloud_merge.py \
@@ -108,8 +117,8 @@ if [[ "${1:-}" == "stop" ]]; then
   exit 0
 fi
 
-ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false
-DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false
+ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
+DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -125,9 +134,12 @@ while [[ $# -gt 0 ]]; do
                 SEG_POLICY="$2"; shift 2;;
     --recon-source) [[ "$2" =~ ^(cloud_map|octomap)$ ]] || { echo "[run_robot] --recon-source is cloud_map or octomap, not: $2"; exit 2; }
                 RECON_SOURCE="$2"; shift 2;;
+    --odometry) [[ "$2" =~ ^(rtabmap|cuvslam)$ ]] || { echo "[run_robot] --odometry is rtabmap or cuvslam, not: $2"; exit 2; }
+                ODOMETRY="$2"; shift 2;;
     --nav)      NAV=true; shift;;
     --fleet)    FLEET=true; shift;;
-    -h|--help) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --fleet-tasks) FLEET_TASKS=true; shift;;
+    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
   esac
 done
@@ -159,6 +171,15 @@ if ! lsusb 2>/dev/null | grep -qi "8086:0b07"; then
   exit 1
 fi
 
+# The GPU tracker is a host process the container can't start (scripts/jetson.sh vo start).
+# cuvslam is the operator view's default (webui/session.py REAL_RUN_DEFAULTS), so a server that
+# isn't up must not leave the robot without odometry: fall back to rgbd_odometry on the CPU.
+if [[ "$ODOMETRY" == "cuvslam" ]] && ! (exec 3<>/dev/tcp/127.0.0.1/7312) 2>/dev/null; then
+  echo "[run_robot] WARNING: --odometry cuvslam but no cuvslam_server on 127.0.0.1:7312;"
+  echo "            falling back to rgbd_odometry (CPU). For the GPU: scripts/jetson.sh vo start on the HOST"
+  ODOMETRY=rtabmap
+fi
+
 stop_pipeline
 
 # The "[run_robot] ..." progress lines below are parsed by webui/session.py
@@ -184,6 +205,12 @@ ROS_ENV="source '$ROS_SETUP'; \
 #   (tasks/slam_offload.md@6501799) that delivered 1.6 Hz of 11.7 Hz published, and
 #   odometry processed 23 of 832 frames. Unset it to compare.
 
+# Only with --fleet-tasks: left unset, the launch starts fleet_tasks with
+# task_manager (--nav). Passing fleet_tasks:=false by default switched the
+# auction off under --nav (found merging main, 2026-11-28).
+FLEET_ARG=""
+[[ -n "$FLEET_TASKS" ]] && FLEET_ARG="fleet_tasks:=$FLEET_TASKS"
+
 echo "[run_robot] launching RTAB-Map + RealSense D435 for $ROBOT_ID..."
 # use_sim_time:=false — there is no /clock on hardware, and with it true every
 # node's clock would sit at zero waiting for one.
@@ -191,12 +218,12 @@ setsid bash -c "$ROS_ENV; \
   exec ros2 launch '$REPO_ROOT/launch/sortbots_bringup.launch.py' \
        platform:=real robot_id:=$ROBOT_ID robot_ids:=$ROBOT_ID \
        use_sim_time:=false rviz:=false \
-       nav2:=$NAV task_manager:=$NAV scripted_pick:=false explore:=$NAV explore_autostart:=false \
+       nav2:=$NAV task_manager:=$NAV scripted_pick:=false explore:=$NAV explore_autostart:=false $FLEET_ARG \
        webui:=$WEBUI dashboard_port:=$DASHBOARD_PORT \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE \
        dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE \
-       fleet_radio:=$FLEET" \
+       fleet_radio:=$FLEET odometry:=$ODOMETRY" \
   >"$BRINGUP_LOG" 2>&1 &
 
 # Wait for the camera for real rather than sleeping a fixed time: the D435
@@ -224,7 +251,7 @@ cat <<EOF
     * Web dashboard : http://localhost:$DASHBOARD_PORT/  (or the tailnet URL above)
         - head camera, live SLAM map, 3D reconstruction
         - drive pad (base_driver); $( [[ "$NAV" == "true" ]] && echo "Nav2 + tasks + Explore ON" || echo "no Nav2: click-to-go, tasks and Explore need --nav" )
-    * RTAB-Map      : visual odometry, no IMU; mapping $( [[ "$SLAM_ROLE" == "robot" ]] && echo "on the WORKSTATION (keyframes sent from here)" || echo "here, at nice 10" )
+    * RTAB-Map      : visual odometry $( [[ "$ODOMETRY" == "cuvslam" ]] && echo "on the GPU (cuVSLAM)" || echo "on the CPU" ), no IMU; mapping $( [[ "$SLAM_ROLE" == "robot" ]] && echo "on the WORKSTATION (keyframes sent from here)" || echo "here, at nice 10" )
     * Map           : $MAP_DB $( [[ "$LOCALIZE" == "true" ]] && echo "(localization — read-only)" || { [[ "$RESUME" == "true" ]] && echo "(resumed — extending existing map)" || echo "(mapping — rebuilt this run)"; } )
   Log  : $BRINGUP_LOG
   Stop : scripts/run_robot.sh stop

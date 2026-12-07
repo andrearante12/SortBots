@@ -642,6 +642,12 @@ def validate_waypoints(raw) -> list[dict]:
         except (TypeError, ValueError):
             raise MapError(f"waypoint {name}: x, y, yaw must be numbers") from None
         wp = {"name": name, "x": round(x, 3), "y": round(y, 3), "yaw": round(yaw, 3)}
+        # arrival heading: "any" (along the way in, nodes/waypoints.py) or absent (face `yaw`)
+        heading = w.get("heading")
+        if heading not in (None, "fixed", "any"):
+            raise MapError(f"waypoint {name}: heading must be 'fixed' or 'any'")
+        if heading == "any":
+            wp["heading"] = "any"
         if w.get("place") is not None:
             wp["place"] = _validate_place(name, w["place"], x, y)
         out.append(wp)

@@ -39,6 +39,10 @@ carrying JSON. Node tuning is plain YAML that each node loads itself.
 - **Every web_video_server `/snapshot` request needs `qos_profile=sensor_data`**,
   ad-hoc `curl` included. Churning RELIABLE image subscriptions kill Isaac's image
   writers at around sim t=100–140 s.
+- **The browser never calls web_video_server.** 3.1.0 deadlocks for good with ~4
+  `/snapshot` requests in flight, so camera tiles poll serve.py's `/api/snapshot`,
+  which sends one request per topic upstream (two at most overall) and shares the
+  frame between tabs (`webui/snapshot_proxy.py`).
 - **A saved map is loaded by copy, never in place** (see [Maps](running.md#maps)).
 - **Measure speed in sim time.** The real-time factor depends on how many cameras
   render: about 0.47× with 2 robots, 0.33× with a chase cam added, 0.25× with the

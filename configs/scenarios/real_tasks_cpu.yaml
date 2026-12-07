@@ -1,0 +1,29 @@
+# Real-robot scenario — see real_map_fresh.yaml for the format. The real-run defaults before
+# 2026-12-02: visual odometry on the CPU (rgbd_odometry) and the person detector off. Since
+# then the defaults are the detector on with odometry on the GPU (cuVSLAM, webui/session.py
+# REAL_RUN_DEFAULTS), benched only on a rendered drive with the camera unplugged. This is the
+# way back if that doesn't hold up on the D435, and the A/B for measuring it: with the detector
+# on and CPU odometry the Orin ran at load 15-18 and Nav2 starved (2026-11-30); this run was
+# load ~11.
+name: real_tasks_cpu
+
+title: Real robot — tasks, CPU odometry, no person detection
+description: >
+  A fresh camera map with Nav2 and task_manager, run the way it was before GPU
+  odometry: visual odometry on the CPU and the person detector off. Use it if
+  the GPU odometry misbehaves, or to compare load against the default. People
+  who walk through get mapped, so keep the space clear. Keep the E-STOP in reach.
+
+platform: real
+status: ready
+
+run:
+  robot_id: robot_0
+  resume: false
+  localize: false
+  map: null
+  nav: true
+  dynamic_seg: "off"
+  odometry: rtabmap
+
+overrides: [resume]
