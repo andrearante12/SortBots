@@ -267,3 +267,52 @@ def test_gateway_heartbeat_keeps_a_lone_robot_bidding():
         sim.fleet_gw = heartbeat
         isolations.append(sim.run()["isolated_events"])
     assert isolations[0] == 0 and isolations[1] > 0
+
+
+# ---- shared obstacle tracks on the mesh (issue #62) ------------------------
+
+def _track_share():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "nodes"))
+    import fleet_radio
+    import track_share
+    return fleet_radio, track_share
+
+
+def test_fleet_tracks_budget_matches_the_node_and_the_encoder():
+    fr, ts = _track_share()
+    ft = load_config(BASE)["fleet_tracks"]
+    node = ts.load_config(ts.DEFAULT_CONFIG)
+    assert (ft["hz"], ft["max_tracks"]) == (node["share_hz"], node["max_tracks"])
+    tr = {"id": 137, "p": [12.25, -2.43], "v": [0.39, -0.92], "r": 0.25, "t": 1234.56,
+          "lag": 0.12, "P": [0.004, 0.0, 0.008, 0.0, 0.004, 0.0, 0.008, 0.04, -0.0, 0.04]}
+    size = lambda n: len(fr.encode_tracks("robot_0", 4211, [tr] * n, stamp=1765000000.12))  # noqa: E731
+    per = (size(8) - size(1)) / 7
+    assert abs(per - ft["track_bytes"]) <= 5
+    assert abs(size(1) - per - ft["envelope_bytes"]) <= 5
+    # a full snapshot plus mesh and relay headers stays inside one 1500 B frame
+    assert size(ft["max_tracks"]) + R.BATMAN_UNICAST + R.IP_UDP + R.FLEET_UDP_STATUS <= 1500
+
+
+def test_hw_variant_carries_tracks_inside_the_thresholds():
+    cfg = load_config(BASE)
+    r = Sim(cfg, "HW", n=3, warmup_s=5, steady_s=40, layout="open_floor").run()
+    assert r["failed"] == []
+    assert r["tracks_sent"] > 0 and r["tracks_delivery"] >= 0.95
+    assert r["tracks_p95_ms"] < 150
+    assert 0 < r["airtime_share"]["udp:ObstacleTracks"] < 0.5
+    # every robot reporting a full snapshot all the time is still not what
+    # fills the channel
+    worst = load_config(BASE)
+    worst["fleet_tracks"] |= {"duty": 1.0, "tracks_per_msg": worst["fleet_tracks"]["max_tracks"]}
+    w = Sim(worst, "HW", n=3, warmup_s=5, steady_s=40, layout="open_floor").run()
+    assert w["failed"] == [] and max(w["busy_g24"], w["busy_g5"]) < 0.10
+
+
+def test_tracks_off_leaves_the_rest_of_the_run_unchanged():
+    off = load_config(BASE)
+    off["fleet_tracks"]["hz"] = 0
+    r = Sim(off, "HW", n=3, warmup_s=5, steady_s=40, layout="open_floor").run()
+    assert r["tracks_sent"] == 0 and "udp:ObstacleTracks" not in r["airtime_share"]
+    assert r["failed"] == []

@@ -153,7 +153,8 @@ def test_default_bundle_runs_no_bridge(tmp_path):
         # a stale bridge.json5 would make fleet_bridge.sh start the bridge too
         assert not (out / name / "bridge.json5").exists()
         u = F.json.loads((out / name / "fleet_udp.json").read_text())
-        assert sorted(u["topics"]) == ["/fleet/intent", "/fleet/status", "/fleet/tasks"]
+        assert sorted(u["topics"]) == ["/fleet/intent", "/fleet/status", "/fleet/tasks",
+                                       "/fleet/tracks"]
     assert F.check_dir(out, "10.42.0.0/24") == []
 
 

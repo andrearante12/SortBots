@@ -22,7 +22,7 @@ CFG = F.load_config(REPO / "commsim/configs/base.yaml", REPO / "commsim/configs/
 
 def test_bridge_topics_are_the_fleet_nodes_topics():
     assert sorted(CFG["hardware"]["ros_bridge"]["topics"]) == sorted(
-        [fr.STATUS_TOPIC, fr.INTENT_TOPIC, ft.TASKS_TOPIC])
+        [fr.STATUS_TOPIC, fr.INTENT_TOPIC, ft.TASKS_TOPIC, fr.TRACKS_TOPIC])
 
 
 def test_gateway_only_topics_stay_off_the_mesh():
@@ -52,6 +52,7 @@ def _bridge_allow(status="udp", tasks="udp"):
 
 def test_topic_constants_match_the_nodes():
     assert (F.TASKS_TOPIC, F.INTENT_TOPIC) == (ft.TASKS_TOPIC, fr.INTENT_TOPIC)
+    assert F.TRACKS_TOPIC == fr.TRACKS_TOPIC
 
 
 def test_default_is_every_fleet_topic_over_udp_and_no_bridge():

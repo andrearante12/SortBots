@@ -110,6 +110,62 @@ def test_late_status_is_dropped_and_a_restart_accepted():
     assert gw.packet(restarted.local(fu.STATUS_TOPIC, status("robot_0"), 0)[0][1], R0, 0)[0]
 
 
+# ---- tracks: the same newest-wins class, its own sequence -----------------
+
+def tracks(rid: str, seq: int, x: float = 0.0) -> str:
+    tr = {"id": 1, "p": [x, 0.0], "v": [0.0, -1.0], "P": [0.01] * 10, "r": 0.3,
+          "t": 5.0, "lag": 0.1}
+    return fr.encode_tracks(rid, seq, [tr], stamp=1.0)
+
+
+def test_tracks_round_trip_and_only_our_own_go_out():
+    n = pair()
+    n.local(R0, fu.TRACKS_TOPIC, tracks("robot_0", 1))
+    n.local(R0, fu.TRACKS_TOPIC, tracks("robot_1", 1))   # a peer's, published here
+    assert n.topic(GW, fu.TRACKS_TOPIC) == [tracks("robot_0", 1)]
+    # one small datagram, no stream state: nothing is held for a resend
+    assert n.r[R0].out[GW].held == {} or len(n.r[R0].out[GW].held) == 0
+
+
+def test_lost_tracks_are_never_resent_and_the_next_snapshot_still_lands():
+    n = pair()
+    n.drop = lambda *a: True
+    n.local(R0, fu.TRACKS_TOPIC, tracks("robot_0", 1))
+    n.drop = lambda *a: False
+    n.run(5)
+    assert n.topic(GW, fu.TRACKS_TOPIC) == []
+    n.local(R0, fu.TRACKS_TOPIC, tracks("robot_0", 2, 1.0))
+    assert n.topic(GW, fu.TRACKS_TOPIC) == [tracks("robot_0", 2, 1.0)]
+
+
+def test_late_tracks_are_dropped_on_their_own_counter():
+    gw = fu.Relay("gateway", [R0])
+    r0 = fu.Relay("robot_0", [GW])
+    # status traffic in between must not advance the tracks sequence
+    p = []
+    for k in range(3):
+        r0.local(fu.STATUS_TOPIC, status("robot_0"), 0)
+        p.append(r0.local(fu.TRACKS_TOPIC, tracks("robot_0", k), 0)[0][1])
+    assert gw.packet(p[0], R0, 0)[0] and gw.packet(p[2], R0, 0)[0]
+    assert gw.packet(p[1], R0, 0)[0] == []
+    assert gw.stats["stale"] == 1
+    # and a status after many tracks is still fresh
+    assert gw.packet(r0.local(fu.STATUS_TOPIC, status("robot_0"), 0)[0][1], R0, 0)[0]
+
+
+def test_unreadable_tracks_are_not_published():
+    gw = fu.Relay("gateway", [R0])
+    pkt = fu.STATUS_H.pack(fu.MAGIC, fu.VERSION, fu.TRACKS, 0) + b'{"robot_id":"robot_0"}'
+    assert gw.packet(pkt, R0, 0) == ([], [])
+    assert gw.stats["bad"] == 1
+
+
+def test_a_relay_without_the_tracks_topic_drops_them():
+    gw = fu.Relay("gateway", [R0], topics=[fu.STATUS_TOPIC])
+    r0 = fu.Relay("robot_0", [GW])
+    assert gw.packet(r0.local(fu.TRACKS_TOPIC, tracks("robot_0", 1), 0)[0][1], R0, 0)[0] == []
+
+
 # ---- tasks / intent: reliable, in order -----------------------------------
 
 def test_tasks_only_ours_go_out_and_arrive_once():

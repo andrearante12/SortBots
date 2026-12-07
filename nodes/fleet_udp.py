@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The fleet topics over plain UDP: the ONLY way fleet traffic leaves a host.
 
-One relay per host carries /fleet/status, /fleet/tasks and /fleet/intent
-between the local ROS graph and every peer in the bundle's fleet_udp.json.
+One relay per host carries /fleet/status, /fleet/tasks, /fleet/intent and
+/fleet/tracks between the local ROS graph and every peer in the bundle's fleet_udp.json.
 Everything that uses them (explorer, fleet_radio, fleet_tasks) keeps its
 local topic and never knows which transport carried it.
 
@@ -24,6 +24,11 @@ Two delivery classes, one UDP socket:
 
   status   best effort, newest wins. A lost status is replaced 200 ms later,
            so it is never resent (that is what made TCP outages longer).
+  tracks   the same class, its own packet kind and sequence: a snapshot of
+           moving obstacles (nodes/track_share.py) is replaced by the next
+           one 500 ms later. On the reliable stream a lost one would be
+           resent for up to max_age_s, delivering a claim about where a
+           walker was ten seconds ago in front of every newer one.
   tasks,   reliable and in order per sender: sequence numbers, cumulative
   intent   acks, resend until acked. The allocator (commsim/core/protocol.py)
            relies on one sender's messages arriving in order, so a peer never
@@ -57,11 +62,15 @@ import fleet_radio  # noqa: E402
 
 STATUS_TOPIC = fleet_radio.STATUS_TOPIC
 INTENT_TOPIC = fleet_radio.INTENT_TOPIC
+TRACKS_TOPIC = fleet_radio.TRACKS_TOPIC
 TASKS_TOPIC = "/fleet/tasks"  # nodes/fleet_tasks.py TASKS_TOPIC (tests keep them equal)
 
 MAGIC = 0x5346          # "SF": SortBots Fleet
 VERSION = 1
-STATUS, DATA, ACK = 0, 1, 2
+# TRACKS (2026-12-06) is a new kind, not a new VERSION: a relay that
+# predates it counts the packet as bad and carries on, so a mixed fleet
+# still exchanges everything else.
+STATUS, DATA, ACK, TRACKS = 0, 1, 2, 3
 HEAD = struct.Struct("!HHB")               # magic, version, kind
 STATUS_H = struct.Struct("!HHBI")          # + seq
 DATA_H = struct.Struct("!HHBQIIB")         # + stream, seq, first held, topic
@@ -249,7 +258,8 @@ class Relay:
         self.robot_id = robot_id
         self.num = robot_num(robot_id)
         self.peers = list(peers)
-        self.topics = set(topics if topics is not None else (STATUS_TOPIC, TASKS_TOPIC, INTENT_TOPIC))
+        self.topics = set(topics if topics is not None
+                          else (STATUS_TOPIC, TASKS_TOPIC, INTENT_TOPIC, TRACKS_TOPIC))
         # Microseconds of wall clock at start: a restarted relay's stream id
         # is larger than its last one, so its peers can tell old from new.
         stream = int(time.time() * 1e6) if stream is None else stream
@@ -257,6 +267,8 @@ class Relay:
         self.inb = {p: Inbox() for p in self.peers}
         self.seq = 0
         self.last: dict[str, int] = {}   # status: sender robot_id -> last seq published
+        self.tseq = 0
+        self.tlast: dict[str, int] = {}  # tracks: the same, on their own counter
         self.stats = {"sent": 0, "received": 0, "published": 0, "stale": 0, "bad": 0}
 
     def ours(self, topic: str, raw: str) -> bool:
@@ -271,6 +283,13 @@ class Relay:
         if topic == STATUS_TOPIC:
             pkt = STATUS_H.pack(MAGIC, VERSION, STATUS, self.seq) + payload
             self.seq = (self.seq + 1) & 0xFFFFFFFF
+            return [(p, pkt) for p in self.peers]
+        if topic == TRACKS_TOPIC:
+            pkt = STATUS_H.pack(MAGIC, VERSION, TRACKS, self.tseq) + payload
+            if len(pkt) > MAX_PACKET:
+                self.stats["bad"] += 1
+                return []
+            self.tseq = (self.tseq + 1) & 0xFFFFFFFF
             return [(p, pkt) for p in self.peers]
         pkts = [(p, self.out[p].push(TOPIC_CODE[topic], payload, now)) for p in self.peers]
         return [(p, pkt) for p, pkt in pkts if pkt is not None]
@@ -290,6 +309,9 @@ class Relay:
         if kind == STATUS and len(pkt) > STATUS_H.size:
             raw = self._status(pkt)
             return ([(STATUS_TOPIC, raw)] if raw is not None else []), []
+        if kind == TRACKS and len(pkt) > STATUS_H.size:
+            raw = self._newest(pkt, TRACKS_TOPIC, fleet_radio.parse_tracks, self.tlast)
+            return ([(TRACKS_TOPIC, raw)] if raw is not None else []), []
         if kind == DATA and len(pkt) > DATA_H.size:
             _, _, _, stream, seq, first, code = DATA_H.unpack_from(pkt)
             msgs, ack = self.inb[src].on_data(stream, seq, first, code, pkt[DATA_H.size:], now)
@@ -310,7 +332,12 @@ class Relay:
         return [], []
 
     def _status(self, pkt: bytes) -> str | None:
-        if STATUS_TOPIC not in self.topics:
+        return self._newest(pkt, STATUS_TOPIC, fleet_radio.parse_status, self.last)
+
+    def _newest(self, pkt: bytes, topic: str, parse, last_seen: dict[str, int]) -> str | None:
+        """A best-effort packet -> its payload, unless it is unreadable, our
+        own, or older than one already published from that sender."""
+        if topic not in self.topics:
             self.stats["bad"] += 1
             return None
         seq = STATUS_H.unpack_from(pkt)[3]
@@ -318,16 +345,16 @@ class Relay:
             raw = pkt[STATUS_H.size:].decode()
         except UnicodeDecodeError:
             raw = ""
-        st = fleet_radio.parse_status(raw)
+        st = parse(raw)
         if st is None or st["robot_id"] == self.robot_id:
             self.stats["bad"] += 1
             return None
         sender = st["robot_id"]
-        last = self.last.get(sender)
+        last = last_seen.get(sender)
         if last is not None and seq <= last and last - seq < RESTART_GAP:
             self.stats["stale"] += 1
             return None
-        self.last[sender] = seq
+        last_seen[sender] = seq
         self.stats["published"] += 1
         return raw
 
@@ -354,7 +381,7 @@ def load_bundle(path: Path) -> tuple[Addr, list[Addr], list[str]]:
     if bind[0] in ("0.0.0.0", ""):
         raise ValueError(f"{path}: bind {conf['bind']} is every interface")
     topics = list(conf.get("topics", [STATUS_TOPIC]))
-    unknown = set(topics) - {STATUS_TOPIC, TASKS_TOPIC, INTENT_TOPIC}
+    unknown = set(topics) - {STATUS_TOPIC, TASKS_TOPIC, INTENT_TOPIC, TRACKS_TOPIC}
     if unknown:
         raise ValueError(f"{path}: not fleet topics: {sorted(unknown)}")
     return bind, [ep(p) for p in conf["peers"]], topics
@@ -389,6 +416,7 @@ def main(argv=None):
         # every peer's intent, so it keeps more than one for a late joiner;
         # explorers also re-publish theirs every tick a goal is live.
         INTENT_TOPIC: qos(10, True, latched=True),
+        TRACKS_TOPIC: qos(5, False),           # track_share: best effort, newest wins
     }
     bind, peers, topics = load_bundle(a.bundle / "fleet_udp.json")
 
