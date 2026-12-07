@@ -194,9 +194,9 @@ def test_real_camera_fps_flag():
     assert "--camera-fps" not in sm.build_argv(sm.REAL_RUN_DEFAULTS, "real")
 
 
-def test_the_recording_scenario_records_at_30_fps_with_nothing_else_on():
+def test_the_recording_scenario_records_with_nothing_else_on():
     sc = sm.get_scenario("real_map_record")
     argv = sm.launcher_argv(sc, sc["run"])
-    assert argv[argv.index("--camera-fps") + 1] == "30"
+    assert "--camera-fps" not in argv      # 15: 30 fps outran the SD card (2026-12-07)
     assert "--nav" not in argv and "--dynamic-seg" not in argv
     assert sc["capture"]["bag"] is True

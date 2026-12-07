@@ -1,14 +1,17 @@
 # Real-robot scenario — see real_map_fresh.yaml for the format. real_map_lite (mapping only,
-# nothing else on the Orin's CPU) plus the full recording and the camera at 30 fps: the run
-# a reconstruction is built from. Route and head use are what decide whether the passes close
-# into one map: docs/recording.md, "Recording for a reconstruction". The fallback if odometry
-# can't keep up at 30 fps is real_map_lite with record bag ticked (15 fps, the same otherwise).
+# nothing else on the Orin's CPU) plus the full recording: the run a reconstruction is built
+# from. Route and head use are what decide whether the passes close into one map:
+# docs/recording.md, "Recording for a reconstruction".
+# 15 fps, not 30 (2026-12-07): at 30 the bag grew 1.5 GB a minute (9.2 GB in 6 min) and the
+# SD card couldn't keep up. CPU was half idle, iowait 37-56%, and the video server,
+# NetworkManager and the drive path sat blocked on the card: no camera feed, a laggy pad.
+# The blur fix is the fixed 10 ms exposure (d435_real.yaml), not the frame rate.
 name: real_map_record
 
 title: Real robot — recording for a reconstruction
 description: >
-  A fresh map, mapping only, recording everything, camera at 30 fps (about 1.8 GB a minute:
-  check the disk). Drive at L1 with the head at its nav pose; tilt it for table tops only
+  A fresh map, mapping only, recording everything (about 0.9 GB a minute: check the
+  disk). Drive at L1 with the head at its nav pose; tilt it for table tops only
   while stopped, then C before driving on. Two laps of the room in the SAME direction, then
   paths across the middle that end on a stretch of the lap driven the lap's way. End where
   you began, facing the same way. Keep people out. Save from the Map button before stopping.
@@ -24,7 +27,7 @@ run:
   nav: false
   dynamic_seg: "off"
   odometry: cuvslam
-  camera_fps: "30"
+  camera_fps: "15"
 
 overrides: [resume]
 
