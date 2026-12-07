@@ -160,8 +160,12 @@ class DiffOdom:
     distances, heading from the gyro when it is live. Same x/y/yaw/vel surface as
     base_driver.WheelOdom, so /wheel_odom and base_status don't care which base it is."""
 
-    def __init__(self, track_width: float, yaw_source: str = "imu", imu_sign: float = 1.0):
+    def __init__(self, track_width: float, yaw_source: str = "imu", imu_sign: float = 1.0,
+                 forward_sign: float = 1.0):
         self.track = float(track_width)
+        # -1 when the robot's front is the board's back (configs/drive_base_ugv.yaml
+        # forward_sign): distance and speed flip; a turn is the same turn either way.
+        self.fwd = -1.0 if float(forward_sign) < 0 else 1.0
         self.yaw_source, self.imu_sign = yaw_source, float(imu_sign)
         self.x = self.y = self.yaw = 0.0
         self.vel = (0.0, 0.0, 0.0)
@@ -198,7 +202,7 @@ class DiffOdom:
             dl = dr = 0.0
         else:
             dl, dr = odl - last[0], odr - last[1]
-        ds = 0.5 * (dl + dr)
+        ds = self.fwd * 0.5 * (dl + dr)
         still = abs(vl) < STILL_MPS and abs(vr) < STILL_MPS and dl == 0.0 and dr == 0.0
         if self.yaw_source == "imu" and self.gyro_live and still:
             # Standing still: the gyro's reading is its bias, and the heading doesn't move.
@@ -215,7 +219,7 @@ class DiffOdom:
         self.x += ds * math.cos(mid)
         self.y += ds * math.sin(mid)
         self.yaw = math.atan2(math.sin(self.yaw + dyaw), math.cos(self.yaw + dyaw))
-        self.vel = (0.5 * (vl + vr), 0.0, w)
+        self.vel = (self.fwd * 0.5 * (vl + vr), 0.0, w)
 
 
 class UgvDrive:
@@ -238,7 +242,8 @@ class UgvDrive:
         self.board, self.missing = "unknown", []
         self.estop = False
         self.odom = DiffOdom(cfg.get("track_width_m", 0.172), cfg.get("yaw_source", "imu"),
-                             cfg.get("imu_yaw_sign", 1))
+                             cfg.get("imu_yaw_sign", 1), cfg.get("forward_sign", 1))
+        self.fwd = self.odom.fwd
         self.read_errors = 0
 
     # -- the same surface as base_driver.Drive -------------------------------------------
@@ -382,7 +387,8 @@ class UgvDrive:
         a = float(self.cfg.get("estop_decel_mps2" if hard else "accel_mps2", 2.5 if hard else 0.8)) * dt
         al = math.radians(float(self.cfg.get("alpha_dps2", 180)) * (3.0 if hard else 1.0)) * dt
         self.vel = (ramp(self.vel[0], tx, a), ramp(self.vel[1], tw, al))
-        line = drive_cmd(*self.vel)
+        # self.vel is in the robot's frame; the board's X is along its own front.
+        line = drive_cmd(self.fwd * self.vel[0], self.vel[1])
         if line != self.sent or now - self.sent_at >= RESEND_S:
             if not self._send(line, now):
                 return

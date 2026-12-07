@@ -6,6 +6,7 @@ import math
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -252,3 +253,18 @@ def test_gyro_bias_is_learned_standing_still_and_subtracted_moving():
     for i in range(1, 51):                                # 1 s straight: gyro still reads the bias
         o.step({"odl": i * 0.01, "odr": i * 0.01, "L": 0.5, "R": 0.5, "gz": 0.004, "az": 1.0}, 0.02)
     assert abs(o.yaw) < 1e-4
+
+
+def test_forward_sign_flips_drive_and_distance_not_turns(tmp_path):
+    d, link = booted(tmp_path, forward_sign=-1)
+    t = 0.02
+    for _ in range(100):
+        t += DT
+        d.command(0.2, 0.0, 0.5, t)
+        d.tick(t, DT)
+    last = drives(link)[-1]
+    assert last["X"] == -0.2 and last["Z"] == 0.5          # board backwards = robot forwards
+    o = ub.DiffOdom(0.172, "wheels", 1.0, forward_sign=-1)
+    o.step({"odl": 0.0, "odr": 0.0}, 0.02)
+    o.step({"odl": -0.1, "odr": -0.1, "L": -0.5, "R": -0.5}, 0.02)
+    assert o.x == pytest.approx(0.1) and o.vel[0] == pytest.approx(0.5) and o.yaw == 0.0

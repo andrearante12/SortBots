@@ -9,6 +9,12 @@ type: waveshare_ugv
 # another USB serial device can't renumber it.
 port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_58A6068939-if00
 
+# Which end is the front. -1: the robot's front is the driver board's back, so W drove it
+# backwards (reported driving it from the operator view, 2026-12-06). Flips forward
+# commands and the wheel odometry's distance; turning is unaffected (a left turn is a left
+# turn whichever end leads).
+forward_sign: -1
+
 # Firmware geometry for main type 2 (UGV Rover): its T:13 command splits X/Z into left/right
 # wheel speeds with this track width, and wheel odometry turns the other way with it. Skid
 # steer slips in a turn, so heading comes from the IMU's gyro when it is live (yaw_source).
