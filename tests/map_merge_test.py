@@ -22,7 +22,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "nodes"))
 
-from map_fuse import GridInfo, Transform2D, fuse_grids  # noqa: E402
+from map_fuse import GridInfo, PublishGate, Transform2D, fuse_grids, same_grid  # noqa: E402
 
 IDENTITY = Transform2D(0.0, 0.0, 0.0)
 
@@ -145,6 +145,71 @@ def test_ninety_degree_yaw_rotates_the_source_into_the_output_frame():
 def test_fuse_grids_rejects_an_empty_source_list():
     with pytest.raises(ValueError):
         fuse_grids([], resolution=1.0)
+
+
+# -- when /map goes out (nodes/map_merge.py's _tick) ------------------------
+
+def test_same_grid_is_cell_for_cell_and_needs_the_same_geometry():
+    info = GridInfo(resolution=0.05, origin_x=0.0, origin_y=0.0, width=3, height=2)
+    a = np.array([[0, 100, -1], [0, 0, 0]], dtype=np.int8)
+    assert same_grid((a, info), a.copy(), info)
+    b = a.copy()
+    b[1, 2] = 100
+    assert not same_grid((a, info), b, info)
+    moved = GridInfo(resolution=0.05, origin_x=0.05, origin_y=0.0, width=3, height=2)
+    assert not same_grid((a, info), a.copy(), moved)
+    assert not same_grid(None, a, info)          # nothing held yet
+    wider = GridInfo(resolution=0.05, origin_x=0.0, origin_y=0.0, width=2, height=3)
+    assert not same_grid((a, info), a.reshape(3, 2), wider)
+
+
+def test_gate_fuses_on_a_change_and_only_resends_in_between():
+    gate = PublishGate(resend_s=5.0)
+    assert gate.decide(("robot_0", 1), now=10.0) == "fuse"        # the first grid
+    gate.sent(("robot_0", 1), now=10.0)
+    assert gate.decide(("robot_0", 1), now=11.0) is None          # unchanged: quiet
+    assert gate.decide(("robot_0", 1), now=14.9) is None
+    assert gate.decide(("robot_0", 1), now=15.0) == "resend"      # the keep-alive
+    gate.sent(("robot_0", 1), now=15.0)
+    assert gate.decide(("robot_0", 1), now=16.0) is None
+    assert gate.decide(("robot_0", 2), now=16.0) == "fuse"        # a changed grid: at once
+    gate.sent(("robot_0", 2), now=16.0)
+    assert gate.decide((("robot_0", 2), ("robot_1", 1)), now=16.5) == "fuse"   # a robot joined
+
+
+def test_gate_with_no_resend_period_sends_every_tick_as_it_always_did():
+    gate = PublishGate()                           # configs/map_merge.yaml's 0: the sim
+    assert gate.decide("a", now=0.0) == "fuse"
+    gate.sent("a", now=0.0)
+    for t in (1.0, 2.0, 3.0):
+        assert gate.decide("a", now=t) == "resend"
+        gate.sent("a", now=t)
+
+
+def test_unchanged_inputs_fuse_to_the_same_grid_which_is_why_skipping_is_safe():
+    data = np.random.default_rng(3).choice(np.array([-1, 0, 100], dtype=np.int8), size=(40, 60))
+    info = GridInfo(resolution=0.05, origin_x=-1.0, origin_y=2.0, width=60, height=40)
+    src = [(data, info, Transform2D(1.5, -0.5, 0.3))]
+    first, first_info = fuse_grids(src, 0.05, keep_in=[(4.0, 4.0)], margin=1.0)
+    again, again_info = fuse_grids(src, 0.05, prev_info=first_info, keep_in=[(4.0, 4.0)], margin=1.0)
+    assert again_info == first_info and np.array_equal(again, first)
+
+
+def test_the_message_cells_are_the_grid_row_by_row():
+    """map_merge._publish packs the grid from its bytes; the cells must be what .tolist() gave."""
+    import array
+    grid = np.array([[0, 100, -1], [50, -1, 0]], dtype=np.int8)
+    cells = array.array("b")
+    cells.frombytes(np.ascontiguousarray(grid, dtype=np.int8).tobytes())
+    assert cells.tolist() == grid.reshape(-1).tolist() == [0, 100, -1, 50, -1, 0]
+
+
+def test_the_real_overlay_only_slows_the_unchanged_resend():
+    import yaml
+    base = yaml.safe_load((REPO_ROOT / "configs" / "map_merge.yaml").read_text())
+    real = yaml.safe_load((REPO_ROOT / "configs" / "map_merge_real.yaml").read_text())
+    assert base["resend_unchanged_s"] == 0.0       # the sim: every tick
+    assert set(real) == {"resend_unchanged_s"} and 0 < real["resend_unchanged_s"] <= 10
 
 
 if __name__ == "__main__":

@@ -595,6 +595,9 @@ def _make_per_robot_actions(
             # startup, leaving every costmap without a map (2026-10-25).
             "--keep-in=" + ";".join(
                 f"{x},{y}" for x, y, _ in (_spawn_pose(scene, rid) for rid in robot_ids)),
+            # An unchanged /map less often on the Orin (configs/map_merge_real.yaml).
+            *(["--overlay", os.path.join(REPO_ROOT, "configs", "map_merge_real.yaml")]
+              if platform == "real" else []),
             # Required, not cosmetic: this node rebroadcasts a TF edge onto
             # /tf (see its own _tick()), so its clock must agree with the
             # rest of the sim-time-stamped tree — see nodes/map_merge.py's

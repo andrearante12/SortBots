@@ -1,0 +1,10 @@
+# The real robot's map_merge overrides, merged over configs/map_merge.yaml
+# (nodes/map_merge.py --overlay; sortbots_bringup.launch.py passes it on platform:=real).
+
+# An unchanged /map every 5 s, not every second (2026-12-07). On a saved map the robot only
+# localizes on (real_nav) the grid never changes, and each copy cost the Orin three times
+# over: Nav2's global costmap took the whole map in and re-inflated it, fleet_tasks rebuilt
+# its distance grid, and rosbridge turned every cell into JSON for each browser. A changed
+# grid still goes out on the next tick. The price: a second operator tab opened mid-run
+# waits up to 5 s for its map instead of 1.
+resend_unchanged_s: 5.0

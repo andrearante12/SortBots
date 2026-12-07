@@ -156,5 +156,39 @@ def fuse_grids(
     return fused, out_info
 
 
+def same_grid(a: tuple[np.ndarray, GridInfo] | None, data: np.ndarray, info: GridInfo) -> bool:
+    """Whether a grid just received is cell for cell the one already held."""
+    return a is not None and a[1] == info and np.array_equal(a[0], data)
+
+
+class PublishGate:
+    """What nodes/map_merge.py does with the fused grid on a tick: "fuse" it again (an input
+    changed), "resend" the last one as it is (nothing changed and `resend_s` has passed), or
+    None. `sig` is anything that compares equal exactly when the inputs are the same.
+
+    Before 2026-12-07 every tick fused and published. On a map that is only being read
+    (localization) that sent the same grid once a second, and each copy made Nav2's global
+    costmap take the whole map in again and re-inflate it, fleet_tasks rebuild its distance
+    grid, and rosbridge serialise it to JSON for every browser. `resend_s` 0 still resends
+    every tick (the sim, configs/map_merge.yaml); the resend is there at all because /map
+    being latched reaches a late DDS subscriber but not a second browser tab: rosbridge
+    doesn't replay a topic it already subscribes to (as with /map_anchors, map_merge.py)."""
+
+    def __init__(self, resend_s: float = 0.0):
+        self.resend_s = float(resend_s)
+        self._sig = None
+        self._sent_at: float | None = None
+
+    def decide(self, sig, now: float) -> str | None:
+        if self._sent_at is None or sig != self._sig:
+            return "fuse"
+        if now - self._sent_at >= self.resend_s:
+            return "resend"
+        return None
+
+    def sent(self, sig, now: float) -> None:
+        self._sig, self._sent_at = sig, now
+
+
 def yaw_from_quaternion(x: float, y: float, z: float, w: float) -> float:
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))

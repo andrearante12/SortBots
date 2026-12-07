@@ -43,7 +43,9 @@ Watch it work:
 from __future__ import annotations
 
 import argparse
+import array
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -58,7 +60,8 @@ from rclpy.utilities import remove_ros_args
 from tf2_msgs.msg import TFMessage
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from map_fuse import GridInfo, Transform2D, fuse_grids, yaw_from_quaternion  # noqa: E402
+from map_fuse import (GridInfo, PublishGate, Transform2D, fuse_grids,  # noqa: E402
+                      same_grid, yaw_from_quaternion)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "map_merge.yaml"
@@ -86,6 +89,7 @@ DEFAULTS = {
     "publish_period_s": 1.0,
     "occupied_thresh": 50,
     "spawn_margin_m": 4.0,
+    "resend_unchanged_s": 0.0,
 }
 
 
@@ -106,7 +110,10 @@ class MapMergeNode(Node):
         self.cfg = cfg
         self.keep_in = keep_in or []
         self._grids: dict[str, tuple[np.ndarray, GridInfo]] = {}
+        self._grid_seq: dict[str, int] = {}     # counts each robot's grid CHANGES, for _gate
         self._prev_out_info: GridInfo | None = None
+        self._gate = PublishGate(cfg["resend_unchanged_s"])
+        self._last_msg: OccupancyGrid | None = None
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -134,7 +141,12 @@ class MapMergeNode(Node):
                 height=msg.info.height,
             )
             data = np.asarray(msg.data, dtype=np.int8).reshape(info.height, info.width)
+            # RTAB-Map sends its grid again whether or not a cell moved; only a grid that
+            # differs is a reason to fuse again (map_fuse.PublishGate).
+            if same_grid(self._grids.get(robot_id), data, info):
+                return
             self._grids[robot_id] = (data, info)
+            self._grid_seq[robot_id] = self._grid_seq.get(robot_id, 0) + 1
 
         return _on_map
 
@@ -187,6 +199,21 @@ class MapMergeNode(Node):
         if not sources:
             return
 
+        # The same grids at the same anchors fuse to the same /map: don't work it out
+        # again, and send the last one only as often as resend_unchanged_s asks. The
+        # steady clock: a keep-alive is about how long a browser waits, in wall time.
+        sig = tuple((rid, self._grid_seq[rid], a.transform.translation.x, a.transform.translation.y,
+                     a.transform.rotation.x, a.transform.rotation.y, a.transform.rotation.z,
+                     a.transform.rotation.w) for rid, a in zip(fused_ids, anchors))
+        todo = self._gate.decide(sig, time.monotonic())
+        if todo is None:
+            return
+        if todo == "resend":
+            self._last_msg.header.stamp = now
+            self.map_pub.publish(self._last_msg)
+            self._gate.sent(sig, time.monotonic())
+            return
+
         resolution = sources[0][1].resolution
         fused, out_info = fuse_grids(
             sources, resolution, self.cfg["occupied_thresh"], self._prev_out_info,
@@ -209,6 +236,7 @@ class MapMergeNode(Node):
             self._last_fuse_sig = sig
         self._prev_out_info = out_info
         self._publish(fused, out_info)
+        self._gate.sent(sig, time.monotonic())
 
     def _publish(self, data: np.ndarray, info: GridInfo):
         msg = OccupancyGrid()
@@ -222,8 +250,13 @@ class MapMergeNode(Node):
         origin.position.x = float(info.origin_x)
         origin.position.y = float(info.origin_y)
         msg.info.origin = origin
-        msg.data = data.reshape(-1).tolist()
+        # The cells as the int8 array the message stores, in one copy. `.tolist()` made a
+        # Python int per cell for rclpy to pack back into this same array.
+        cells = array.array("b")
+        cells.frombytes(np.ascontiguousarray(data, dtype=np.int8).tobytes())
+        msg.data = cells
         self.map_pub.publish(msg)
+        self._last_msg = msg
 
 
 def main() -> None:
@@ -247,6 +280,8 @@ def main() -> None:
         help="Comma-separated robot ids to fuse, e.g. robot_0,robot_1.",
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--overlay", type=Path, default=None,
+                        help="YAML whose keys override --config's (configs/map_merge_real.yaml)")
     parser.add_argument(
         "--keep-in",
         default="",
@@ -257,6 +292,9 @@ def main() -> None:
 
     robot_ids = [r.strip() for r in args.robot_ids.split(",") if r.strip()]
     cfg = load_config(args.config)
+    if args.overlay and args.overlay.exists():
+        with open(args.overlay) as f:
+            cfg.update(yaml.safe_load(f) or {})
     keep_in = [tuple(float(v) for v in p.split(",")) for p in args.keep_in.split(";") if p.strip()]
 
     rclpy.init(args=sys.argv)
