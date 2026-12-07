@@ -51,8 +51,11 @@ fi
 
 NAME="nav_$(date +%Y%m%d_%H%M%S)_$LABEL"
 OUT="$REPO_ROOT/data/recordings/$NAME"
-OPTS=(--no-images --no-compress --no-db)
-[[ "$FULL" == "true" ]] && OPTS=()
+# --duration-s: the recorder also stops by itself a little after this script would have
+# stopped it. Run over SSH, a dropped connection kills this script mid-wait, and a recorder
+# nobody stops fills the SD card down to its 5 GB floor.
+OPTS=(--duration-s "$((SECONDS_N + 45))")
+[[ "$FULL" == "true" ]] || OPTS+=(--no-images --no-compress --no-db)
 
 "$SCRIPT_DIR/jetson.sh" record start "$NAME" "${OPTS[@]}" "${EXTRA[@]}" || exit 1
 
