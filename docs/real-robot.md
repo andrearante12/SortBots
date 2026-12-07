@@ -312,6 +312,38 @@ is empty, because there is no `odom_info`.
 - cuVSLAM on the D435: the default, but benched offline only (above). Compare against `real_tasks_cpu`.
 - Mesh radios (see [Fleet comms](commsim.md)).
 
+## The fleet hub: one page for every robot
+
+**http://nucbox.tail0d28f9.ts.net:8081/** shows every real robot in one operator view.
+- **What runs where:** `scripts/hub.sh` runs `serve.py --hub`, as a systemd user service on
+  `nucbox`. Each robot still runs its own stack and console. The robots are
+  `configs/consoles.yaml`'s real entries that name a `robot:`.
+- **How the page connects:** it opens one rosbridge connection per robot (that console's
+  host, port 9090).
+  - A robot's `/<id>/…` topics go to its own connection.
+  - Global topics (`/tf`, `/map_anchors`, `/map`, `/fleet/*`) are subscribed on every
+    connection, and published only on the first.
+  - `/map`: each robot runs its own `map_merge`, so the page draws the selected robot's
+    (else the first robot's).
+- **Cameras:** frames come through the hub's `/api/snapshot`, which asks that robot's own
+  console.
+- **Only what the page asks for crosses the network,** so robot DDS traffic stays on each
+  Jetson (localhost-only discovery is unchanged).
+- **Still on each robot's own console:** scenarios, maps and power off. The hub has no
+  control API and refuses power off.
+- **The browser needs the tailnet,** since it connects to the robots' rosbridges directly.
+
+```bash
+scripts/hub.sh install      # on nucbox: systemd --user service (linger is on there)
+scripts/hub.sh status | logs | stop
+```
+
+**rosbridge never replays a latched `/tf_static` to a page that connects later** (probed
+2026-12-06), whether or not transient-local durability is asked for. A robot whose fixed TF
+links reach the page only that way shows offline on the hub. That's why `map_merge.py` repeats
+its anchors on `/map_anchors`. The support robot's `nodes/static_tf.py` does the same, and
+publishes `/tf_static` once for ROS itself.
+
 ## The support robot (Waveshare UGV, `robot_1`)
 
 The second real robot, added 2026-12-03: a Waveshare UGV Rover (6-wheel skid steer) with its

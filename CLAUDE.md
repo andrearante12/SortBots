@@ -87,7 +87,10 @@ New UI is a view, panel or popover inside it, built on its CSS tokens, its
 light/dark theme and `webui/tests/operator_test.mjs`. Never a new standalone HTML
 page, a second HTTP server, or another port. A backend feature exposes `/api/...`
 routes on serve.py or ROS topics over rosbridge, and the operator view renders
-it. The old per-robot dashboard (`index.html` + `app.js`) was deleted 2026-10-23;
+it. The fleet hub (`serve.py --hub` on nucbox, `scripts/hub.sh`, `webui/hub.py`) serves the same
+page for every real robot at http://nucbox.tail0d28f9.ts.net:8081/: one rosbridge per robot,
+routed by topic prefix in `operator.js` (`docs/real-robot.md`, "The fleet hub"). The old
+per-robot dashboard (`index.html` + `app.js`) was deleted 2026-10-23;
 don't bring a second page back. A tool that shipped its own page gets folded into the operator view, not kept
 beside it: commsim's live demo became the Comms overlay (2026-10-23).
 
