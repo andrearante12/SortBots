@@ -42,6 +42,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import movers  # noqa: E402
+
 DEFAULTS = {
     "voxel_m": 0.04,
     "decimate": 2,          # every Nth depth pixel each way; a keyframe overlaps its neighbours anyway
@@ -391,10 +394,17 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     if not frames:
         raise DropModelError("the keyframe set has no depth")
     tally = _Tally()
+    n_masked = 0
     for n, f in enumerate(frames):
         if should_stop and should_stop():
             raise InterruptedError("cancelled")
         d = np.asarray(Image.open(ds_dir / f["depth_file_path"]), dtype=np.float32) * scale
+        # What moves (splat/movers.py) is not the room: a chair's cubes would keep its
+        # gaussians through Clean, and a chair seat is flat enough to be offered as a drop.
+        m = movers.load(ds_dir, f, (d.shape[1], d.shape[0]))
+        if m is not None:
+            d = np.where(m, 0.0, d)
+            n_masked += 1
         try:
             rgb = np.asarray(Image.open(ds_dir / f["file_path"]).convert("RGB"))
         except OSError:
@@ -405,6 +415,8 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
         if n and n % 200 == 0:
             log(f"  {n}/{len(frames)} keyframes")
     tally.reduce()
+    if n_masked:
+        log(f"  movers masked out of {n_masked} keyframes")
     total = len(tally.keys)
     keep = tally.views >= int(c["min_views"])
     ijk = _unpack(tally.keys[keep])
@@ -453,6 +465,7 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
         "bounds": {"min": (lo * voxel).round(4).tolist(), "max": (hi * voxel).round(4).tolist()},
         "keyframes": len(frames),
         "poses": (poses_from or "corrected") if poses is not None else "dataset",
+        "masked_frames": n_masked,
         "params": {k: c[k] for k in DEFAULTS},
         "surfaces": surfaces,
     }

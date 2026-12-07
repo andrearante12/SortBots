@@ -30,7 +30,10 @@ surface_classes: [table]
 
 detector:
   model: models/yolo_world.onnx    # the class list in the same order as the export
-  classes: [person, forklift, pallet jack, robot, box, cart, pallet, trolley, bin, table]
+  # chair (2026-12-07): masked only offline, out of splat builds (splat/movers.py,
+  # configs/splat.yaml mask.classes); the robot still maps chairs. Appended last for the
+  # same reason as table: an older export keeps working on the classes it has.
+  classes: [person, forklift, pallet jack, robot, box, cart, pallet, trolley, bin, table, chair]
   size: 640
 segmenter:
   # NanoSAM with the PPHGV2-B1 encoder (huggingface.co/dragonSwing/nanosam,

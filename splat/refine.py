@@ -268,6 +268,8 @@ def refine(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, log=print) -
                 gt = kf.rgb[i].float()[None] / 255.0
                 out, _, info = _render(params, kf.viewmat[i:i + 1], kf.K[i:i + 1], kf.w, kf.h, "RGB+ED")
             rgb = out[..., :3].clamp(0, 1)
+            if not on_view:
+                gt = kf.unmasked(i, gt, rgb)
             strategy.step_pre_backward(params, optimizers, state, step, info)
             l1 = (rgb - gt).abs().mean()
             s = T.ssim(rgb.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), window)

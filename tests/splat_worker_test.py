@@ -661,3 +661,45 @@ def test_a_failed_refine_leaves_the_splat_as_trained(env, tmp_path):
     assert job.state == "done" and "refine" not in job.result
     assert (job.dir / "model.splat").stat().st_size == 32 * 2
     assert "the splat stays as trained" in job.log_path.read_text()
+
+
+# --- masks of what moves (splat/movers.py) ---------------------------------------
+
+def test_masks_are_built_before_the_drop_model_only_when_enabled(env, monkeypatch):
+    order = []
+    fake_dropmodel(monkeypatch, order)
+
+    def build(ds_dir, cfg=None, log=print, should_stop=None):
+        order.append("masks")
+        assert "enabled" not in cfg and cfg["grow_px"] == 4
+        return {"frames": 2, "masked": 1, "classes": {"chair": 1}, "pixels_frac": 0.1}
+    monkeypatch.setattr(W.movers, "build", build)
+    seed_map(env["maps"], "wh")
+    w = env["make"]()
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done" and order == [{}] and "masks" not in job.result   # off by default
+    order.clear()
+    w.cfg = {**w.cfg, "mask": {"enabled": True, "grow_px": 4}}
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert order[0] == "masks" and len(order) == 2
+    assert "masks: 1/2 keyframes, chair 1" in job.log_path.read_text()
+
+
+def test_masks_that_cannot_be_built_do_not_fail_the_job(env, monkeypatch):
+    fake_dropmodel(monkeypatch, [])
+
+    def build(ds_dir, cfg=None, log=print, should_stop=None):
+        (Path(ds_dir) / W.movers.MASK_DIR).mkdir()
+        raise W.movers.MoversError("models/yolo_world.onnx is missing")
+    monkeypatch.setattr(W.movers, "build", build)
+    seed_map(env["maps"], "wh")
+    w = env["make"]()
+    w.cfg = {**w.cfg, "mask": {"enabled": True}, "worker": {**w.cfg["worker"], "keep_dataset": True}}
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert "building unmasked" in job.log_path.read_text()
+    assert not (job.dir / "dataset" / W.movers.MASK_DIR).exists()     # no half-written masks

@@ -82,6 +82,7 @@ import clean  # noqa: E402
 import dropmodel  # noqa: E402
 import extract  # noqa: E402
 import maps_lib  # noqa: E402
+import movers  # noqa: E402
 
 CONFIG = REPO_ROOT / "configs" / "splat.yaml"
 NAME_RX = maps_lib.NAME_RX
@@ -566,6 +567,24 @@ class Worker:
         log(f"keyframe set: {len(t['frames'])} frames, {t['init_points']} init points, "
             f"anchored with spawn.{scene}")
         shutil.rmtree(export_dir, ignore_errors=True)   # frames are hardlinked
+
+        # -- masking ------------------------------------------------------
+        # People, carts and chairs out of every keyframe before anything reads one
+        # (splat/movers.py): the drop model, the trainer and refine all honour the masks.
+        # Never a reason to fail the job: without the models the build is what it was.
+        mcfg = dict(self.cfg.get("mask") or {})
+        if mcfg.pop("enabled", False):
+            log("masks (splat/movers.py)")
+            try:
+                m = movers.build(ds_dir, mcfg, log=log, should_stop=lambda: job.cancel_requested)
+                job.result = {**job.result, "masks": {k: m[k] for k in ("masked", "frames", "classes")}}
+                log(f"masks: {m['masked']}/{m['frames']} keyframes, "
+                    + (", ".join(f"{k} {v}" for k, v in m["classes"].items()) or "nothing found"))
+            except InterruptedError:
+                raise Cancelled()
+            except (movers.MoversError, ValueError, OSError) as e:
+                log(f"masks failed ({e}); building unmasked")
+                shutil.rmtree(ds_dir / movers.MASK_DIR, ignore_errors=True)
 
         # -- modeling ----------------------------------------------------
         drop_cfg = dict(self.cfg.get("drop") or {})

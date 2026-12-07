@@ -303,3 +303,30 @@ def test_cameras_of_another_recording_are_refused(tmp_path):
     assert D.load_poses(pf, frames) is None
     with pytest.raises(D.DropModelError):
         D.build(ds, tmp_path / "out", CFG, log=lambda m: None, poses=true[:-1])
+
+
+def test_a_masked_object_is_not_in_the_model(tmp_path):
+    """splat/movers.py's masks: with the table masked in every keyframe there are no cubes
+    at its height and nothing to drop on; the floor around it stays."""
+    import movers
+    ds = tmp_path / "ds"
+    make_dataset(ds, ghost=False)
+    meta = json.loads((ds / "transforms.json").read_text())
+    scale, zlo, zhi = 0.001, 0.2, 0.9
+    (ds / movers.MASK_DIR).mkdir()
+    for f in meta["frames"]:
+        d = np.asarray(Image.open(ds / f["depth_file_path"]), np.float32) * scale
+        pts, _ = D.frame_points(d, None, f, {**D.DEFAULTS, "decimate": 1, "edge_frac": 1e9})
+        # every pixel whose point is between the floor and just over the table top
+        T = np.array(f["transform_matrix"])
+        v, u = np.nonzero((d >= D.DEFAULTS["depth_min"]) & (d <= D.DEFAULTS["depth_max"]))
+        cam = np.column_stack([(u - f["cx"]) / f["fl_x"] * d[v, u], (v - f["cy"]) / f["fl_y"] * d[v, u], d[v, u]])
+        z = (cam @ T[:3, :3].T + T[:3, 3])[:, 2]
+        m = np.zeros(d.shape, bool)
+        m[v[(z > zlo) & (z < zhi)], u[(z > zlo) & (z < zhi)]] = True
+        Image.fromarray(m.astype(np.uint8) * 255).save(movers.mask_path(ds, f))
+    s = D.build(ds, tmp_path / "out", log=lambda *_: None)
+    assert s["masked_frames"] == len(meta["frames"])
+    assert s["surfaces"] == []
+    rec = np.fromfile(tmp_path / "out" / "drop.bin", dtype=D.BIN_DTYPE)
+    assert len(rec) > 100                                   # the floor
