@@ -131,6 +131,9 @@ LOCATOR_TOP_UP_M, LOCATOR_APPROACHES = 0.03, 2
 # A guessed top out of flat reach: drive up so it is this far from the pan axis (mid ALIGN_RADII_M,
 # where the head looking down reads a top marker) and look again rather than give up.
 LOCATOR_GUESS_R_M = 0.24
+# A box lying on its side (its locator faces up): its marked side face is taken as this far under
+# the locator's face for the line-up; the look after the move measures the real one.
+LYING_SIDE_DOWN_M = 0.05
 ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
 # approach_any_marker: a marker that isn't a package's this near the pan axis is the robot's own
 # (one on its body, 16 cm off and 5 cm under the arm, was "driven up to": a 101 deg turn, and
@@ -2546,6 +2549,24 @@ class PickCore:
         where = {b: (T @ np.append(np.median([m["centre"] for m in es], 0), 1.0))[:3] + [0.0, 0.0, LOCATOR_TOP_UP_M]
                  for b, es in by.items()}
         box = min(where, key=lambda b: float(np.hypot(where[b][0] - head_cam.PAN_AXIS_X_M, where[b][1])))
+        # A locator facing UP means the box lies on its side, its top marker on a side face
+        # (box 10 on the seh3040 table, 2026-12-07: lined up for a top 24 cm out at -75 deg, it
+        # then found marker 10 upright at the head's limit, turned 74 deg and lost it). Line up
+        # for a side face in front of the arm instead, assuming the marked side faces the robot;
+        # the look after the move finds which way it really faces.
+        nrm = [m["normal"] for m in by[box] if m.get("normal") is not None]
+        n_up = T[:3, :3] @ np.median(nrm, 0) if nrm else None
+        if n_up is not None and face_elev(n_up) >= 90.0 - FACE_TOP_DEG:
+            c = where[box] - [0.0, 0.0, LOCATOR_TOP_UP_M + LYING_SIDE_DOWN_M]
+            back = np.array([head_cam.PAN_AXIS_X_M - c[0], -c[1], 0.0])
+            n = back / max(1e-6, float(np.linalg.norm(back)))
+            self.marker_id, self.find_ids = box, None
+            st["approach"] = (box, c, n)
+            st["flag"] = "HELD"
+            self.box(box, "picking")
+            self.say(f"box {box} lies on its side (its side marker faces up), {np.hypot(*c[:2]) * 100:.0f} cm off: "
+                     "lining up in front of the arm to find its top marker on a side", 1e9)
+            return True
         self.marker_id, self.find_ids = box, None
         for b in where:
             if b != box and st["boxes"].get(b) is None:

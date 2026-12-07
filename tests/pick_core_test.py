@@ -1967,3 +1967,26 @@ def test_a_sweep_that_finds_no_spot_says_why_once():
     core, *_, reports = _spot_core(tilt_deg=20.0)
     assert core.survey_surface() == "refused"
     assert "isn't level" in reports[-1][1] and "ways round the arm" in reports[-1][1], reports[-1]
+
+
+def test_a_side_marker_facing_up_lines_up_for_a_side_face_not_a_top():
+    # 2026-12-07, seh3040: box 10 lay on its side on the table, its locator (marker 0) facing
+    # up. Taken as a side marker, the pick lined up for a top 24 cm out at -75 deg, then found
+    # marker 10 upright at the head's limit and lost it.
+    np = __import__("numpy")
+    said = []
+    core = types.SimpleNamespace(st={"boxes": {}}, say=lambda t, *a: said.append(t), box=lambda *a: None,
+                                 aim_head_at=lambda p: None, unloading=False, in_basket=lambda e: False)
+    T = np.eye(4)
+    up = [{"id": 0, "centre": [0.45, -0.30, 0.10], "normal": [0.0, 0.0, 1.0]}]
+    assert pc.PickCore.locate(core, up, T)
+    box, c, n = core.st["approach"]
+    assert box == 10 and abs(n[2]) < 1e-9
+    # the normal points from the box back toward the arm's pan axis
+    assert n[0] < 0 and n[1] > 0
+    assert "on its side" in said[-1]
+    # a locator on an upright box (facing sideways) is still a top-face line-up
+    core.st = {"boxes": {}}
+    side = [{"id": 0, "centre": [0.45, -0.30, 0.10], "normal": [-0.8, 0.6, 0.0]}]
+    assert pc.PickCore.locate(core, side, T)
+    assert len(core.st["approach"]) == 2
