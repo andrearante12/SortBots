@@ -257,6 +257,35 @@ def export(params, out_dir: Path, *, final: bool) -> int:
     return len(splat)
 
 
+def never_seen(unmasked: torch.Tensor, total: torch.Tensor, min_px: float, min_frac: float) -> torch.Tensor:
+    """Which gaussians no unmasked pixel ever asked for. unmasked / total: each one's blending
+    weight summed over the unmasked pixels / over all pixels of every keyframe (seen_weight).
+    One that is drawn but (almost) only where keyframes are masked was never trained: it is
+    whatever the init cloud or a densification left where a chair stood, in any colour.
+    One that is drawn nowhere at all is not this rule's business (total 0: kept)."""
+    return (total > min_px) & ((unmasked < min_px) | (unmasked < min_frac * total))
+
+
+def seen_weight(params, kf: "Keyframes", viewmat_of) -> tuple[torch.Tensor, torch.Tensor]:
+    """(unmasked, total) blending weight per gaussian, in pixels, over all keyframes.
+    Rendered with a colour per gaussian that has a gradient: d(sum of a channel)/d(colour)
+    is exactly that gaussian's weight in the picture, occlusion included."""
+    n = len(params["means"])
+    unmasked = torch.zeros(n, device=params["means"].device)
+    total = torch.zeros_like(unmasked)
+    fixed = {"means": params["means"].detach(), "quats": params["quats"].detach(),
+             "scales": torch.exp(params["scales"].detach()),
+             "opacities": torch.sigmoid(params["opacities"].detach())}
+    for i in range(len(kf)):
+        c = torch.zeros(n, 3, device=unmasked.device, requires_grad=True)
+        out, _, _ = rasterization(colors=c, viewmats=viewmat_of(i), Ks=kf.K[i:i + 1],
+                                  width=kf.w, height=kf.h, packed=False, **fixed)
+        (out[0, ..., 0] * kf.keep[i]).sum().add(out[0, ..., 1].sum()).backward()
+        unmasked += c.grad[:, 0]
+        total += c.grad[:, 1]
+    return unmasked, total
+
+
 def write_progress(out_dir: Path, data: dict) -> None:
     tmp = out_dir / ".progress.json.tmp"
     tmp.write_text(json.dumps(data))
@@ -379,6 +408,19 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
             n = export(params, out_dir, final=False)
             print(f"snapshot at step {step}: {n} gaussians", flush=True)
 
+    dropped = None
+    if kf.keep is not None and cfg.get("mask_prune", True):
+        # Masked keyframes (splat/movers.py): take out what only ever showed where they
+        # are masked. On seh6040_4 that was loose blobs on the floor where chairs had
+        # stood, in white, pink and red (2026-12-07).
+        vm = (lambda i: pose.viewmat(kf.viewmat[i], i).detach()) if pose is not None \
+            else (lambda i: kf.viewmat[i:i + 1])
+        unmasked, total = seen_weight(params, kf, vm)
+        gone = never_seen(unmasked, total, float(cfg.get("mask_min_px", 4.0)),
+                          float(cfg.get("mask_min_frac", 0.05)))
+        dropped = int(gone.sum())
+        params = {k: v.detach()[~gone] for k, v in params.items()}
+        print(f"masks: {dropped} gaussians only ever seen where keyframes are masked, removed", flush=True)
     n = export(params, out_dir, final=True)
     moved = None
     if pose is not None:
@@ -397,6 +439,8 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
               "stopped": _stop}
     if moved:
         result["pose_correction"] = moved
+    if dropped is not None:
+        result["mask_pruned"] = dropped
     write_progress(out_dir, {**result, "loss": round(loss_ema or 0, 5), "eta_s": 0})
     print(f"done: {n} gaussians, psnr {result['psnr']}", flush=True)
     return result

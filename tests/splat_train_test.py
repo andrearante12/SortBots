@@ -36,3 +36,10 @@ def test_correction_is_in_the_cameras_own_frame_and_has_a_gradient():
     (p.viewmat(torch.linalg.inv(c2w), 1)[0] @ pt)[:3].square().sum().backward()
     assert p.t.grad[1].abs().sum() > 0 and p.r.grad[1].abs().sum() > 0
     assert p.t.grad[0].abs().sum() == 0 and p.r.grad[0].abs().sum() == 0
+
+
+def test_a_gaussian_seen_only_where_keyframes_are_masked_is_dropped():
+    #                        trained   under a chair   mostly masked   wall behind   drawn nowhere
+    unmasked = torch.tensor([900.0,    0.5,            20.0,           300.0,        0.0])
+    total = torch.tensor([   1000.0,   400.0,          900.0,          1000.0,       0.0])
+    assert T.never_seen(unmasked, total, 4.0, 0.05).tolist() == [False, True, True, False, False]

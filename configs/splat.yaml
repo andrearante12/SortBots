@@ -73,6 +73,12 @@ train:
   pose_opt: true
   pose_lr: 5.0e-5          # Adam, decayed 100x over the run like the means
   pose_start_iter: 1000    # not before there is a scene to register against
+  # Only when the keyframes are masked (mask: below). At the end, a gaussian that is drawn
+  # but under mask_min_px pixels of it, or under mask_min_frac of it, ever fell on an
+  # unmasked pixel was never trained (the spot a chair stood on): removed.
+  mask_prune: true
+  mask_min_px: 4.0         # summed over all keyframes, at the training resolution
+  mask_min_frac: 0.05
 
 mask:
   # People, carts and chairs masked out of every keyframe before the drop model and the
