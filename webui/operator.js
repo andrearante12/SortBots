@@ -3104,6 +3104,13 @@
     if (box !== "") {
       const who = resolveRobot($("#nt-who").value);
       if (!who) return toast("No robot is free. Pick one to queue the task on it.");
+      // A box the robot's cargo record says is aboard (arm_driver's pick_status): picking it
+      // "again" searched the robot's own basket, or stopped with a stale record taking spot 1
+      // (2026-12-07). Say so before anything moves.
+      const aboard = ((robots.get(who) || {}).pick || {}).cargo;
+      if (Array.isArray(aboard) && aboard.some((c) => Number(c.id) === Number(box))) {
+        return toast(`${nameOf(who)} thinks box ${box} is already in its basket. If it's back on the table, use the arm pad's Unload ▾ → Forget basket first.`);
+      }
       queueTask({ pickup, dropoff, marker: Number(box) }, who);
       renderTasks();
       return toast(`Box ${box}: ${pickup} to ${dropoff} queued for ${nameOf(who)}`);

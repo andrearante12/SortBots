@@ -778,6 +778,35 @@ node webui/tests/splat_test.mjs                     # renderer + Splat mode in h
 node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
 ```
 
+### Masking what moves: chairs, people, carts
+
+A splat is trained as if the room stood still, so a chair that was pushed in between two
+passes is painted in both places. With `scripts/splat.sh build NAME --mask` (one job) or
+`mask.enabled: true` in `configs/splat.yaml` (every job) the
+worker first runs the robot's detector and SAM (`nodes/dynamic_segment.py`, YOLO-World +
+NanoSAM, no training of our own) over every keyframe and writes a mask beside it
+(`splat/movers.py`). After that:
+
+- the trainer and refine take no colour and no depth loss on a masked pixel;
+- the drop model drops the masked depth, so a chair seat is not offered as a drop point,
+  and Clean, which keeps a gaussian only near a cube, removes what is left of the chair.
+
+Every class in `mask.classes` is masked on sight, moving or not (person, forklift, pallet
+jack, robot, cart, trolley, chair). Boxes, pallets and bins are left in: they are the stock.
+This is separate from the robot's own masking (`docs/mapping-movers.md`), which strips
+depth from what RTAB-Map maps and still maps chairs.
+
+It needs, on the workstation: `models/yolo_world.onnx` exported with `chair` in its
+vocabulary (`scripts/dynamic_seg_models.sh export`), NanoSAM's two ONNX files (`sam`), and
+`onnxruntime` + `opencv-python-headless` in the splat env (in `requirements-splat.txt`
+since 2026-12-07; an older env needs `scripts/install_splat.sh` again). If any is missing
+the job log says so and the build goes on unmasked.
+
+Checked 2026-12-07 on 50 keyframes of seh6040_4, detector and SAM only: 40 had something
+masked, 14% of all pixels, chairs at 0.3 to 0.88. Far chairs and ones in a different
+colour were missed in some frames. **Not yet run: a full build with masks on**, so off by
+default. `python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
+
 ### Drop point: a clean 3D model to click a drop on
 
 3D cloud → **Drop point** (`webui/operator_droppoint.js`). The splat is for looking at, not

@@ -74,6 +74,20 @@ train:
   pose_lr: 5.0e-5          # Adam, decayed 100x over the run like the means
   pose_start_iter: 1000    # not before there is a scene to register against
 
+mask:
+  # People, carts and chairs masked out of every keyframe before the drop model and the
+  # trainer read it (splat/movers.py; every key of movers.DEFAULTS may be set here), so
+  # furniture that moved between two passes is not painted twice. Off until tried on a
+  # real map (written 2026-12-07). Needs the detector and SAM of the robot's node in
+  # models/ (scripts/dynamic_seg_models.sh export, then sam) and onnxruntime + opencv in
+  # the splat env; when they are missing the job says so and builds unmasked.
+  enabled: false
+  # Masked on sight, moving or not. Every name must be in configs/dynamic_segment.yaml's
+  # detector.classes. Not box / pallet / bin: that is the stock on the shelves.
+  classes: [person, forklift, pallet jack, robot, cart, trolley, chair]
+  score_min: 0.3
+  grow_px: 6           # of the full image, past SAM's edge: the rim alone trains a ghost
+
 drop:
   # The clean, clickable model behind the operator view's Drop point mode
   # (splat/dropmodel.py; every key of dropmodel.DEFAULTS may be set here). A

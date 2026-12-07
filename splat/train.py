@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from convert import SH_C0, ply_to_splat, to_ply_record, write_ply, write_splat  # noqa: E402
 from dataset import read_ply_vertices  # noqa: E402
+import movers  # noqa: E402
 
 CONFIG = HERE.parent / "configs" / "splat.yaml"
 
@@ -69,6 +70,7 @@ class Keyframes:
         frames = meta["frames"]
         scale = float(meta.get("depth_unit_scale_factor", 0.001))
         rgbs, depths, Ks, c2ws = [], [], [], []
+        masks, any_mask = [], False
         for f in frames:
             img = Image.open(root / f["file_path"]).convert("RGB")
             w, h = img.size[0] // downscale, img.size[1] // downscale
@@ -84,6 +86,12 @@ class Keyframes:
                 d = np.where((d >= depth_min) & (d <= depth_max), d, 0.0)
             else:
                 d = np.zeros((h, w), np.float32)
+            # What moves (splat/movers.py): no depth here, and no colour loss (unmasked()).
+            m = movers.load(root, f, (w, h))
+            if m is not None:
+                d = np.where(m, 0.0, d)
+                any_mask = True
+            masks.append(torch.from_numpy(~m if m is not None else np.ones((h, w), bool)))
             depths.append(torch.from_numpy(d.astype(np.float16)))
             sx, sy = w / f["w"], h / f["h"]
             Ks.append([[f["fl_x"] * sx, 0, f["cx"] * sx],
@@ -93,6 +101,7 @@ class Keyframes:
         self.w, self.h = w, h
         self.rgb = torch.stack(rgbs).to(device)                   # N,H,W,3 u8
         self.depth = torch.stack(depths).to(device)               # N,H,W  f16
+        self.keep = torch.stack(masks).to(device) if any_mask else None   # N,H,W bool, None: no masks
         self.K = torch.tensor(Ks, dtype=torch.float32, device=device)
         c2w = torch.tensor(c2ws, dtype=torch.float32, device=device)
         self.viewmat = torch.linalg.inv(c2w)                      # OpenCV w2c
@@ -100,6 +109,14 @@ class Keyframes:
 
     def __len__(self):
         return len(self.rgb)
+
+    def unmasked(self, i: int, gt: torch.Tensor, rgb: torch.Tensor) -> torch.Tensor:
+        """Keyframe i's target (1,H,W,3) with the render's own pixels where it is masked:
+        L1 is zero there and SSIM sees no edge, so nothing is trained to paint the chair,
+        and nothing is trained to paint a hole in its place either."""
+        if self.keep is None:
+            return gt
+        return torch.where(self.keep[i][None, ..., None], gt, rgb.detach())
 
     def scene_scale(self) -> float:
         # gsplat's convention: 1.1 x the max camera distance from their centroid.
@@ -309,6 +326,7 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
         )
         rgb = renders[..., :3].clamp(0, 1)
         depth = renders[..., 3]
+        gt = kf.unmasked(i, gt, rgb)
 
         strategy.step_pre_backward(params, optimizers, state, step, info)
         l1 = (rgb - gt).abs().mean()

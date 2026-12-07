@@ -18,21 +18,59 @@
 /**/controller_server:
   ros__parameters:
     controller_frequency: 10.0
+    # Regulated Pure Pursuit behind the rotation shim on the real robot, not the sim's MPPI
+    # (2026-12-07, seh3040). MPPI rolls out ~600 candidate motions per tick against the costmap;
+    # on the Orin it fell from 10 Hz to 2-7 Hz ("Optimizer fail to compute path", "Failed to make
+    # progress"), which drove as move-a-bit, pause, and starved the BT into aborting a leg. RPP
+    # is one geometric step per tick. The shim turns in place to face the path first (and to the
+    # goal's heading at the end): a slow base beside tables, where MPPI's arcs wiggled. The cost:
+    # RPP doesn't steer round a new obstacle itself; it slows, stops, and the planner replans.
+    # The MPPI keys merged in from nav2_params.yaml (critics, batch_size, ...) sit unread.
     FollowPath:
-      vx_max: 0.15
-      vx_min: -0.08
-      wz_max: 0.6
-      model_dt: 0.1
-      time_steps: 30
-      batch_size: 600
+      plugin: "nav2_rotation_shim_controller::RotationShimController"
+      primary_controller: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      angular_dist_threshold: 0.785        # turn in place first if the path is > 45 deg off
+      forward_sampling_distance: 0.5
+      rotate_to_heading_angular_vel: 0.5   # under the old wz_max 0.6
+      max_angular_accel: 1.0
+      simulate_ahead_time: 1.0
+      rotate_to_goal_heading: true
+      # RPP: the real base's 0.15 m/s (MPPI's vx_max)
+      desired_linear_vel: 0.15
+      lookahead_dist: 0.45
+      min_lookahead_dist: 0.3
+      max_lookahead_dist: 0.8
+      lookahead_time: 2.0
+      use_velocity_scaled_lookahead_dist: false
+      min_approach_linear_velocity: 0.04
+      approach_velocity_scaling_dist: 0.5
+      use_collision_detection: true
+      max_allowed_time_to_collision_up_to_carrot: 1.5
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 0.9
+      regulated_linear_scaling_min_speed: 0.05
+      # slow down inside inflation; matches the 0.45 m / 4.0 costmap inflation below
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 0.45
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 4.0
+      use_rotate_to_heading: false         # the shim does it
+      allow_reversing: false
+      max_robot_pose_search_dist: 10.0
+      transform_tolerance: 0.3
 
 /**/local_costmap:
   local_costmap:
     ros__parameters:
+      # 0.45 m and a faster fall-off on the real robot, not nav2_params' 0.65 / 2.5 (2026-12-07,
+      # seh3040): its waypoints sit beside tables, so every pick and drop parked inside a band
+      # still a third of lethal 0.65 m out, and a 1.3 m aisle had no cheap middle left. Only the
+      # 0.2 m inscribed radius is a collision; 0.4 in the sim scraped and dithered, so not lower.
+      inflation_layer:
+        inflation_radius: 0.45
+        cost_scaling_factor: 4.0
       update_frequency: 5.0
-      # The real base, 0.45 x 0.4 m (the sim's is 0.5 x 0.4). Inflation stays the sim's 0.65:
-      # it doesn't close gaps (only the 0.2 m inscribed radius is lethal), and 0.4 is what made
-      # the sim base scrape and dither (nav2_params.yaml has the story).
+      # The real base, 0.45 x 0.4 m (the sim's is 0.5 x 0.4). Inflation: see inflation_layer.
       footprint: "[[0.225, 0.2], [0.225, -0.2], [-0.225, -0.2], [-0.225, 0.2]]"
       obstacle_layer:
         observation_sources: obstacles
@@ -49,6 +87,13 @@
 /**/global_costmap:
   global_costmap:
     ros__parameters:
+      # 0.45 m and a faster fall-off on the real robot, not nav2_params' 0.65 / 2.5 (2026-12-07,
+      # seh3040): its waypoints sit beside tables, so every pick and drop parked inside a band
+      # still a third of lethal 0.65 m out, and a 1.3 m aisle had no cheap middle left. Only the
+      # 0.2 m inscribed radius is a collision; 0.4 in the sim scraped and dithered, so not lower.
+      inflation_layer:
+        inflation_radius: 0.45
+        cost_scaling_factor: 4.0
       update_frequency: 2.0
       footprint: "[[0.225, 0.2], [0.225, -0.2], [-0.225, -0.2], [-0.225, 0.2]]"
       # 2.0 m, not the local costmap's 3.5 (2026-12-07, seh3040): from waypoint B the D435's

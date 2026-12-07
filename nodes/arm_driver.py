@@ -889,6 +889,33 @@ RETREAT_MIN_M, RETREAT_MIN_DEG = 0.03, 5.0
 RETREAT_MAX_M = 0.9          # farther than the line-up can have gone: odometry jumped, don't drive it
 
 
+class MoveLog:
+    """Wraps pick_core's Base and composes the moves it was told to make into a pose
+    (x, y, yaw rad) from where the pick began: what back_out undoes. Not odometry: the visual
+    odometry restarts its tracker on every head turn, and on 2026-12-07 it had drifted 70 cm over
+    one pick, so the back-out drove "-71 cm forward, +39 cm left" (the line-ups had moved the
+    base ~25 cm) and parked the robot where Nav2 couldn't leave. A move that stops short is still
+    counted in full: over-backing by a few cm is harmless, and the cap still holds."""
+
+    def __init__(self, base):
+        self.base, self.pose = base, (0.0, 0.0, 0.0)
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def move_xy(self, dx, dy, *a, **kw):
+        ok = self.base.move_xy(dx, dy, *a, **kw)
+        x, y, th = self.pose
+        self.pose = (x + math.cos(th) * dx - math.sin(th) * dy, y + math.sin(th) * dx + math.cos(th) * dy, th)
+        return ok
+
+    def turn(self, deg, *a, **kw):
+        ok = self.base.turn(deg, *a, **kw)
+        x, y, th = self.pose
+        self.pose = (x, y, th + math.radians(deg))
+        return ok
+
+
 def retreat_move(start, now):
     """The move back from pose `now` to pose `start` (x, y, yaw rad, odometry frame):
     (dx forward, dy left in metres in the robot's CURRENT frame, then turn degrees ccw), or None
@@ -1183,7 +1210,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             ]
         pick["task"] = task
         abort = pick["abort"]
-        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"])
+        base = MoveLog(pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"]))
 
         said = {"text": "", "boxes": None, "marker": None}
 
@@ -1212,10 +1239,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         def back_out(start_pose):
             """After a task's pick: drive back to where the pick began (retreat_move). The box is
             already in the basket, so a back-out that can't run is logged, not a failed pick."""
-            now_pose = odom_state["o"]
-            if start_pose is None or now_pose is None:
-                return log.warning("back-out skipped: no odometry pose at the pick's start or end")
-            mv = retreat_move(start_pose, now_pose)
+            mv = retreat_move(start_pose, base.pose)   # the commanded moves, not odometry (MoveLog)
             if mv is None:
                 return
             dx, dy, turn = mv
@@ -1289,7 +1313,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                                  f"is {[round(float(v), 3) for v in look]} m in the arm's frame")
                         result = core.unload(look=look, want=look[:2], cls=task.get("cls"))
                 else:
-                    start_pose = odom_state["o"]      # where Nav2 parked it (retreat_move)
+                    base.pose = start_pose = (0.0, 0.0, 0.0)   # where Nav2 parked it (MoveLog, retreat_move)
                     core.start()
                     # {"id": N}: that box only (a package task); none: every package in view
                     mid = args.get("id")
