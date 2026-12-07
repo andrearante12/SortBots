@@ -57,7 +57,7 @@ cmd_install() {
   "${SSH[@]}" "docker exec $NAME pip install -q --root-user-action=ignore --target /work/pydeps --no-deps $DEPS" \
     || die "pip install failed in the container"
   # transformer_engine 2.x moved apply_rotary_pos_emb into .attention.rope.
-  "${SSH[@]}" "docker exec $NAME python3 - <<'EOF'
+  "${SSH[@]}" "docker exec -i $NAME python3 - <<'EOF'
 import pathlib
 p = pathlib.Path('/work/pydeps/cosmos_predict2/models/text2image_dit.py')
 s = p.read_text()
