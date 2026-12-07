@@ -119,6 +119,7 @@ def test_build_writes_beside_the_raw_splat(tmp_path):
     lines = []
     s = C.build(tmp_path, NO_FILL, log=lines.append)
     assert s == {"gaussians": 2, "kept": 1, "floor_patches": 0, "sided": 0,
+                 "top_patches": 0, "tops_filled": 0,
                  "removed": {"near": 1, "band": 0, "opacity": 0, "size": 0, "needle": 0}}
     assert (tmp_path / "model.clean.splat").stat().st_size == 32
     assert (tmp_path / "model.splat").read_bytes() == raw.tobytes()      # untouched
@@ -224,6 +225,131 @@ def test_the_wider_cube_set_is_used_when_the_model_has_one(tmp_path):
     rec["ix"], rec["iy"], rec["iz"] = 12, 12, 14           # a cube at the shelf, in the wide set only
     np.concatenate([np.fromfile(tmp_path / "drop.bin", BIN_DTYPE), rec]).tofile(tmp_path / WIDE_NAME)
     assert C.build(tmp_path, NO_FILL, log=lambda m: None)["kept"] == 2
+
+
+# -- the flat tops (clean.top_patches) ------------------------------------------------------
+
+TOP_Z = 0.80                       # a table's top face: cubes at iz 19 (0.76-0.80)
+TABLE = (5, 25)                    # its cells, i and j both: 20 x 20 cubes, 0.64 m2
+HOLE = (8, 13)                     # a block of it no keyframe gave a gaussian on
+BOX = (17, 21)                     # a box standing on it, 0.2 m tall
+NO_FLOOR = {"floor_fill": False, "sided": False}
+
+
+def table_cubes(lo=TABLE[0], hi=TABLE[1]):
+    i = np.arange(lo, hi)
+    ix, iy = np.meshgrid(i, i)
+    top = np.stack([ix.ravel(), iy.ravel(), np.full(ix.size, 19)], axis=1)
+    b = np.arange(*BOX)
+    bx, by, bz = np.meshgrid(b, b, np.arange(20, 25))
+    return np.concatenate([floor_cubes(30), top, np.stack([bx.ravel(), by.ravel(), bz.ravel()], 1)])
+
+
+def in_block(ij, block):
+    return ((ij >= block[0]) & (ij < block[1])).all(axis=1)
+
+
+def table_gaussians(lo=TABLE[0], hi=TABLE[1], skip=lambda ij: False):
+    """One flat, opaque gaussian per cube of the top, the table's colour, 1 cm under its
+    face; none in HOLE or under BOX; the box itself in blue."""
+    gs = []
+    for a in range(lo, hi):
+        for b in range(lo, hi):
+            ij = np.array([[a, b]])
+            if in_block(ij, HOLE)[0] or in_block(ij, BOX)[0] or skip(ij[0]):
+                continue
+            g = gaussian(((a + 0.5) * VOXEL, (b + 0.5) * VOXEL, TOP_Z - 0.01), scale=(0.02, 0.02, 0.002))
+            g["rgba"][:, :3] = (200, 100, 50)
+            gs.append(g)
+    for a in range(*BOX):
+        for b in range(*BOX):
+            for z in (0.9, 1.0):          # top_clear_n is 2: one stray gaussian is not a box
+                g = gaussian(((a + 0.5) * VOXEL, (b + 0.5) * VOXEL, z), scale=(0.02, 0.02, 0.002))
+                g["rgba"][:, :3] = (0, 0, 255)
+                gs.append(g)
+    return np.concatenate(gs)
+
+
+def table_surface(lo=TABLE[0], hi=TABLE[1]):
+    i = np.arange(lo, hi)
+    cells = [[int(a), int(b)] for a in i for b in i]
+    return [{"id": 0, "z": TOP_Z, "area_m2": len(cells) * VOXEL * VOXEL, "cells": cells}]
+
+
+def clean_table(splat, cfg=None, surfaces=None, cubes=None):
+    centres = (table_cubes() + 0.5) * VOXEL
+    return C.clean(splat, centres, FLOOR_Z, {**NO_FLOOR, **(cfg or {})},
+                   surfaces=table_surface() if surfaces is None else surfaces, voxel=VOXEL,
+                   cubes=cubes)
+
+
+def test_a_hole_in_a_table_top_is_patched_flat_at_its_height_in_its_colour():
+    splat = table_gaussians()
+    out, s = clean_table(splat)
+    patches = out[s["kept"]:]
+    assert s["kept"] == len(splat) and s["tops_filled"] == 1
+    np.testing.assert_array_equal(out[:len(splat)], splat)            # the trained ones first, untouched
+    ij = np.floor(patches["pos"][:, :2] / VOXEL).astype(int)
+    assert s["top_patches"] == len(patches) == 25 and in_block(ij, HOLE).all()   # the hole, all of it
+    np.testing.assert_allclose(patches["pos"][:, 2], TOP_Z - 0.01, atol=1e-6)    # the top as trained
+    assert (patches["rgba"][:, :3] == (200, 100, 50)).all() and (patches["rgba"][:, 3] > 200).all()
+    assert (patches["scale"][:, 2] < patches["scale"][:, 0] / 3).all()           # flat
+    np.testing.assert_allclose(patches["scale"][:, 0], 0.6 * VOXEL, rtol=1e-6)   # sized to the cell
+
+
+def test_nothing_is_patched_under_or_beside_what_stands_on_the_top():
+    # The box's footprint has no gaussian on the plane either, but it has cubes over it...
+    out, s = clean_table(table_gaussians())
+    ij = np.floor(out[s["kept"]:]["pos"][:, :2] / VOXEL).astype(int)
+    assert not in_block(ij, (BOX[0] - 1, BOX[1] + 1)).any()
+    # ...and the box's lid alone, with no cubes at all (black, shiny: no depth), keeps it too
+    cubes = (np.concatenate([floor_cubes(30), table_cubes()[table_cubes()[:, 2] == 19]]) + 0.5) * VOXEL
+    out, s = clean_table(table_gaussians(), cubes=cubes)
+    ij = np.floor(out[s["kept"]:]["pos"][:, :2] / VOXEL).astype(int)
+    assert not in_block(ij, (BOX[0] - 1, BOX[1] + 1)).any() and in_block(ij, HOLE).sum() == 25
+
+
+def test_a_cell_with_one_speck_on_it_is_still_open():
+    speck = gaussian(((HOLE[0] + 0.5) * VOXEL, (HOLE[0] + 0.5) * VOXEL, TOP_Z), scale=(0.004, 0.004, 0.001), alpha=255)
+    speck["rgba"][:, :3] = (200, 100, 50)
+    out, s = clean_table(np.concatenate([table_gaussians(), speck]))
+    assert s["top_patches"] == 25
+
+
+def test_the_rim_is_filled_between_gaussians_not_past_them():
+    # dropmodel's cells are the top with solid_m (3 cubes) shaved off every edge; the cubes
+    # and gaussians reach the true edge, and the cubes (the edge's own face, depth spill) a
+    # cube further. One rim cell has no gaussian: a gap, patched. Past the last gaussian: not.
+    gap = (TABLE[0] + 1, TABLE[0] + 10)
+    splat = table_gaussians(skip=lambda ij: tuple(ij) == gap)
+    centres = (table_cubes(TABLE[0] - 1, TABLE[1] + 1) + 0.5) * VOXEL
+    out, s = C.clean(splat, centres, FLOOR_Z, NO_FLOOR, surfaces=table_surface(TABLE[0] + 3, TABLE[1] - 3),
+                     voxel=VOXEL)
+    ij = np.floor(out[s["kept"]:]["pos"][:, :2] / VOXEL).astype(int)
+    assert in_block(ij, TABLE).all()
+    assert {tuple(x) for x in ij} == {gap} | {(a, b) for a in range(*HOLE) for b in range(*HOLE)}
+
+
+def test_small_tops_barely_seen_tops_and_the_switch():
+    splat = table_gaussians()
+    assert clean_table(splat, {"top_fill": False})[1]["top_patches"] == 0
+    assert clean_table(splat, {"top_min_area_m2": 1.0})[1]["top_patches"] == 0
+    # a top whose gaussians cover under top_min_seen of it is not filled: that is inventing it
+    sparse = splat[np.floor(splat["pos"][:, 0] / VOXEL).astype(int) < TABLE[0] + 4]
+    assert clean_table(sparse)[1]["top_patches"] == 0
+    assert clean_table(sparse, {"top_min_seen": 0.1})[1]["top_patches"] > 0
+
+
+def test_build_fills_the_tops_in_drop_json_and_says_so(tmp_path):
+    write_drop(tmp_path, table_cubes())
+    meta = json.loads((tmp_path / "drop.json").read_text())
+    meta["surfaces"] = table_surface()
+    (tmp_path / "drop.json").write_text(json.dumps(meta))
+    table_gaussians().tofile(tmp_path / "model.splat")
+    lines = []
+    s = C.build(tmp_path, NO_FLOOR, log=lines.append)
+    assert s["top_patches"] == 25 and "25 top patches added on 1 flat tops" in lines[-1]
+    assert json.loads((tmp_path / "clean.json").read_text())["top_patches"] == 25
 
 
 # -- which side the cameras saw (clean.sides) ------------------------------------------------
