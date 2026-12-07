@@ -53,15 +53,19 @@ DEFAULTS = {
     "depth_max": 5.0,
     "edge_frac": 0.04,      # a bend this big (fraction of depth) marks a flying pixel (flying_mask)
     "min_views": 3,         # keyframes that must see a cube
+    "min_views_above": 6,   # ...and this many for a cube above the floor
     "ceiling_m": 2.4,       # crop this far above the floor: the roof is never a drop point
     "min_cluster": 40,      # cubes; smaller connected clusters are floaters
     # surfaces
-    "min_height": 0.15,     # m over the floor: lower is floor clutter, not a table
+    # m over the floor: lower is floor clutter, not a table. Was 0.15 until seh6040_4
+    # (2026-12-06), where every "surface" under 0.3 m was a second lap's floor or a chair base.
+    "min_height": 0.30,
     "max_height": 1.6,      # m over the floor
     "clear_m": 0.20,        # nothing this far above a top cube (a package has to fit)
     "flat_tol": 0.06,       # m: a sheet thicker than this is not one flat top
-    "min_area": 0.06,       # m^2 (~25 x 25 cm): a smaller top won't hold a package
+    "min_area": 0.12,       # m^2 (~35 x 35 cm): a package and room to miss by
     "solid_m": 0.12,        # a top must survive losing this much off every edge (strips don't)
+    "stack_m": 0.30,        # two tops over the same spot closer than this in height are one
     # The biggest N. A cluttered room has a hundred small flat things (chair seats, box
     # lids, the top of a monitor); offered all at once they bury the tables.
     "max_surfaces": 40,
@@ -224,6 +228,7 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
     flat_layers = max(1, int(round(c["flat_tol"] / voxel)))
     min_cells = c["min_area"] / (voxel * voxel)
     solid = max(1, int(round(c["solid_m"] / voxel)))
+    stack = max(flat_layers + 1, int(round(c["stack_m"] / voxel)))
     cands = []
     for k0 in range(max(0, kmin), min(dims[2], kmax + 1)):
         k1 = min(dims[2], k0 + flat_layers + 1, kmax + 1)
@@ -260,8 +265,12 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
     out = []
     for _, k0, sl, cells2, top_rel in cands:
         prev = taken[sl][cells2]
-        same = (prev > 0) & (np.abs(prev - 1 - k0) <= flat_layers + 1)
-        if same.mean() > 0.3:                         # this top, seen again a layer off
+        # A top already taken at about this height, under or over this one: the same top
+        # seen again a layer off, the same top from a second lap a few centimetres higher,
+        # or the lid of whatever is standing on it. One of them is the drop point, and it
+        # is the bigger. Further apart than stack_m they are shelves, and both stay.
+        same = (prev > 0) & (np.abs(prev - 1 - k0) <= stack)
+        if same.mean() > 0.3:
             continue
         if _support(occ, cells2, sl, int(round(top_rel)), fz, c, voxel) < c["min_support"]:
             continue
@@ -335,8 +344,16 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     keep = tally.views >= int(c["min_views"])
     ijk = _unpack(tally.keys[keep])
     rgb = tally.rgb[keep]
+    views = tally.views[keep]
     log(f"  {total} cubes seen, {int(keep.sum())} seen from {c['min_views']}+ keyframes")
     floor_iz = find_floor(ijk[:, 2])
+    # Stricter above the floor. The floor is seen at a grazing angle from far off, by few
+    # keyframes each, and thinning it leaves holes where a waypoint goes; an object is
+    # seen from close by many, and the cubes only a few saw are its halo: the same chair
+    # where a second lap put it, a few centimetres over (seh6040_4, 2026-12-06).
+    solid = (ijk[:, 2] <= floor_iz + 1) | (views >= int(c["min_views_above"]))
+    ijk, rgb = ijk[solid], rgb[solid]
+    log(f"  {int(solid.sum())} left with {c['min_views_above']}+ keyframes above the floor")
     top_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
     band = (ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= top_iz)
     ijk, rgb = ijk[band], rgb[band]

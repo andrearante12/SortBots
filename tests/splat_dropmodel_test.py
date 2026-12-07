@@ -84,7 +84,9 @@ def make_dataset(root: Path, *, n=16, noise_frame=None, ghost=True):
     return root
 
 
-CFG = {"decimate": 1, "min_cluster": 10, "voxel_m": 0.04}
+# 16 cameras on a ring: a cube is seen by a handful, so the stricter count for cubes above
+# the floor (min_views_above, tuned on a 419-keyframe map) is its own test below.
+CFG = {"decimate": 1, "min_cluster": 10, "voxel_m": 0.04, "min_views_above": 3}
 
 
 @pytest.fixture(scope="module")
@@ -131,7 +133,8 @@ def test_a_ghost_floor_is_not_a_surface(built):
 
 def test_the_ghost_would_be_a_surface_without_the_support_rule(tmp_path):
     ds = make_dataset(tmp_path / "ds")
-    s = D.build(ds, tmp_path / "out", {**CFG, "min_support": 0}, log=lambda m: None)
+    s = D.build(ds, tmp_path / "out", {**CFG, "min_support": 0, "min_height": 0.15},   # the ghost floats 0.2 m up
+                log=lambda m: None)
     assert any(x["center"][0] < -1 and x["center"][1] < -1 for x in s["surfaces"]), s["surfaces"]
 
 
@@ -157,7 +160,7 @@ def test_one_frames_noise_does_not_survive(built):
 
 def test_the_noise_shows_up_without_the_filters(tmp_path):
     ds = make_dataset(tmp_path / "ds", noise_frame=3)
-    s = D.build(ds, tmp_path / "out", {**CFG, "min_views": 1, "min_cluster": 1, "edge_frac": 1e9},
+    s = D.build(ds, tmp_path / "out", {**CFG, "min_views": 1, "min_views_above": 1, "min_cluster": 1, "edge_frac": 1e9},
                 log=lambda m: None)
     rec = np.fromfile(tmp_path / "out" / "drop.bin", D.BIN_DTYPE)
     assert air_voxels(rec, s["voxel"]) > 20
@@ -246,3 +249,15 @@ def test_a_strip_is_not_a_surface_and_only_the_biggest_are_kept():
                           log=lambda m: None)
     assert len(out) == 3 and [s["id"] for s in out] == [0, 1, 2]
     assert out[0]["area_m2"] > out[1]["area_m2"] > out[2]["area_m2"] > 0.13       # 7..11 x 10 cells; corners kept
+
+
+def test_cubes_above_the_floor_need_more_views_and_the_floor_does_not(tmp_path):
+    ds = make_dataset(tmp_path / "ds", ghost=False)
+    loose = D.build(ds, tmp_path / "a", CFG, log=lambda m: None)
+    strict = D.build(ds, tmp_path / "b", {**CFG, "min_views_above": 12}, log=lambda m: None)
+    a = np.fromfile(tmp_path / "a" / "drop.bin", D.BIN_DTYPE)
+    b = np.fromfile(tmp_path / "b" / "drop.bin", D.BIN_DTYPE)
+    fl = round(loose["floor_z"] / loose["voxel"]) - 1
+    assert (b["iz"] <= fl + 1).sum() == (a["iz"] <= fl + 1).sum() > 1000       # the floor: untouched
+    assert (b["iz"] > fl + 1).sum() < 0.8 * (a["iz"] > fl + 1).sum()            # the table: thinned
+    assert strict["params"]["min_views_above"] == 12

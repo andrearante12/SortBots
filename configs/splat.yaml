@@ -82,11 +82,13 @@ drop:
   voxel_m: 0.04
   depth_max: 5.0       # m: not less, or a level head camera never sees the floor (dropmodel.DEFAULTS)
   min_views: 3         # keyframes that must see a cube: one frame's noise is in one frame
+  min_views_above: 6   # ...and this many above the floor: fewer is an object's halo
   ceiling_m: 2.4       # crop above the floor: the roof is never a drop point
-  min_height: 0.15     # m: flat tops between these heights over the floor are surfaces
+  min_height: 0.30     # m: flat tops between these heights over the floor are surfaces
   max_height: 1.6
-  min_area: 0.06       # m^2 (~25 x 25 cm): a smaller top won't hold a package
+  min_area: 0.12       # m^2 (~35 x 35 cm): a package and room to miss by
   solid_m: 0.12        # a top must survive losing this off every edge: a strip holds no package
+  stack_m: 0.30        # two tops over the same spot closer than this in height are one
   max_surfaces: 40     # the biggest; a cluttered room has a hundred small flat things
 
 refine:
