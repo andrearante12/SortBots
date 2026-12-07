@@ -1990,3 +1990,40 @@ def test_a_side_marker_facing_up_lines_up_for_a_side_face_not_a_top():
     side = [{"id": 0, "centre": [0.45, -0.30, 0.10], "normal": [-0.8, 0.6, 0.0]}]
     assert pc.PickCore.locate(core, side, T)
     assert len(core.st["approach"]) == 2
+
+
+def test_the_startup_basket_look_corrects_the_cargo_record():
+    # 2026-12-07: the record said box 10 was aboard while it sat on the table; the stack's
+    # startup look now puts what it SEES in the record and takes out what reads empty
+    pc._CARGO_FILE[0] = None
+    pc._CARGO[:] = [{"id": 10, "spot": 0}, {"id": 4, "spot": 1}, {"id": 6, "spot": None}]
+    try:
+        # spot 0 read empty, box 4 seen in spot 1 (as listed), box 7... nothing in spot 2
+        assert pc.cargo_reconcile({1: 4}, {0}) == ([], [10])
+        assert pc.cargo() == [{"id": 4, "spot": 1}, {"id": 6, "spot": None}]
+        # a box seen that wasn't listed goes in; one seen in another spot moves there
+        assert pc.cargo_reconcile({0: 4, 1: 10}, set()) == ([4, 10], [])
+        assert sorted((e["id"], e["spot"]) for e in pc.cargo()) == [(4, 0), (6, None), (10, 1)]
+        # an unread spot (neither seen nor empty) keeps its entry
+        assert pc.cargo_reconcile({}, set()) == ([], [])
+        assert len(pc.cargo()) == 3
+    finally:
+        pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None
+
+
+def test_the_basket_survey_turns_only_the_head_and_reports():
+    pc._CARGO_FILE[0] = None
+    pc._CARGO.clear()
+    try:
+        core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0),
+                                            place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+        q0 = core.arm_q().copy()
+        out = core.basket_survey(wait_frame_s=1.0)
+        assert out is not None, reports[-3:]
+        seen, empty, words = out
+        assert words.startswith("basket: spot 1")
+        assert np.allclose(core.arm_q(), q0)   # the arm never moved
+        core.st["place_q"] = None
+        assert core.basket_survey(wait_frame_s=0.1) is None
+    finally:
+        pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None

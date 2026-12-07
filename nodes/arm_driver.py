@@ -893,6 +893,9 @@ RETREAT_MAX_M = 0.9          # farther than the line-up can have gone: odometry 
 # both said "collision ahead" and the leg to the drop-off failed (error 104) with the box aboard.
 # It came in that way, so behind is where it has just been.
 RETREAT_CLEAR_M = 0.20
+# The startup basket look waits this long after the node starts: the RealSense is still
+# coming up (configs/arm_board.yaml basket_check_delay_s; basket_check_at_start: false skips it)
+BASKET_CHECK_DELAY_S = 15.0
 
 
 class MoveLog:
@@ -1278,6 +1281,12 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     else:
                         raise_result = None
                     result = raise_result or ("rest" if core.go_rest() else ("aborted" if abort.is_set() else "failed"))
+                elif action == "basket_check":
+                    # the stack's startup look into the basket: the head only, the arm left
+                    # where it is; the cargo record follows what it sees (pick_core.basket_survey)
+                    io.hold(pick_core.HEAD)
+                    core.head_goal = core.head_now()
+                    result = "checked" if core.basket_survey() else "failed"
                 elif action == "unload":
                     # {"all": true}: every box in the cargo; {"id": N}: that box; neither: any box
                     core.start()
@@ -1348,7 +1357,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         abort.clear()
         pick["thread"] = threading.Thread(target=run, daemon=True)
         log.info(f"pick: starting {action}")
-        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table",
+        pick_status("STARTING", {"rest": "going to rest", "basket_check": "looking in the basket", "unload": "unloading onto the table",
                                  "finish": "taking the package from here",
                                  "drop": "setting the package down on the table"}.get(action, "pick and place"),
                     busy=True)
@@ -1443,6 +1452,8 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             pick_core.cargo_attach(cargo_path)
             pick_core.cargo_clear()
             pick_status("IDLE", "forgot what's in the basket: the next pick feels both halves again")
+        elif cmd.get("cmd") == "basket_check":
+            check_basket()
         elif cmd.get("cmd") == "save_place":
             save_pose("pick_place_pose.json", "place")
         elif cmd.get("cmd") == "save_table":
@@ -1480,6 +1491,36 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         pick_status("SAVED", f"{what} pose saved: release the magnet, then Rest", busy=False)
 
     node.create_subscription(String, f"/{robot_id}/pick_request", on_pick_request, 10)
+
+    def check_basket():
+        """Look in the basket and log what's there (pick_core.basket_survey). Mapping pauses
+        for it unless the head TF is live: a static mount would put the turned head's frames
+        where the nav pose looks. apply_mode resumes it once the look is done."""
+        if pick["thread"] is not None or estop["on"]:
+            return False
+        if not live["on"] and pause_cli.service_is_ready():
+            mode["applied"] = "paused"
+            pause_cli.call_async(Empty.Request())
+        pick["args"] = {"cmd": "basket_check"}
+        start_pick("basket_check")
+        return pick["thread"] is not None
+
+    # On stack start, once: what does the robot carry? The record (data/cargo_<id>.json) is
+    # from the last run, and a basket emptied or filled by hand in between sent a task after
+    # a box that was on the table (2026-12-07). The camera comes up after this node, hence
+    # the wait; basket_survey waits for a frame on top of that.
+    startup = {"at": time.monotonic() + float(cfg.get("basket_check_delay_s", BASKET_CHECK_DELAY_S)),
+               "done": not cfg.get("basket_check_at_start", True) or arm is None or magnet is None}
+
+    def startup_check():
+        if startup["done"] or time.monotonic() < startup["at"]:
+            return
+        if pick["thread"] is not None or head.bus is None:
+            startup["at"] = time.monotonic() + 5.0   # busy, or the board isn't open yet: soon
+            return
+        startup["done"] = True
+        log.info("startup: looking in the basket")
+        check_basket()
 
     def on_arm_task(msg):
         cmd = _json(msg.data) or {}
@@ -1778,6 +1819,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     # Steady clock: these loops must not stretch with use_sim_time (CLAUDE.md).
     node.create_timer(1.0 / CONTROL_HZ, on_tick, clock=steady)
     node.create_timer(1.0 / STATE_HZ, on_state, clock=steady)
+    node.create_timer(1.0, startup_check, clock=steady)
     log.info(f"arm_driver: head {head.ids}" + (f", arm {list(arm.ids.values())}" if arm else "")
              + (", magnet" if magnet else "") + f" on {head.port}")
 

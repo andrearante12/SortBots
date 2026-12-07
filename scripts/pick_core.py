@@ -144,6 +144,9 @@ ANY_MIN_R_M = 0.35
 # head search found box 10 in the basket, 16 cm out, and moved it to the other half (2026-11-29).
 BASKET_R_M = 0.12
 BASKET_UP_M = 0.12
+# basket_survey: a spot whose depth points stand up less than this is read empty (a box reads
+# well over PLACE_DEPTH_FRAC; the bare floor of the basket near 0)
+BASKET_EMPTY_FRAC = 0.15
 # A package's top marker found smaller than this (px across) is too far to lock: found in a few
 # frames, it gave the lock 0-3 of 20 a metre off (box 4, 8-11 px, 2026-11-28), and stepping the arm
 # aside can't help that. The base drives up to it first (approach), as for a front marker.
@@ -226,6 +229,23 @@ def cargo_clear():
     _CARGO.clear()
     _FILLED_SPOTS.clear()
     _cargo_save()
+
+
+def cargo_reconcile(seen, empty):
+    """The startup basket look's verdict into the cargo record. seen: {spot: marker id} for the
+    boxes it identified; empty: the spots it read clearly empty. A box seen goes in its spot (and
+    out of any other); a listed box in a spot read empty comes out. A spot neither seen nor read
+    empty (an unreadable box, the arm in the way) is left as it was, and so is an entry with no
+    spot. -> (added, removed) marker ids."""
+    added, removed = [], []
+    for spot, mid in sorted(seen.items()):
+        if not any(e["id"] == int(mid) and e["spot"] == int(spot) for e in _CARGO):
+            cargo_add(int(mid), int(spot))
+            added.append(int(mid))
+    for e in [e for e in _CARGO if e["spot"] is not None and e["spot"] in empty and e["spot"] not in seen]:
+        cargo_remove(e["id"])
+        removed.append(e["id"])
+    return added, removed
 
 
 PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means a box is there
@@ -1976,6 +1996,64 @@ class PickCore:
                      for k, (f, t) in enumerate(deep)),
                  ", ".join(str(k + 1) for k in sorted(taken)) or "none")
         return taken
+
+    def basket_survey(self, wait_frame_s=20.0):
+        """The stack's startup look into the basket (arm_driver's "basket_check"): the head only,
+        onto the place pose's spots, the arm left where it is. Every marker there names its box
+        (a top marker by its id, a side marker by PACKAGE_LOCATORS), each put in the nearest spot
+        within BASKET_R_M; depth reads a spot empty when under BASKET_EMPTY_FRAC of its points
+        stand up. The cargo record follows (cargo_reconcile). -> (seen {spot: id}, empty spots,
+        words for the log), or None without a place pose or a camera frame."""
+        st, cfg, kin = self.st, self.cfg, self.kin
+        q_pl = st.get("place_q")
+        if q_pl is None:
+            self.say("basket check: no place pose saved, so no idea where the basket is", 20.0)
+            return None
+        latest = (lambda: None) if self.cam is None else self.cam.latest
+        t0 = self.clock.monotonic()
+        while self.cam is not None and latest() is None and self.clock.monotonic() - t0 < wait_frame_s:
+            self.clock.sleep(0.2)
+        if self.cam is not None and latest() is None:
+            self.say("basket check: no camera frame", 20.0)
+            return None
+        tool = kin.tool_point(q_pl, self.hc.magnet_m)
+        if not self.move_head(*self.aim_head_at(tool)):
+            return None
+        self.clock.sleep(0.5)   # the frames from mid-turn carry the old head angle
+        ents = self.entries((ANY_MARKER,), n=8, timeout=3.0, give_up_s=2.0)
+        fr = latest()
+        spots = [np.array([dx / 100.0, dy / 100.0]) for dx, dy in (cfg.place_spots_cm or [(0.0, 0.0)])]
+        votes = {}
+        for e in ents:
+            mid = int(e["id"])
+            box = mid if mid in head_cam.PACKAGE_TARGETS_M else head_cam.PACKAGE_LOCATORS.get(mid)
+            if box is None or e.get("centre") is None:
+                continue   # the robot's own markers, or a marker of no package
+            hd = e.get("head_deg") or (self.head_now()["head_pan"], self.head_now()["head_tilt"])
+            p = (self.hc.matrix(*hd) @ np.append(e["centre"], 1.0))[:3]
+            if p[2] > tool[2] + BASKET_UP_M:
+                continue
+            d = [float(np.linalg.norm(p[:2] - tool[:2] - c)) for c in spots]
+            k = int(np.argmin(d))
+            if d[k] < BASKET_R_M:
+                votes.setdefault(k, {}).setdefault(box, 0)
+                votes[k][box] += 1
+        seen = {k: max(v, key=v.get) for k, v in votes.items()}
+        deep = self.basket_depth(fr, tool)
+        empty = {k for k, (frac, _) in enumerate(deep or ()) if frac is not None and frac < BASKET_EMPTY_FRAC}
+        empty -= set(seen)
+        added, removed = cargo_reconcile(seen, empty)
+        words = ("basket: " + ("; ".join(
+            f"spot {k + 1} " + (f"box {seen[k]}" if k in seen else "empty" if k in empty else
+                                "unread" if deep is None or deep[k][0] is None else
+                                f"something ({deep[k][0]:.0%} up, no marker read)")
+            for k in range(len(spots))))
+            + (f"; added {', '.join(map(str, added))}" if added else "")
+            + (f"; forgot {', '.join(map(str, removed))}" if removed else "")
+            + f"; carrying {', '.join(str(e['id']) for e in _CARGO) or 'nothing'}")
+        log.info("%s (%d marker sightings)", words, len(ents))
+        self.say(words, 1e9)
+        return seen, empty, words
 
     def basket_depth(self, fr, tool):
         """look_in_basket's depth half: per place spot, (the share of depth points within
