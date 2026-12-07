@@ -1,0 +1,32 @@
+# Real-robot scenario — see real_map_fresh.yaml for the format. real_map_lite (mapping only,
+# nothing else on the Orin's CPU) plus the full recording and the camera at 30 fps: the run
+# a reconstruction is built from. Route and head use are what decide whether the passes close
+# into one map: docs/recording.md, "Recording for a reconstruction". The fallback if odometry
+# can't keep up at 30 fps is real_map_lite with record bag ticked (15 fps, the same otherwise).
+name: real_map_record
+
+title: Real robot — recording for a reconstruction
+description: >
+  A fresh map, mapping only, recording everything, camera at 30 fps (about 1.8 GB a minute:
+  check the disk). Drive at L1 with the head at its nav pose; tilt it for table tops only
+  while stopped, then C before driving on. Two laps of the room in the SAME direction, then
+  paths across the middle that end on a stretch of the lap driven the lap's way. End where
+  you began, facing the same way. Keep people out. Save from the Map button before stopping.
+
+platform: real
+status: ready
+
+run:
+  robot_id: robot_0
+  resume: false
+  localize: false
+  map: null
+  nav: false
+  dynamic_seg: "off"
+  odometry: cuvslam
+  camera_fps: "30"
+
+overrides: [resume]
+
+capture:
+  bag: true
