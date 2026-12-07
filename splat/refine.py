@@ -195,6 +195,15 @@ def refine(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, log=print) -
     dev = torch.device("cuda")
     torch.manual_seed(tcfg["seed"])
     kf = T.Keyframes(dataset_dir, tcfg["downscale"], dev, tcfg["depth_min"], tcfg["depth_max"])
+    # train.py's own corrected cameras, when it trained them (train.pose_opt): the model
+    # is sharp from those, not from the dataset's.
+    pf = job_dir / "keyframe_poses.json"
+    if pf.is_file():
+        c2w = json.loads(pf.read_text())
+        if len(c2w) == len(kf):
+            kf.viewmat = torch.linalg.inv(torch.tensor(c2w, dtype=torch.float32, device=dev))
+            for f, m in zip(kf.meta["frames"], c2w):
+                f["transform_matrix"] = m
     params = load_params(job_dir / "model.ply", dev)
     scene = kf.scene_scale()
     window = T._gauss_window(device=dev)
@@ -212,21 +221,25 @@ def refine(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, log=print) -
         views = novel_views(kf.meta["frames"], int(c["views"]), c, seed=tcfg["seed"] + r + 1)
         vm = torch.linalg.inv(torch.tensor([v["c2w"] for v in views], dtype=torch.float32, device=dev))
         vK = torch.tensor([v["K"] for v in views], dtype=torch.float32, device=dev)
-        src = torch.empty((len(views), H, W, 3), dtype=torch.uint8, device=dev)
+        # The views stay on the host until they are chosen: 160 of them as floats is
+        # over a gigabyte the card does not have beside the model (first pipeline run,
+        # 2026-12-06: out of memory on the comparison below).
+        src = np.empty((len(views), H, W, 3), dtype=np.uint8)
         with torch.no_grad():
             for k in range(len(views)):
                 img, _, _ = _render(params, vm[k:k + 1], vK[k:k + 1], W, H)
-                src[k] = (img[0, ..., :3].clamp(0, 1) * 255).byte()
-                Image.fromarray(src[k].cpu().numpy()).save(rdir / "in" / f"{k:04d}.png")
+                src[k] = (img[0, ..., :3].clamp(0, 1) * 255).byte().cpu().numpy()
+                Image.fromarray(src[k]).save(rdir / "in" / f"{k:04d}.png")
         (rdir / "views.json").write_text(json.dumps(views))
         run_fixer(c["fixer_cmd"], rdir / "in", rdir / "out", len(views), float(c["fixer_timeout_s"]), log)
-        fixed = torch.stack([torch.from_numpy(np.array(
-            Image.open(rdir / "out" / f"{k:04d}.png").convert("RGB").resize((W, H), Image.BILINEAR)))
-            for k in range(len(views))]).to(dev)
-        change = ((src.float() - fixed.float()).abs().mean(dim=(1, 2, 3)) / 255.0).cpu().numpy()
+        fixed = np.stack([np.array(
+            Image.open(rdir / "out" / f"{k:04d}.png").convert("RGB").resize((W, H), Image.BILINEAR))
+            for k in range(len(views))])
+        change = np.array([np.abs(src[k].astype(np.int16) - fixed[k]).mean() / 255.0
+                           for k in range(len(views))])
         keep = least_changed(change, c["keep_frac"])
         idx = torch.from_numpy(np.nonzero(keep)[0]).to(dev)
-        fixed, vm, vK = fixed[idx], vm[idx], vK[idx]
+        fixed, vm, vK = torch.from_numpy(fixed[keep]).to(dev), vm[idx], vK[idx]
         del src
         log(f"refine round {r + 1}/{rounds}: {int(keep.sum())} of {len(views)} fixed views kept "
             f"(change {np.median(change):.3f} median, {change[keep].max():.3f} the most kept)")
