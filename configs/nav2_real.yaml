@@ -121,6 +121,15 @@
 
 /**/velocity_smoother:
   ros__parameters:
+    # 10 Hz, the real controller's own rate, not the sim's 20 (2026-12-07). At 20 the
+    # smoother sent every 10 Hz command on twice, and the collision monitor runs its whole
+    # sweep of the obstacle cloud once per message it gets from here. The ramp is the same:
+    # the change allowed per tick is max_accel / smoothing_frequency, so the limits below
+    # hold at any rate, in steps of 0.05 m/s instead of 0.025; base_driver ramps the wheels
+    # at 50 Hz under it. A command (and a stop from the monitor) can wait up to 100 ms for
+    # the next tick instead of 50: 7.5 mm more at 0.15 m/s. Well inside base_driver's 0.5 s
+    # deadman (configs/drive_base.yaml ros.watchdog_s).
+    smoothing_frequency: 10.0
     max_velocity: [0.15, 0.0, 0.6]
     min_velocity: [-0.08, 0.0, -0.6]
     max_accel: [0.5, 0.0, 1.0]

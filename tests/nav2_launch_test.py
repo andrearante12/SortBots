@@ -72,3 +72,14 @@ def test_the_real_collision_sweep_is_no_coarser_in_distance_than_the_sims():
     for same in ("time_before_collision", "action_type", "min_points", "footprint_topic", "enabled"):
         assert cm(real)[same] == cm(sim)[same], same
     assert cm(real)["time_before_collision"] / cm(real)["simulation_time_step"] >= 10
+
+
+def test_the_real_smoother_runs_at_the_controllers_rate_inside_the_deadman():
+    real = _params(True)
+    hz = real["/**/velocity_smoother"]["ros__parameters"]["smoothing_frequency"]
+    assert hz == real["/**/controller_server"]["ros__parameters"]["controller_frequency"]
+    # base_driver zeroes the wheels when cmd_vel stops arriving: several ticks must fit
+    drive = yaml.safe_load((REPO / "configs" / "drive_base.yaml").read_text())
+    assert 3.0 / hz <= drive["ros"]["watchdog_s"]
+    # and Nav2's own: the smoother gives up on a controller that went quiet
+    assert 1.0 / hz < real["/**/velocity_smoother"]["ros__parameters"]["velocity_timeout"]
