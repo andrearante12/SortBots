@@ -620,6 +620,12 @@ async function main() {
     check(`${vp.label}: the Costmap layer subscribes to the local costmap`, (await subs()) > 0);
     await click('#map-layers [data-layer="costmap"]');
     check(`${vp.label}: ... and lets go of it when switched off`, (await subs()) === 0);
+    const gTopic = `/${r0}/global_costmap/costmap`, gsubs = () => page.eval(`(window.__topics[${JSON.stringify(gTopic)}] || []).length`);
+    check(`${vp.label}: the whole-map costmap isn't fetched while its layer is off`, (await gsubs()) === 0);
+    await click('#map-layers [data-layer="gcostmap"]');
+    check(`${vp.label}: the Whole map layer subscribes to the global costmap`, (await gsubs()) > 0);
+    await click('#map-layers [data-layer="gcostmap"]');
+    check(`${vp.label}: ... and lets go of it when switched off`, (await gsubs()) === 0);
 
     // That wait also outlasted ONLINE_TTL_MS for both robots; a live one keeps sending /tf.
     await emit('/tf', tf('map', `${r0}/base_link`, -3, 2, 0.5));

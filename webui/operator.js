@@ -492,9 +492,18 @@
   //   Costmap: Nav2's local costmap (/<id>/local_costmap/costmap, from raw depth, people
   //     included): what the planner avoids right now. Subscribed only while shown (~50 KB a
   //     message through rosbridge).
-  // Both remembered per browser; toggled by the buttons over the map (operator.html #map-layers).
+  //   Whole map: Nav2's global costmap (/<id>/global_costmap/costmap, 2026-12-08): the saved or
+  //     live SLAM map with its inflation, i.e. everywhere the planner can and can't route, not
+  //     just the patch around the robot. Fainter than the local one, which draws over it.
+  //     Throttled to one message in 5 s: a large map is a large grid through rosbridge.
+  // All remembered per browser; toggled by the buttons over the map (operator.html #map-layers).
   const MOVER_KEEP_MS = 3000, MOVER_FRESH_MS = 800, COST_INK = [138, 92, 240]; // --tc of .pill.exploring
-  const layers = { people: true, costmap: false };
+  const layers = { people: true, costmap: false, gcostmap: false };
+  // The two costmap layers: topic, throttle, and how strong (lethal alpha, ramp scale).
+  const COSTMAPS = {
+    gcostmap: { topic: "global_costmap/costmap", throttle: 5000, lethal: 110, ramp: 0.55, base: 10 },
+    costmap: { topic: "local_costmap/costmap", throttle: 500, lethal: 170, ramp: 0.9, base: 20 },
+  };
   try { Object.assign(layers, JSON.parse(localStorage.getItem("sortbots.mapLayers") || "{}")); } catch (e) { /* defaults */ }
 
   function onMovers(r, p) {
@@ -543,10 +552,11 @@
   const moversShown = () => layers.people && [...robots.values()].some((r) => r.movers.length);
 
   // Rasterised once per message; placed at draw time with the grid frame's live pose.
-  function onCostmap(r, msg) {
+  function onCostmap(r, msg, kind = "costmap") {
     const { width: w, height: h } = msg.info;
     if (!w || !h) return;
-    const off = (r.costmap && r.costmap.canvas) || document.createElement("canvas");
+    const k0 = COSTMAPS[kind], held = r.costmaps[kind];
+    const off = (held && held.canvas) || document.createElement("canvas");
     off.width = w; off.height = h;
     const octx = off.getContext("2d"), img = octx.createImageData(w, h), d = img.data;
     for (let row = 0; row < h; row++) {
@@ -555,18 +565,20 @@
         const v = msg.data[row * w + col];
         if (v <= 0) continue;
         // lethal and inscribed strong; the inflation ramp faint, so it reads as a margin
-        const a = v >= 99 ? 170 : 20 + Math.round(v * 0.9), k = 4 * (dst + col);
+        const a = v >= 99 ? k0.lethal : k0.base + Math.round(v * k0.ramp), k = 4 * (dst + col);
         d[k] = COST_INK[0]; d[k + 1] = COST_INK[1]; d[k + 2] = COST_INK[2]; d[k + 3] = a;
       }
     }
     octx.putImageData(img, 0, 0);
-    r.costmap = { canvas: off, info: msg.info, frame: msg.header.frame_id };
+    r.costmaps[kind] = { canvas: off, info: msg.info, frame: msg.header.frame_id };
     dirty = true;
   }
   function drawCostmaps() {
-    if (!layers.costmap) return;
+    for (const kind of Object.keys(COSTMAPS)) if (layers[kind]) drawCostmap(kind); // whole map first, local over it
+  }
+  function drawCostmap(kind) {
     for (const r of robots.values()) {
-      const cm = r.costmap;
+      const cm = r.costmaps[kind];
       const pose = cm && lookupPose(cm.frame);
       if (!pose) continue;
       const { width: w, height: h, resolution: res, origin } = cm.info;
@@ -580,19 +592,23 @@
     }
   }
   function syncCostmapSub(r) {
-    if (layers.costmap && !r.costmapSub) {
-      r.costmapSub = topic(`/${r.id}/local_costmap/costmap`, "nav_msgs/OccupancyGrid", { throttle_rate: 500, queue_length: 1 });
-      r.costmapSub.subscribe((msg) => onCostmap(r, msg));
-    } else if (!layers.costmap && r.costmapSub) {
-      r.costmapSub.unsubscribe(); r.costmapSub = null; r.costmap = null;
+    for (const [kind, c] of Object.entries(COSTMAPS)) {
+      if (layers[kind] && !r.costmapSubs[kind]) {
+        r.costmapSubs[kind] = topic(`/${r.id}/${c.topic}`, "nav_msgs/OccupancyGrid", { throttle_rate: c.throttle, queue_length: 1 });
+        r.costmapSubs[kind].subscribe((msg) => onCostmap(r, msg, kind));
+      } else if (!layers[kind] && r.costmapSubs[kind]) {
+        r.costmapSubs[kind].unsubscribe(); delete r.costmapSubs[kind]; delete r.costmaps[kind];
+      }
     }
   }
+  // A robot that joins after a layer was switched on gets its subscription here too.
+  setInterval(() => { for (const r of robots.values()) syncCostmapSub(r); }, 2000);
   function setLayer(name, on) {
     layers[name] = on;
     try { localStorage.setItem("sortbots.mapLayers", JSON.stringify(layers)); } catch (e) { /* this tab only */ }
     const b = document.querySelector(`#map-layers [data-layer="${name}"]`);
     if (b) { b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
-    if (name === "costmap") for (const r of robots.values()) syncCostmapSub(r);
+    if (name in COSTMAPS) for (const r of robots.values()) syncCostmapSub(r);
     dirty = true;
   }
 
@@ -982,7 +998,7 @@
       id, color: COLORS[robots.size % COLORS.length], pose: null, linkAt: -Infinity, plan: [],
       explore: null, exploreAt: -Infinity, task: null, taskAt: -Infinity, queueDepth: 0,
       nav: null, seenStamp: {}, odom: null, odomAt: -Infinity,
-      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], movers: [], costmap: null, costmapSub: null, subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity, head: null, headAt: -Infinity, arm: null, armAt: -Infinity, mode: null,
+      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], movers: [], costmaps: {}, costmapSubs: {}, subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity, head: null, headAt: -Infinity, arm: null, armAt: -Infinity, mode: null,
     };
     robots.set(id, r);
     // Kept so removeRobot can drop them when a run leaves this robot out.
@@ -1141,7 +1157,7 @@
     if (!r) return;
     if (open.has(id)) closeRobot(id);
     for (const t of r.subs) t.unsubscribe();
-    if (r.costmapSub) r.costmapSub.unsubscribe();
+    for (const t of Object.values(r.costmapSubs)) t.unsubscribe();
     robots.delete(id);
     dirty = true;
     renderFleet();
@@ -3481,7 +3497,7 @@ const FROM_BASKET = "__basket__";
     for (const r of robots.values()) {
       Object.assign(r, { pose: null, linkAt: -Infinity, plan: [], explore: null, exploreAt: -Infinity, task: null, taskAt: -Infinity,
                          queueDepth: 0, nav: null, seenStamp: {}, odom: null, odomAt: -Infinity, obstacles: null, obstaclesAt: -Infinity,
-                         obstaclesMap: [], movers: [], costmap: null, plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity });
+                         obstaclesMap: [], movers: [], costmaps: {}, plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity });
     }
     for (const [id, c] of cams) {
       c.head.hidden = true; c.perc.hidden = true; c.featData = null; drawCamFeatures(id); c.segData = null; drawCamSeg(id);
