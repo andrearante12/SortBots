@@ -215,7 +215,22 @@
       }
     }
 
+    // The map the running session uses (/api/session map_name, a saved map only). When a session
+    // starts on a map, the view switches to that map's model once, and Build offers that map;
+    // picking another model afterwards sticks (2026-12-08: the Session panel's map and this
+    // picker were unrelated, so a run on seh3040 still showed whichever map was last opened).
+    let followedMap = null;
+    async function sessionMap() {
+      try {
+        const s = await (await fetch("/api/session", { cache: "no-store" })).json();
+        return ["starting", "running"].includes(s.state) ? s.map_name || null : null;
+      } catch (e) { return null; }
+    }
+
     async function refreshLists() {
+      const live = await sessionMap();
+      const follow = !!live && live !== followedMap;
+      if (live) followedMap = live;
       let drops;
       try { ({ drops } = await (await wfetch("/api/drops")).json()); } catch (e) { setReachable(false, e); return false; }
       setReachable(true);
@@ -232,6 +247,9 @@
         const o = document.createElement("option");
         o.value = ""; o.textContent = "(no models yet)";
         ui.pick.appendChild(o);
+      } else if (follow && [...ui.pick.options].some((o) => o.dataset.map === live)) {
+        ui.pick.value = [...ui.pick.options].find((o) => o.dataset.map === live).value; // newest first
+        remember();
       } else if (keep && [...ui.pick.options].some((o) => o.value === keep)) ui.pick.value = keep;
       else {
         // First load: the newest model OF THE MAP last looked at, not the newest of any map
@@ -253,10 +271,16 @@
         const o = document.createElement("option");
         o.value = ""; o.textContent = "(no saved maps)";
         ui.mapSel.appendChild(o);
-      } else if (keepMap && maps.some((m) => m.name === keepMap)) ui.mapSel.value = keepMap;
+      } else if (follow && maps.some((m) => m.name === live)) ui.mapSel.value = live;
+      else if (keepMap && maps.some((m) => m.name === keepMap)) ui.mapSel.value = keepMap;
       ui.mapSel.disabled = !maps.length;
       ui.build.disabled = !maps.length;
-      if (!model) {
+      if (follow && !drops.some((d) => d.map === live)) {
+        const note = maps.some((m) => m.name === live)
+          ? `No drop model of ${live} yet, the map this run uses. Press Build (about a minute).`
+          : `This run uses ${live}, which isn't in this machine's saved maps, so no model can be built here.`;
+        if (!model) message(note); else status(`${live}: no drop model yet`, note);
+      } else if (!model) {
         message(drops.length ? "" : maps.length
           ? "No drop model yet. Pick a saved map and press Build (about a minute)."
           : "No drop model yet, and no saved map to build one from. Save a map first.");
@@ -969,7 +993,8 @@
         refreshLists().then((ok) => { if (ok && active) loadPicked(); });
         poll();
         timer = setInterval(poll, POLL_MS);
-      }
+      } else refreshLists().then((ok) => { if (ok && active) loadPicked(); }); // a session may have started on another map
+      
       hooks.requestRender();
     }
     function hide() {
