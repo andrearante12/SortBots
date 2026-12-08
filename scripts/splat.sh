@@ -11,10 +11,14 @@
 #   scripts/splat.sh serve                 # start the worker, detached (:8082)
 #   scripts/splat.sh stop                  # stop it (a running job is lost)
 #   scripts/splat.sh status                # worker health + recent jobs
-#   scripts/splat.sh build NAME [--from URL] [--iters N] [--force] [--refine] [--mask] [--wait]
+#   scripts/splat.sh build NAME [--from URL] [--iters N] [--force] [--refine] [--mask] [--fill] [--wait]
 #       sim:   scripts/splat.sh build warehouse --wait
 #       robot: scripts/splat.sh build warehouse --from http://jetson-orin.tail0d28f9.ts.net:8081
 #   scripts/splat.sh log JOB_ID            # a job's log
+#   scripts/splat.sh fill NAME [--dataset DIR] [--max-clips N] [--plan-only]
+#       paint what no keyframe saw into NAME's newest splat (splat/fill.py, scripts/gen3c.sh):
+#       hours. Needs that job's dataset, which the worker deletes (worker.keep_dataset), so
+#       the usual way is `build NAME --fill`; --timeout then wants hours too
 #   scripts/splat.sh clean NAME [--margin-m M ...]   # redo only the cleanup of NAME's newest
 #       splat (splat/clean.py, configs/splat.yaml clean): seconds, no GPU, no worker needed
 #
@@ -91,7 +95,7 @@ EOF
 
 
 cmd_build() {
-  local name="" from="local" iters="" force=false wait=false timeout=3600 refine="" mask=""
+  local name="" from="local" iters="" force=false wait=false timeout=3600 refine="" mask="" fill=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --from)    from="${2:-}"; shift 2;;
@@ -101,13 +105,15 @@ cmd_build() {
       --no-refine) refine=false; shift;;
       --mask)      mask=true; shift;;
       --no-mask)   mask=false; shift;;
+      --fill)      fill=true; shift;;
+      --no-fill)   fill=false; shift;;
       --wait)    wait=true; shift;;
       --timeout) timeout="${2:-}"; shift 2;;
       -*)        die "unknown option $1" 2;;
       *)         [[ -z "$name" ]] && name="$1" || die "extra argument $1" 2; shift;;
     esac
   done
-  [[ -n "$name" ]] || die "usage: splat.sh build NAME [--from URL] [--iters N] [--force] [--refine|--no-refine] [--mask|--no-mask] [--wait]" 2
+  [[ -n "$name" ]] || die "usage: splat.sh build NAME [--from URL] [--iters N] [--force] [--refine|--no-refine] [--mask|--no-mask] [--fill|--no-fill] [--wait]" 2
   up || die "worker not running (scripts/splat.sh serve)" 3
   local body resp code id
   body="$("$PY" -c 'import json,sys
@@ -115,7 +121,8 @@ d = {"map": sys.argv[1], "source": sys.argv[2], "force": sys.argv[4] == "true"}
 if sys.argv[3]: d["iters"] = int(sys.argv[3])
 if sys.argv[5]: d["refine"] = sys.argv[5] == "true"
 if sys.argv[6]: d["mask"] = sys.argv[6] == "true"
-print(json.dumps(d))' "$name" "$from" "$iters" "$force" "$refine" "$mask")" || die "bad --iters" 2
+if sys.argv[7]: d["fill"] = sys.argv[7] == "true"
+print(json.dumps(d))' "$name" "$from" "$iters" "$force" "$refine" "$mask" "$fill")" || die "bad --iters" 2
   resp="$(curl -s -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' -d "$body" "${API}/jobs")"
   code="${resp##*$'\n'}"; resp="${resp%$'\n'*}"
   [[ "$code" == "201" ]] || die "refused: $(echo "$resp" | json_field '["error"]' 2>/dev/null || echo "$resp")" 1
@@ -151,6 +158,15 @@ cmd_clean() {
   "$py" "$REPO_ROOT/splat/clean.py" --map "$name" "$@"
 }
 
+cmd_fill() {
+  [[ -n "${1:-}" && "$1" != -* ]] || die "usage: splat.sh fill NAME [--dataset DIR] [--max-clips N] [--plan-only]" 2
+  local name="$1" py
+  shift
+  py="$(splat_python)" || die "no splat env — run scripts/install_splat.sh" 1
+  cd "$REPO_ROOT" || exit 1
+  "$py" splat/fill.py --map "$name" "$@"
+}
+
 case "${1:-}" in
   serve)  shift; cmd_serve "$@";;
   stop)   shift; cmd_stop "$@";;
@@ -158,5 +174,6 @@ case "${1:-}" in
   build)  shift; cmd_build "$@";;
   log)    shift; cmd_log "$@";;
   clean)  shift; cmd_clean "$@";;
-  *)      sed -n '2,29p' "$0"; exit 2;;
+  fill)   shift; cmd_fill "$@";;
+  *)      sed -n '2,33p' "$0"; exit 2;;
 esac

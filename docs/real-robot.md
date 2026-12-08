@@ -634,8 +634,47 @@ under the NVIDIA Open Model License. If the host is off or the step fails, the j
 still finishes with the splat as trained, and the job log says so. The drop model is
 built before any of this and never sees a painted pixel.
 
+**Fill (optional): NVIDIA GEN3C.** The head camera is level and at one height, so a table
+is only ever seen from the aisle, at eye level. From above or from its far side the splat
+is smear, Clean can only hide it, and Refine only repaints views a step off the path.
+`scripts/splat.sh build NAME --fill` (or `fill.enabled`) adds a last stage (`splat/fill.py`)
+that puts something there: [GEN3C](https://github.com/nv-tlabs/GEN3C), a video diffusion
+model, is given a camera path that starts on a real keyframe (its photo is the first
+frame), backs off, climbs 2.6 m and swings 35 degrees round what the keyframe was looking
+at, with the cleaned splat rendered along it as "what is known". It paints the 121 frames;
+the splat is then trained on them beside the real keyframes, and cleaned again. Which
+keyframes start a clip is planned from the drop model: the things standing on the floor,
+each looked at from as many quarters of the compass as a path can reach, up to
+`fill.max_clips`.
+
+| | |
+|---|---|
+| From where a clip looked | a table goes from smear to a flat top with separate chairs round it; desks along a wall become legible (seh6040_4, 2026-12-07) |
+| From where none did | unchanged |
+| Time | ~26 min a clip on the Jetson Thor, 12 clips by default: an overnight job, and the worker's queue waits behind it |
+| Cost | ~0.3 dB on the real keyframes after two clips (26.96 to 26.70) |
+| What it is | a guess. A painted wall or door was never measured. It is in the splat only: the drop model, its surfaces and every click stay on measured depth |
+
+Clean treats a filled job a little differently: the painted views count as cameras when
+it works out which side a gaussian was seen from (or it would hide the fill again), and
+`clean.fill_margin_m` (0.30) replaces `margin_m` for how far from a measured cube a
+gaussian may be, so the back of a thing measured from the front stays and a wall painted
+where no depth ever was still goes. The trained model is kept as `model.prefill.ply` /
+`.splat` in the job; copying both back over `model.ply` / `model.splat` and running
+`scripts/splat.sh clean NAME` undoes the fill.
+
+GEN3C runs where Fixer does (`SORTBOTS_FIXER_HOST`, same directory and container). Set
+it up once from the workstation with `scripts/gen3c.sh install` (~31 GB there, no login;
+`scripts/gen3c.sh status` checks it). It needs ~47 GB of memory for a clip, one clip at
+a time. A clip that fails (the host is off, SSH wants re-authenticating) is skipped and the
+rest go on; a job whose fill fails keeps the splat it had. Clips already painted are kept
+in the job's `fill/`, so a run that was stopped picks up where it was:
+`scripts/splat.sh fill NAME --dataset DIR` runs the stage by hand on the newest job, for
+which the job's keyframe set must still exist (`worker.keep_dataset`; the worker deletes
+it otherwise, which is why the usual way in is `build --fill`).
+
 ```bash
-/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine (no GPU)
+/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine, fill (no GPU)
 node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
 node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
 ```

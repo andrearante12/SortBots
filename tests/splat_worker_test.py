@@ -728,3 +728,64 @@ def test_masks_that_cannot_be_built_do_not_fail_the_job(env, monkeypatch):
     assert job.state == "done", job.error
     assert "building unmasked" in job.log_path.read_text()
     assert not (job.dir / "dataset" / W.movers.MASK_DIR).exists()     # no half-written masks
+
+
+# --------------------------------------------------------------------------
+# Fill: painted views trained in, last, only when asked for
+# --------------------------------------------------------------------------
+
+FAKE_FILL = """
+import json, sys, pathlib
+out = pathlib.Path(sys.argv[1])
+assert sys.argv[2] == "--dataset" and (pathlib.Path(sys.argv[3]) / "transforms.json").is_file()
+assert (out / "model.clean.splat").is_file()        # it is shown the cleaned splat
+if (out / "fail").exists():
+    sys.exit(1)
+(out / "model.splat").write_bytes(bytes(32 * 9))
+p = json.loads((out / "progress.json").read_text())
+(out / "progress.json").write_text(json.dumps({**p, "gaussians": 9, "fill": {"clips": 3}}))
+"""
+
+
+def fill_worker(env, tmp_path, monkeypatch):
+    fake_dropmodel(monkeypatch, [])
+    monkeypatch.setattr(W.clean, "build", lambda job_dir, cfg=None, log=print:
+                        (job_dir / W.clean.OUT_NAME).write_bytes(b"") or {"kept": 1})
+    script = tmp_path / "fake_fill.py"
+    script.write_text(FAKE_FILL)
+    w = env["make"]()
+    w.fill_argv = lambda ds, job: [sys.executable, str(script), str(job.dir), "--dataset", str(ds)]
+    return w
+
+
+def test_fill_runs_last_and_only_when_the_job_or_the_config_asks(env, tmp_path, monkeypatch):
+    seed_map(env["maps"], "wh")
+    w = fill_worker(env, tmp_path, monkeypatch)
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done" and "fill" not in job.result
+    w.submit("wh", fill=True)
+    job = run_next(w)
+    assert job.state == "done" and job.result["fill"] == {"clips": 3} and job.result["gaussians"] == 9
+    text = job.log_path.read_text()
+    assert text.index("clean (splat/clean.py)") < text.index("fill (splat/fill.py)")
+    assert job.to_dict()["fill"] is True
+    w.cfg = {**w.cfg, "fill": {"enabled": True}}
+    w.submit("wh")
+    assert "fill" in run_next(w).result
+    w.submit("wh", fill=False)
+    assert "fill" not in run_next(w).result
+    with pytest.raises(W.JobError, match="fill must be"):
+        w.submit("wh", fill="yes")
+
+
+def test_a_failed_fill_leaves_the_splat_as_it_was(env, tmp_path, monkeypatch):
+    seed_map(env["maps"], "wh")
+    w = fill_worker(env, tmp_path, monkeypatch)
+    job = w.submit("wh", fill=True)
+    job.dir.mkdir(parents=True, exist_ok=True)
+    (job.dir / "fail").write_text("")
+    job = run_next(w)
+    assert job.state == "done" and "fill" not in job.result
+    assert (job.dir / "model.splat").stat().st_size == 32 * 2
+    assert "the splat stays as it was" in job.log_path.read_text()

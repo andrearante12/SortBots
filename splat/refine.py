@@ -183,9 +183,83 @@ def keyframe_psnr(params, kf, every: int = 4) -> float:
     return float(np.mean(ps))
 
 
+def tune(params, kf, views, vm, vK, W: int, H: int, tcfg: dict, c: dict, rng,
+         progress=None, log=print, label: str = "refine") -> None:
+    """`c["iters"]` more steps on a trained model: the real keyframes as train.py has them
+    (depth term and all), and on `c["view_frac"]` of the steps one of `views` (N,H,W,3 u8 on
+    the device, cameras vm / vK) at `c["weight"]`, colour only. The real frames stay the
+    authority. Shared by refine() and splat/fill.py."""
+    import train as T
+    from gsplat.strategy import DefaultStrategy
+    iters = int(c["iters"])
+    scene = kf.scene_scale()
+    window = T._gauss_window(device=params["means"].device)
+    optimizers = T.make_optimizers(params, scene)
+    for g in optimizers["means"].param_groups:
+        g["lr"] *= 0.1          # a trained model: the end of train.py's schedule, not its start
+    # No opacity reset: it is how a fresh run sheds floaters, and here it would wipe a
+    # finished model a few thousand steps before the end.
+    strategy = DefaultStrategy(refine_start_iter=100, refine_stop_iter=int(iters * 0.6),
+                               reset_every=10 ** 9, verbose=False)
+    strategy.check_sanity(params, optimizers)
+    state = strategy.initialize_state(scene_scale=scene)
+    max_g = int(tcfg["max_gaussians"])
+    for step in range(iters):
+        if _stop:
+            log(f"{label}: stopping at step {step} (SIGTERM)")
+            break
+        on_view = rng.random() < float(c["view_frac"])
+        if on_view:
+            i = int(rng.integers(len(views)))
+            gt = views[i].float()[None] / 255.0
+            out, _, info = _render(params, vm[i:i + 1], vK[i:i + 1], W, H, "RGB+ED")
+        else:
+            i = int(rng.integers(len(kf)))
+            gt = kf.rgb[i].float()[None] / 255.0
+            out, _, info = _render(params, kf.viewmat[i:i + 1], kf.K[i:i + 1], kf.w, kf.h, "RGB+ED")
+        rgb = out[..., :3].clamp(0, 1)
+        if not on_view:
+            gt = kf.unmasked(i, gt, rgb)
+        strategy.step_pre_backward(params, optimizers, state, step, info)
+        l1 = (rgb - gt).abs().mean()
+        s = T.ssim(rgb.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), window)
+        loss = (1 - tcfg["ssim_lambda"]) * l1 + tcfg["ssim_lambda"] * (1 - s)
+        if on_view:
+            loss = loss * float(c["weight"])
+        else:
+            gt_depth = kf.depth[i].float()[None]
+            valid = gt_depth > 0
+            if tcfg["depth_lambda"] > 0 and valid.any():
+                inv = 1.0 / out[..., 3][valid].clamp(min=tcfg["depth_min"])
+                loss = loss + tcfg["depth_lambda"] * (inv - 1.0 / gt_depth[valid]).abs().mean()
+        loss.backward()
+        for opt in optimizers.values():
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+        strategy.step_post_backward(params, optimizers, state, step, info, packed=False)
+        if len(params["means"]) >= max_g and strategy.refine_stop_iter > step:
+            strategy.refine_stop_iter = step
+        if progress and step % 50 == 0:
+            progress(step)
+        if step % 1000 == 0:
+            log(f"{label} step {step}/{iters} gaussians {len(params['means'])}")
+
+
+def corrected(kf, job_dir: Path, device) -> None:
+    """Give `kf` train.py's own corrected cameras, when it trained them (train.pose_opt):
+    the model is sharp from those, not from the dataset's."""
+    import torch
+    pf = job_dir / "keyframe_poses.json"
+    if pf.is_file():
+        c2w = json.loads(pf.read_text())
+        if len(c2w) == len(kf):
+            kf.viewmat = torch.linalg.inv(torch.tensor(c2w, dtype=torch.float32, device=device))
+            for f, m in zip(kf.meta["frames"], c2w):
+                f["transform_matrix"] = m
+
+
 def refine(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, log=print) -> dict:
     import torch
-    from gsplat.strategy import DefaultStrategy
     from PIL import Image
 
     import train as T
@@ -195,18 +269,8 @@ def refine(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, log=print) -
     dev = torch.device("cuda")
     torch.manual_seed(tcfg["seed"])
     kf = T.Keyframes(dataset_dir, tcfg["downscale"], dev, tcfg["depth_min"], tcfg["depth_max"])
-    # train.py's own corrected cameras, when it trained them (train.pose_opt): the model
-    # is sharp from those, not from the dataset's.
-    pf = job_dir / "keyframe_poses.json"
-    if pf.is_file():
-        c2w = json.loads(pf.read_text())
-        if len(c2w) == len(kf):
-            kf.viewmat = torch.linalg.inv(torch.tensor(c2w, dtype=torch.float32, device=dev))
-            for f, m in zip(kf.meta["frames"], c2w):
-                f["transform_matrix"] = m
+    corrected(kf, job_dir, dev)
     params = load_params(job_dir / "model.ply", dev)
-    scene = kf.scene_scale()
-    window = T._gauss_window(device=dev)
     rng = np.random.default_rng(tcfg["seed"])
     prog_path = job_dir / "progress.json"
     base = json.loads(prog_path.read_text()) if prog_path.is_file() else {}
@@ -244,62 +308,16 @@ def refine(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, log=print) -
         log(f"refine round {r + 1}/{rounds}: {int(keep.sum())} of {len(views)} fixed views kept "
             f"(change {np.median(change):.3f} median, {change[keep].max():.3f} the most kept)")
 
-        optimizers = T.make_optimizers(params, scene)
-        for g in optimizers["means"].param_groups:
-            g["lr"] *= 0.1          # a trained model: the end of train.py's schedule, not its start
-        # No opacity reset: it is how a fresh run sheds floaters, and here it would wipe a
-        # finished model a few thousand steps before the end.
-        strategy = DefaultStrategy(refine_start_iter=100, refine_stop_iter=int(iters * 0.6),
-                                   reset_every=10 ** 9, verbose=False)
-        strategy.check_sanity(params, optimizers)
-        state = strategy.initialize_state(scene_scale=scene)
-        max_g = int(tcfg["max_gaussians"])
-        for step in range(iters):
-            if _stop:
-                log(f"refine: stopping at step {step} (SIGTERM)")
-                break
-            on_view = rng.random() < float(c["view_frac"])
-            if on_view:
-                i = int(rng.integers(len(fixed)))
-                gt = fixed[i].float()[None] / 255.0
-                out, _, info = _render(params, vm[i:i + 1], vK[i:i + 1], W, H, "RGB+ED")
-            else:
-                i = int(rng.integers(len(kf)))
-                gt = kf.rgb[i].float()[None] / 255.0
-                out, _, info = _render(params, kf.viewmat[i:i + 1], kf.K[i:i + 1], kf.w, kf.h, "RGB+ED")
-            rgb = out[..., :3].clamp(0, 1)
-            if not on_view:
-                gt = kf.unmasked(i, gt, rgb)
-            strategy.step_pre_backward(params, optimizers, state, step, info)
-            l1 = (rgb - gt).abs().mean()
-            s = T.ssim(rgb.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), window)
-            loss = (1 - tcfg["ssim_lambda"]) * l1 + tcfg["ssim_lambda"] * (1 - s)
-            if on_view:
-                loss = loss * float(c["weight"])
-            else:
-                gt_depth = kf.depth[i].float()[None]
-                valid = gt_depth > 0
-                if tcfg["depth_lambda"] > 0 and valid.any():
-                    inv = 1.0 / out[..., 3][valid].clamp(min=tcfg["depth_min"])
-                    loss = loss + tcfg["depth_lambda"] * (inv - 1.0 / gt_depth[valid]).abs().mean()
-            loss.backward()
-            for opt in optimizers.values():
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-            strategy.step_post_backward(params, optimizers, state, step, info, packed=False)
-            if len(params["means"]) >= max_g and strategy.refine_stop_iter > step:
-                strategy.refine_stop_iter = step
-            if step % 50 == 0:
-                done = r * iters + step + 1
-                T.write_progress(job_dir, {**base, "phase": "refine", "step": done,
-                                           "iters": rounds * iters,
-                                           "gaussians": len(params["means"]),
-                                           "elapsed_s": round(time.monotonic() - t0, 1)})
-            if step % 1000 == 0:
-                log(f"refine round {r + 1} step {step}/{iters} gaussians {len(params['means'])}")
+        def progress(step, r=r):
+            T.write_progress(job_dir, {**base, "phase": "refine", "step": r * iters + step + 1,
+                                       "iters": rounds * iters,
+                                       "gaussians": len(params["means"]),
+                                       "elapsed_s": round(time.monotonic() - t0, 1)})
+        tune(params, kf, fixed, vm, vK, W, H, tcfg, c, rng, progress=progress, log=log,
+             label=f"refine round {r + 1}")
         summary["rounds"].append({"views": len(views), "kept": int(keep.sum()),
                                   "change_median": round(float(np.median(change)), 4)})
-        del fixed, optimizers
+        del fixed
         if _stop:
             break
 

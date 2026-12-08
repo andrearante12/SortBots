@@ -133,6 +133,24 @@ refine:
   view_frac: 0.35      # of those steps, on a fixed view; the rest on real keyframes
   weight: 0.5          # loss weight of a fixed view
 
+fill:
+  # After everything else: a video model (NVIDIA GEN3C) paints the room from where no
+  # keyframe looked (from above, from the far side of a table), and the splat is trained
+  # on what it painted (splat/fill.py; every key of fill.DEFAULTS may be set here). Hours:
+  # ~26 min a clip on the Jetson Thor, and the worker's queue waits behind it. What it adds
+  # is a guess, and it is in the splat only: drop points stay on the measured model. Off by
+  # default; one job at a time with `scripts/splat.sh build NAME --fill`. Needs the
+  # generator set up once on the fixer host (scripts/gen3c.sh install, ~31 GB there).
+  enabled: false
+  gen_cmd: scripts/gen3c.sh run   # + CLIP_DIR
+  max_clips: 12        # the plan stops sooner when a clip would add little (min_gain)
+  rise_m: 2.6          # each clip's path: up, back and round what its keyframe looked at
+  back_m: 2.5
+  orbit_deg: 35.0
+  iters_per_clip: 2500
+  view_frac: 0.35      # of the steps, on a painted view; the rest on real keyframes
+  weight: 0.5          # loss weight of a painted view
+
 clean:
   # The cleaned copy of a trained splat (splat/clean.py; every key of clean.DEFAULTS
   # may be set here): model.clean.splat beside model.splat, what the Splat view shows
@@ -142,6 +160,7 @@ clean:
   # changing these: scripts/splat.sh clean NAME (seconds, no GPU).
   enabled: true
   margin_m: 0.12       # m from the nearest cube's centre: three 4 cm cubes of slack
+  fill_margin_m: 0.30  # ...for a job fill: has painted: the back of a thing is further from its front's cubes
   ceiling_m: 2.4       # crop above the floor, as the drop model's
   min_opacity: 0.05    # fainter gaussians are haze: nothing alone, fog in bulk
   max_scale_m: 0.5     # longest axis: bigger is a smear, not a surface patch

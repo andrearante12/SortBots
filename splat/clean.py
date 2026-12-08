@@ -79,6 +79,10 @@ DEFAULTS = {
     # m, three 4 cm cubes. The cubes are a strict set (min_views, the edge test), so a real
     # surface's rim and its thin parts are often a cube or two short of the gaussians on them.
     "margin_m": 0.12,
+    # ...and for a job splat/fill.py has trained on painted views: the back of a chair is
+    # further from the cubes on its front than a rim is. Still near something measured: a
+    # wall the painter made up where no depth ever was does not pass.
+    "fill_margin_m": 0.30,
     "ceiling_m": 2.4,        # over the floor, as the drop model's own crop
     "min_opacity": 0.05,
     "max_scale_m": 0.5,      # longest axis (one standard deviation, as stored)
@@ -208,7 +212,7 @@ def keep_masks(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict
     alpha = splat["rgba"][:, 3].astype(np.float64) / 255.0
     margin = float(c["margin_m"])
     if len(centres) and len(pos):
-        d, _ = cKDTree(centres).query(pos, k=1, distance_upper_bound=margin)
+        d, _ = cKDTree(centres).query(pos, k=1, distance_upper_bound=float(c.get("near_m", margin)))
         near = np.isfinite(d)            # nothing within the bound comes back as inf
     else:
         near = np.zeros(len(pos), bool)
@@ -463,9 +467,12 @@ def sides(splat: np.ndarray, c2w: np.ndarray, cfg: dict | None = None) -> tuple[
     return out, int(one.sum())
 
 
-def read_cameras(job_dir: Path) -> np.ndarray | None:
+def read_cameras(job_dir: Path, fill: bool = True) -> np.ndarray | None:
     """The keyframes' c2w, (K, 4, 4): as training corrected them, else the dataset's when
-    the job kept it; None when the job has neither (then nothing is given a side)."""
+    the job kept it; None when the job has neither (then nothing is given a side). With
+    `fill`, the views splat/fill.py trained on as well: what a painted view showed was
+    seen from there, and hiding it from that side would undo the fill."""
+    cams = None
     for f, pick in ((job_dir / "keyframe_poses.json", lambda d: d),
                     (job_dir / "dataset" / "transforms.json",
                      lambda d: [x["transform_matrix"] for x in d["frames"]])):
@@ -474,8 +481,21 @@ def read_cameras(job_dir: Path) -> np.ndarray | None:
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if m.ndim == 3 and m.shape[1:] == (4, 4) and len(m):
-            return m
-    return None
+            cams = m
+            break
+    if cams is None or not fill:
+        return cams
+    extra = fill_cameras(job_dir)
+    return cams if extra is None else np.concatenate([cams, extra])
+
+
+def fill_cameras(job_dir: Path) -> np.ndarray | None:
+    """The painted views a filled job was trained on (splat/fill.py), None when it was not."""
+    try:
+        m = np.asarray(json.loads((job_dir / "fill" / "views.json").read_text())["c2w"], dtype=np.float64)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return m if m.ndim == 3 and m.shape[1:] == (4, 4) and len(m) else None
 
 
 def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | None = None,
@@ -524,12 +544,17 @@ def build(job_dir: Path, cfg: dict | None = None, log=print) -> dict:
     if not len(centres):
         # An empty drop model would "clean" the splat down to nothing.
         raise CleanError("the drop model has no cubes")
-    out, summary = clean(splat, centres, float(meta["floor_z"]), cfg,
+    c = {**DEFAULTS, **(cfg or {})}
+    filled = fill_cameras(job_dir) is not None
+    if filled:
+        c["near_m"] = max(float(c["margin_m"]), float(c["fill_margin_m"]))   # `near` only, not `band`
+    out, summary = clean(splat, centres, float(meta["floor_z"]), c,
                          surfaces=meta.get("surfaces"), voxel=meta.get("voxel"),
                          cubes=read_strict(job_dir, meta))
     if not len(out):
         raise CleanError("no gaussian is near the drop model (is it the same map and frame?)")
-    c = {**DEFAULTS, **(cfg or {})}
+    if filled:
+        summary["filled"] = True
     cams = read_cameras(job_dir) if c["sided"] else None
     summary["sided"] = 0
     if cams is not None:

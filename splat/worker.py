@@ -38,7 +38,7 @@ HTTP (default :8082):
   GET  /api/jobs                    newest first
   GET  /api/jobs/<id>               one job
   GET  /api/jobs/<id>/log?offset=N  log tail, same shape as serve.py's session log
-  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?, mask?, min_height?}
+  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?, mask?, min_height?, fill?}
   POST /api/jobs/<id>/cancel
   GET  /api/splats                  finished models, newest first
   GET  /splats/<map>/<job|latest>.splat
@@ -228,7 +228,8 @@ class Job:
     def __init__(self, root: Path, map_name: str, source: str, iters: int | None,
                  force: bool, job_id: str | None = None, kind: str = "splat",
                  refine: bool | None = None, mask: bool | None = None,
-                 min_height: float | None = None):
+                 min_height: float | None = None,
+                 fill: bool | None = None):
         self.id = job_id or f"{map_name}-{utcstamp()}"
         self.map = map_name
         self.source = source
@@ -238,6 +239,7 @@ class Job:
         self.refine = refine            # None: as configs/splat.yaml refine.enabled says
         self.mask = mask                # None: as mask.enabled says
         self.min_height = min_height    # None: as drop.min_height says (MIN_HEIGHT_RANGE)
+        self.fill = fill                # None: as fill.enabled says
         self.dir = root / map_name / self.id
         self.state = "queued"
         self.error: str | None = None
@@ -258,6 +260,7 @@ class Job:
             "error": self.error, "created": self.created, "finished": self.finished,
             "iters": self.iters, "result": self.result, "refine": self.refine, "mask": self.mask,
             "min_height": self.min_height,
+            "fill": self.fill,
         }
         prog = self.dir / "progress.json"
         if self.state == "training" and prog.is_file():
@@ -285,13 +288,15 @@ class Worker:
     only fight over it (and over 8 GB of VRAM)."""
 
     def __init__(self, cfg: dict, root: Path | None = None, *,
-                 isaac_check=isaac_running, train_argv=None, refine_argv=None):
+                 isaac_check=isaac_running, train_argv=None, refine_argv=None,
+                 fill_argv=None):
         self.cfg = cfg
         self.root = root or splat_root(cfg)
         self.root.mkdir(parents=True, exist_ok=True)
         self.isaac_check = isaac_check
         self.train_argv = train_argv or self._default_train_argv
         self.refine_argv = refine_argv or self._default_refine_argv
+        self.fill_argv = fill_argv or self._default_fill_argv
         self.jobs: dict[str, Job] = {}
         self.queue: list[Job] = []
         self.current: Job | None = None
@@ -326,7 +331,8 @@ class Worker:
     # -- API -------------------------------------------------------------
 
     def submit(self, map_name, source="local", iters=None, force=False, kind="splat",
-               refine=None, mask=None, min_height=None) -> Job:
+               refine=None, mask=None, min_height=None, fill=None) -> Job:
+
         if not isinstance(map_name, str) or not NAME_RX.match(map_name):
             raise JobError(f"map name {map_name!r} does not match {NAME_RX.pattern}")
         if kind not in KINDS:
@@ -345,16 +351,18 @@ class Worker:
                     or not (lo <= min_height <= hi):
                 raise JobError(f"min_height must be a number of metres in [{lo}, {hi}]")
             min_height = float(min_height)
+        if fill is not None and not isinstance(fill, bool):
+            raise JobError("fill must be true or false")
         with self.cv:
             for j in [self.current, *self.queue]:
                 if j is not None and j.map == map_name and j.source == source and j.kind == kind:
                     raise JobError(f"{map_name} is already queued or building ({j.id})")
             job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask,
-                      min_height=min_height)
+                      min_height=min_height, fill=fill)
             while job.id in self.jobs:   # two submits in the same second
                 time.sleep(1.0)
                 job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask,
-                      min_height=min_height)
+                      min_height=min_height, fill=fill)
             self.jobs[job.id] = job
             self.queue.append(job)
             job.persist()
@@ -726,6 +734,36 @@ class Worker:
             except (clean.CleanError, ValueError, OSError) as e:
                 log(f"clean failed ({e}); the raw splat is what there is")
 
+        # -- filling -----------------------------------------------------
+        # Hours of a video model painting what no keyframe saw, trained into the splat
+        # (splat/fill.py). Last, because what it is shown is the CLEANED splat, and it
+        # cleans again itself when it is done. Off unless asked for, and like refine never
+        # a reason to fail a job that trained: it replaces model.ply / model.splat only
+        # at its end. The queue waits behind it all the while, drop jobs too.
+        want = job.fill if job.fill is not None \
+            else bool((self.cfg.get("fill") or {}).get("enabled", False))
+        if want and (job.dir / clean.OUT_NAME).is_file() and not job.cancel_requested:
+            argv = self.fill_argv(ds_dir, job)
+            log("fill (splat/fill.py)")
+            log("$ " + " ".join(map(str, argv)))
+            job.proc = subprocess.Popen(argv, stdout=logf, stderr=subprocess.STDOUT,
+                                        cwd=str(REPO_ROOT))
+            rc = job.proc.wait()
+            job.proc = None
+            if job.cancel_requested:
+                raise Cancelled()
+            if rc != 0:
+                log(f"fill exited {rc}; the splat stays as it was")
+            elif prog.is_file():
+                try:
+                    kept = {k: job.result[k] for k in ("voxels", "surfaces", "floor_z") if k in job.result}
+                    job.result = {**json.loads(prog.read_text()), **masks, **kept}
+                    info = job.dir / clean.INFO_NAME
+                    if info.is_file():
+                        job.result["clean"] = json.loads(info.read_text())
+                except ValueError:
+                    pass
+
     def _default_train_argv(self, ds_dir: Path, job: Job) -> list[str]:
         # sys.executable: the worker itself runs in the `splat` env.
         argv = [sys.executable, str(HERE / "train.py"), str(ds_dir), str(job.dir)]
@@ -735,6 +773,9 @@ class Worker:
 
     def _default_refine_argv(self, ds_dir: Path, job: Job) -> list[str]:
         return [sys.executable, str(HERE / "refine.py"), str(ds_dir), str(job.dir)]
+
+    def _default_fill_argv(self, ds_dir: Path, job: Job) -> list[str]:
+        return [sys.executable, str(HERE / "fill.py"), str(job.dir), "--dataset", str(ds_dir)]
 
     @staticmethod
     def _cleanup(job: Job, keep: bool) -> None:
@@ -811,7 +852,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = WORKER.submit(body.get("map"), body.get("source") or "local",
                                     body.get("iters"), bool(body.get("force")),
                                     body.get("kind") or "splat", body.get("refine"),
-                                    body.get("mask"), body.get("min_height"))
+                                    body.get("mask"), body.get("min_height"), body.get("fill"))
             except JobError as e:
                 self._error(400, str(e))
                 return
