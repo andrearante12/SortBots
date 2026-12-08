@@ -3031,7 +3031,8 @@ const FROM_BASKET = "__basket__";
   // the hub, so the robot rejected them as "unknown waypoint 'B' (known: none)" (2026-12-07).
   const legOf = (name) => {
     const w = waypoints.find((x) => x.name === name);
-    return w ? { name: w.name, x: w.x, y: w.y, yaw: w.yaw || 0, ...(w.heading ? { heading: w.heading } : {}) } : name;
+    return w ? { name: w.name, x: w.x, y: w.y, yaw: w.yaw || 0, ...(w.heading ? { heading: w.heading } : {}),
+      ...(w.place && Number.isFinite(w.place.x) && Number.isFinite(w.place.y) ? { place: { x: w.place.x, y: w.place.y } } : {}) } : name;
   };
   function queueTask(spec, who) {
     const id = Math.random().toString(16).slice(2, 10);

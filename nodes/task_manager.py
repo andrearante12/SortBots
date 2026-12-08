@@ -449,7 +449,7 @@ class TaskManager(Node):
                 try:
                     out.append(Waypoint({"name": leg.get("name", "pose"), "x": leg["x"],
                                          "y": leg["y"], "yaw": leg.get("yaw", 0.0),
-                                         "heading": leg.get("heading")}))
+                                         "heading": leg.get("heading"), "place": leg.get("place")}))
                 except (KeyError, TypeError, ValueError):
                     self._reject(task_id, f"bad pose leg {leg!r}: want {{x, y, yaw}}")
                     return None
@@ -940,7 +940,8 @@ class TaskManager(Node):
             # of (arm_driver.approach_move); a heading-"any" waypoint keeps the robot's
             wp = task.stops[1] if len(task.stops) > 1 else None
             extra = {} if wp is None else {"approach": {
-                "x": wp.x, "y": wp.y, "yaw": None if getattr(wp, "heading", "fixed") == "any" else wp.yaw}}
+                "x": wp.x, "y": wp.y, "yaw": None if getattr(wp, "heading", "fixed") == "any" else wp.yaw,
+                **({"place": wp.place} if getattr(wp, "place", None) else {})}}
             self._send_pick_request({"cmd": "unload", "id": task.marker, "task_id": task.task_id, **extra})
         else:
             self._send_pick_request({"cmd": "detach", "package": task.package,

@@ -905,6 +905,28 @@ BASKET_CHECK_DELAY_S = 15.0
 APPROACH_MPS, APPROACH_DPS = 0.08, 20.0
 APPROACH_MIN_M, APPROACH_MIN_DEG = 0.05, 5.0
 APPROACH_MAX_M = 0.7         # farther than Nav2 can have stopped short: a pose jump, don't drive it
+# With the waypoint's table spot (its "place"): the base parks so that spot is this far out from
+# the arm's pan axis, straight out to the arm's side (-90 deg, the arm is on the right): the
+# middle of the side place's 13-37 cm band on table B (pick_core, 2026-12-07). Without one, the
+# approach never backs away: Nav2 had stopped 24 cm PAST a waypoint, nearer the table, and
+# driving back onto the waypoint took the table out of reach (2026-12-07).
+PLACE_REACH_M = 0.24
+ARM_XY_M, PAN_AXIS_X_M = (0.005, -0.146), 0.0388   # configs/arm_board.yaml arm_xy_m, head_cam
+
+
+def approach_goal(goal, now):
+    """The final approach's target pose (x, y, yaw rad or None) and whether it is from the table
+    spot. With goal["place"]: the waypoint's yaw (else the robot's own), the base where the spot
+    lands PLACE_REACH_M out to the arm's side; else the waypoint itself."""
+    yaw = goal.get("yaw")
+    yaw = float(yaw) if isinstance(yaw, (int, float)) else None
+    pl = goal.get("place")
+    if isinstance(pl, dict) and all(isinstance(pl.get(k), (int, float)) for k in ("x", "y")):
+        th = now[2] if yaw is None else yaw
+        ex, ey = ARM_XY_M[0] + PAN_AXIS_X_M, ARM_XY_M[1] - PLACE_REACH_M   # the spot in base_link
+        c, s = math.cos(th), math.sin(th)
+        return (pl["x"] - (c * ex - s * ey), pl["y"] - (s * ex + c * ey), th), True
+    return (float(goal["x"]), float(goal["y"]), yaw), False
 
 
 def approach_move(goal, now):
@@ -1293,15 +1315,19 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             if T is None or not all(isinstance(goal.get(k), (int, float)) for k in ("x", "y")):
                 return log.warning("final approach skipped: no map -> base_link (not localized?)")
             now = (float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
-            yaw = goal.get("yaw")
-            mv = approach_move((goal["x"], goal["y"], float(yaw) if isinstance(yaw, (int, float)) else None), now)
+            target, by_spot = approach_goal(goal, now)
+            mv = approach_move(target, now)
             if mv is None:
-                return log.info("final approach: already on the waypoint")
+                return log.info("final approach: already there")
             turn, dx, dy = mv
+            if not by_spot and dx < 0:
+                log.info(f"final approach: not backing {-dx * 100:.0f} cm away from the table (no table "
+                         "spot on the waypoint): only the turn and the sideways part")
+                dx = 0.0
             if math.hypot(dx, dy) > APPROACH_MAX_M:
                 return log.warning(f"final approach skipped: {math.hypot(dx, dy):.2f} m is more than Nav2 "
                                    "can have stopped short (the pose jumped?)")
-            report("MOVING", f"FINAL APPROACH onto the drop-off: turning {turn:+.0f} deg, then "
+            report("MOVING", f"FINAL APPROACH {'beside the table spot' if by_spot else 'onto the drop-off'}: turning {turn:+.0f} deg, then "
                              f"{dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left")
             if not base.turn(turn, APPROACH_DPS) or not base.move_xy(dx, dy, APPROACH_MPS):
                 log.warning("final approach stopped short (aborted, or the base didn't drive)")

@@ -34,6 +34,11 @@ class Waypoint:
         # "any": arrive facing the way the robot drove in (task_manager aims the goal's heading
         # along the leg), not at `yaw`, so Nav2 needs no turn on the spot at the end. Absent: yaw.
         self.heading = "any" if spec.get("heading") == "any" else "fixed"
+        # the table spot the operator clicked for it (the page's Place on): the place's final
+        # approach parks the arm beside it (arm_driver.approach_goal)
+        pl = spec.get("place")
+        self.place = ({"x": float(pl["x"]), "y": float(pl["y"])}
+                      if isinstance(pl, dict) and all(isinstance(pl.get(k), (int, float)) for k in ("x", "y")) else None)
 
 
 def load_waypoints(platform: str, path: Path | None = None) -> dict[str, Waypoint]:
