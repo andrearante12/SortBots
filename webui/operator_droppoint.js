@@ -427,14 +427,31 @@
       canvas.style.cursor = hover ? "pointer" : "";
       hooks.requestRender();
     }
+    // Set pose (real robot): where a lost robot really stands, press on the floor and drag the
+    // way it faces, or click a waypoint it is parked on. The operator view sends it to
+    // RTAB-Map's initialpose (operator.js setPose), the same as the 2D map's Set pose tool.
+    let poseDrag = null, poseObj = null;
+    function drawPose() {
+      if (poseObj) { root.remove(poseObj); disposeGroup(poseObj); poseObj = null; }
+      if (poseDrag) { poseObj = waypointObject({ name: "Robot is here", ...poseDrag }, "#ffffff"); root.add(poseObj); }
+      hooks.requestRender();
+    }
     function onMove(ev) {
       if (!active || !model) return;
+      if (poseDrag) {
+        const f = floorAt(ev);
+        if (f && Math.hypot(f.x - poseDrag.x, f.y - poseDrag.y) >= MIN_DRAG_M) {
+          poseDrag.yaw = Math.atan2(f.y - poseDrag.y, f.x - poseDrag.x); poseDrag.turned = true; drawPose();
+        }
+        return;
+      }
       if (wpDrag) { dragHeading(ev); return; }
       if (rotDrag) { turnTo(ev); return; }
       if (press) { if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > CLICK_PX) press.moved = true; return; }
       if (placing() && ringAt(ev)) { setHover(null); canvas.style.cursor = "grab"; return; }
       if (placing()) { const h = hitAt(ev); setHover(h ? h.mesh : null); if (h) return; }
       if (tool === "wp") { canvas.style.cursor = floorAt(ev) ? "crosshair" : ""; return; }
+      if (tool === "pose") { canvas.style.cursor = wpAt(ev) ? "pointer" : floorAt(ev) ? "crosshair" : ""; return; }
       const w = wpAt(ev);
       if (w) { setHover(null); canvas.style.cursor = "pointer"; return; }
       const h = hitAt(ev);
@@ -451,6 +468,15 @@
         turnTo(ev);
         return;
       }
+      if (tool === "pose") {
+        if (wpAt(ev)) return;                   // a click on a waypoint: its pose (onUp)
+        const f = floorAt(ev);
+        if (!f) return;
+        controls.enabled = false;
+        poseDrag = { x: f.x, y: f.y, yaw: 0, turned: false };
+        drawPose();
+        return;
+      }
       if (tool !== "wp") return;
       if (placing() && hitAt(ev)) return;      // a click on a surface sets the open waypoint's place
       const f = floorAt(ev);
@@ -464,6 +490,14 @@
     }
     function onDown(ev) { if (active && ev.button === 0 && !wpDrag && !rotDrag) press = { x: ev.clientX, y: ev.clientY, moved: false }; }
     function onUp(ev) {
+      if (poseDrag) {
+        const p = poseDrag; poseDrag = null; controls.enabled = true; drawPose();
+        // No drag, no heading: a guess 180 deg off is the wrong-table snap all over again.
+        if (!p.turned) { if (hooks.ops && hooks.ops.toast) hooks.ops.toast("Drag the way the robot faces, or click the waypoint it is on"); return; }
+        if (hooks.ops && hooks.ops.setPose) hooks.ops.setPose(p.x, p.y, p.yaw, `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})`);
+        setTool("drop");
+        return;
+      }
       if (wpDrag) { wpDrag = null; controls.enabled = true; openWpPop(ev); return; }
       if (rotDrag) { rotDrag = false; controls.enabled = true; canvas.style.cursor = "grab"; return; }
       const p = press; press = null;
@@ -473,6 +507,10 @@
         if (h) { setPlace(h.mesh, h.point); return; }
       }
       const w = wpAt(ev);
+      if (tool === "pose") {
+        if (w && hooks.ops && hooks.ops.setPose) { hooks.ops.setPose(w.x, w.y, w.yaw || 0, w.name); setTool("drop"); }
+        return;
+      }
       if (w) { closePop(); editWaypoint(w, ev); return; }
       const h = hitAt(ev);
       if (!h) { closePop(); return; }
@@ -790,15 +828,19 @@
       tool = t;
       ui.wpAdd.classList.toggle("active", t === "wp");
       ui.wpAdd.setAttribute("aria-pressed", String(t === "wp"));
+      if (ui.pose) { ui.pose.classList.toggle("active", t === "pose"); ui.pose.setAttribute("aria-pressed", String(t === "pose")); }
       ui.hint.textContent = t === "wp"
         ? "Click the floor where the robot should stand · drag to set its heading · Esc to cancel"
+        : t === "pose"
+        ? "Press the floor where the robot really is · drag the way it faces · or click the waypoint it is on · Esc to cancel"
         : "Click a highlighted surface to drop there · a waypoint to edit it · drag to orbit · right-drag to slide · scroll to zoom";
-      if (t === "wp") { closePop(); setHover(null); }
+      if (t === "wp" || t === "pose") { closePop(); closeWpPop(); setHover(null); }
       canvas.style.cursor = "";
     }
     ui.wpAdd.addEventListener("click", () => setTool(tool === "wp" ? "drop" : "wp"));
+    if (ui.pose) ui.pose.addEventListener("click", () => setTool(tool === "pose" ? "drop" : "pose"));
     document.addEventListener("keydown", (e) => {
-      if (active && e.key === "Escape" && tool === "wp" && ui.wpop.hidden) { setTool("drop"); }
+      if (active && e.key === "Escape" && (tool === "wp" || tool === "pose") && ui.wpop.hidden) { poseDrag = null; drawPose(); controls.enabled = true; setTool("drop"); }
     });
 
     function makePin() {
