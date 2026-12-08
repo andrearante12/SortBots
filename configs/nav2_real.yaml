@@ -137,6 +137,14 @@
 
 /**/collision_monitor:
   ros__parameters:
+    # No base shift correction on the robot (2026-12-08). With it, every obstacle cloud is moved
+    # from its own stamp to NOW through the odom TF, and visual odometry publishes that TF
+    # 0.3-0.9 s late: past transform_tolerance (0.3) the lookup fails ("extrapolation into the
+    # future", 65 times in one lean real_explore run at load ~6, so not CPU), the source reads
+    # invalid and the monitor stops the base every 2-4 s. The controller then gave up on each
+    # path and the explorer, barely moving, ran out of frontiers. Uncorrected, the cloud is
+    # used as it is in base_link: ~0.1-0.2 s old, 2-3 cm at 0.15 m/s, well inside the stop zone.
+    base_shift_correction: false
     observation_sources: ["obstacles"]
     obstacles:
       type: "pointcloud"
