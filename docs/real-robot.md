@@ -356,8 +356,8 @@ is empty, because there is no `odom_info`.
 Nav2 and the nodes round it share six cores with SLAM, odometry and the camera, and when
 they run short Nav2 misses its control rate and fails goals.
 
-The one recording with Nav2 up from before any of this (`seh6040_3`, 2026-12-05: a fresh
-map, the person detector on, MPPI still the controller, a full uncompressed recording
+The one recording with Nav2 up from before any of this (`seh6040_3`, 2026-12-05: a mapping
+run, the person detector on, MPPI still the controller, a full uncompressed recording
 running) had 5.4 of 6 cores busy at load 30. The navigation path was 0.94 of a core, and
 its biggest parts were not Nav2's servers: `fleet_tasks.py` 15.6% of a core,
 `base_driver.py` 14.2%, `map_merge.py` 11.3%, `obstacle_cloud.py` 10.0%, then
@@ -383,8 +383,11 @@ change's own comment has the detail):
 code and Nav2's source, and from timings on a laptop. What has been checked is that
 nothing else changed, under ROS Jazzy in a container on a laptop with a stand-in for the
 base and RTAB-Map (2026-12-07): the real robot's Nav2 comes up active without
-`smoother_server` and drives a goal to success; `/map` goes out when a cell changes and
-every 5 s otherwise, and a late subscriber still gets it at once; the obstacle cloud is
+`smoother_server` and drives a goal to success, and the whole bringup as `run_robot.sh
+--nav` starts it reaches "Managed nodes are active" as fast as it did before (6-7 s, three
+starts each way); `/map` goes out when a cell changes and
+every 5 s otherwise, and a late subscriber still gets it at once; two robots' maps fuse to
+the `/map` the old node made, cell for cell, at the same anchors; the obstacle cloud is
 the old one byte for byte; and the collision monitor lets through the same speed as before
 or 0.0075 m/s less, never more. The before and after on the robot come from
 `scripts/nav_test.sh`, which records every test ([recording](recording.md), "A navigation
