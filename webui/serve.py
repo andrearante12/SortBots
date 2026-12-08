@@ -291,8 +291,46 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     # ?offset=, and the older exact `self.path == "/api/..."` comparisons
     # silently stopped matching as soon as any endpoint took a parameter.
 
+    # The hub's Session panel drives a robot's own console (webui/hub.py CONSOLE_ROUTES):
+    # ?robot=<id> picks which, the rest of the query goes along. True when it answered here.
+    def _hub_console(self, method: str) -> bool:
+        parts = urlsplit(self.path)
+        if HUB is None or parts.path not in hub_mod.CONSOLE_ROUTES[method]:
+            return False
+        query = parse_qs(parts.query)
+        robot = HUB.robot((query.pop("robot", [None]))[0])
+        if robot is None:
+            self._serve_error(404, "no such robot on this hub")
+            return True
+        body = None
+        if method == "POST":
+            body = self._read_json_body()
+            if body is None:
+                return True
+            body = json.dumps(body).encode()
+        from urllib.parse import urlencode
+        path = parts.path + ("?" + urlencode(query, doseq=True) if query else "")
+        try:
+            code, raw = HUB.console_call(robot, method, path, body)
+        except OSError as e:
+            if parts.path == "/api/launch/options":
+                # The form still draws (this hub's own options), saying why it can't start.
+                self._serve_launch_options(console_error=f"{robot['name']} ({robot['console']}) "
+                                           f"isn't answering, so it can't be started from here: {e}")
+                return True
+            self._serve_error(503, f"{robot['name']}'s console isn't answering: {e}")
+            return True
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+        return True
+
     def do_GET(self):
         route = urlsplit(self.path).path
+        if self._hub_console("GET"):
+            return
         if route == "/api/nav_waypoints":
             if HUB is not None:   # the robot console's, for the map it runs (webui/hub.py)
                 code, out = HUB.waypoints()
@@ -371,6 +409,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         route = urlsplit(self.path).path
+        if self._hub_console("POST"):
+            return
         if route == "/api/session/start":
             self._with_control(self._start_session)
         elif route == "/api/session/stop":
@@ -509,7 +549,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
     # -- launch form -------------------------------------------------------
 
-    def _serve_launch_options(self):
+    def _serve_launch_options(self, console_error: str | None = None):
         """Everything the Scenarios tab's form needs to draw itself.
 
         Readable without --control (like /api/scenarios), so the form still
@@ -561,6 +601,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             "working_waypoints": len(maps_lib.read_working_waypoints(PLATFORM)),
             "presets": presets,
             "worlds": simtest_world.list_worlds(),
+            # The hub's own options standing in for a robot console that didn't answer.
+            **({"control": False, "console_error": console_error} if console_error else {}),
         })
 
     def _preview_launch(self):

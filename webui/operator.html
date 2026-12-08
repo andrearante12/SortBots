@@ -1248,6 +1248,11 @@
              scenarios.js still drives #lf-preset, so it stays in the DOM, hidden;
              presets remain one command away (scripts/sim_ctl.sh start NAME). -->
         <select id="lf-preset" hidden></select>
+        <!-- On the fleet hub only (webui/hub.py): which robot's own console this form drives. -->
+        <div class="lf-row" id="lf-robot-row" hidden>
+          <span class="lf-k">Robot</span>
+          <select id="lf-robot" title="The robot to start or stop. Its own console runs its stack; the hub passes this form to it"></select>
+        </div>
         <p id="lf-preset-note" class="lf-note"></p>
         <div class="lf-row" data-field="scene">
           <span class="lf-k">Environment</span>
@@ -1278,8 +1283,45 @@
           <span class="lf-k">Exploration</span>
           <label class="lf-check" title="The explorer always runs. Checked: it starts driving to unexplored frontiers as soon as the sim is up. Unchecked: it waits — start it any time with the Explore button or X+click on the map."><input type="checkbox" id="lf-explore"> explore on start</label>
         </div>
+        <!-- The robot stack's switches (real only, webui/session.py REAL_STACK_KEYS, 2026-12-08):
+             what used to take a dozen real_* presets, one control each. -->
+        <div class="lf-row" data-field="nav">
+          <span class="lf-k">Robot stack</span>
+          <label class="lf-check" title="Nav2, the frontier explorer and the task stack: click-to-go, Explore, Guide and queued tasks. Off: SLAM and driving by hand only, and the most CPU left for mapping"><input type="checkbox" id="lf-nav"> navigation</label>
+          <label class="lf-check" data-field="lean" title="The CPU to SLAM: no camera overlays (depth colours, keypoints, obstacle boxes), no live 3D cloud, and no task stack (Explore and Guide still work). Load ~5 instead of 12-14 on the Orin. For mapping and exploring runs"><input type="checkbox" id="lf-lean"> lean</label>
+        </div>
+        <div class="lf-row" data-field="dynamic_seg">
+          <span class="lf-k">People filter</span>
+          <div class="seg lf-seg" id="lf-dynamic_seg">
+            <button type="button" data-v="off" title="No segmenter. People who walk past end up in the map">Off</button>
+            <button type="button" data-v="query" title="The segmenter only answers the Drop tool's table questions; nothing is masked from the map. Little CPU">Tables only</button>
+            <button type="button" data-v="model" title="Masks people (and carts, ...) out of the map, and finds tables. About +7 load on the Orin, and not yet checked after the 2026-12-08 fix for boxes left on monitors">People + tables</button>
+          </div>
+        </div>
         <details id="lf-advanced">
           <summary>Advanced</summary>
+          <div class="lf-row" data-field="odometry">
+            <span class="lf-k">Odometry</span>
+            <div class="seg lf-seg" id="lf-odometry">
+              <button type="button" data-v="cuvslam" title="cuVSLAM on the Jetson's GPU (falls back to the CPU when the host's server is down)">GPU</button>
+              <button type="button" data-v="rtabmap" title="RTAB-Map's rgbd_odometry on the CPU: about half a core more">CPU</button>
+            </div>
+          </div>
+          <div class="lf-row" data-field="camera_fps">
+            <span class="lf-k">Camera</span>
+            <div class="seg lf-seg" id="lf-camera_fps">
+              <button type="button" data-v="15" title="15 fps: the D435's rate with Nav2 up">15 fps</button>
+              <button type="button" data-v="30" title="30 fps: half the turn between frames for odometry and loop matching, and twice the bag. For recording runs">30 fps</button>
+            </div>
+          </div>
+          <div class="lf-row" data-field="slam_role">
+            <span class="lf-k">SLAM on</span>
+            <div class="seg lf-seg" id="lf-slam_role">
+              <button type="button" data-v="all" title="Map on the Jetson">Robot</button>
+              <button type="button" data-v="robot" title="Map on the workstation from the robot's keyframe stream (the workstation's SLAM server must be up)">Workstation</button>
+            </div>
+            <label class="lf-check" data-field="fleet_tasks" title="The fleet task auction without navigation: the robot bids and the gateway's board shows it win; nothing drives the task. Navigation runs it anyway"><input type="checkbox" id="lf-fleet_tasks"> fleet auction</label>
+          </div>
           <div class="lf-row">
             <label class="lf-check" data-field="headless" title="No Isaac window; the dashboard, map and cameras all still work"><input type="checkbox" id="lf-headless"> headless</label>
             <label class="lf-check" data-field="chase_cam" title="Cosmetic 3rd-person view. Each one is another render product: ~30% of real-time factor (0.47x -> 0.33x, scripts/bench_sim.sh)"><input type="checkbox" id="lf-chase_cam"> chase cam</label>

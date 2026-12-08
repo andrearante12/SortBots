@@ -28,6 +28,16 @@ ROSBRIDGE_PORT = 9090
 # Waypoints come from a robot's console, which knows the map the robot runs. Short, so a
 # robot that's off costs the page's 10 s waypoint poll little before the next is tried.
 WAYPOINTS_TIMEOUT_S = 2.0
+# The launch form's calls, passed through to the robot's console (Hub.console_call). A start
+# answers once the launcher is spawned, not when the stack is up, so 15 s is plenty.
+CONSOLE_GET_TIMEOUT_S = 4.0
+CONSOLE_POST_TIMEOUT_S = 15.0
+# The routes the Session panel uses. Each robot's own console runs its own stack, so the hub
+# starts nothing itself: before this (2026-12-08) its Session panel said "console isn't
+# running" and Start did nothing, and a robot could only be started from its own page.
+CONSOLE_ROUTES = {"GET": {"/api/launch/options", "/api/session", "/api/session/log"},
+                  "POST": {"/api/launch/preview", "/api/session/start", "/api/session/stop",
+                           "/api/session/finish"}}
 ROBOT_RE = re.compile(r"^robot_[A-Za-z0-9_]+$")
 TOPIC_ROBOT_RE = re.compile(r"^/(robot_[A-Za-z0-9_]+)/")
 # Before roslib loads, so operator.js finds the fleet when it opens its connections.
@@ -106,6 +116,24 @@ class Hub:
         urls = [r["console"] for r in order]
         last = getattr(self, "_wp_console", None)
         return ([last] + [u for u in urls if u != last]) if last in urls else urls
+
+    def robot(self, robot_id: str | None) -> dict | None:
+        """The robot by id, or the first worker (then the first robot) when none is named."""
+        if robot_id:
+            return next((r for r in self.robots if r["id"] == robot_id), None)
+        return next((r for r in self.robots if r["role"] == "worker"), self.robots[0] if self.robots else None)
+
+    def console_call(self, robot: dict, method: str, path: str, body: bytes | None = None) -> tuple[int, bytes]:
+        """(status, JSON bytes) from that robot's console. Raises OSError when it doesn't answer;
+        an HTTP error is the console's own answer and comes back as it is."""
+        req = urllib.request.Request(f"{robot['console']}{path}", data=body, method=method,
+                                     headers={"Content-Type": "application/json"} if body is not None else {})
+        timeout = CONSOLE_POST_TIMEOUT_S if method == "POST" else CONSOLE_GET_TIMEOUT_S
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
 
     def waypoints(self, body: dict | None = None) -> tuple[int, dict]:
         """(status, json): GET (body None) or POST the robot console's /api/nav_waypoints.

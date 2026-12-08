@@ -139,14 +139,13 @@ def test_real_nav_flag_reaches_run_robot():
     assert "--nav" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": False}, "real")
 
 
-def test_real_runs_mask_movers_with_gpu_odometry_by_default():
-    # dynamic_seg on with odometry on the GPU (2026-12-02), which frees the CPU the detector
-    # starved Nav2 of (2026-11-30). The launch form's runs and presets alike; a scenario can
-    # still turn either back (real_tasks_cpu).
+def test_real_runs_default_to_gpu_odometry_and_no_people_filter():
+    # Odometry on the GPU (2026-12-02). dynamic_seg off again (2026-12-08): it masked monitors
+    # and walls as "person" while driving. The launch form's runs and presets alike.
     import session as sm
     for run in (dict(sm.REAL_RUN_DEFAULTS), sm.config_to_run({"map": "new"}, "real")):
         argv = sm.build_argv(run, "real")
-        assert argv[argv.index("--dynamic-seg") + 1] == "model"
+        assert "--dynamic-seg" not in argv
         assert argv[argv.index("--odometry") + 1] == "cuvslam"
     off = sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off", "odometry": "rtabmap"}, "real")
     assert "--dynamic-seg" not in off and "--odometry" not in off
