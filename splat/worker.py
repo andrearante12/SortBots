@@ -38,7 +38,7 @@ HTTP (default :8082):
   GET  /api/jobs                    newest first
   GET  /api/jobs/<id>               one job
   GET  /api/jobs/<id>/log?offset=N  log tail, same shape as serve.py's session log
-  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?, mask?}
+  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?, mask?, min_height?}
   POST /api/jobs/<id>/cancel
   GET  /api/splats                  finished models, newest first
   GET  /splats/<map>/<job|latest>.splat
@@ -89,6 +89,11 @@ NAME_RX = maps_lib.NAME_RX
 JOB_RX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}-\d{8}T\d{6}Z$")
 TERMINAL = ("done", "failed", "cancelled")
 KINDS = ("splat", "drop")
+# A job's own floor for drop tops (m), over configs/splat.yaml drop.min_height. The operator's
+# Drop point "No chairs" sends 0.6 (2026-12-08, for seh5040): chair seats sit 0.43-0.55 m up and
+# pass the 0.30 default, lab benches are 0.75-0.9 m. Height is enough for that room, and unlike
+# the mover masks (mask) it doesn't eat the bench edge behind every chair.
+MIN_HEIGHT_RANGE = (0.1, 1.5)
 MAX_BODY_BYTES = 64 * 1024
 MAX_LOG_CHUNK = 64 * 1024
 
@@ -222,7 +227,8 @@ def anchor_scene(manifest: dict, platform: str) -> str:
 class Job:
     def __init__(self, root: Path, map_name: str, source: str, iters: int | None,
                  force: bool, job_id: str | None = None, kind: str = "splat",
-                 refine: bool | None = None, mask: bool | None = None):
+                 refine: bool | None = None, mask: bool | None = None,
+                 min_height: float | None = None):
         self.id = job_id or f"{map_name}-{utcstamp()}"
         self.map = map_name
         self.source = source
@@ -231,6 +237,7 @@ class Job:
         self.force = force
         self.refine = refine            # None: as configs/splat.yaml refine.enabled says
         self.mask = mask                # None: as mask.enabled says
+        self.min_height = min_height    # None: as drop.min_height says (MIN_HEIGHT_RANGE)
         self.dir = root / map_name / self.id
         self.state = "queued"
         self.error: str | None = None
@@ -250,6 +257,7 @@ class Job:
             "state": self.state,
             "error": self.error, "created": self.created, "finished": self.finished,
             "iters": self.iters, "result": self.result, "refine": self.refine, "mask": self.mask,
+            "min_height": self.min_height,
         }
         prog = self.dir / "progress.json"
         if self.state == "training" and prog.is_file():
@@ -307,6 +315,7 @@ class Worker:
             j.created = d.get("created") or p.stat().st_mtime
             j.finished = d.get("finished")
             j.result = d.get("result") or {}
+            j.min_height = d.get("min_height")
             j.state = d.get("state", "failed")
             j.error = d.get("error")
             if j.state not in TERMINAL:
@@ -317,7 +326,7 @@ class Worker:
     # -- API -------------------------------------------------------------
 
     def submit(self, map_name, source="local", iters=None, force=False, kind="splat",
-               refine=None, mask=None) -> Job:
+               refine=None, mask=None, min_height=None) -> Job:
         if not isinstance(map_name, str) or not NAME_RX.match(map_name):
             raise JobError(f"map name {map_name!r} does not match {NAME_RX.pattern}")
         if kind not in KINDS:
@@ -330,14 +339,22 @@ class Worker:
             raise JobError("refine must be true or false")
         if mask is not None and not isinstance(mask, bool):
             raise JobError("mask must be true or false")
+        if min_height is not None:
+            lo, hi = MIN_HEIGHT_RANGE
+            if isinstance(min_height, bool) or not isinstance(min_height, (int, float)) \
+                    or not (lo <= min_height <= hi):
+                raise JobError(f"min_height must be a number of metres in [{lo}, {hi}]")
+            min_height = float(min_height)
         with self.cv:
             for j in [self.current, *self.queue]:
                 if j is not None and j.map == map_name and j.source == source and j.kind == kind:
                     raise JobError(f"{map_name} is already queued or building ({j.id})")
-            job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask)
+            job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask,
+                      min_height=min_height)
             while job.id in self.jobs:   # two submits in the same second
                 time.sleep(1.0)
-                job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask)
+                job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask,
+                      min_height=min_height)
             self.jobs[job.id] = job
             self.queue.append(job)
             job.persist()
@@ -594,6 +611,9 @@ class Worker:
 
         # -- modeling ----------------------------------------------------
         drop_cfg = dict(self.cfg.get("drop") or {})
+        if job.min_height is not None:
+            drop_cfg["min_height"] = job.min_height
+            log(f"  tops only from {job.min_height:.2f} m up (this job's min_height)")
         with_splat = drop_cfg.pop("with_splat", True)
         splat_poses = drop_cfg.pop("splat_poses", True)
         if job.kind == "drop" or with_splat:
@@ -791,7 +811,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = WORKER.submit(body.get("map"), body.get("source") or "local",
                                     body.get("iters"), bool(body.get("force")),
                                     body.get("kind") or "splat", body.get("refine"),
-                                    body.get("mask"))
+                                    body.get("mask"), body.get("min_height"))
             except JobError as e:
                 self._error(400, str(e))
                 return

@@ -36,6 +36,10 @@
 
   const BIN_STRIDE = 10;           // splat/dropmodel.py BIN_DTYPE: int16 x3, uint8 rgb, pad
   const POLL_MS = 3000;
+  // "No chairs": a build that offers only tops from this height up (splat/worker.py
+  // MIN_HEIGHT_RANGE). Chair seats sit 0.43-0.55 m, lab benches 0.75-0.9 m (seh5040, 2026-12-08).
+  const NO_CHAIRS_MIN_HEIGHT = 0.6;
+  const NO_CHAIRS_KEY = "sortbots.dropNoChairs";
   const TERMINAL = ["done", "failed", "cancelled"];
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
   const SURF = 0x2bb3a3, SURF_HOVER = 0x6ff2df; // teal on the dark scene, brighter under the pointer
@@ -962,15 +966,17 @@
     async function build() {
       const map = ui.mapSel.value;
       if (!map) return;
+      const noChairs = !!(ui.noChairs && ui.noChairs.checked);
       ui.build.disabled = true;
       try {
         const base = await hooks.workerUrl();
         const job = await (await wfetch("/api/jobs", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ map, source: hooks.sourceFor(base), kind: "drop" }),
+          body: JSON.stringify({ map, source: hooks.sourceFor(base), kind: "drop",
+            ...(noChairs ? { min_height: NO_CHAIRS_MIN_HEIGHT } : {}) }),
         })).json();
         seen.set(job.id, job.state);
-        status(`${map}: queued`);
+        status(`${map}: queued${noChairs ? ", no chairs" : ""}`);
       } catch (e) {
         status("build refused", String(e.message || e));
       } finally {
@@ -979,6 +985,12 @@
     }
     ui.pick.addEventListener("change", () => { remember(); loadPicked(); });
     ui.build.addEventListener("click", build);
+    if (ui.noChairs) {
+      try { ui.noChairs.checked = localStorage.getItem(NO_CHAIRS_KEY) === "1"; } catch (e) { /* private mode */ }
+      ui.noChairs.addEventListener("change", () => {
+        try { localStorage.setItem(NO_CHAIRS_KEY, ui.noChairs.checked ? "1" : "0"); } catch (e) { /* private mode */ }
+      });
+    }
 
     function show() {
       active = true;

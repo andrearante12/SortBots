@@ -411,6 +411,23 @@ def test_drop_job_builds_the_model_and_never_trains(env, monkeypatch):
     assert env["make"]().jobs[job.id].kind == "drop"
 
 
+
+def test_drop_job_min_height_overrides_the_config(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["drop"] = {"min_height": 0.3}
+    w = env["make"](isaac=lambda: True)
+    for bad in (2.0, 0.0, "0.6", True):
+        with pytest.raises(W.JobError):
+            w.submit("warehouse", kind="drop", min_height=bad)
+    w.submit("warehouse", kind="drop", min_height=0.6)
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert calls == [{"min_height": 0.6}]
+    assert job.to_dict()["min_height"] == 0.6
+    assert env["make"]().jobs[job.id].min_height == 0.6
+
 def test_splat_job_builds_a_drop_model_too(env, monkeypatch):
     calls = []
     fake_dropmodel(monkeypatch, calls)
