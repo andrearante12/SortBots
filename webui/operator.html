@@ -530,6 +530,7 @@
      at the clicked surface, and a hint on the dark scene. */
   #drop3d-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   #drop3d-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  #drop3d-nochairs-l { display: inline-flex; align-items: center; gap: 4px; font-size: .8rem; color: var(--muted); white-space: nowrap; }
   #drop3d-status:empty, #drop3d-msg:empty { display: none; }
   #drop3d-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   #drop3d-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
@@ -1074,6 +1075,7 @@
         </div>
         <span class="sep" aria-hidden="true"></span>
         <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a drop model from"></select>
+        <label id="drop3d-nochairs-l" title="Offer only tops 0.6 m or more over the floor: chair seats (about 0.45 m) are left out, lab benches and tables (0.75 m and up) stay. Applies to the next Build"><input type="checkbox" id="drop3d-nochairs">No chairs</label>
         <button type="button" class="btn small" id="drop3d-build" title="Build a drop model from this saved map on the splat worker (about a minute, no GPU)">Build</button>
         <span class="sep" aria-hidden="true"></span>
         <button type="button" class="btn small" id="drop3d-wp" aria-pressed="false" title="Add a waypoint: click the floor where the robot should stand, drag to set its heading, then pick a nearby surface for it to place on">+ Waypoint</button>
