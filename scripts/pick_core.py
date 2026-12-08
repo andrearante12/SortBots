@@ -303,6 +303,11 @@ SIDE_RETRACT_M, SIDE_CARRY_DPS = 0.08, 15.0
 # lets go on contact (the arm lagging its goal, as place_hover) or at the floor, the shortest
 # package's height (place_min_pkg_m) over the plane, whichever first.
 SPOT_HOVER_M = 0.04
+# close_in: the table's nearest point is brought this far from the arm's pan axis (drop_approach's
+# reach_m: the side place reaches 13-37 cm over a +15 cm table), within CLOSE_TOL_M, at most
+# CLOSE_MAX_M a move and CLOSE_TRIES looks; with no look point it looks out to the arm's side.
+CLOSE_EDGE_R_M, CLOSE_TOL_M, CLOSE_MAX_M, CLOSE_TRIES, CLOSE_MPS = 0.14, 0.04, 0.40, 3, 0.06
+CLOSE_LOOK_BEARING_DEG, CLOSE_LOOK_R_M, CLOSE_LOOK_Z_M = -90.0, 0.45, 0.10
 # The held box's height known (configs/packages.yaml height_mm): the place comes in this far over
 # it and lowers to this far under it (a ruler reading, and the feel lets go on contact anyway),
 # instead of over the tallest package. Table B, +15 cm in the arm's frame: a 12 cm box's hover
@@ -387,6 +392,8 @@ class PickConfig:
     # ...or, with none given, look round the arm at these bearings (SPOT_SWEEP_*); empty: the one look
     surface_sweep_deg: tuple = SPOT_SWEEP_DEG
     surface: dict | None = None           # surface_spot.DEFAULTS overrides (radius_m, edge_m, ...)
+    close_in: bool = True                 # unload: look for the table, move up to it (close_in)
+    place_cls: str = "table"              # the surface class the unload asks the segmenter for
     place_max_pkg_m: float = 0.12         # the tallest package: the hover clears it
     place_min_pkg_m: float = 0.03         # the shortest: the magnet never goes nearer the table
     # which way the held package's top marker ends up (M2): None keeps the roll it was picked
@@ -2242,6 +2249,65 @@ class PickCore:
         return [np.array([head_cam.PAN_AXIS_X_M + SPOT_SWEEP_R_M * math.cos(b), SPOT_SWEEP_R_M * math.sin(b),
                           base[2]]) for b in bears]
 
+    def close_in(self, look=None, cls="table"):
+        """Look, then close in (asked for 2026-12-07): before the place, the head looks where the
+        table should be (look, arm frame; default out to the arm's side), the segmenter's `cls`
+        mask picks the table, and the base strafes along the line to the table's nearest point
+        until that is CLOSE_EDGE_R_M from the arm's pan axis (the side place's band over the
+        table), then looks once more. Nav2 parks by the costmap, which keeps the base ~0.45 m off
+        a table, and the waypoint is only where the operator clicked: neither said whether the
+        table was in reach. -> "closed" (moved), "ok" (already in reach), "unseen" (no table: the
+        caller goes on as before), "aborted"."""
+        if self.seg is None or self.base is None:
+            return "unseen"
+        if look is None:
+            b = math.radians(CLOSE_LOOK_BEARING_DEG)
+            look = np.array([head_cam.PAN_AXIS_X_M + CLOSE_LOOK_R_M * math.cos(b),
+                             CLOSE_LOOK_R_M * math.sin(b), CLOSE_LOOK_Z_M])
+        look = np.asarray(look, float)
+        moved = False
+        for k in range(CLOSE_TRIES):
+            if self.head_goal is None:
+                self.head_goal = self.head_now()
+            if not self.move_head(*self.aim_head_at(look)):
+                return "aborted"
+            fr = self.depth_frame()
+            if fr is None:
+                return "unseen"
+            depth, K, head = fr
+            T = self.hc.matrix(*head)
+            m, why = self.seg.mask(cls)
+            if m is None or np.asarray(m).shape != depth.shape or not np.any(m):
+                log.info("close-in: no %s from the segmenter (%s)", cls, why if m is None else "empty mask")
+                return "closed" if moved else "unseen"
+            sf, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface, mask=m)
+            if sf is None or not sf.get("level", True):
+                log.info("close-in: the %s mask holds no level top (%s)", cls, why)
+                return "closed" if moved else "unseen"
+            ii, jj = np.nonzero(sf["surface"])
+            if not len(ii):
+                return "closed" if moved else "unseen"
+            xy = np.array([surface_spot.cell_xyz(sf, i, j)[:2] for i, j in zip(ii, jj)])
+            d = xy - [head_cam.PAN_AXIS_X_M, 0.0]
+            r = np.hypot(d[:, 0], d[:, 1])
+            n = int(np.argmin(r))
+            gap = float(r[n]) - CLOSE_EDGE_R_M
+            log.info("close-in: the %s's nearest point is %.0f cm from the arm at %+.0f deg (top %+.0f cm)", cls,
+                     r[n] * 100, math.degrees(math.atan2(d[n, 1], d[n, 0])), sf["z"] * 100)
+            if abs(gap) <= CLOSE_TOL_M:
+                return "closed" if moved else "ok"
+            step = float(np.clip(gap, -CLOSE_MAX_M, CLOSE_MAX_M))
+            u = d[n] / max(1e-9, float(r[n]))
+            self.say(f"the {cls}'s edge is {r[n] * 100:.0f} cm from the arm: moving {step * 100:+.0f} cm toward it", 8.0)
+            self.st["flag"] = "MOVING"
+            self.publish()
+            if not self.base.move_xy(float(u[0] * step), float(u[1] * step), CLOSE_MPS):
+                self.st["flag"] = "ABORTED"
+                return "aborted"
+            moved = True
+            look = look - [u[0] * step, u[1] * step, 0.0]   # the same table, from where the base is now
+        return "closed"
+
     def survey_surface(self, look=None, want=None, cls=None):
         """Look at the table and choose where the package goes: st["spot"] (arm frame, on the
         plane) and st["surface"]. -> "ok", "none" (no table seen there: a caller may fall back to
@@ -3087,7 +3153,13 @@ class PickCore:
             if st["rest_q"] is not None and np.max(np.abs(self.arm_q() - st["rest_q"])) > math.radians(3) \
                     and not self.go_rest():
                 return "failed"
-            got = self.survey_surface(look=look, want=want, cls=cls)
+            if cfg.close_in:
+                ci = self.close_in(look=look, cls=cls or cfg.place_cls)
+                if ci == "aborted":
+                    return "aborted" if self.abort.is_set() else "failed"
+                log.info("close-in: %s", ci)
+            got = self.survey_surface(look=look, want=want,
+                                      cls=cls or (cfg.place_cls if self.seg is not None else None))
             # A table seen with free room but too high for the magnet to come down flat onto from
             # over the tallest package (+7.5 cm in the arm's frame, 2026-12-07: nothing solves from
             # 10 to 42 cm out) is still the table the taught pose was saved on: that, as with no table.

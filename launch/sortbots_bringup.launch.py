@@ -136,8 +136,8 @@ def _make_per_robot_actions(
     if perception not in ("camera", "oracle"):
         raise ValueError(f"perception:={perception!r} — expected camera or oracle")
     dynamic_seg = dynamic_seg_cfg.perform(context)
-    if dynamic_seg not in ("off", "model", "oracle"):
-        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model or oracle")
+    if dynamic_seg not in ("off", "model", "oracle", "query"):
+        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model, oracle or query")
     seg_policy = seg_policy_cfg.perform(context)
     if seg_policy not in ("open", "strict"):
         raise ValueError(f"seg_policy:={seg_policy!r} — expected open or strict")
@@ -331,14 +331,16 @@ def _make_per_robot_actions(
         # frame (measured 2026-10-02) — SLAM reads raw camera/depth instead.
         # People and carts are the reason to pay that on hardware: with
         # dynamic_seg the filter is what keeps them out of the map.
-        depth_filter = platform != "real" or dynamic_seg != "off"
+        # query: the segmenter only answers the place's surface queries, masks no movers, so no
+        # filter on hardware for it (2026-12-07)
+        depth_filter = platform != "real" or dynamic_seg in ("model", "oracle")
         if depth_filter:
             filter_cmd = [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "dynamic_obstacle_filter.py"),
                 "--robot-id", rid,
             ]
-            if dynamic_seg != "off":
+            if dynamic_seg in ("model", "oracle"):
                 filter_cmd += ["--dynamic-seg", "--map-conflict", "--seg-policy", seg_policy]
             actions.append(ExecuteProcess(cmd=filter_cmd, output="screen"))
         # Open-vocab detector + SAM over the motion/conflict prompts →
@@ -349,8 +351,8 @@ def _make_per_robot_actions(
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "dynamic_segment.py"),
                     "--robot-id", rid, "--platform", platform,
-                    "--mode", dynamic_seg,
-                ],
+                    "--mode", "model" if dynamic_seg == "query" else dynamic_seg,
+                ] + (["--query-only"] if dynamic_seg == "query" else []),
                 output="screen",
             ))
 
@@ -677,7 +679,7 @@ def generate_launch_description():
             default_value="off",
             description=(
                 "Keep people and other movers out of the map with segment masks "
-                "(nodes/dynamic_segment.py): `off`, `model` (open-vocab detector + "
+                "(nodes/dynamic_segment.py): `off`, `query` (only the place's table queries), `model` (open-vocab detector + "
                 "SAM over the depth filter's motion and map-conflict prompts), or "
                 "`oracle` (the simulator's instance segmentation of its actors; sim "
                 "only, separates the depth-filter half from the model). Anything but "

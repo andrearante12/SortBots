@@ -14,7 +14,7 @@
 # Usage:
 #   scripts/run_robot.sh [--robot-id robot_0] [--localize | --resume]
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
-#                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
+#                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model|query] [--seg-policy open|strict]
 #                        [--odometry rtabmap|cuvslam] [--camera-fps 15|30] [--fleet] [--fleet-tasks]
 #   scripts/run_robot.sh stop [--keep-console]
 #
@@ -132,7 +132,7 @@ while [[ $# -gt 0 ]]; do
     --keep-console) KEEP_CONSOLE=true; shift;;
     --slam-role) SLAM_ROLE="$2"; shift 2;;
     # oracle is the simulator's ground truth; there is none on hardware.
-    --dynamic-seg) [[ "$2" =~ ^(off|model)$ ]] || { echo "[run_robot] --dynamic-seg is off or model, not: $2"; exit 2; }
+    --dynamic-seg) [[ "$2" =~ ^(off|model|query)$ ]] || { echo "[run_robot] --dynamic-seg is off, model or query, not: $2"; exit 2; }
                 DYNAMIC_SEG="$2"; shift 2;;
     --seg-policy) [[ "$2" =~ ^(open|strict)$ ]] || { echo "[run_robot] --seg-policy is open or strict, not: $2"; exit 2; }
                 SEG_POLICY="$2"; shift 2;;

@@ -363,7 +363,7 @@ REAL_RUN_FLAGS = {
     # keyframe stream (tasks/slam_offload.md@6501799). Real-only: sim has no Jetson.
     "slam_role": _choice("--slam-role", {"all", "robot"}),
     # No oracle on hardware: there is no simulator to ask.
-    "dynamic_seg": _omit_at("off", _choice("--dynamic-seg", {"off", "model"})),
+    "dynamic_seg": _omit_at("off", _choice("--dynamic-seg", {"off", "model", "query"})),
     "seg_policy": RUN_FLAGS["seg_policy"],
     "recon_source": RUN_FLAGS["recon_source"],
     # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.

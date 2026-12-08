@@ -1256,8 +1256,9 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
         ]
         seg = None
-        if action == "drop":
-            # the segmenter's surface masks (nodes/dynamic_segment.py), subscribed only while this runs
+        if action in ("drop", "unload"):
+            # the segmenter's surface masks (nodes/dynamic_segment.py), subscribed only while this
+            # runs; the unload asks it too (close_in, its survey: 2026-12-07)
             seg = pick_ros.SurfaceQuery(lambda text: query_pub.publish(String(data=text)))
             pick["subs"] += [
                 node.create_subscription(String, f"/{robot_id}/surface_query/result", seg.on_result, 10),

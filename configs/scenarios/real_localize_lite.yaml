@@ -1,5 +1,5 @@
 # Real-robot scenario — see real_map_fresh.yaml for the format. real_localize with the person
-# detector off (dynamic_seg off: no dynamic_segment.py, no depth filter), for package tasks on a
+# detector off (dynamic_seg query: the segmenter only answers table queries, no depth filter), for package tasks on a
 # saved map. 2026-12-07, seh3040: with the detector on, the Orin sat at load ~17 on 6 cores, the
 # Nav2 controller fell from 10 Hz to 2 Hz, and the BT aborted a drive to the drop-off (error 105)
 # because follow_path and the costmap-clear service answered too late. In a read-only map the
@@ -23,7 +23,9 @@ run:
   resume: false
   map: null
   nav: true
-  dynamic_seg: "off"
+  # query: the segmenter answers only the place's "where is the table" (the look-then-close-in
+  # approach and the unload's survey), no mover masks and no depth filter (2026-12-07)
+  dynamic_seg: "query"
   odometry: cuvslam
 
 overrides: [map]
