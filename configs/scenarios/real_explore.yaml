@@ -19,7 +19,7 @@ run:
   localize: false
   map: null
   nav: true
-  dynamic_seg: model    # ~1 core: people walking past would be mapped as walls, which can block frontiers
+  dynamic_seg: "off"    # off again (2026-12-08): load 5 -> 12, and while driving it kept masking monitors and walls as "person" with 0 detections (stale tracks fed by motion/conflict blobs). Keep people out of the room
   lean: true            # the CPU to SLAM: Nav2 + explorer stay, page-only nodes and the task stack go
 
 overrides: [resume]
