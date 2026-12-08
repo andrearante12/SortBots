@@ -8,7 +8,12 @@ moves ~15 kB per update per page. So the robot keeps the verdict and repeats it 
 /<id>/loc_status (std_msgs/String JSON) every couple of seconds:
 
     {"state": "not_localized" | "localized" | "drifting" | "mapping" | "no_slam",
-     "since_m": 0.9, "ago_s": 12.0}
+     "since_m": 0.9, "ago_s": 12.0, "set": true}
+
+"set": the pose came from the operator (Set pose -> /<id>/initialpose), not a match. The
+operator vouches for it, so it counts as localized and a held task starts; the next real
+match drops the flag. Without it a set pose never released a task: RTAB-Map took the pose
+but in a changed scene (people, chairs) no nearby view cleared 25 inliers (2026-12-08).
 
 `since_m` is RTAB-Map's own Loop/Distance_since_last_loc/m: how far the robot has
 dead-reckoned since the last match. It is counted from the start too, so it can't
@@ -47,14 +52,25 @@ class LocTracker:
         # Latched once rtabmap says it localizes in a saved map (incremental False): a manip-mode
         # pause resets `incremental`, and a task held for the first match must stay held.
         self.saw_localizing = False
+        # A pose the operator set: since_m is counted from RTAB-Map's distance at that moment
+        # (it isn't known to reset it for an initialpose). None once a real match comes.
+        self.set_base_m: float | None = None
 
     def on_info(self, loop_id: int, prox_id: int, stats: dict, now: float) -> None:
         self.info_at = now
         if loop_id > 0 or prox_id > 0:
             self.matched_at = now
+            self.set_base_m = None
         d = stats.get(DIST_KEY)
         if isinstance(d, (int, float)):
             self.since_m = float(d)
+            if self.set_base_m is not None and self.since_m < self.set_base_m:
+                self.set_base_m = 0.0     # RTAB-Map did reset its count: it starts at the set pose
+
+    def on_set_pose(self, now: float) -> None:
+        """The operator said where the robot is (Set pose). Localized from here, flagged."""
+        self.matched_at = now
+        self.set_base_m = self.since_m or 0.0
 
     def waits_for_match(self) -> bool:
         """A localize run that hasn't matched the saved map yet: task_manager starts no task.
@@ -70,7 +86,10 @@ class LocTracker:
         if self.matched_at is None:
             return {"state": "not_localized"}
         out = {"ago_s": round(now - self.matched_at, 1)}
-        if self.since_m is not None:
-            out["since_m"] = round(self.since_m, 2)
-        out["state"] = "drifting" if (self.since_m or 0.0) > DRIFT_M else "localized"
+        since = None if self.since_m is None else max(0.0, self.since_m - (self.set_base_m or 0.0))
+        if since is not None:
+            out["since_m"] = round(since, 2)
+        if self.set_base_m is not None:
+            out["set"] = True
+        out["state"] = "drifting" if (since or 0.0) > DRIFT_M else "localized"
         return out

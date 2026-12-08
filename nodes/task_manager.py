@@ -417,6 +417,10 @@ class TaskManager(Node):
             self.create_subscription(Info, f"/{robot_id}/info", self._on_info, 10)
         except ImportError:
             pass
+        # Set pose (the operator view) goes to RTAB-Map's initialpose; the same message says the
+        # operator vouches for the pose (LocTracker.on_set_pose).
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        self.create_subscription(PoseWithCovarianceStamped, f"/{robot_id}/initialpose", self._on_set_pose, 10)
         self._mem_client = None
         try:
             from rclpy.parameter_client import AsyncParameterClient
@@ -1070,6 +1074,12 @@ class TaskManager(Node):
     def _on_info(self, msg) -> None:
         self.loc.on_info(msg.loop_closure_id, msg.proximity_detection_id,
                          dict(zip(msg.stats_keys, msg.stats_values)), time.monotonic())
+
+    def _on_set_pose(self, msg) -> None:
+        p = msg.pose.pose.position
+        self.get_logger().info(f"pose set by the operator at ({p.x:.2f}, {p.y:.2f}): localized until a match says otherwise")
+        self.loc.on_set_pose(time.monotonic())
+        self._publish_loc(time.monotonic())
 
     def _publish_loc(self, now: float) -> None:
         self._loc_at = now
