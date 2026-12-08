@@ -1471,9 +1471,9 @@
     if (r.loc && now - r.locAt < LOC_TTL_MS && LOC_FLAG[r.loc.state]) {
       const [tone, label] = LOC_FLAG[r.loc.state], l = r.loc;
       const tip = l.state === "localized" || l.state === "drifting"
-        ? `Last matched the saved map ${Math.round(l.ago_s || 0)} s ago${l.since_m != null ? `, ${l.since_m.toFixed(1)} m of dead reckoning since` : ""}`
+        ? `${l.set ? `Pose set by hand ${Math.round(l.ago_s || 0)} s ago, no map match since` : `Last matched the saved map ${Math.round(l.ago_s || 0)} s ago`}${l.since_m != null ? `, ${l.since_m.toFixed(1)} m of dead reckoning since` : ""}`
         : l.state === "not_localized" ? "RTAB-Map hasn't matched the saved map yet: drive it past somewhere it mapped" : "Building a new map, not localizing in a saved one";
-      out.push({ tone, text: l.state === "drifting" ? `${label} ${l.since_m.toFixed(1)} m ago` : label, tip });
+      out.push({ tone, text: (l.state === "drifting" ? `${label} ${l.since_m.toFixed(1)} m ago` : label) + (l.set ? " (set)" : ""), tip });
     }
     if (r.mode && r.mode.mode && now - (r.modeAt || 0) < MODE_TTL_MS) {
       out.push({ tone: "info", text: r.mode.mode === "manip" ? "Manip mode" : "Nav mode", tip: r.mode.mode === "manip" ? "Manipulation mode: the arm is in charge, mapping paused" : "Navigation mode: the base drives, mapping runs" });
@@ -2479,7 +2479,9 @@
   // map pose and looks for its next match among the keyframes near there, so it neither has
   // to be driven around until a view happens to match nor can it lock onto a look-alike table
   // across the room (seh3040, 2026-12-08: 20-inlier matches did, and every right one after was
-  // rejected). loc_status still says "localized" only on a real match, so a task waits for one.
+  // rejected). loc_status counts the set pose as localized, flagged "(set)" until a real match
+  // (nodes/loc_status.py): a set pose that only seeded the search left a task waiting for a
+  // match that a changed scene never gave (2026-12-08).
   // The world `map` and <id>/map are the same frame on a single real robot (map_anchors gives
   // identity; checked live 2026-12-08), so the clicked point goes in as it is.
   let poseDrag = null; // {x, y, yaw} while a Set pose drag is out
