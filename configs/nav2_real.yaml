@@ -150,8 +150,10 @@
     # (nav2_collision_monitor polygon.cpp getCollisionTime, Jazzy). The step is a distance,
     # and the sim's is sized for 0.5 m/s: 25 mm. At the real base's 0.15 m/s, 0.1 s is 15 mm,
     # still finer than the sim's, and a corner turning at 0.6 rad/s moves under 2 cm. What
-    # gets coarser: the speed it lets through comes in tenths of the command, not twentieths,
-    # and it reacts up to 15 mm earlier (it stops a step BEFORE the one that touches).
+    # gets coarser: the speed it lets through comes in tenths of the command, not twentieths.
+    # Run both ways under Jazzy with a wall 1-20 cm ahead of a still base commanded 0.15 m/s:
+    # at every distance 0.1 let through the same speed as 0.05 or 0.0075 m/s less, never
+    # more, and stopped dead with the wall 2 cm off where 0.05 still crept at 0.0075 m/s.
     FootprintApproach:
       simulation_time_step: 0.1
 

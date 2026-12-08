@@ -22,7 +22,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "nodes"))
 
-from map_fuse import GridInfo, PublishGate, Transform2D, fuse_grids, same_grid  # noqa: E402
+from map_fuse import (GridInfo, PublishGate, Transform2D, anchored_robot,  # noqa: E402
+                      fuse_grids, same_grid)
 
 IDENTITY = Transform2D(0.0, 0.0, 0.0)
 
@@ -193,6 +194,27 @@ def test_unchanged_inputs_fuse_to_the_same_grid_which_is_why_skipping_is_safe():
     first, first_info = fuse_grids(src, 0.05, keep_in=[(4.0, 4.0)], margin=1.0)
     again, again_info = fuse_grids(src, 0.05, prev_info=first_info, keep_in=[(4.0, 4.0)], margin=1.0)
     assert again_info == first_info and np.array_equal(again, first)
+
+
+def test_only_a_robots_own_map_anchor_is_taken_from_tf_static():
+    ids = ["robot_0", "robot_1"]
+    assert anchored_robot("map", "robot_0/map", ids) == "robot_0"
+    assert anchored_robot("/map", "/robot_1/map", ids) == "robot_1"      # tf1-style slashes
+    assert anchored_robot("map", "robot_2/map", ids) is None             # not in this bringup
+    assert anchored_robot("robot_0/map", "robot_0/odom", ids) is None    # SLAM's own edge
+    assert anchored_robot("robot_0/base_link", "robot_0/camera_link", ids) is None   # a mount
+    assert anchored_robot("map", "robot_0/mapping", ids) is None
+
+
+def test_the_bringup_publishes_each_anchor_as_one_static_edge_from_map():
+    """map_merge reads the anchors off /tf_static by that shape alone; a bringup that
+    published them any other way (a frame in between, a moving anchor on /tf) would leave
+    it without one, and every costmap without a map."""
+    src = (REPO_ROOT / "launch" / "sortbots_bringup.launch.py").read_text()
+    i = src.index('name=f"{rid}_map_anchor"')
+    block = src[src.rindex("Node(", 0, i):src.index("))", i)]
+    assert 'executable="static_transform_publisher"' in block
+    assert '"--frame-id", "map", "--child-frame-id", f"{rid}/map"' in block
 
 
 def test_the_message_cells_are_the_grid_row_by_row():

@@ -156,6 +156,18 @@ def fuse_grids(
     return fused, out_info
 
 
+def anchored_robot(parent: str, child: str, robot_ids: Sequence[str]) -> str | None:
+    """The robot a transform anchors into the world, if it is one of ours: the edge
+    `map -> <robot_id>/map` the bringup publishes for each robot. None for any other."""
+    if parent.lstrip("/") != "map":
+        return None
+    child = child.lstrip("/")
+    for rid in robot_ids:
+        if child == f"{rid}/map":
+            return rid
+    return None
+
+
 def same_grid(a: tuple[np.ndarray, GridInfo] | None, data: np.ndarray, info: GridInfo) -> bool:
     """Whether a grid just received is cell for cell the one already held."""
     return a is not None and a[1] == info and np.array_equal(a[0], data)

@@ -50,7 +50,6 @@ from pathlib import Path
 
 import numpy as np
 import rclpy
-import tf2_ros
 import yaml
 from geometry_msgs.msg import Pose, TransformStamped
 from nav_msgs.msg import MapMetaData, OccupancyGrid
@@ -60,8 +59,8 @@ from rclpy.utilities import remove_ros_args
 from tf2_msgs.msg import TFMessage
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from map_fuse import (GridInfo, PublishGate, Transform2D, fuse_grids,  # noqa: E402
-                      same_grid, yaw_from_quaternion)
+from map_fuse import (GridInfo, PublishGate, Transform2D, anchored_robot,  # noqa: E402
+                      fuse_grids, same_grid, yaw_from_quaternion)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "map_merge.yaml"
@@ -81,6 +80,14 @@ MAP_QOS = QoSProfile(
 # just whichever one happens to still be "in flight" when it connects.
 ANCHOR_QOS = QoSProfile(
     depth=8,
+    durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+    reliability=QoSReliabilityPolicy.RELIABLE,
+)
+
+# /tf_static as tf2_ros itself reads it: latched, so every static publisher's transforms
+# arrive on subscribing, whenever that is.
+TF_STATIC_QOS = QoSProfile(
+    depth=100,
     durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
     reliability=QoSReliabilityPolicy.RELIABLE,
 )
@@ -112,11 +119,21 @@ class MapMergeNode(Node):
         self._grids: dict[str, tuple[np.ndarray, GridInfo]] = {}
         self._grid_seq: dict[str, int] = {}     # counts each robot's grid CHANGES, for _gate
         self._prev_out_info: GridInfo | None = None
-        self._gate = PublishGate(cfg["resend_unchanged_s"])
+        # Half a tick of slack: the gate is asked once a tick, and a tick that fires a
+        # millisecond early would otherwise push a 5 s resend to 6 (seen under ROS, 2026-12-07).
+        self._gate = PublishGate(max(0.0, cfg["resend_unchanged_s"] - 0.5 * cfg["publish_period_s"]))
         self._last_msg: OccupancyGrid | None = None
 
-        self.tf_buffer = tf2_ros.Buffer()
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        # The anchors straight off /tf_static, not through a tf2 listener (2026-12-07). An
+        # anchor is one static edge, map -> <rid>/map, from the bringup's
+        # static_transform_publisher; a listener also takes in all of /tf to find it, every
+        # odometry and head transform of every robot decoded in Python. On the Orin this
+        # node was 11.3% of a core (the seh6040_3 recording, 2026-12-05) to republish a map
+        # once a second, and the repo had already measured a Python listener at 15-20%
+        # (nodes/obstacle_cloud.py, nodes/explorer.py). If the anchors ever stop being
+        # direct static edges (a moving anchor, a frame in between), this has to go back.
+        self._anchors: dict[str, TransformStamped] = {}
+        self.create_subscription(TFMessage, "/tf_static", self._on_tf_static, TF_STATIC_QOS)
 
         self.map_pub = self.create_publisher(OccupancyGrid, "/map", MAP_QOS)
         # Dedicated topic for the map -> <rid>/map anchors, deliberately NOT
@@ -150,11 +167,14 @@ class MapMergeNode(Node):
 
         return _on_map
 
+    def _on_tf_static(self, msg: TFMessage):
+        for t in msg.transforms:
+            rid = anchored_robot(t.header.frame_id, t.child_frame_id, self.robot_ids)
+            if rid is not None:
+                self._anchors[rid] = t
+
     def _lookup_raw_transform(self, robot_id: str) -> TransformStamped | None:
-        try:
-            return self.tf_buffer.lookup_transform("map", f"{robot_id}/map", rclpy.time.Time())
-        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
-            return None
+        return self._anchors.get(robot_id)
 
     def _tick(self):
         now = self.get_clock().now().to_msg()
@@ -202,16 +222,16 @@ class MapMergeNode(Node):
         # The same grids at the same anchors fuse to the same /map: don't work it out
         # again, and send the last one only as often as resend_unchanged_s asks. The
         # steady clock: a keep-alive is about how long a browser waits, in wall time.
-        sig = tuple((rid, self._grid_seq[rid], a.transform.translation.x, a.transform.translation.y,
-                     a.transform.rotation.x, a.transform.rotation.y, a.transform.rotation.z,
-                     a.transform.rotation.w) for rid, a in zip(fused_ids, anchors))
-        todo = self._gate.decide(sig, time.monotonic())
+        inputs = tuple((rid, self._grid_seq[rid], a.transform.translation.x, a.transform.translation.y,
+                        a.transform.rotation.x, a.transform.rotation.y, a.transform.rotation.z,
+                        a.transform.rotation.w) for rid, a in zip(fused_ids, anchors))
+        todo = self._gate.decide(inputs, time.monotonic())
         if todo is None:
             return
         if todo == "resend":
             self._last_msg.header.stamp = now
             self.map_pub.publish(self._last_msg)
-            self._gate.sent(sig, time.monotonic())
+            self._gate.sent(inputs, time.monotonic())
             return
 
         resolution = sources[0][1].resolution
@@ -236,7 +256,7 @@ class MapMergeNode(Node):
             self._last_fuse_sig = sig
         self._prev_out_info = out_info
         self._publish(fused, out_info)
-        self._gate.sent(sig, time.monotonic())
+        self._gate.sent(inputs, time.monotonic())
 
     def _publish(self, data: np.ndarray, info: GridInfo):
         msg = OccupancyGrid()
