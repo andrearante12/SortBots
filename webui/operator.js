@@ -903,6 +903,7 @@
       ctx.fillText(nameOf(r.id), a, b + 28);
       ctx.globalAlpha = 1;
     }
+    drawSteer();
     drawDrag();
     drawPoseDrag();
   }
@@ -2481,6 +2482,65 @@
     publishString(`/${id}/explore_cmd`, exploring ? "stop" : "start");
   }
 
+  // Guide exploring: the explorer's own steering hint (/<id>/explore_hint, nodes/explorer.py
+  // _on_hint), not a Nav2 goal. A goal sent while exploring is preempted by the explorer's
+  // next one a second later; the hint makes frontiers near the clicked area win, so the robot
+  // goes that way and still picks reachable goals there itself. Asked for 2026-12-08: the robot
+  // kept to the disc its first spin had mapped and never found the corridors beyond it.
+  // A hint sent to an idle explorer is only queued (explorer.py), so sending "start" after it
+  // is safe in either arrival order.
+  const STEER_RADIUS_M = 4.0; // explorer.yaml steer_radius_m: the area counts as done when nothing within it is unknown
+  function guideTarget() {
+    return selected && robots.has(selected) ? selected : robots.size === 1 ? [...robots.keys()][0] : null;
+  }
+  function guideExplore(x, y, append) {
+    const id = guideTarget();
+    if (!id) return toast("Select the robot first (click it on the map)");
+    const r = robots.get(id);
+    if (!explorerUp(r)) return toast(NO_EXPLORER_TIP);
+    publishString(`/${id}/explore_hint`, JSON.stringify(append ? { x, y, append: true } : { x, y }));
+    const exploring = r.explore && r.explore.state === "exploring";
+    if (!exploring) publishString(`/${id}/explore_cmd`, "start");
+    toast(`${nameOf(id)}: ${append ? "queued" : "exploring toward"} (${x.toFixed(1)}, ${y.toFixed(1)})${exploring ? "" : "; exploring started"}`);
+    if (!append) setTool("select");
+  }
+  function clearGuide(id) {
+    publishString(`/${id}/explore_hint`, "{}");
+    toast(`${nameOf(id)}: guidance cleared, exploring on its own`);
+  }
+  // The steering a fresh explore_status reports, head first: [{id, x, y, i}].
+  function steerPoints() {
+    const out = [];
+    for (const r of robots.values()) {
+      if (!explorerUp(r) || !r.explore || !Array.isArray(r.explore.steer_queue)) continue;
+      r.explore.steer_queue.forEach((q, i) => out.push({ id: r.id, x: q.x, y: q.y, i }));
+    }
+    return out;
+  }
+  const steerAt = (px, py) => steerPoints().find((s) => {
+    const [a, c] = toPx(s.x, s.y);
+    return Math.hypot(a - px, c - py) < 14;
+  });
+  // Target rings in the robot's colour: the area being worked solid with its 4 m radius
+  // faint, queued ones dashed and numbered.
+  function drawSteer() {
+    for (const s of steerPoints()) {
+      const r = robots.get(s.id), [a, b] = toPx(s.x, s.y);
+      const [ea, eb] = toPx(s.x + STEER_RADIUS_M, s.y), rad = Math.hypot(ea - a, eb - b);
+      ctx.strokeStyle = r.color; ctx.fillStyle = r.color; ctx.lineWidth = 2;
+      if (s.i === 0) {
+        ctx.globalAlpha = 0.25; ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.arc(a, b, rad, 0, 7); ctx.stroke();
+        ctx.globalAlpha = 1; ctx.setLineDash([]);
+      } else ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.arc(a, b, 10, 0, 7); ctx.stroke();
+      ctx.beginPath(); ctx.arc(a, b, 4, 0, 7); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '600 11px "IBM Plex Sans", system-ui, sans-serif'; ctx.textAlign = "center";
+      ctx.fillText(s.i === 0 ? "Explore here" : `then ${s.i + 1}`, a, b - 15);
+    }
+  }
+
   // -- which branch is served (serve.py /api/version) --------------------------------------------
   // The site is whatever is checked out on the host (scripts/console_service.sh keeps it up),
   // so a teammate switching branches there changes what everyone sees. Show it. Amber when
@@ -3443,7 +3503,7 @@ const FROM_BASKET = "__basket__";
       const b = $(id);
       b.classList.toggle("active", t === tt); b.setAttribute("aria-pressed", String(t === tt));
     }
-    canvas.style.cursor = t === "wp" || t === "gw" || t === "drop" || t === "pose" ? "crosshair" : "grab";
+    canvas.style.cursor = t === "wp" || t === "gw" || t === "drop" || t === "pose" || t === "guide" ? "crosshair" : "grab";
     if (t !== "drop") closeDropPop();
     else loadSurfaceClasses(); // the YAML may have changed since the page loaded
     dirty = true; // the gateway pin shows with its tool
@@ -3477,7 +3537,8 @@ const FROM_BASKET = "__basket__";
     // Pressing on a robot starts a send, not a pan, whatever the tool but waypoints.
     // Nor in Drop: a table can stand right next to the robot that is to use it.
     // Nor in Set pose: the robot's icon is where it is LOST, which is the one place it isn't.
-    const robot = tool === "wp" || tool === "drop" || tool === "pose" ? null : robotAt(px, py);
+    // Nor in Guide: the area to explore can be right where the robot stands.
+    const robot = tool === "wp" || tool === "drop" || tool === "pose" || tool === "guide" ? null : robotAt(px, py);
     press = { px, py, wx, wy, moved: false, cx: view.cx, cy: view.cy, robot: robot ? robot.id : null };
     canvas.setPointerCapture(e.pointerId);
   });
@@ -3493,7 +3554,7 @@ const FROM_BASKET = "__basket__";
     }
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
     if (!press) { // hover: say what a press here would do
-      if (tool !== "wp" && tool !== "drop" && tool !== "pose") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
+      if (tool !== "wp" && tool !== "drop" && tool !== "pose" && tool !== "guide") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
       return;
     }
     if (Math.hypot(px - press.px, py - press.py) > 6) press.moved = true;
@@ -3511,7 +3572,7 @@ const FROM_BASKET = "__basket__";
       dirty = true;
       return;
     }
-    if (press.moved && (tool === "select" || tool === "tp" || tool === "drop")) { // drag pans
+    if (press.moved && (tool === "select" || tool === "tp" || tool === "drop" || tool === "guide")) { // drag pans
       view.moved = true;
       const [ox, oy] = screenToWorldDelta(px - press.px, py - press.py);   // turned with the view
       view.cx = press.cx - ox;
@@ -3547,6 +3608,12 @@ const FROM_BASKET = "__basket__";
       return;
     }
     if (tool === "drop") { if (!p.moved) openDropPop(p.wx, p.wy, p.px, p.py); return; } // a drag only panned
+    if (tool === "guide") {
+      if (p.moved) return; // a drag only panned
+      const s = steerAt(px, py);
+      if (s) return clearGuide(s.id);
+      return guideExplore(p.wx, p.wy, e.shiftKey);
+    }
     if (tool === "pose") {
       const pd = poseDrag; poseDrag = null; dirty = true;
       if (pd) return setPose(pd.x, pd.y, pd.yaw, `(${pd.x.toFixed(1)}, ${pd.y.toFixed(1)})`);
@@ -3746,6 +3813,7 @@ const FROM_BASKET = "__basket__";
     if (e.key === "Escape") {
       if (drag) { drag = null; press = null; dirty = true; canvas.style.cursor = "grab"; return; } // abandon a send mid-drag
       if (tool === "drop") { if (dropAt) closeDropPop(); else setTool("select"); return; } // the confirm first, then the mode
+      if (tool === "guide") { setTool("select"); return; }
       if (!$("#session").hidden) closeSession(); else if (selected) select(null);
       return;
     }
@@ -3755,7 +3823,7 @@ const FROM_BASKET = "__basket__";
     if (stageView === "drive") return; // map tools have no map to act on
     // { / } (Shift+[ / ]) turn the 2D map 15 deg left / right (the view only; the dial does it by hand)
     if (e.key === "{" || e.key === "}") { e.preventDefault(); return setMapRot(view.rot + (e.key === "{" ? 1 : -1) * Math.PI / 12); }
-    const t = { v: "select", f: "wp", r: "gw", t: "tp", p: "drop", o: "pose" }[e.key.toLowerCase()];
+    const t = { v: "select", f: "wp", r: "gw", t: "tp", p: "drop", o: "pose", g: "guide" }[e.key.toLowerCase()];
     if (t && !(t === "tp" && platform !== "sim") && !(t === "pose" && platform !== "real")) setTool(t);
   });
   // The orientation dial: drag around its centre and the map turns by as much as the pointer
