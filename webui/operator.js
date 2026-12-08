@@ -3149,8 +3149,10 @@ const FROM_BASKET = "__basket__";
   // byte-identical to a hand-added one once queued (same topic, same optimistic
   // row). `spec` is {goto}, {pickup, dropoff} or {drop: {x, y, cls}}; `who` is a robot id.
   // Each waypoint goes out as its pose, not only its name: task_manager reads names from the
-  // robot's own data/nav_waypoints.json, and a page served by the fleet hub saves its waypoints on
-  // the hub, so the robot rejected them as "unknown waypoint 'B' (known: none)" (2026-12-07).
+  // robot's own data/nav_waypoints.json, and a page served by the fleet hub used to save its
+  // waypoints on the hub, so the robot rejected them as "unknown waypoint 'B' (known: none)"
+  // (2026-12-07). The hub now passes waypoints through to the robot's console (webui/hub.py);
+  // the pose still goes out, so a task never depends on the two files agreeing.
   const legOf = (name) => {
     const w = waypoints.find((x) => x.name === name);
     return w ? { name: w.name, x: w.x, y: w.y, yaw: w.yaw || 0, ...(w.heading ? { heading: w.heading } : {}),

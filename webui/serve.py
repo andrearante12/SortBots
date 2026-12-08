@@ -294,6 +294,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         route = urlsplit(self.path).path
         if route == "/api/nav_waypoints":
+            if HUB is not None:   # the robot console's, for the map it runs (webui/hub.py)
+                code, out = HUB.waypoints()
+                self._serve_json(out, code=code)
+                return
             self._serve_json(_load_nav_waypoints())
         elif route == "/api/launch/options":
             self._serve_launch_options()
@@ -595,6 +599,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         # editing at once is not a case worth a merge protocol.
         body = self._read_json_body()
         if body is None:
+            return
+        if HUB is not None:
+            # The hub keeps no pins of its own: they belong to the map a robot runs (webui/hub.py).
+            code, out = HUB.waypoints(body)
+            if code != 200:
+                self._serve_error(code, out.get("error") or f"robot console said {code}")
+                return
+            self._serve_json(out)
             return
         try:
             maps_lib.write_working_waypoints(PLATFORM, body.get("waypoints"))

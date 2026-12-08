@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import yaml
@@ -23,6 +25,9 @@ import yaml
 from snapshot_proxy import SnapshotProxy
 
 ROSBRIDGE_PORT = 9090
+# Waypoints come from a robot's console, which knows the map the robot runs. Short, so a
+# robot that's off costs the page's 10 s waypoint poll little before the next is tried.
+WAYPOINTS_TIMEOUT_S = 2.0
 ROBOT_RE = re.compile(r"^robot_[A-Za-z0-9_]+$")
 TOPIC_ROBOT_RE = re.compile(r"^/(robot_[A-Za-z0-9_]+)/")
 # Before roslib loads, so operator.js finds the fleet when it opens its connections.
@@ -88,3 +93,42 @@ class Hub:
     def snapshot(self, topic: str) -> bytes | None:
         proxy = self.snapshots.get(robot_of_topic(topic) or "")
         return proxy.get(topic) if proxy is not None else None
+
+    # -- waypoints: the robot console's, per map ----------------------------------------------
+    # A waypoint is only meaningful in the map it was placed on, and only the robot's console
+    # knows which map that is (its session picks the map's own set, webui/session.py
+    # _apply_waypoint_policy). The hub kept its own data/nav_waypoints.json, so seh3040's A
+    # and B showed on a fresh map's page and a task could be sent to them (2026-12-08). One
+    # list for the page: the first console that answers, workers before the support robot
+    # (it carries no camera map), the last one that answered tried first.
+    def _waypoint_consoles(self) -> list[str]:
+        order = sorted(self.robots, key=lambda r: r["role"] != "worker")
+        urls = [r["console"] for r in order]
+        last = getattr(self, "_wp_console", None)
+        return ([last] + [u for u in urls if u != last]) if last in urls else urls
+
+    def waypoints(self, body: dict | None = None) -> tuple[int, dict]:
+        """(status, json): GET (body None) or POST the robot console's /api/nav_waypoints.
+        503 when no robot console answers: the page then shows no pins, never stale ones."""
+        data = None if body is None else json.dumps(body).encode()
+        tried = []
+        for url in self._waypoint_consoles():
+            req = urllib.request.Request(f"{url}/api/nav_waypoints", data=data,
+                                         headers={"Content-Type": "application/json"} if data else {})
+            try:
+                with urllib.request.urlopen(req, timeout=WAYPOINTS_TIMEOUT_S) as r:
+                    out = json.loads(r.read())
+                self._wp_console = url
+                return 200, out
+            except urllib.error.HTTPError as e:
+                # The console answered and refused (a bad waypoint list): its words, not the next robot's.
+                try:
+                    out = json.loads(e.read())
+                except ValueError:
+                    out = {"error": f"robot console {url}: HTTP {e.code}"}
+                self._wp_console = url
+                return e.code, out
+            except (OSError, ValueError) as e:
+                tried.append(f"{url}: {e}")
+        return 503, {"platform": "real", "waypoints": [], "map": None,
+                     "error": ("no robot console answered: " + "; ".join(tried)) if tried else "no robots configured"}
