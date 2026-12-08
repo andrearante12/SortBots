@@ -2909,6 +2909,8 @@
     // Waypoints in 3D: the same list as the map's chips (serve.py /api/nav_waypoints).
     waypoints: () => waypoints,
     nextWaypointName,
+    setPose: (x, y, yaw, label) => setPose(x, y, yaw, label),
+    toast,
     saveWaypoint(wp, prev) {
       const rest = waypoints.filter((w) => w.name !== (prev || wp.name));
       saveWaypoints(prev ? waypoints.map((w) => (w.name === prev ? wp : w)) : rest.concat([wp]));
@@ -2954,6 +2956,7 @@
         $('#tools [data-t="tp"]').hidden = platform !== "sim";
         if (platform !== "sim" && tool === "tp") setTool("select");
         $('#tools [data-t="pose"]').hidden = platform !== "real";
+        $("#drop3d-pose").hidden = platform !== "real";
         if (platform !== "real" && tool === "pose") setTool("select");
         $('#view [data-v="sim"]').hidden = platform !== "sim";
         for (const c of cams.values()) { const pad = c.el.querySelector(".drive"); if (pad && pad.showLevel) pad.showLevel(); }
