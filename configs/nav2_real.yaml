@@ -121,6 +121,15 @@
 
 /**/velocity_smoother:
   ros__parameters:
+    # 10 Hz, the real controller's own rate, not the sim's 20 (2026-12-07). At 20 the
+    # smoother sent every 10 Hz command on twice, and the collision monitor runs its whole
+    # sweep of the obstacle cloud once per message it gets from here. The ramp is the same:
+    # the change allowed per tick is max_accel / smoothing_frequency, so the limits below
+    # hold at any rate, in steps of 0.05 m/s instead of 0.025; base_driver ramps the wheels
+    # at 50 Hz under it. A command (and a stop from the monitor) can wait up to 100 ms for
+    # the next tick instead of 50: 7.5 mm more at 0.15 m/s. Well inside base_driver's 0.5 s
+    # deadman (configs/drive_base.yaml ros.watchdog_s).
+    smoothing_frequency: 10.0
     max_velocity: [0.15, 0.0, 0.6]
     min_velocity: [-0.08, 0.0, -0.6]
     max_accel: [0.5, 0.0, 1.0]
@@ -135,6 +144,18 @@
       min_height: 0.12
       max_height: 1.5
       enabled: true
+    # 0.1 s steps over the same 1 s look-ahead, not the sim's 0.05 (2026-12-07). Each command
+    # the monitor moves the footprint forward a step at a time and tests every point of the
+    # obstacle cloud (~25k) against it at each: 21 passes at 0.05, 11 at 0.1
+    # (nav2_collision_monitor polygon.cpp getCollisionTime, Jazzy). The step is a distance,
+    # and the sim's is sized for 0.5 m/s: 25 mm. At the real base's 0.15 m/s, 0.1 s is 15 mm,
+    # still finer than the sim's, and a corner turning at 0.6 rad/s moves under 2 cm. What
+    # gets coarser: the speed it lets through comes in tenths of the command, not twentieths.
+    # Run both ways under Jazzy with a wall 1-20 cm ahead of a still base commanded 0.15 m/s:
+    # at every distance 0.1 let through the same speed as 0.05 or 0.0075 m/s less, never
+    # more, and stopped dead with the wall 2 cm off where 0.05 still crept at 0.0075 m/s.
+    FootprintApproach:
+      simulation_time_step: 0.1
 
 # BT timeouts (2026-11-30). Nav2's defaults are 20 ms for a BT node to hear an action server
 # acknowledge a goal (and a service answer), and 1 s to find a service. On the Orin under full

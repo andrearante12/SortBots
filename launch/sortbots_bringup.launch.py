@@ -433,6 +433,9 @@ def _make_per_robot_actions(
             nav2_args["overlay_file"] = os.path.join(REPO_ROOT, "configs", "nav2_real.yaml")
             nav2_args["node_prefix"] = "nice -n 10"
             nav2_args["depth_to_cloud"] = "false"
+            # No smoother_server: nothing calls it (sortbots_nav2.launch.py says where that
+            # was checked), and idle it still cost the Orin a costmap copy and a /tf decode.
+            nav2_args["smoother"] = "false"
         actions.append(IncludeLaunchDescription(
             _include("sortbots_nav2.launch.py"),
             launch_arguments=nav2_args.items(),
@@ -595,6 +598,9 @@ def _make_per_robot_actions(
             # startup, leaving every costmap without a map (2026-10-25).
             "--keep-in=" + ";".join(
                 f"{x},{y}" for x, y, _ in (_spawn_pose(scene, rid) for rid in robot_ids)),
+            # An unchanged /map less often on the Orin (configs/map_merge_real.yaml).
+            *(["--overlay", os.path.join(REPO_ROOT, "configs", "map_merge_real.yaml")]
+              if platform == "real" else []),
             # Required, not cosmetic: this node rebroadcasts a TF edge onto
             # /tf (see its own _tick()), so its clock must agree with the
             # rest of the sim-time-stamped tree — see nodes/map_merge.py's

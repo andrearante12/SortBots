@@ -351,6 +351,63 @@ later, but run `fastdds shm clean` after killing ROS processes by hand. Not yet
 measured: tracking on the D435 in the warehouse. With this backend the Features overlay
 is empty, because there is no `odom_info`.
 
+### Navigation's CPU on the Orin
+
+Nav2 and the nodes round it share six cores with SLAM, odometry and the camera, and when
+they run short Nav2 misses its control rate and fails goals.
+
+The one recording with Nav2 up from before any of this (`seh6040_3`, 2026-12-05: a mapping
+run, the person detector on, MPPI still the controller, a full uncompressed recording
+running) had 5.4 of 6 cores busy at load 30. The navigation path was 0.94 of a core, and
+its biggest parts were not Nav2's servers: `fleet_tasks.py` 15.6% of a core,
+`base_driver.py` 14.2%, `map_merge.py` 11.3%, `obstacle_cloud.py` 10.0%, then
+`controller_server` 9.8%, `planner_server` 9.4%, `bt_navigator` 8.1% and `behavior_server`
+7.4% (`scripts/recording.py load`; the collision monitor and velocity smoother were not
+sampled then). Most of the machine went elsewhere: the bag recorder 73%, RTAB-Map 48%, the
+depth filter 38%, rosbridge 37%, the segmenter 28%, the camera 24%, the obstacle tracker 23%.
+
+What has been cut so far, none of it changing what the robot does (2026-12-07; each
+change's own comment has the detail):
+
+| change | where | what it saves |
+|---|---|---|
+| an unchanged `/map` goes out every 5 s, not every second, and isn't fused again | `nodes/map_merge.py`, `configs/map_merge_real.yaml` | on a saved map (`real_nav`): the global costmap re-inflating the whole map, `fleet_tasks` rebuilding its distance grid and rosbridge turning it into JSON, each once a second |
+| the map anchors read off `/tf_static`, no TF listener | `nodes/map_merge.py` | decoding all of `/tf` in Python to find one static transform |
+| the bid-distance grid built with numpy | `nodes/grid_dist.py` | `fleet_tasks` walked every cell of each `/map` in Python: 16 ms a map on a laptop, now 0.4 |
+| metres for 1 depth pixel in 16, pixel rays built once | `nodes/obstacle_cloud.py` | about a third of the node's arithmetic per frame; the cloud is the same bit for bit |
+| no `smoother_server` | `sortbots_nav2.launch.py smoother:=false` | a process nothing calls, with its copy of the global costmap and its TF listener |
+| collision monitor steps 0.1 s, not 0.05 | `configs/nav2_real.yaml` | half its passes over the obstacle cloud per command; 15 mm a step at 0.15 m/s |
+| velocity smoother at 10 Hz, not 20 | `configs/nav2_real.yaml` | half the commands the collision monitor checks; the controller only makes 10 a second |
+
+**The effect is not measured on the Orin yet.** The savings above are from reading the
+code and Nav2's source, and from timings on a laptop. What has been checked is that
+nothing else changed, under ROS Jazzy in a container on a laptop with a stand-in for the
+base and RTAB-Map (2026-12-07): the real robot's Nav2 comes up active without
+`smoother_server` and drives a goal to success, and the whole bringup as `run_robot.sh
+--nav` starts it reaches "Managed nodes are active" as fast as it did before (6-7 s, three
+starts each way); `/map` goes out when a cell changes and
+every 5 s otherwise, and a late subscriber still gets it at once; two robots' maps fuse to
+the `/map` the old node made, cell for cell, at the same anchors; the obstacle cloud is
+the old one byte for byte; and the collision monitor lets through the same speed as before
+or 0.0075 m/s less, never more. The before and after on the robot come from
+`scripts/nav_test.sh`, which records every test ([recording](recording.md), "A navigation
+test"):
+
+```bash
+scripts/nav_test.sh base_standing              # real_nav up, robot still
+scripts/nav_test.sh base_driving --seconds 90  # during a goal, E-STOP in reach
+scripts/recording.py load data/recordings/nav_<before> data/recordings/nav_<after>
+```
+
+After the collision monitor or smoother changes, also check the stop itself: a box in the
+robot's path, a goal past it, and the base slows and halts short of the box as before.
+
+Left for when the numbers ask for them: `fleet_tasks` still keeps a Python TF listener for
+its own pose (the repo measured one at 15-20% of a core; it needs the pose all the time, so
+it can't just sleep like the explorer's); the behavior tree checks its path at 4 Hz against
+a global costmap that updates at 2; and Nav2's servers are separate processes, each with
+its own TF listener and DDS participant, where one composed container would do.
+
 **Next hardware steps:**
 
 - Wheel odometry from the base driver (`odom`): the base drives open-loop today, and
