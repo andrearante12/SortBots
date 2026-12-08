@@ -404,11 +404,16 @@ REAL_RUN_FLAGS = {
 # dynamic_seg ON again, with odometry on the GPU (2026-12-02): rgbd_odometry was 46% of a core
 # against gpu_odometry's ~18% (node + host server) on the same frames (docs/real-robot.md, GPU
 # odometry), the CPU the detector needs. Benched on a rendered drive only, with the camera
-# unplugged: real_tasks_cpu is the previous defaults (CPU odometry, no detector) if it doesn't
+# unplugged: the launch form's Odometry -> CPU is the previous setup if it doesn't
 # hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
 # is down, so a missing server costs the GPU, not the odometry.
+# dynamic_seg OFF by default again (2026-12-08): live in real_explore it took the load from 5 to
+# 12 and, while driving, masked monitors and walls as "person" with 0 detections (stale tracks
+# kept alive by motion/conflict blobs), deleting static structure from SLAM's depth. Fixed in
+# nodes/seg_tracks.py (class_confirm_s) but not yet checked on a bag; on again once it is. The
+# launch form's People filter turns it on per run.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
-    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False,
+    "slam_role": "all", "nav": True, "dynamic_seg": "off", "odometry": "cuvslam", "fleet_tasks": False,
     "camera_fps": "15", "lean": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
@@ -626,14 +631,19 @@ def apply_overrides(scenario: dict, overrides: dict | None) -> dict:
 CONFIG_SIM_KEYS = {"scene", "robots", "map", "mode", "explore", "waypoints",
                    "headless", "chase_cam", "chase_cam_robots", "teleop", "bag", "demo",
                    "render_every", "lite_render", "half_res_cams", "world"}
-CONFIG_REAL_KEYS = {"map", "mode", "waypoints", "bag", "demo"}
+# The robot stack's switches (2026-12-08): the form turns each on or off, so one form replaces
+# the dozen real_* presets that were the only way to pick them. Same names as the run keys, and
+# the same allowlist (REAL_RUN_FLAGS via build_argv) checks the values.
+REAL_STACK_KEYS = ("nav", "dynamic_seg", "lean", "odometry", "camera_fps", "slam_role", "fleet_tasks")
+REAL_STACK_BOOLS = {"nav", "lean", "fleet_tasks"}
+CONFIG_REAL_KEYS = {"map", "mode", "waypoints", "bag", "demo", *REAL_STACK_KEYS}
 CONFIG_KEYS = {"sim": CONFIG_SIM_KEYS, "real": CONFIG_REAL_KEYS}
 CONFIG_DEFAULTS = {
     "scene": "nvidia", "robots": 1, "map": "new", "mode": "extend",
     "explore": True, "waypoints": "map", "headless": True, "chase_cam": False,
     "chase_cam_robots": 1, "teleop": False, "bag": False, "demo": False,
     "render_every": 1, "lite_render": False, "half_res_cams": False, "world": "none",
-}
+} | {k: REAL_RUN_DEFAULTS[k] for k in REAL_STACK_KEYS}
 MODES = ("extend", "readonly")
 
 
@@ -702,6 +712,9 @@ def config_to_run(config: dict, platform: str = "sim") -> dict:
             run["chase_cam_robots"] = int(cfg["chase_cam_robots"])
         run["world"] = None if cfg["world"] in (None, "", "none") else str(cfg["world"])
         _check_world_scene(run)
+    else:
+        for k in REAL_STACK_KEYS:
+            run[k] = _as_bool(cfg[k]) if k in REAL_STACK_BOOLS else str(cfg[k])
     run["waypoints"] = cfg["waypoints"]
     if _as_bool(cfg["demo"]):
         run["demo"] = True  # absent otherwise, like every preset that doesn't use it
@@ -742,6 +755,10 @@ def run_to_config(run: dict, platform: str = "sim", bag: bool = False) -> dict:
         cfg["render_every"] = int(run.get("render_every") or 1)
         cfg["chase_cam_robots"] = int(run.get("chase_cam_robots") or 1)
         cfg["world"] = run.get("world") or "none"
+    else:
+        for k in REAL_STACK_KEYS:
+            v = run.get(k, REAL_RUN_DEFAULTS[k])
+            cfg[k] = bool(v) if k in REAL_STACK_BOOLS else str(v)
     return {"config": cfg}
 
 
@@ -777,6 +794,21 @@ def describe_config(cfg: dict, platform: str = "sim") -> str:
     if full["waypoints"] not in (default_wp, "map"):
         bits.append({"map": "map's waypoints", "keep": "current waypoints",
                      "none": "no waypoints"}[full["waypoints"]])
+    if platform == "real":
+        bits.append("navigation" if _as_bool(full["nav"]) else "no navigation")
+        seg = str(full["dynamic_seg"])
+        if seg != "off":
+            bits.append({"model": "people filter", "query": "table finder"}.get(seg, seg))
+        if _as_bool(full["lean"]):
+            bits.append("lean")
+        if str(full["odometry"]) == "rtabmap":
+            bits.append("CPU odometry")
+        if str(full["camera_fps"]) != "15":
+            bits.append(f"camera {full['camera_fps']} fps")
+        if str(full["slam_role"]) == "robot":
+            bits.append("SLAM on the workstation")
+        if _as_bool(full["fleet_tasks"]):
+            bits.append("fleet auction")
     if _as_bool(full["demo"]):
         bits.append("runs the task demo")
     return " · ".join(bits)

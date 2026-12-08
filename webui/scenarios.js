@@ -108,10 +108,16 @@
   const renderEveryIn = $("lf-render_every");
   const worldSel = $("lf-world");
   const startBtn = $("lf-start");
-  const SEGMENTS = { scene: $("lf-scene"), mode: $("lf-mode"), waypoints: $("lf-waypoints") };
+  // The robot stack's segments only exist on operator.html; a page without one skips it.
+  const SEGMENTS = Object.fromEntries(Object.entries({
+    scene: $("lf-scene"), mode: $("lf-mode"), waypoints: $("lf-waypoints"),
+    dynamic_seg: $("lf-dynamic_seg"), odometry: $("lf-odometry"), camera_fps: $("lf-camera_fps"),
+    slam_role: $("lf-slam_role"),
+  }).filter(([, el]) => el));
   // Only the checkboxes this page carries: operator.html has its own copy of
   // this form, and a field it lacks must not take the whole form down.
-  const CHECKS = ["explore", "headless", "chase_cam", "teleop", "bag", "lite_render", "half_res_cams"]
+  const CHECKS = ["explore", "headless", "chase_cam", "teleop", "bag", "lite_render", "half_res_cams",
+    "nav", "lean", "fleet_tasks"]
     .filter((k) => $(`lf-${k}`));
   const CFG_KEY = "sortbots.launchConfig";
 
@@ -190,7 +196,7 @@
       el.hidden = !fields.has(el.dataset.field);
     }
     $("lf-advanced").hidden = !["headless", "chase_cam", "teleop", "bag", "waypoints", "render_every", "lite_render",
-                                "half_res_cams"]
+                                "half_res_cams", "odometry", "camera_fps", "slam_role", "fleet_tasks"]
       .some((f) => fields.has(f));
   }
 
@@ -237,6 +243,9 @@
     }
     if (cfg.map !== "new" && cfg.mode === "extend") {
       notes.push("Runs on a copy: keep what it maps with Save & finish.");
+    }
+    if (fields.has("lean") && cfg.lean && cfg.nav) {
+      notes.push("Lean leaves the task stack out: Explore and Guide work, queued package tasks don't.");
     }
     const world = (options.worlds || []).find((w) => w.name === cfg.world);
     if (world && cfg.explore && fields.has("explore")) {
