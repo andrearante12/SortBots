@@ -380,6 +380,8 @@ REAL_RUN_FLAGS = {
     # bids and the gateway's board shows it win; nothing drives the task. --nav runs
     # fleet_tasks anyway, beside task_manager.
     "fleet_tasks": _switch("--fleet-tasks", when=True),
+    # The CPU to SLAM (run_robot.sh --lean): no page-only nodes, no task_manager. Mapping runs.
+    "lean": _switch("--lean", when=True),
 }
 
 # dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
@@ -407,7 +409,7 @@ REAL_RUN_FLAGS = {
 # is down, so a missing server costs the GPU, not the odometry.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
     "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False,
-    "camera_fps": "15"}
+    "camera_fps": "15", "lean": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 

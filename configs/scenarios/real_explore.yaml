@@ -19,6 +19,8 @@ run:
   localize: false
   map: null
   nav: true
+  dynamic_seg: "off"    # ~1 core with its depth filter; keep people out of the room instead (2026-12-08)
+  lean: true            # the CPU to SLAM: Nav2 + explorer stay, page-only nodes and the task stack go
 
 overrides: [resume]
 
