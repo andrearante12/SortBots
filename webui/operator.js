@@ -904,6 +904,7 @@
       ctx.globalAlpha = 1;
     }
     drawDrag();
+    drawPoseDrag();
   }
 
   // The send being dragged: robot -> destination, in the robot's colour, with the
@@ -2423,6 +2424,45 @@
     toast(`${nameOf(id)} teleported to ${label}`);
   }
 
+  // Set pose: a lost real robot's starting guess, to RTAB-Map's own /<id>/initialpose (the same
+  // topic RViz's 2D Pose Estimate uses). In localization mode it takes the guess as the robot's
+  // map pose and looks for its next match among the keyframes near there, so it neither has
+  // to be driven around until a view happens to match nor can it lock onto a look-alike table
+  // across the room (seh3040, 2026-12-08: 20-inlier matches did, and every right one after was
+  // rejected). loc_status still says "localized" only on a real match, so a task waits for one.
+  // The world `map` and <id>/map are the same frame on a single real robot (map_anchors gives
+  // identity; checked live 2026-12-08), so the clicked point goes in as it is.
+  let poseDrag = null; // {x, y, yaw} while a Set pose drag is out
+  const POSE_SD_M = 0.5, POSE_SD_RAD = 15 * Math.PI / 180;
+  function setPose(x, y, yaw, label) {
+    const id = selected && robots.has(selected) ? selected : robots.size === 1 ? [...robots.keys()][0] : null;
+    if (!id) return toast("Select the robot first (click it on the map)");
+    const cov = new Array(36).fill(0);
+    cov[0] = cov[7] = POSE_SD_M ** 2; cov[35] = POSE_SD_RAD ** 2;
+    publish(`/${id}/initialpose`, "geometry_msgs/PoseWithCovarianceStamped", {
+      header: { frame_id: `${id}/map` },
+      pose: { pose: { position: { x, y, z: 0 }, orientation: { x: 0, y: 0, z: Math.sin(yaw / 2), w: Math.cos(yaw / 2) } }, covariance: cov },
+    });
+    setTool("select");
+    toast(`${nameOf(id)}: pose set at ${label}; localizing from there`);
+  }
+
+  // The Set pose being dragged: where the robot stands, and the way it faces.
+  function drawPoseDrag() {
+    if (!poseDrag) return;
+    const [a, b] = toPx(poseDrag.x, poseDrag.y), yaw = -(poseDrag.yaw + view.rot);
+    ctx.strokeStyle = palette.ink; ctx.fillStyle = palette.ink; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(a, b, 12, 0, 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(a + Math.cos(yaw) * 30, b + Math.sin(yaw) * 30); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(a + Math.cos(yaw) * 36, b + Math.sin(yaw) * 36);
+    ctx.lineTo(a + Math.cos(yaw) * 26 + Math.cos(yaw + Math.PI / 2) * 6, b + Math.sin(yaw) * 26 + Math.sin(yaw + Math.PI / 2) * 6);
+    ctx.lineTo(a + Math.cos(yaw) * 26 - Math.cos(yaw + Math.PI / 2) * 6, b + Math.sin(yaw) * 26 - Math.sin(yaw + Math.PI / 2) * 6);
+    ctx.fill();
+    ctx.font = '600 11px "IBM Plex Sans", system-ui, sans-serif'; ctx.textAlign = "center";
+    ctx.fillText("Robot is here", a, b + 26);
+  }
+
   function toggleExplore(id) {
     const r = robots.get(id);
     const exploring = r && r.explore && r.explore.state === "exploring" && performance.now() - r.exploreAt < EXPLORE_TTL_MS;
@@ -2848,6 +2888,8 @@
         platform = body.platform;
         $('#tools [data-t="tp"]').hidden = platform !== "sim";
         if (platform !== "sim" && tool === "tp") setTool("select");
+        $('#tools [data-t="pose"]').hidden = platform !== "real";
+        if (platform !== "real" && tool === "pose") setTool("select");
         $('#view [data-v="sim"]').hidden = platform !== "sim";
         for (const c of cams.values()) { const pad = c.el.querySelector(".drive"); if (pad && pad.showLevel) pad.showLevel(); }
         if (platform !== "sim" && stageView === "sim") setView("2d");
@@ -3386,7 +3428,7 @@ const FROM_BASKET = "__basket__";
       const b = $(id);
       b.classList.toggle("active", t === tt); b.setAttribute("aria-pressed", String(t === tt));
     }
-    canvas.style.cursor = t === "wp" || t === "gw" || t === "drop" ? "crosshair" : "grab";
+    canvas.style.cursor = t === "wp" || t === "gw" || t === "drop" || t === "pose" ? "crosshair" : "grab";
     if (t !== "drop") closeDropPop();
     else loadSurfaceClasses(); // the YAML may have changed since the page loaded
     dirty = true; // the gateway pin shows with its tool
@@ -3419,7 +3461,8 @@ const FROM_BASKET = "__basket__";
     const [wx, wy] = toWorld(px, py);
     // Pressing on a robot starts a send, not a pan, whatever the tool but waypoints.
     // Nor in Drop: a table can stand right next to the robot that is to use it.
-    const robot = tool === "wp" || tool === "drop" ? null : robotAt(px, py);
+    // Nor in Set pose: the robot's icon is where it is LOST, which is the one place it isn't.
+    const robot = tool === "wp" || tool === "drop" || tool === "pose" ? null : robotAt(px, py);
     press = { px, py, wx, wy, moved: false, cx: view.cx, cy: view.cy, robot: robot ? robot.id : null };
     canvas.setPointerCapture(e.pointerId);
   });
@@ -3435,7 +3478,7 @@ const FROM_BASKET = "__basket__";
     }
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
     if (!press) { // hover: say what a press here would do
-      if (tool !== "wp" && tool !== "drop") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
+      if (tool !== "wp" && tool !== "drop" && tool !== "pose") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
       return;
     }
     if (Math.hypot(px - press.px, py - press.py) > 6) press.moved = true;
@@ -3444,6 +3487,12 @@ const FROM_BASKET = "__basket__";
       drag = { id: press.robot, wx: wp ? wp.x : wx, wy: wp ? wp.y : wy, wp: wp || null, tp: tool === "tp" };
       if (drag.tp) drag.blocked = occupiedAt(drag.wx, drag.wy);
       canvas.style.cursor = "grabbing";
+      dirty = true;
+      return;
+    }
+    if (press.moved && tool === "pose") { // the heading being dragged out (drawPoseDrag)
+      const [wx, wy] = toWorld(px, py);
+      poseDrag = { x: press.wx, y: press.wy, yaw: Math.atan2(wy - press.wy, wx - press.wx) };
       dirty = true;
       return;
     }
@@ -3483,6 +3532,13 @@ const FROM_BASKET = "__basket__";
       return;
     }
     if (tool === "drop") { if (!p.moved) openDropPop(p.wx, p.wy, p.px, p.py); return; } // a drag only panned
+    if (tool === "pose") {
+      const pd = poseDrag; poseDrag = null; dirty = true;
+      if (pd) return setPose(pd.x, pd.y, pd.yaw, `(${pd.x.toFixed(1)}, ${pd.y.toFixed(1)})`);
+      const wp = waypointAt(px, py);
+      if (wp) return setPose(wp.x, wp.y, wp.yaw || 0, wp.name);
+      return toast("Press where the robot really is and drag the way it faces, or click the pin it is on");
+    }
     const [wx, wy] = toWorld(px, py);
     const yaw = p.moved ? Math.atan2(wy - p.wy, wx - p.wx) : 0; // heading from the drag
     if (tool === "wp") {
@@ -3493,7 +3549,7 @@ const FROM_BASKET = "__basket__";
       saveGateway({ x: p.wx, y: p.wy });
     }
   });
-  canvas.addEventListener("pointercancel", (e) => { untouch(e); press = null; if (drag) { drag = null; dirty = true; } });
+  canvas.addEventListener("pointercancel", (e) => { untouch(e); press = null; poseDrag = null; if (drag) { drag = null; dirty = true; } });
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
@@ -3684,8 +3740,8 @@ const FROM_BASKET = "__basket__";
     if (stageView === "drive") return; // map tools have no map to act on
     // { / } (Shift+[ / ]) turn the 2D map 15 deg left / right (the view only; the dial does it by hand)
     if (e.key === "{" || e.key === "}") { e.preventDefault(); return setMapRot(view.rot + (e.key === "{" ? 1 : -1) * Math.PI / 12); }
-    const t = { v: "select", f: "wp", r: "gw", t: "tp", p: "drop" }[e.key.toLowerCase()];
-    if (t && !(t === "tp" && platform !== "sim")) setTool(t);
+    const t = { v: "select", f: "wp", r: "gw", t: "tp", p: "drop", o: "pose" }[e.key.toLowerCase()];
+    if (t && !(t === "tp" && platform !== "sim") && !(t === "pose" && platform !== "real")) setTool(t);
   });
   // The orientation dial: drag around its centre and the map turns by as much as the pointer
   // has (relative, so grabbing it never jumps); Shift snaps to 15 deg; double-click resets.
