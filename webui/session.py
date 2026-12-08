@@ -768,9 +768,11 @@ def describe_config(cfg: dict, platform: str = "sim") -> str:
         if full.get("world") not in (None, "", "none"):
             bits.append(f"world: {full['world']}")
     # Waypoints are an Advanced setting: only mention a non-default choice
-    # (the default is the map's own set for a saved map, else keep current).
-    default_wp = "keep" if full["map"] in ("new", "working") else "map"
-    if full["waypoints"] != default_wp:
+    # (the default is the map's own set: a saved map's, none for a new map,
+    # the current set for the working map — see _apply_waypoint_policy).
+    default_wp = {"new": "none", "working": "keep"}.get(full["map"], "map")
+    # "map" on a new/working map IS that default (a preset that never says).
+    if full["waypoints"] not in (default_wp, "map"):
         bits.append({"map": "map's waypoints", "keep": "current waypoints",
                      "none": "no waypoints"}[full["waypoints"]])
     if _as_bool(full["demo"]):
@@ -1157,6 +1159,7 @@ class SessionManager:
         self._bag_proc: subprocess.Popen | None = None
         self._alive_cache = (0.0, False)
         self._adopt()
+        self._migrate_legacy_waypoints()
 
     # -- public API --------------------------------------------------------
 
@@ -1300,17 +1303,70 @@ class SessionManager:
             threading.Thread(target=self._stop_blocking, daemon=True).start()
             return self.status()
 
-    def _apply_waypoint_policy(self, run: dict) -> None:
-        """run["waypoints"]: map = the library map's own set (if it carries
-        one — same as the dashboard's Load button), keep = untouched,
+    def _apply_waypoint_policy(self, run: dict, policy: str | None = None) -> None:
+        """run["waypoints"]: map = the run's own map's set: a library map's
+        (empty if it carries none, same as the dashboard's Load button), an
+        empty one for a new map, the current one for the working map (the db
+        the last run left, whose pins those are); keep = the current pins,
+        carried over but no longer written through to the map they came from;
         none = start empty."""
-        policy = run.get("waypoints", "map")
+        policy = policy or run.get("waypoints", "map")
+        lib_map = maps_lib.map_name_for_path(run["map"]) if run.get("map") else None
+        is_new = not lib_map and not (run.get("resume") or run.get("localize"))
+        tagged = maps_lib.working_waypoints_owner(self.platform)[0]
+        legacy = None if tagged else self._legacy_waypoint_owner()
         if policy == "none":
-            maps_lib.write_working_waypoints(self.platform, [])
-        elif policy == "map":
-            lib_map = maps_lib.map_name_for_path(run["map"]) if run.get("map") else None
-            if lib_map:
-                maps_lib.restore_waypoints(lib_map, self.platform)
+            maps_lib.use_map_waypoints(self.platform, None, legacy)
+        elif policy == "keep":
+            maps_lib.detach_working_waypoints(self.platform)
+        elif lib_map or is_new:
+            # A new map used to fall through here and keep the previous map's
+            # pins, which then showed (and saved) in an unrelated frame.
+            maps_lib.use_map_waypoints(self.platform, lib_map, legacy)
+        elif not tagged:
+            # Working map with a pre-tag file: attach a copy to the map it was
+            # most likely made on, and keep the pins as this db's own.
+            maps_lib.retire_working_waypoints(self.platform, legacy)
+            maps_lib.detach_working_waypoints(self.platform)
+
+    def _legacy_waypoint_owner(self) -> str | None:
+        """Best guess at which saved map an untagged (pre-tag) working set was
+        made on: the library map of the latest session on this platform that
+        ran on one. Only a guess, so retire_working_waypoints never lets it
+        overwrite a map's existing waypoints.json."""
+        best = (0.0, None)
+        for f in SESSIONS_DIR.glob("*/session.json"):
+            try:
+                s = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(s, dict) or s.get("platform", "sim") != self.platform:
+                continue
+            m = (s.get("run") or {}).get("map")
+            name = maps_lib.map_name_for_path(m) if m else None
+            started = s.get("started_at") or 0.0
+            if name and isinstance(started, (int, float)) and started > best[0]:
+                best = (float(started), name)
+        return best[1]
+
+    def _migrate_legacy_waypoints(self) -> None:
+        """A console restarted onto a LIVE run with a pre-tag working set: give
+        the pins to the map they were made on and the run its own set now,
+        before a save could copy them into the wrong map. Only with a live
+        session: a console that runs nothing (the fleet hub) keeps its file."""
+        if self._session is None or self._session.get("state") != "running":
+            return
+        if maps_lib.working_waypoints_owner(self.platform)[0]:
+            return
+        if not maps_lib.read_working_waypoints(self.platform):
+            return
+        run = self._session.get("run") or {}
+        # "map" whatever the run asked for: a run started with `keep` before
+        # this fix is exactly the one carrying another map's pins.
+        try:
+            self._apply_waypoint_policy(run, policy="map")
+        except (maps_lib.MapError, OSError) as exc:
+            print(f"[session] waypoint migration skipped: {exc}", file=sys.stderr)
 
     def finish(self, name: str, robot_id: str = "robot_0") -> dict:
         """Save the run into maps/<name>, then stop it — the dashboard's

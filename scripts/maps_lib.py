@@ -84,12 +84,22 @@ DB_STATES = ("pending", "complete", "pointer", "missing")
 #   - the WORKING set, data/nav_waypoints.json — what the dashboard edits live,
 #     keyed by platform (the sim's world-anchored `map` frame and the robot's
 #     are unrelated coordinates). data/ is gitignored: pins are working state.
-#   - a map's own copy, maps/<name>/waypoints.json — snapshotted on save and
-#     restored on load, because a waypoint is only meaningful in the frame of
+#   - a map's own copy, maps/<name>/waypoints.json — snapshotted on save,
+#     restored on load and kept current by edits made while that map is the
+#     working set's owner, because a waypoint is only meaningful in the frame of
 #     the map it was placed on.
+# The working set records whose it is under WORKING_OWNER_KEY ({platform: map
+# name, or null for a fresh map's own set}). Without that, a fresh-map run
+# kept showing the previous saved map's pins (seen on the robot 2026-12-07:
+# seh3040's A and B on a brand-new RTAB-Map db), because nothing could tell
+# "this map's pins" from "whatever the last run left". A file with no tag for
+# a platform predates this and is resolved by retire_working_waypoints.
 NAV_WAYPOINTS_FILE = Path(os.environ["SORTBOTS_NAV_WAYPOINTS"]) \
     if os.environ.get("SORTBOTS_NAV_WAYPOINTS") else REPO_ROOT / "data" / "nav_waypoints.json"
 MAP_WAYPOINTS_NAME = "waypoints.json"
+# A leading underscore so it can never be mistaken for a platform key: readers
+# (nodes/waypoints.py, the gateway's copy) only ever .get(platform).
+WORKING_OWNER_KEY = "_maps"
 MAX_NAV_WAYPOINTS = 64
 
 
@@ -697,12 +707,110 @@ def read_working_waypoints(platform: str) -> list[dict]:
     return _read_json_dict(NAV_WAYPOINTS_FILE).get(platform, [])
 
 
+def working_waypoints_owner(platform: str) -> tuple[bool, str | None]:
+    """(tagged, owner): whose pins the working set holds for `platform`.
+
+    owner is a library map name, or None for a fresh map's own set. tagged is
+    False for a file written before the tag existed (owner unknown)."""
+    owners = _read_json_dict(NAV_WAYPOINTS_FILE).get(WORKING_OWNER_KEY)
+    owners = owners if isinstance(owners, dict) else {}
+    return platform in owners, owners.get(platform)
+
+
+def _set_working(platform: str, points: list[dict], owner: str | None) -> None:
+    data = _read_json_dict(NAV_WAYPOINTS_FILE)
+    data[platform] = points
+    owners = data.get(WORKING_OWNER_KEY)
+    owners = owners if isinstance(owners, dict) else {}
+    owners[platform] = owner
+    data[WORKING_OWNER_KEY] = owners
+    _write_json_atomic(NAV_WAYPOINTS_FILE, data)
+
+
+def _map_waypoints_file(name: str) -> Path:
+    return resolve_dir(name, must_exist=True) / MAP_WAYPOINTS_NAME
+
+
+def _read_map_waypoints(name: str) -> list[dict] | None:
+    f = _map_waypoints_file(name)
+    return _read_json_dict(f).get("waypoints", []) if f.is_file() else None
+
+
 def write_working_waypoints(platform: str, points) -> list[dict]:
+    """An operator edit (POST /api/nav_waypoints): the working set, and, when
+    it belongs to a saved map, that map's waypoints.json too.
+
+    Written through rather than only on "Save & finish", so a pin placed on map
+    X stays X's even when the run is never saved (a read-only run can't change
+    its pose graph, but its pins are exactly what the operator meant to keep).
+    It is the small JSON sidecar, never the git-lfs map.db the copy-on-load
+    rule protects, and it changes only when the operator actually edits a pin.
+    """
     points = validate_waypoints(points)
     data = _read_json_dict(NAV_WAYPOINTS_FILE)
     data[platform] = points
     _write_json_atomic(NAV_WAYPOINTS_FILE, data)
+    tagged, owner = working_waypoints_owner(platform)
+    if tagged and owner:
+        try:
+            f = _map_waypoints_file(owner)
+        except MapError:
+            return points   # the map was removed under a live run: keep the working set only
+        _write_json_atomic(f, {"waypoints": points})
     return points
+
+
+def retire_working_waypoints(platform: str, legacy_owner: str | None = None) -> str | None:
+    """Make sure the current working set isn't lost before it is replaced.
+
+    A saved map's set is already on disk (write-through). A fresh map's set
+    that was never saved, or an untagged legacy file, is copied aside: a legacy
+    set goes to `legacy_owner`'s waypoints.json when that map has none yet (the
+    caller's best guess of the map it was made on), anything else to a
+    timestamped file under data/waypoints_unattached/. Returns a note, or None.
+    """
+    points = read_working_waypoints(platform)
+    tagged, owner = working_waypoints_owner(platform)
+    if not points or (tagged and owner):
+        return None
+    if not tagged and legacy_owner:
+        try:
+            existing = _read_map_waypoints(legacy_owner)
+        except MapError:
+            existing = []   # no such map any more: fall through to the copy aside
+        else:
+            if existing is None:
+                _write_json_atomic(_map_waypoints_file(legacy_owner), {"waypoints": points})
+                return f"attached {len(points)} legacy waypoint(s) to map {legacy_owner!r}"
+            if existing == points:
+                return None
+    stamp = utcnow().replace(":", "")
+    aside = NAV_WAYPOINTS_FILE.parent / "waypoints_unattached" / f"{platform}-{stamp}.json"
+    _write_json_atomic(aside, {"platform": platform, "owner": owner if tagged else "unknown",
+                               "waypoints": points})
+    return f"kept {len(points)} unattached waypoint(s) in {aside}"
+
+
+def use_map_waypoints(platform: str, name: str | None,
+                      legacy_owner: str | None = None) -> int:
+    """Switch the working set to map `name`'s own pins (none if it has no
+    waypoints.json), or to an empty fresh-map set when `name` is None.
+
+    Always replaces the set: leaving it as it was when the target carries no
+    pins is how another map's coordinates leaked into an unrelated frame.
+    """
+    note = retire_working_waypoints(platform, legacy_owner)
+    if note:
+        print(f"[maps] waypoints: {note}", file=sys.stderr)
+    points = validate_waypoints(_read_map_waypoints(name) or []) if name else []
+    _set_working(platform, points, name)
+    return len(points)
+
+
+def detach_working_waypoints(platform: str) -> None:
+    """Keep the pins but own them as a fresh set (`waypoints: keep`): carried
+    onto another map, an edit must not write through to the map they came from."""
+    _set_working(platform, read_working_waypoints(platform), None)
 
 
 def snapshot_waypoints(name: str, platform: str) -> int | None:
@@ -715,19 +823,18 @@ def snapshot_waypoints(name: str, platform: str) -> int | None:
     points = read_working_waypoints(platform)
     if not points:
         return None
-    _write_json_atomic(resolve_dir(name, must_exist=True) / MAP_WAYPOINTS_NAME,
-                       {"waypoints": points})
+    _write_json_atomic(_map_waypoints_file(name), {"waypoints": points})
+    # From here on they are `name`'s: a later edit in the same run writes
+    # through to it. A legacy untagged set stays untagged (owner unknown).
+    if working_waypoints_owner(platform)[0]:
+        _set_working(platform, points, name)
     return len(points)
 
 
-def restore_waypoints(name: str, platform: str) -> int | None:
-    """maps/<name>/waypoints.json -> working set. Returns the count, or None
-    when the map carries no waypoints (the working set is then left as is)."""
-    f = resolve_dir(name, must_exist=True) / MAP_WAYPOINTS_NAME
-    if not f.is_file():
-        return None
-    points = write_working_waypoints(platform, _read_json_dict(f).get("waypoints", []))
-    return len(points)
+def restore_waypoints(name: str, platform: str) -> int:
+    """maps/<name>/waypoints.json -> working set (empty when the map carries
+    none). Returns the count."""
+    return use_map_waypoints(platform, name)
 
 
 def map_name_for_path(path) -> str | None:
@@ -747,8 +854,7 @@ def _cmd_waypoints(args) -> int:
               else "no working waypoints — kept the map's existing set"))
     else:
         n = restore_waypoints(args.name, platform)
-        print(f"[maps] {args.name}: " + (f"restored {n} waypoint(s)" if n is not None
-              else "map has no waypoints — working set unchanged"))
+        print(f"[maps] {args.name}: restored {n} waypoint(s)")
     return 0
 
 

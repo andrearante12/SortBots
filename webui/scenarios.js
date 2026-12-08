@@ -200,7 +200,9 @@
     if (!options) return;
     // "from map" means nothing without a library map: never show it selected
     // on a disabled button (or let the summary claim "map's waypoints").
-    if (cfg.waypoints === "map" && !libraryMap(cfg.map)) cfg.waypoints = "keep";
+    // A new map starts with no pins: "keep" here carried the previous map's
+    // pins into an unrelated frame. The working map keeps its own.
+    if (cfg.waypoints === "map" && !libraryMap(cfg.map)) cfg.waypoints = cfg.map === "new" ? "none" : "keep";
     for (const [key, seg] of Object.entries(SEGMENTS)) {
       for (const b of seg.querySelectorAll("button")) b.classList.toggle("active", b.dataset.v === cfg[key]);
     }
@@ -285,6 +287,7 @@
     el.addEventListener("change", () => {
       // Picking a library map defaults its waypoints back to the map's own.
       if (el === mapSel && libraryMap(mapSel.value)) cfg.waypoints = "map";
+      else if (el === mapSel && mapSel.value === "new") cfg.waypoints = "none";
       onEdit();
     });
   }
