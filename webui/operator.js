@@ -1505,7 +1505,7 @@
       for (const dd of el.querySelectorAll("dd[data-f]")) if (dd.textContent !== f[dd.dataset.f]) dd.textContent = f[dd.dataset.f];
     }
     const rows = list.map((r) => ({ r, st: statusOf(r), isOpen: open.has(r.id), tile: tileOf(r) }));
-    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st)])]);
+    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), explorerUp(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st)])]);
     if (sig === lastFleetSig) return;
     lastFleetSig = sig;
     const onlineN = list.filter(online).length;
@@ -1522,7 +1522,9 @@
           <div class="cam-slot" data-cam="${esc(r.id)}"></div>
           <dl class="facts" data-id="${esc(r.id)}">${FACTS.map(([k, label]) => `<div${k === "pos" ? ' class="wide"' : k === "obst" || k === "hw" ? ' class="full"' : ""}><dt>${label}</dt><dd data-f="${k}">${esc(f[k])}</dd></div>`).join("")}</dl>
           <div class="acts"><button class="btn small" data-act="stop">Stop</button>
-            <button class="btn small" data-act="explore">${st.tag === "exploring" ? "Stop exploring" : "Explore"}</button>
+            ${st.tag === "exploring" || explorerUp(r)
+              ? `<button class="btn small" data-act="explore">${st.tag === "exploring" ? "Stop exploring" : "Explore"}</button>`
+              : `<button class="btn small" data-act="explore" disabled title="${esc(NO_EXPLORER_TIP)}">Explore</button>`}
             ${busy ? `<button class="btn small" data-act="clear" title="Cancel this robot's current task and everything queued behind it">Clear tasks</button>` : ""}</div>
         </div>` : ""}
       </div>`;
@@ -2465,9 +2467,17 @@
     ctx.fillText("Robot is here", a, b + 26);
   }
 
+  // Is an explorer there to hear explore_cmd? It heartbeats explore_status every ~3 s even idle
+  // (nodes/explorer.py _tick). On the real robot it runs only with --nav (run_robot.sh
+  // explore:=$NAV), and of those only real_explore maps (real_nav localizes): in real_map_lite Explore published "start" to no subscriber and nothing
+  // happened, with nothing on the page to say why (2026-12-08). Disabled, it says why.
+  const explorerUp = (r) => performance.now() - r.exploreAt < EXPLORE_TTL_MS;
+  const NO_EXPLORER_TIP = "No explorer in this run. On the real robot it comes with navigation: "
+    + "start \"Real robot \u2014 autonomous explore, fresh map\" (real_explore) from Session to explore.";
   function toggleExplore(id) {
     const r = robots.get(id);
     const exploring = r && r.explore && r.explore.state === "exploring" && performance.now() - r.exploreAt < EXPLORE_TTL_MS;
+    if (!exploring && !(r && explorerUp(r))) return toast(NO_EXPLORER_TIP);
     publishString(`/${id}/explore_cmd`, exploring ? "stop" : "start");
   }
 
