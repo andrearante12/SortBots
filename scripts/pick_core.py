@@ -3062,7 +3062,12 @@ class PickCore:
             return "failed"
         ids = tuple(head_cam.PACKAGE_TARGETS_M) if marker_id is None else (int(marker_id),)
         self.marker_id, self.find_ids = ids[0], (ids if len(ids) > 1 else None)
-        self.place_box = None if marker_id is None else int(marker_id)
+        # The box whose height plans the place (place_heights, the side place). A drop at a map
+        # pin names none: the cargo's newest box, the one unload_all takes first and the one on
+        # top. Without it the pin drop on table B (+18 cm) only tried face-down: out of reach
+        # (2026-12-07).
+        self.place_box = (int(marker_id) if marker_id is not None
+                          else _CARGO[-1]["id"] if _CARGO else None)
         self.place_mode = None
         self.place_after = True
         self.abort.clear()
