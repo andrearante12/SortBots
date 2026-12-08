@@ -121,6 +121,30 @@
     .filter((k) => $(`lf-${k}`));
   const CFG_KEY = "sortbots.launchConfig";
 
+  // On the fleet hub (serve.py --hub) every call names the robot whose console it is for: the
+  // hub starts nothing itself, it passes the form to that robot (webui/hub.py CONSOLE_ROUTES).
+  const HUB_ROBOTS = (window.__sortbotsHub && window.__sortbotsHub.robots) || [];
+  const ROBOT_KEY = "sortbots.launchRobot";
+  const robotSel = $("lf-robot");
+  let robotId = null;
+  if (HUB_ROBOTS.length && robotSel) {
+    let saved = null;
+    try { saved = localStorage.getItem(ROBOT_KEY); } catch (e) { /* private window */ }
+    const worker = HUB_ROBOTS.find((r) => r.role === "worker") || HUB_ROBOTS[0];
+    robotId = HUB_ROBOTS.some((r) => r.id === saved) ? saved : worker.id;
+    for (const r of HUB_ROBOTS) option(robotSel, r.id, r.name || r.id);
+    robotSel.value = robotId;
+    $("lf-robot-row").hidden = false;
+    robotSel.addEventListener("change", () => {
+      robotId = robotSel.value;
+      try { localStorage.setItem(ROBOT_KEY, robotId); } catch (e) { /* private window */ }
+      session = null; logSessionId = null; logOffset = null; logEl.textContent = "";
+      loadOptions().then(() => schedulePoll(0));
+    });
+  }
+  const withRobot = (url) => robotId === null ? url
+    : `${url}${url.includes("?") ? "&" : "?"}robot=${encodeURIComponent(robotId)}`;
+
   // Why a saved map can't be loaded, keyed by maps_lib.py's db_state. Shown in
   // the option's own label: a silently-missing entry is the confusing case.
   const DB_STATE_NOTE = {
@@ -469,14 +493,14 @@
   // -- API ----------------------------------------------------------------
 
   async function getJson(url) {
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await fetch(withRobot(url), { cache: "no-store" });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(body.error || res.statusText), { status: res.status });
     return body;
   }
 
   async function postJson(url, payload) {
-    const res = await fetch(url, {
+    const res = await fetch(withRobot(url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload || {}),
@@ -499,7 +523,9 @@
       return;
     }
     renderPlatform();
-    if (!hasControl) {
+    if (options.console_error) {
+      renderWarning(options.console_error);
+    } else if (!hasControl) {
       renderWarning(
         "The dashboard console isn't running, so nothing can be launched from here. " +
         (platform === "real"

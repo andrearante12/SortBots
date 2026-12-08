@@ -1245,6 +1245,11 @@
              scenarios.js still drives #lf-preset, so it stays in the DOM, hidden;
              presets remain one command away (scripts/sim_ctl.sh start NAME). -->
         <select id="lf-preset" hidden></select>
+        <!-- On the fleet hub only (webui/hub.py): which robot's own console this form drives. -->
+        <div class="lf-row" id="lf-robot-row" hidden>
+          <span class="lf-k">Robot</span>
+          <select id="lf-robot" title="The robot to start or stop. Its own console runs its stack; the hub passes this form to it"></select>
+        </div>
         <p id="lf-preset-note" class="lf-note"></p>
         <div class="lf-row" data-field="scene">
           <span class="lf-k">Environment</span>
