@@ -563,6 +563,10 @@ def build(job_dir: Path, cfg: dict | None = None, log=print) -> dict:
     # The summary first: a viewer told "sided" must never get a file that is not.
     (job_dir / INFO_NAME).write_text(json.dumps(summary))
     write_splat(job_dir / OUT_NAME, out)
+    # A job with class cubes (splat/hide.py): the labels are per gaussian in file order,
+    # so they are written again with the file, here, whoever ran the clean.
+    import hide
+    hide.write_labels(job_dir, log=log)
     r = summary["removed"]
     log(f"  clean: kept {summary['kept']} of {summary['gaussians']} gaussians "
         f"({100.0 * summary['kept'] / max(1, summary['gaussians']):.0f}%); failed "

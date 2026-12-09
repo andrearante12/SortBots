@@ -18,6 +18,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -789,3 +790,67 @@ def test_a_failed_fill_leaves_the_splat_as_it_was(env, tmp_path, monkeypatch):
     assert job.state == "done" and "fill" not in job.result
     assert (job.dir / "model.splat").stat().st_size == 32 * 2
     assert "the splat stays as it was" in job.log_path.read_text()
+
+
+# --------------------------------------------------------------------------
+# Hide: class labels beside the splat, only when asked for
+# --------------------------------------------------------------------------
+
+def fake_hide_vote(monkeypatch, calls):
+    def vote(ds_dir, cfg=None, poses=None, log=print, should_stop=None, models=None):
+        assert (Path(ds_dir) / "transforms.json").is_file() and "enabled" not in cfg
+        calls.append(cfg)
+        cubes = np.zeros(1, W.hide.CUBE_DTYPE)      # at the origin, where the fake trainer's gaussians are
+        cubes["cls"] = 1
+        return cubes, {"schema": 1, "classes": ["chair"], "voxel": 0.05, "frames": 2,
+                       "detected": {"chair": 2}, "cubes": {"chair": 1}}
+    monkeypatch.setattr(W.hide, "vote", vote)
+
+
+def test_hide_labels_the_splat_only_when_the_job_or_the_config_asks(env, monkeypatch):
+    calls = []
+    fake_hide_vote(monkeypatch, calls)
+    seed_map(env["maps"], "wh")
+    W.WORKER = w = env["make"]()
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done" and not calls and "classes" not in w.splats()[0]
+    w.cfg = {**w.cfg, "hide": {"enabled": False, "reach_m": 0.1}}
+    w.submit("wh", hide=True)
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert calls == [{"reach_m": 0.1}] and job.result["hide"] == {"chair": 1} and job.to_dict()["hide"] is True
+    n = (job.dir / "model.splat").stat().st_size // 32
+    s = w.splats()[0]
+    assert s["classes"] == ["chair"] and s["labels_url"] == f"/splats/wh/{job.id}.labels" and "clean_labels_url" not in s
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), W.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        for which in ("latest", job.id):
+            code, body = _get(f"{base}/splats/wh/{which}.labels")
+            assert code == 200 and body == bytes([1]) * n
+        assert _get(f"{base}/splats/wh/latest.clean.labels")[0] == 404
+        assert _get(f"{base}/splats/wh/latest.splat")[0] == 200
+    finally:
+        srv.shutdown()
+    # Labels that are not this file's (a clean by an older checkout) are not offered.
+    (job.dir / "model.labels").write_bytes(bytes(n + 1))
+    assert "classes" not in w.splats()[0]
+    w.cfg = {**w.cfg, "hide": {"enabled": True}}
+    w.submit("wh", hide=False)
+    assert "hide" not in run_next(w).result and len(calls) == 1
+    with pytest.raises(W.JobError, match="hide must be"):
+        w.submit("wh", hide="yes")
+
+
+def test_a_failed_hide_does_not_fail_the_job(env, monkeypatch):
+    def vote(*a, **k):
+        raise W.hide.HideError("models/yolo.onnx is missing")
+    monkeypatch.setattr(W.hide, "vote", vote)
+    seed_map(env["maps"], "wh")
+    w = env["make"]()
+    w.submit("wh", hide=True)
+    job = run_next(w)
+    assert job.state == "done" and "hide" not in job.result and "classes" not in w.splats()[0]
+    assert "the splat has no classes to hide" in job.log_path.read_text()

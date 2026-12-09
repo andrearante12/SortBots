@@ -517,6 +517,9 @@
   #cloud .cl-bar select { padding: 3px 6px; max-width: 220px; }
   #splat-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   #splat-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  #splat-hide { display: inline-flex; gap: 6px; }
+  #splat-hide[hidden] { display: none; }
+  #splat-hide .btn[aria-pressed="true"] { background: var(--accent, #f5a524); color: #111; border-color: transparent; }
   #splat-status:empty, #splat-msg:empty { display: none; }
   #splat-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   #splat-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
@@ -1085,6 +1088,7 @@
           <button type="button" data-c="clean" class="active" title="Floaters and fog removed: only gaussians on surfaces the map's depth confirms (splat/clean.py)">Clean</button>
           <button type="button" data-c="raw" title="The splat as trained. Includes surfaces the depth camera missed (glass, shiny or far things), and the floaters">Raw</button>
         </div>
+        <span id="splat-hide" role="group" aria-label="Hide a class of things" hidden></span>
         <span class="sep" aria-hidden="true"></span>
         <select id="splat-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a splat from"></select>
         <button type="button" class="btn small" id="splat-build" title="Train a splat from this saved map on the workstation's GPU (a few minutes)">Build</button>

@@ -723,6 +723,32 @@ and why it is still off by default:
 
 `python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
 
+### Hide chairs: a toggle, not a rebuild
+
+Masking takes chairs out for good. `scripts/splat.sh build NAME --hide` (one job) or
+`hide.enabled: true` (every job) trains the splat with the chairs in, and labels which
+gaussians are one (`splat/hide.py`). The Splat view then shows a **Hide chairs** button
+beside Clean / Raw: pressed, every chair is left out of the picture; pressed again, they
+are back. Nothing is downloaded or rebuilt either way, and the choice is kept across
+splats and reloads.
+
+The labels come from the same detector, SAM and 3D vote as the masks: a 5 cm cube that
+was inside a chair's mask in a quarter of the keyframes that saw it is a chair
+(`classes.bin` in the job), and a gaussian within 7.5 cm of such a cube takes the class
+(`model.labels`, `model.clean.labels`: one byte per gaussian). They hang on position
+alone, so Clean and Fill write them again whenever they rewrite a splat, without the
+keyframes. `hide.classes` lists what gets a button (`[chair]`); a class that is also
+masked in the same build has nothing left to hide.
+
+Run on seh6040_4, 2026-12-08 (`python3 splat/hide.py JOB --dataset DIR` on a copy of the
+unmasked job, 3 min 20 s on CPU): 817 chair detections, 69,062 cubes, 194,783 of the
+572,729 cleaned gaussians labelled. Hidden, the chairs are gone and the desks, floor and
+walls stay. What is left: a hole or a dark smudge in the floor where a chair stood (no
+camera saw under it), a few yellow specks, and rougher desk edges behind them.
+
+It needs the same models and packages as masking. If they are missing the job log says
+so and the splat has no button. The Drop point backdrop always shows the whole room.
+
 ### Drop point: a clean 3D model to click a drop on
 
 3D cloud → **Drop point** (`webui/operator_droppoint.js`). The splat is for looking at, not

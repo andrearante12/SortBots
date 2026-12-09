@@ -105,29 +105,36 @@ def grow(mask: np.ndarray, px: int) -> np.ndarray:
     return ndimage.binary_dilation(mask, iterations=int(px))
 
 
-def frame_mask(rgb: np.ndarray, det, seg, cfg: dict | None = None):
-    """One keyframe -> (bool mask HxW or None, [class of each object masked])."""
+def frame_objects(rgb: np.ndarray, det, seg, cfg: dict | None = None) -> list:
+    """One keyframe -> [(class, bool mask HxW)] of every listed object found, not grown."""
     c = {**DEFAULTS, **(cfg or {})}
     classes = set(c["classes"])
     dets = sorted((d for d in det.detect(rgb)
                    if d["cls"] in classes and d.get("score", 1.0) >= c["score_min"]),
                   key=lambda d: -d.get("score", 1.0))[: int(c["max_per_frame"])]
     if not dets:
-        return None, []
+        return []
     seg.set_image(rgb)
-    mask = np.zeros(rgb.shape[:2], bool)
-    found = []
+    out = []
     for d in dets:
         box = list(d["bbox"])
         m, _ = seg.segment(seg_tracks.Prompt(box, "always", d["cls"], d.get("score", 1.0)))
         # The node's own rule: a box on a chair at a desk can come back as the desk.
-        if not seg_tracks.accept_mask(m, box):
-            continue
-        mask |= m
-        found.append(d["cls"])
-    if not found:
+        if seg_tracks.accept_mask(m, box):
+            out.append((d["cls"], m))
+    return out
+
+
+def frame_mask(rgb: np.ndarray, det, seg, cfg: dict | None = None):
+    """One keyframe -> (bool mask HxW or None, [class of each object masked])."""
+    c = {**DEFAULTS, **(cfg or {})}
+    objs = frame_objects(rgb, det, seg, c)
+    if not objs:
         return None, []
-    return grow(mask, int(c["grow_px"])), found
+    mask = np.zeros(rgb.shape[:2], bool)
+    for _, m in objs:
+        mask |= m
+    return grow(mask, int(c["grow_px"])), [cls for cls, _ in objs]
 
 
 def _cubes(depth_m: np.ndarray, f: dict, voxel: float, dec: int, depth_max: float):
