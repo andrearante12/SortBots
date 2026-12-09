@@ -13,6 +13,11 @@ consoles:
     platform: real
     role: worker
     robot: robot_0
+  - name: worker2, real robot
+    url: http://worker2.tail0d28f9.ts.net:8081/
+    platform: real
+    role: worker
+    robot: robot_2
   - name: UGV, support robot
     url: http://ugv-orin.tail0d28f9.ts.net:8081/
     platform: real

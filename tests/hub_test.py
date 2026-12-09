@@ -9,12 +9,13 @@ sys.path.insert(0, str(REPO / "webui"))
 import hub  # noqa: E402
 
 
-def test_repo_consoles_give_both_real_robots():
+def test_repo_consoles_give_every_real_robot():
     robots = hub.load_robots(REPO / "configs" / "consoles.yaml")
-    assert [r["id"] for r in robots] == ["robot_0", "robot_1"]
-    assert robots[1]["rosbridge"] == "ws://ugv-orin.tail0d28f9.ts.net:9090"
-    assert robots[1]["console"] == "http://ugv-orin.tail0d28f9.ts.net:8081"
-    assert [r["role"] for r in robots] == ["worker", "support"]
+    assert [r["id"] for r in robots] == ["robot_0", "robot_2", "robot_1"]
+    assert robots[1]["rosbridge"] == "ws://worker2.tail0d28f9.ts.net:9090"
+    assert robots[2]["rosbridge"] == "ws://ugv-orin.tail0d28f9.ts.net:9090"
+    assert robots[2]["console"] == "http://ugv-orin.tail0d28f9.ts.net:8081"
+    assert [r["role"] for r in robots] == ["worker", "worker", "support"]
 
 
 def test_only_real_consoles_with_a_valid_robot_and_url(tmp_path):
