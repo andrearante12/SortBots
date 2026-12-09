@@ -188,7 +188,7 @@ class Camera:
                 n = self.face_normal(depth, self.intr.fx * mid[0] / mid[2] + self.intr.ppx,
                                      self.intr.fy * mid[1] / mid[2] + self.intr.ppy, size_px)
                 if n is not None:
-                    R = head_cam.align_z(R, n)
+                    R = head_cam.align_z_facing(R, n, centre)
                 m["normal"] = [float(x) for x in R[:, 2]]
                 m["centre"], m["R"] = [float(x) for x in centre], R.tolist()
                 m["target_pt"] = [float(x) for x in
