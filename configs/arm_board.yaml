@@ -147,3 +147,12 @@ pick:
   # its top edge away from the arm (reads upright from the robot / the aisle), "toward", or degrees.
   # Off until tried on the robot (the roll changes the carry to the hover): "away" is the plan.
   place_marker_up: null
+  # Roll-aware planning for the off-axis magnet (2026-12-08, pick_core do_plan): a grid of wrist
+  # rolls, each kept clear of the head mast and the basket box, scored magnet-outward + joint
+  # margin + a pull to roll_home_deg. false = plan at whatever roll the wrist is at.
+  roll_search: true
+  roll_step_deg: 30.0
+  roll_home_deg: 0.0
+  # the basket box about the place pose's floor point: GUESSED, measure the real one
+  basket_half_m: [0.09, 0.20]
+  basket_rim_m: 0.10

@@ -324,6 +324,24 @@ class PickConfig:
     # with; "away" its top edge pointing away from the arm's base (upright read from the robot,
     # or the aisle it stands in), "toward" the reverse, or a heading in degrees in the arm frame
     place_marker_up: str | float | None = None
+    # not handeye's (2026-12-08): the off-axis magnet effector makes the wrist roll choose where
+    # the magnet lands, so the plan tries a fixed grid of rolls (not one relative to wherever the
+    # wrist was left: the same box gets the same roll) and keeps the best that solves and clears
+    # the head mast and the basket. Off, or with the magnet on the roll axis (no tool offset), it
+    # plans at the current roll only, as handeye does.
+    roll_search: bool = True
+    roll_step_deg: float = 30.0
+    roll_full_max: int = 3          # full plans (high/hover/contact/path) for the best this many
+    roll_home_deg: float = 0.0      # where the magnet leads hang slack: a small pull back to it
+    roll_w_out: float = 1.0         # magnet swung out from the base, the wrist inboard of it
+    roll_w_margin: float = 3.0      # per radian of joint-limit margin under 20 deg
+    roll_w_home: float = 0.15       # per radian from roll_home_deg
+    mast_clear_m: float = 0.06      # the effector stays this far from the head mast's axis
+    # the basket as a box about its floor point (basket_centre), arm-frame axes: half its size
+    # along x and y, and its rim's height over the floor. A GUESS from the place spots (+-15.5 cm
+    # apart in y), not measured: set them from the real basket.
+    basket_half_m: tuple = (0.09, 0.20)
+    basket_rim_m: float = 0.10
 
 
 @dataclasses.dataclass
@@ -338,6 +356,13 @@ class PickPoses:
     hi: np.ndarray
     head_lim: dict
     table_q: np.ndarray | None = None   # Unload's table pose (pick_table_pose.json); not handeye's
+    place_time: str | None = None       # when the place pose was taught ("YYYY-MM-DD HH:MM:SS")
+
+
+# The off-axis magnet effector went on 2026-12-08. A pose taught before then held the old magnet
+# on the roll axis, MAGNET_FACE_M down it: that is where its magnet point WAS, whatever the new
+# tool model makes of the same joint angles (66 mm away).
+EFFECTOR_SINCE = "2026-12-08"
 
 
 def arm_limits(cal):
@@ -386,7 +411,8 @@ def load_robot(calib_dir=CALIBRATION_DIR, arm_id="sortbots_arm", head_id="sortbo
                       rest_q=None if rest is None else np.radians(rest["arm_deg"]),
                       place_q=None if place is None else np.radians(place["arm_deg"]),
                       lo=lo, hi=hi, head_lim=head_lim,
-                      table_q=None if table is None else np.radians(table["arm_deg"]))
+                      table_q=None if table is None else np.radians(table["arm_deg"]),
+                      place_time=None if place is None else place.get("time"))
     return kin, hc, poses
 
 
@@ -1061,12 +1087,13 @@ class PickCore:
                      20.0)
         return False
 
-    def do_plan(self):
-        """handeye cmd_pick.do_plan: magnet-flat poses high, at the hover and at contact, and the
-        approach between. True if all solvable inside the joint limits."""
+    def _plan_at(self, roll, q_now, quiet=None):
+        """handeye cmd_pick.do_plan at one wrist roll: magnet-flat poses high, at the hover and at
+        contact, and the approach between. True if all solvable inside the joint limits. `quiet`:
+        a list the messages go to instead of the status line (the roll search's candidates)."""
         st, cfg = self.st, self.cfg
-        q_now = self.arm_q()
-        locked, roll = st["locked"], float(q_now[4])
+        say = self.say if quiet is None else (lambda m, *a, **k: quiet.append(m))
+        locked = st["locked"]
         st["pitch_app"] = None
         seeds = self.seeds
         if st["face"] == "top":
@@ -1083,7 +1110,7 @@ class PickCore:
                     st["pitch_app"], st["hover_m"] = pa, hv
                     break
             if st["pitch_app"] is None:
-                self.say("top face NOT reachable from above with the magnet near flat: move the package", 20.0)
+                say("top face NOT reachable from above with the magnet near flat: move the package", 20.0)
                 return False
             if st["pitch_app"] != st["pitch_top"]:
                 log.info("approach at %+.1f, turning to %+.1f on the way down", st["pitch_app"], st["pitch_top"])
@@ -1122,21 +1149,150 @@ class PickCore:
                 break
             bad = ["path"]
         if bad and bad != ["path"]:
-            self.say(f"{st['face']} face NOT reachable with the magnet flat: {', '.join(bad)}. "
+            say(f"{st['face']} face NOT reachable with the magnet flat: {', '.join(bad)}. "
                      + ("Move the package closer to the arm" if st["face"] == "top" else
                         "A side face needs to be ~20-30 cm from the base and facing it"), 20.0)
             return False
         if bad:
-            self.say("approach path not solvable with the magnet flat: move the package", 20.0)
+            say("approach path not solvable with the magnet flat: move the package", 20.0)
             return False
         st["high_m"] = hi_m
         st["plan"], st["state"], st["flag"] = {"high": sols["high"][0], "steps": steps}, "planned", "PLANNED"
         span = max(abs(np.degrees(sols["high"][0] - q_now)))
         tilt = (f", magnet at {st['pitch_top']:+.0f} deg" if st["face"] == "top" and st["pitch_top"] != cfg.pitch_deg
                 else "")
-        self.say(f"PLAN ok ({st['face']} face{tilt}): {span:.0f} deg joint move to {hi_m * 100:.0f} cm out, then in "
+        say(f"PLAN ok ({st['face']} face{tilt}): {span:.0f} deg joint move to {hi_m * 100:.0f} cm out, then in "
                  f"to {hv_m * 100:.0f} cm. GO when ready", 1e9)
         return True
+
+    def do_plan(self):
+        """The pick's plan. With the off-axis effector, over a grid of wrist rolls (roll_search):
+        a quick contact solve at each, the effector kept clear of the head mast and the basket,
+        then full plans for the best few by roll_cost; the cheapest that solves is kept. With
+        one candidate (search off, or the magnet on the roll axis) it is handeye's do_plan at
+        the current roll."""
+        st, cfg = self.st, self.cfg
+        q_now = self.arm_q()
+        rolls = self.roll_candidates(float(q_now[4]))
+        if len(rolls) == 1:
+            return self._plan_at(rolls[0], q_now)
+        t0 = time.monotonic()
+        pre = []
+        for r in rolls:
+            qc = self.contact_quick(r, q_now)
+            if qc is not None and self.clear_of_body(qc):
+                pre.append((self.roll_cost(r, q_now, [qc]), r))
+        pre.sort()
+        keys = ("pitch_top", "pitch_app", "hover_m", "high_m", "plan", "state", "flag")
+        best = None
+        for _, r in pre[:max(1, cfg.roll_full_max)]:
+            msgs = []
+            if not self._plan_at(r, q_now, quiet=msgs):
+                continue
+            qs = [st["plan"]["high"]] + [q for _, q in st["plan"]["steps"]]
+            if not all(self.clear_of_body(q) for q in qs):
+                continue
+            c = self.roll_cost(r, q_now, qs)
+            if best is None or c < best[0]:
+                best = (c, r, {k: st.get(k) for k in keys}, msgs)
+        log.info("roll search: %d rolls, %d reach contact clear, best %s, %.1f s", len(rolls), len(pre),
+                 "none" if best is None else f"{math.degrees(best[1]):+.0f} deg", time.monotonic() - t0)
+        if best is None:
+            # nothing clear solves: the current roll's own plan, as before the search, and its own
+            # reason if it fails. A plan that clips the keep-outs still goes, with a warning: the
+            # basket box is a guess, and refusing would fail picks that worked before it.
+            msgs = []
+            ok = self._plan_at(float(q_now[4]), q_now, quiet=msgs)
+            if ok:
+                qs = [st["plan"]["high"]] + [q for _, q in st["plan"]["steps"]]
+                warn = "" if all(self.clear_of_body(q) for q in qs) else (
+                    " WARNING: no roll keeps the magnet plate clear of the basket / head mast; this one may clip it")
+                if warn:
+                    log.warning("roll search:%s", warn)
+                self.say((msgs[-1] if msgs else "PLAN ok") + warn, 1e9)
+            elif msgs:
+                self.say(msgs[-1], 20.0)
+            return ok
+        st.update(best[2])
+        msg = best[3][-1] if best[3] else "PLAN ok"
+        self.say(msg.replace("PLAN ok (", f"PLAN ok (roll {math.degrees(best[1]):+.0f} deg, ", 1), 1e9)
+        return True
+
+    def roll_candidates(self, roll_now):
+        """The wrist rolls do_plan tries: roll_now alone unless the search is on and the magnet
+        sits off the roll axis; else every roll_step_deg multiple inside the joint limits."""
+        if not self.cfg.roll_search or getattr(self.kin, "tool_r", 0.0) < 1e-3:
+            return [roll_now]
+        step = math.radians(self.cfg.roll_step_deg)
+        lo, hi = float(self.lo[4]), float(self.hi[4])
+        return [k * step for k in range(int(math.ceil(lo / step)), int(math.floor(hi / step)) + 1)]
+
+    def contact_quick(self, roll, q_now):
+        """Joint angles with the magnet flat on the locked face at this roll, the quick search;
+        None if it doesn't solve."""
+        st, cfg = self.st, self.cfg
+        if st["face"] == "top":
+            r = self.face_ik(self.along(0.0), self.seeds + [q_now], roll, pitch=cfg.pitch_deg, tol=2.0, quick=True)
+        else:
+            r = self.face_ik(self.along(0.0), self.seeds + [q_now], roll, quick=True)
+        return None if r is None else r[0]
+
+    def effector_points(self, q):
+        """Base_link points along the effector at q: the horn, the plate's root, its middle, its
+        end over the magnet, and the magnet face (so101_kin's tool offset, Updated_Arm_end)."""
+        kin, mm = self.kin, self.hc.magnet_m
+        F = kin.flange(q)
+        r, a = getattr(kin, "tool_r", 0.0), getattr(kin, "tool_a", 0.0)
+        d = np.array([r * math.cos(a), r * math.sin(a)])
+        plate = mm - 0.011                       # the plate's outer face: the magnet stands 11 mm proud
+        loc = np.array([[0, 0, 0, 1], [0, 0, -plate, 1], [d[0] / 2, d[1] / 2, -plate, 1],
+                        [d[0], d[1], -plate, 1], [d[0], d[1], -mm, 1]], float)
+        return (F @ loc.T).T[:, :3]
+
+    def clear_of_body(self, q):
+        """The effector at q stays out of the head mast (a vertical column on the head's pan axis,
+        the camera model's pivot) and, unless unloading, the basket (basket_half_m about
+        basket_centre, up to basket_rim_m over it)."""
+        pts = self.effector_points(q)
+        mast = self.hc.p[0:3]
+        if np.any((np.hypot(pts[:, 0] - mast[0], pts[:, 1] - mast[1]) < self.cfg.mast_clear_m)
+                  & (pts[:, 2] < mast[2] + 0.03)):
+            return False
+        b = self.basket_centre()
+        if b is not None and not self.unloading:
+            hx, hy = self.cfg.basket_half_m
+            if np.any((np.abs(pts[:, 0] - b[0]) < hx) & (np.abs(pts[:, 1] - b[1]) < hy)
+                      & (pts[:, 2] < b[2] + self.cfg.basket_rim_m)):
+                return False
+        return True
+
+    def basket_centre(self):
+        """The basket's floor point for the keep-out: the place pose's magnet point, as the magnet
+        it was taught with had it (EFFECTOR_SINCE). None without a place pose."""
+        q_pl = self.poses.place_q
+        if q_pl is None:
+            return None
+        if (getattr(self.poses, "place_time", None) or "") < EFFECTOR_SINCE:
+            return (self.kin.flange(q_pl) @ np.array([0.0, 0.0, -head_cam.MAGNET_FACE_M, 1.0]))[:3]
+        return self.kin.tool_point(q_pl, self.hc.magnet_m)
+
+    def roll_cost(self, roll, q_now, qs):
+        """Lower is better: the magnet swung out from the base with the wrist inboard of it (at
+        the last pose, the closest to contact), joint-limit margin over every pose, a pull toward
+        roll_home_deg, and a tiebreak toward the current roll."""
+        cfg, kin, mm = self.cfg, self.kin, self.hc.magnet_m
+        q = qs[-1]
+        F = kin.flange(q)
+        axis_pt, mag = (F @ np.array([0.0, 0.0, -mm, 1.0]))[:3], kin.tool_point(q, mm)
+        h = (mag - axis_pt)[:2]
+        hn = float(np.linalg.norm(h))
+        rad = head_cam.arm_radial(mag)
+        tr = max(getattr(kin, "tool_r", 0.0), 1e-6)
+        outward = float(h @ rad[:2]) / max(hn, 1e-9) * min(1.0, hn / tr) if hn > 1e-6 else 0.0
+        margin = min(float(min(np.min(np.asarray(x)[:4] - self.lo[:4]), np.min(self.hi[:4] - np.asarray(x)[:4])))
+                     for x in qs)
+        return (cfg.roll_w_out * (1.0 - outward) + cfg.roll_w_margin * max(0.0, math.radians(20) - margin)
+                + cfg.roll_w_home * abs(roll - math.radians(cfg.roll_home_deg)) + 0.02 * abs(roll - float(q_now[4])))
 
     def do_go(self):
         """handeye cmd_pick.do_go: joint move to the high pose, straight in to the hover."""
