@@ -132,3 +132,20 @@ def test_the_generator_is_run_on_the_clip_and_must_return_every_frame(tmp_path):
         F.run_gen(str(gen), clip, 3, 30, lines.append)
     with pytest.raises(F.FillError, match="generator:"):
         F.run_gen(str(tmp_path / "missing.sh"), clip, 3, 30, lines.append)
+
+
+def test_a_painted_pixel_counts_inside_the_renders_outline_only():
+    solid = np.zeros((40, 60), bool)
+    solid[10:30, 10:40] = True
+    solid[15:25, 20:30] = False          # a gap between things: painted in, and kept
+    m = F.inside(solid, 2)
+    assert m[20, 25] and m[9, 9]         # the hole, and the rim grown 2 px
+    assert not m[20, 55] and not m[2, 2] and not m[35, 25]   # empty out to the frame's edge
+
+
+def test_close_cells_are_those_enough_keyframes_measured():
+    a = np.array([[0.1, 0.1], [0.12, 0.13], [1.1, 0.1]])     # two points in one cell: one view
+    cells = F.close_cells([a, a[:1], np.zeros((0, 2)), np.array([[0.2, 0.05], [-0.1, -0.1]])], 0.25, 3)
+    assert F.in_cells(np.array([[0.05, 0.2], [1.1, 0.1], [-0.1, -0.1], [5.0, 5.0]]), cells, 0.25).tolist() == [
+        True, False, False, False]
+    assert len(F.close_cells([], 0.25, 1)) == 0

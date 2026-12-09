@@ -30,6 +30,9 @@ paints the video. Each clip here:
            29 GB and runs on another machine);
   train    refine.tune(): more steps on the real keyframes, as before, plus every
            `every`-th generated frame past the first `skip` at `weight`, colour only.
+           A painted pixel counts only inside the render's outline and on what the robot
+           saw from close by (close_cells); outside those cells the gaussians are put
+           back as they were trained.
 
 Measured on seh6040_4 (2026-12-07, two clips round one table): from where a clip looked,
 the table went from smear to a flat top with separate chairs round it; from the far side
@@ -94,6 +97,18 @@ DEFAULTS = {
     "iters_per_clip": 2500,
     "view_frac": 0.35,
     "weight": 0.5,
+    # A painted pixel counts only inside the splat's own outline in that view, grown this
+    # far (px of the clip): outside it the model had nothing to go on, and trained in, what
+    # it made up past the walls doubled the spiky rim round the room (2026-12-09).
+    "outline_grow_px": 24,
+    # ...and only on what the robot saw from close by: floor cells (close_cell_m) that
+    # close_views keyframes measured within close_m. The clutter along the far walls was
+    # seen from across the room, is spikes in the splat, and a video model handed spikes
+    # paints them solid: with the outline alone the rim still came out worse than before
+    # the fill (2026-12-09). Past this the fill leaves the splat as it was trained.
+    "close_m": 2.0,          # 3.0 took in 95% of seh6040_4's gaussians, the rim with them
+    "close_cell_m": 0.25,
+    "close_views": 5,
 }
 
 
@@ -266,6 +281,59 @@ def render_clip(splat: np.ndarray, views: np.ndarray, K: np.ndarray, c: dict, ou
     torch.cuda.empty_cache()
 
 
+def inside(solid: np.ndarray, grow_px: int) -> np.ndarray:
+    """Where a painted frame may teach: the render's solid part, grown, with its holes
+    filled. A gap between things (the back of a chair, a table top) is inside; what
+    reaches the frame's edge through empty space is not."""
+    from scipy import ndimage
+    m = np.asarray(solid, bool)
+    if grow_px > 0:
+        m = ndimage.binary_dilation(m, iterations=int(grow_px))
+    return ndimage.binary_fill_holes(m)
+
+
+def _cell_keys(xy: np.ndarray, cell: float) -> np.ndarray:
+    ij = np.floor(np.asarray(xy, np.float64) / cell).astype(np.int64) + (1 << 20)
+    return (ij[:, 0] << 21) | ij[:, 1]
+
+
+def close_cells(frames_xy, cell: float, min_views: int) -> np.ndarray:
+    """The floor cells that at least min_views of the frames have a point in, and the gaps
+    they enclose (sorted keys).
+    frames_xy: per keyframe, the xy of what it measured from close by."""
+    per = [np.unique(_cell_keys(xy, cell)) for xy in frames_xy if len(xy)]
+    if not per:
+        return np.zeros(0, np.int64)
+    k, n = np.unique(np.concatenate(per), return_counts=True)
+    k = k[n >= int(min_views)]
+    if not len(k):
+        return k
+    # The floor in the middle of the room is seen from close by least of all (the camera
+    # looks ahead, not down): a gap enclosed by close cells is close too.
+    from scipy import ndimage
+    ij = np.column_stack([k >> 21, k & ((1 << 21) - 1)])
+    lo = ij.min(0) - 1
+    g = np.zeros(ij.max(0) - lo + 2, bool)
+    g[tuple((ij - lo).T)] = True
+    g = ndimage.binary_fill_holes(ndimage.binary_closing(g))
+    ij = np.argwhere(g) + lo
+    return np.sort((ij[:, 0] << 21) | ij[:, 1])
+
+
+def in_cells(xy: np.ndarray, cells: np.ndarray, cell: float) -> np.ndarray:
+    return np.isin(_cell_keys(xy, cell), cells)
+
+
+def _world_xy(depth, K, c2w, dec: int = 1):
+    """xy (world) of a depth image's pixels (torch, on its device), every dec-th."""
+    import torch
+    d = depth[::dec, ::dec].float()
+    v, u = torch.meshgrid(torch.arange(0, depth.shape[0], dec, device=d.device),
+                          torch.arange(0, depth.shape[1], dec, device=d.device), indexing="ij")
+    cam = torch.stack([(u + 0.5 - K[0, 2]) / K[0, 0] * d, (v + 0.5 - K[1, 2]) / K[1, 1] * d, d], -1)
+    return (cam @ c2w[:3, :3].T + c2w[:3, 3])[..., :2], d
+
+
 def seed_image(ds: Path, f: dict, W: int, H: int) -> np.ndarray:
     from PIL import Image
     img = Image.open(ds / f["file_path"]).convert("RGB")
@@ -375,13 +443,16 @@ def fill(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, clean_cfg: dic
     params = R.load_params(job_dir / "model.prefill.ply", dev)
     s = float(c["train_scale"])
     w, h = int(W * s), int(H * s)
-    imgs, c2ws, Ks = [], [], []
+    imgs, c2ws, Ks, masks = [], [], [], []
+    grow = max(1, round(int(c["outline_grow_px"]) * float(c["train_scale"])))
     for clip, views, K in clips:
         Kc = K.copy()
         Kc[:2] *= s
         for i in range(int(c["skip"]), n, int(c["every"])):
             imgs.append(np.asarray(Image.open(clip / "frames" / f"{i:03d}.png").convert("RGB")
                                    .resize((w, h), Image.LANCZOS)))
+            masks.append(np.asarray(Image.open(clip / "mask" / f"{i:03d}.png").convert("L")
+                                    .resize((w, h), Image.NEAREST)) > 127)
             c2ws.append(views[i])
             Ks.append(Kc)
     painted = torch.from_numpy(np.stack(imgs)).to(dev)
@@ -389,6 +460,22 @@ def fill(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, clean_cfg: dic
     vK = torch.tensor(np.array(Ks), dtype=torch.float32, device=dev)
     prog_path = job_dir / "progress.json"
     base = json.loads(prog_path.read_text()) if prog_path.is_file() else {}
+    # Where a painted view may teach (DEFAULTS: outline_grow_px, close_m).
+    cell = float(c["close_cell_m"])
+    with torch.no_grad():
+        near = []
+        for i in range(len(kf)):
+            xy, d = _world_xy(kf.depth[i], kf.K[i], torch.linalg.inv(kf.viewmat[i]), 4)
+            near.append(xy[(d > 0) & (d <= float(c["close_m"]))].cpu().numpy())
+        close = close_cells(near, cell, int(c["close_views"]))
+        for i in range(len(masks)):
+            out, _, _ = R._render(params, vm[i:i + 1], vK[i:i + 1], w, h, "RGB+ED")
+            xy, _ = _world_xy(out[0, ..., 3], vK[i], torch.linalg.inv(vm[i]))
+            seen = in_cells(xy.reshape(-1, 2).cpu().numpy(), close, cell).reshape(h, w)
+            masks[i] = inside(masks[i] & seen, grow)
+    masks = torch.from_numpy(np.stack(masks)).to(dev)
+    log(f"fill: {len(close)} floor cells seen from close by; "
+        f"{100 * masks.float().mean().item():.0f}% of the painted pixels count")
     summary = {"clips": len(clips), "views": len(painted), "psnr_before": round(R.keyframe_psnr(params, kf), 2)}
     tc = {**c, "iters": int(c["iters_per_clip"]) * len(clips)}
     log(f"fill: training {len(painted)} painted views from {len(clips)} clips into "
@@ -399,7 +486,17 @@ def fill(dataset_dir: Path, job_dir: Path, tcfg: dict, cfg: dict, clean_cfg: dic
                                    "gaussians": len(params["means"]),
                                    "elapsed_s": round(time.monotonic() - t0, 1)})
     R.tune(params, kf, painted, vm, vK, w, h, tcfg, tc, np.random.default_rng(tcfg["seed"]),
-           progress=progress, log=log, label="fill")
+           progress=progress, log=log, label="fill", view_masks=masks)
+    # Outside the cells seen from close by, the model as it was trained: 30,000 more steps
+    # sharpen the far clutter's spikes whatever the painted views are masked to, and that
+    # rim came out worse than before the fill in every run that kept it (2026-12-09).
+    pre = R.load_params(job_dir / "model.prefill.ply", dev)
+    with torch.no_grad():
+        new_in = torch.from_numpy(in_cells(params["means"][:, :2].cpu().numpy(), close, cell)).to(dev)
+        old_out = torch.from_numpy(~in_cells(pre["means"][:, :2].cpu().numpy(), close, cell)).to(dev)
+        params = {k: torch.cat([params[k].detach()[new_in], pre[k].detach()[old_out]]) for k in params}
+    log(f"fill: {int(new_in.sum())} gaussians from the fill, {int(old_out.sum())} far ones as they were trained")
+    del pre
     # The cameras first: Clean gives every gaussian the side it was seen from, and what a
     # painted view showed was seen from there.
     (fdir / VIEWS_NAME).write_text(json.dumps({"c2w": np.array(c2ws).tolist()}))

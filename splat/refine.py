@@ -184,11 +184,13 @@ def keyframe_psnr(params, kf, every: int = 4) -> float:
 
 
 def tune(params, kf, views, vm, vK, W: int, H: int, tcfg: dict, c: dict, rng,
-         progress=None, log=print, label: str = "refine") -> None:
+         progress=None, log=print, label: str = "refine", view_masks=None) -> None:
     """`c["iters"]` more steps on a trained model: the real keyframes as train.py has them
     (depth term and all), and on `c["view_frac"]` of the steps one of `views` (N,H,W,3 u8 on
     the device, cameras vm / vK) at `c["weight"]`, colour only. The real frames stay the
-    authority. Shared by refine() and splat/fill.py."""
+    authority. view_masks (N,H,W bool): where False a view's pixel teaches nothing.
+    Shared by refine() and splat/fill.py."""
+    import torch
     import train as T
     from gsplat.strategy import DefaultStrategy
     iters = int(c["iters"])
@@ -220,6 +222,8 @@ def tune(params, kf, views, vm, vK, W: int, H: int, tcfg: dict, c: dict, rng,
         rgb = out[..., :3].clamp(0, 1)
         if not on_view:
             gt = kf.unmasked(i, gt, rgb)
+        elif view_masks is not None:
+            gt = torch.where(view_masks[i][None, ..., None], gt, rgb.detach())
         strategy.step_pre_backward(params, optimizers, state, step, info)
         l1 = (rgb - gt).abs().mean()
         s = T.ssim(rgb.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), window)

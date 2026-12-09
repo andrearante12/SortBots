@@ -652,8 +652,18 @@ each looked at from as many quarters of the compass as a path can reach, up to
 | From where a clip looked | a table goes from smear to a flat top with separate chairs round it; desks along a wall become legible (seh6040_4, 2026-12-07) |
 | From where none did | unchanged |
 | Time | ~26 min a clip on the Jetson Thor, 12 clips by default: an overnight job, and the worker's queue waits behind it |
+| The whole room | 12 clips, 5 h 30 min: the middle of the room (its table, the desk rows round it) is sharper, the far walls are as they were. 26.96 to 27.09 dB on the real keyframes (seh6040_4, 2026-12-09) |
 | Cost | ~0.3 dB on the real keyframes after two clips (26.96 to 26.70) |
 | What it is | a guess. A painted wall or door was never measured. It is in the splat only: the drop model, its surfaces and every click stay on measured depth |
+
+The fill changes only what the robot saw from close by: the floor cells that
+`fill.close_views` (5) keyframes measured within `fill.close_m` (2 m), about 65 m2 of
+seh6040_4. A painted pixel counts only there and inside the splat's own outline in that
+view, and outside those cells the gaussians are put back as they were trained. Without
+that the clutter along the far walls, seen from across the room and spikes in the splat,
+came out bigger and spikier than before the fill: the video model paints what it is shown
+solid, past the walls it makes things up, and 30,000 more steps sharpen spikes by
+themselves (2026-12-09, three runs).
 
 Clean treats a filled job a little differently: the painted views count as cameras when
 it works out which side a gaussian was seen from (or it would hide the fill again), and
