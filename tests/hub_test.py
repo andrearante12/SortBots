@@ -50,3 +50,34 @@ def test_snapshots_go_to_the_topics_robot_console():
     assert asked == ["http://ugv:8081/api/snapshot?topic=/robot_1/camera/rgb"]
     assert h.snapshot("/robot_9/camera/rgb") is None                    # not in the fleet
     assert hub.robot_of_topic("/map") is None
+
+
+def _hub_with_console(log_text, calls):
+    h = hub.Hub([{"id": "robot_2", "role": "worker", "name": "worker2",
+                  "console": "http://worker2.test:8081", "rosbridge": "ws://worker2.test:9090"}])
+
+    def console_call(robot, method, path, body=None):
+        calls.append(path)
+        return 200, json.dumps({"offset": 0, "size": len(log_text), "text": log_text}).encode()
+    h.console_call = console_call
+    return h
+
+
+def test_failed_session_gets_its_reason_from_an_older_consoles_log():
+    # worker2's first boot (2026-12-08): its console predates `reason`, its run had no D435.
+    calls = []
+    h = _hub_with_console("$ run_robot.sh\nERROR: no RealSense D435 (8086:0b07) on USB — check the cable, and that\n"
+                          "       the container was started by scripts/jetson.sh (USB passthrough).\n", calls)
+    raw = json.dumps({"state": "failed", "error": "run_robot.sh exited 1 — see the log above"}).encode()
+    s = json.loads(h.session_with_reason(h.robots[0], raw))
+    assert s["reason"].startswith("no RealSense D435 (8086:0b07) on USB — check the cable")
+    assert calls == ["/api/session/log?offset=-1"]
+
+
+def test_session_reason_left_alone_unless_failed_without_one():
+    calls = []
+    h = _hub_with_console("ERROR: from the log\n", calls)
+    for body in ({"state": "running"}, {"state": "idle"}, {"state": "failed", "reason": "its own"}):
+        raw = json.dumps(body).encode()
+        assert h.session_with_reason(h.robots[0], raw) == raw
+    assert calls == []

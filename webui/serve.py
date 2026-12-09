@@ -320,6 +320,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 return True
             self._serve_error(503, f"{robot['name']}'s console isn't answering: {e}")
             return True
+        if method == "GET" and parts.path == "/api/session" and code == 200:
+            raw = HUB.session_with_reason(robot, raw)
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))

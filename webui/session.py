@@ -159,16 +159,23 @@ REASON_MAX_CHARS = 300
 
 
 def failure_reason(log_path: Path) -> str | None:
-    """A failed run's first `ERROR:` line in the log's tail, with its indented continuation
-    lines joined on (run_robot.sh wraps its messages: "ERROR: no RealSense D435 ... check the
-    cable, and that" / "       the container was started by ..."). None when there is none."""
+    """A failed run's first `ERROR:` line in the log's tail (failure_reason_text). None when the
+    log has none or can't be read."""
     try:
         with open(log_path, "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - REASON_TAIL_BYTES))
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            return failure_reason_text(f.read().decode("utf-8", "replace"))
     except OSError:
         return None
+
+
+def failure_reason_text(text: str) -> str | None:
+    """The first `ERROR:` line in a log's text, with its indented continuation lines joined on
+    (run_robot.sh wraps its messages: "ERROR: no RealSense D435 ... check the cable, and that" /
+    "       the container was started by ..."). The hub uses it on a console's log tail too,
+    for consoles older than the `reason` field."""
+    lines = text.splitlines()
     for i, line in enumerate(lines):
         if not line.startswith("ERROR:"):
             continue
@@ -177,8 +184,8 @@ def failure_reason(log_path: Path) -> str | None:
             if not more.startswith((" ", "\t")) or not more.strip():
                 break
             parts.append(more.strip())
-        text = " ".join(p for p in parts if p)
-        return text[:REASON_MAX_CHARS] if text else None
+        joined = " ".join(x for x in parts if x)
+        return joined[:REASON_MAX_CHARS] if joined else None
     return None
 
 

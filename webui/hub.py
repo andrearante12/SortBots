@@ -135,6 +135,27 @@ class Hub:
         except urllib.error.HTTPError as e:
             return e.code, e.read()
 
+    def session_with_reason(self, robot: dict, raw: bytes) -> bytes:
+        """A robot console's /api/session answer, with `reason` filled in from that console's log
+        tail when its run failed and the console predates the field (2026-12-08): the page's
+        robot card shows it, and "run_robot.sh exited 1" alone didn't say a D435 was missing."""
+        try:
+            s = json.loads(raw)
+        except ValueError:
+            return raw
+        if not isinstance(s, dict) or s.get("reason") or s.get("state") not in ("failed", "exited"):
+            return raw
+        from session import failure_reason_text   # here, not at the top: session pulls in numpy
+        try:
+            code, log = self.console_call(robot, "GET", "/api/session/log?offset=-1")
+            reason = failure_reason_text(json.loads(log).get("text") or "") if code == 200 else None
+        except (OSError, ValueError, AttributeError):
+            return raw
+        if not reason:
+            return raw
+        s["reason"] = reason
+        return json.dumps(s).encode()
+
     def waypoints(self, body: dict | None = None) -> tuple[int, dict]:
         """(status, json): GET (body None) or POST the robot console's /api/nav_waypoints.
         503 when no robot console answers: the page then shows no pins, never stale ones."""
