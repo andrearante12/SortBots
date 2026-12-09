@@ -78,6 +78,38 @@ def test_align_z_takes_the_tilt_from_depth_and_keeps_the_in_plane_rotation():
     assert np.allclose(R, R_true, atol=1e-9)
 
 
+def _oblique_marker():
+    """A side marker 60 cm off, its face turned 70 deg from the line to the camera (the steep
+    view of box 6's side marker, 2026-12-08): (centre, true marker frame) in the optical frame."""
+    centre = np.array([0.15, 0.10, 0.60])
+    to_cam = -centre / np.linalg.norm(centre)
+    side = np.cross(to_cam, [0.0, 1.0, 0.0])
+    side /= np.linalg.norm(side)
+    n = math.cos(math.radians(70)) * to_cam + math.sin(math.radians(70)) * side
+    x = np.cross([0.0, 1.0, 0.0], n)
+    x /= np.linalg.norm(x)
+    return centre, np.column_stack([x, np.cross(n, x), n])
+
+
+def test_align_z_facing_is_align_z_when_pnp_agrees():
+    centre, R_true = _oblique_marker()
+    R_pnp = R_true @ H._rx(math.radians(15))   # a tilt error PnP makes all the time
+    for sign in (1.0, -1.0):                   # the depth normal's sign is the plane fit's whim
+        assert np.allclose(H.align_z_facing(R_pnp, sign * R_true[:, 2], centre), H.align_z(R_pnp, R_true[:, 2]))
+
+
+def test_align_z_facing_keeps_the_face_toward_the_camera_when_pnp_flips():
+    centre, R_true = _oblique_marker()
+    R_pnp = R_true @ H._rx(math.radians(120))  # PnP's z more than 90 deg out
+    old = H.align_z(R_pnp, R_true[:, 2])
+    assert float(old[:, 2] @ -centre) < 0      # the bug: align_z took PnP's side, facing away
+    for sign in (1.0, -1.0):
+        R = H.align_z_facing(R_pnp, sign * R_true[:, 2], centre)
+        assert np.allclose(R[:, 2], R_true[:, 2])                    # the depth face, toward the camera
+        assert np.allclose(R[:, 0], R_true[:, 0], atol=1e-9)         # the marker's in-plane x kept
+        assert np.allclose(R.T @ R, np.eye(3)) and np.linalg.det(R) > 0.999
+
+
 def test_plane_fit_ignores_a_few_off_plane_points():
     rng = np.random.default_rng(4)
     pts = np.c_[rng.uniform(-0.05, 0.05, (200, 2)), np.zeros(200)]
