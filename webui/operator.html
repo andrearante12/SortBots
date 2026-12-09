@@ -269,6 +269,10 @@
   .robot .l1 { cursor: pointer; }
   .robot .ctl { font-size: .72rem; color: var(--c); border: 1px solid var(--c); border-radius: 4px; padding: 0 5px; }
   .robot.offline { opacity: .55; }
+  /* Connected, no robot stack: greyed like offline, but the note saying why stays full strength
+     (opacity on the card would fade it too). */
+  .robot.standby > :not(.standby-note) { opacity: .55; }
+  .robot .standby-note { margin: 6px 0 2px 18px; padding: 6px 9px; font-size: .8rem; line-height: 1.35; color: var(--warnink); background: var(--warnbg); border: 1px solid var(--warnline); border-radius: 6px; }
   .robot .l1 { display: flex; align-items: center; gap: 8px; }
   .robot .sw { width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
   .robot .name { font-weight: 600; }

@@ -150,6 +150,7 @@
     const any = [...connUp.values()].some(Boolean);   // the hub: down only when every robot is
     $("#link-down").hidden = any;
     outage.ros(any);
+    if (HUB) renderFleet();   // a robot's card turns "connected" or "offline" with its own link
   }
   function openRos(url, key) {
     const r = new ROSLIB.Ros({ url });
@@ -992,6 +993,38 @@
 
   const online = (r) => !!r.pose && performance.now() - r.linkAt < ONLINE_TTL_MS;
 
+  // Connected but not running (2026-12-08): worker2's node was up (rosbridge, console) while its
+  // stack had failed for want of a D435, and the card read "Offline · Waiting for the robot",
+  // the same as a robot that's switched off. A robot whose rosbridge answers is "connected":
+  // its card stays greyed, with what its console says about the stack in a warning box.
+  const linked = (r) => connUp.get(HUB ? r.id : "local") === true;
+  const consoleOf = new Map(); // hub: robot id -> {session} | {down: true}, from its console
+  const CONSOLE_POLL_MS = 5000;
+  async function pollConsoles() {
+    await Promise.all(HUB.robots.map(async (hr) => {
+      try {
+        const res = await fetch(`/api/session?robot=${encodeURIComponent(hr.id)}`, { cache: "no-store" });
+        consoleOf.set(hr.id, res.ok ? { session: await res.json() } : { down: true });
+      } catch (e) { consoleOf.set(hr.id, { down: true }); }
+    }));
+    renderFleet();
+    setTimeout(pollConsoles, CONSOLE_POLL_MS);
+  }
+  // [headline, warning box] for a connected robot with no pose. Off the hub there is one robot
+  // and the header's own /api/session poll is its console.
+  function standbyOf(r) {
+    const c = HUB ? consoleOf.get(r.id) : (session ? { session } : null);
+    if (!c) return ["Connected", "Checking its console…"];
+    if (c.down) return ["Console not answering", "Its rosbridge is up but its console doesn't answer, so the hub can't start or read its runs."];
+    const s = c.session, name = s.scenario ? ` (${s.scenario})` : "";
+    if (s.state === "failed" || s.state === "exited")
+      return [`Robot stack ${s.state === "failed" ? "failed" : "stopped"}${name}`, s.reason || s.error || "The run ended; its log is in the Session panel."];
+    if (s.state === "starting") return [`Robot stack starting${name}`, `${s.phase_label || "Starting"}. It comes online once SLAM publishes a pose.`];
+    if (s.state === "running") return ["Waiting for a pose", `The stack${name} is up but hasn't published a pose yet: SLAM may still be starting, or it's lost.`];
+    if (s.state === "stopping") return ["Robot stack stopping", "Shutting its run down."];
+    return ["No robot stack running", "The robot is connected. Start a run for it from the Session panel."];
+  }
+
   function addRobot(id) {
     if (robots.has(id)) return;
     const r = {
@@ -1164,7 +1197,10 @@
   }
 
   function statusOf(r) {
-    if (!online(r)) return { tag: "offline", detail: r.pose ? "Not responding" : "Waiting for the robot" };
+    if (!online(r)) {
+      if (linked(r)) return { tag: "connected", detail: standbyOf(r)[0] };
+      return { tag: "offline", detail: r.pose ? "Not responding" : "Waiting for the robot" };
+    }
     // The fleet's verdict, not ours: its TF is fine but its radio has gone quiet, so
     // the other robots treat it as gone (its tasks lease out to them).
     const fr = fleetOf(r);
@@ -1427,6 +1463,7 @@
     const st = statusOf(r), s = r.task;
     const waiting = r.queueDepth ? ` · ${r.queueDepth} waiting` : "";
     if (st.tag === "offline") return { cls: "off", title: "Offline", sub: st.detail };
+    if (st.tag === "connected") return { cls: "off", title: "Connected", sub: st.detail };
     if (st.tag === "silent") return { cls: "failed", title: "Silent", sub: st.detail };
     if (st.tag === "on a task") {
       const t = s.task ? { id: s.task_id, ...s.task } : tasks.find((x) => x.id === s.task_id) || { id: s.task_id };
@@ -1562,7 +1599,7 @@
       for (const dd of el.querySelectorAll("dd[data-f]")) if (dd.textContent !== f[dd.dataset.f]) dd.textContent = f[dd.dataset.f];
     }
     const rows = list.map((r) => ({ r, st: statusOf(r), isOpen: open.has(r.id), tile: tileOf(r) }));
-    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), explorerUp(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st)])]);
+    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), explorerUp(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st), x.st.tag === "connected" ? standbyOf(x.r)[1] : null])]);
     if (sig === lastFleetSig) return;
     lastFleetSig = sig;
     const onlineN = list.filter(online).length;
@@ -1570,9 +1607,10 @@
     $("#fleet").innerHTML = list.length ? rows.map(({ r, st, isOpen, tile }) => {
       const f = isOpen ? factsOf(r) : null, busy = st.tag === "on a task" || r.queueDepth > 0;
       return `
-      <div class="robot ${isOpen ? "sel" : ""} ${r.id === selected ? "active" : ""} ${online(r) ? "" : "offline"}" data-id="${esc(r.id)}" style="--c:${r.color}">
+      <div class="robot ${isOpen ? "sel" : ""} ${r.id === selected ? "active" : ""} ${online(r) ? "" : st.tag === "connected" ? "standby" : "offline"}" data-id="${esc(r.id)}" style="--c:${r.color}">
         <div class="l1" tabindex="0" role="button" aria-expanded="${isOpen}"><span class="sw"></span><span class="name">${esc(nameOf(r.id))}</span>${r.id === selected && open.size > 1 ? `<span class="ctl" title="Map clicks and waypoint sends go to this robot">controls</span>` : ""}${battOf(r) == null ? "" : `<span class="batt ${battOf(r) < LOW_BATTERY_PCT ? "low" : ""}" title="Battery${battOf(r) < LOW_BATTERY_PCT ? ": below the reserve, so it won't bid for new tasks" : ""}">${battOf(r).toFixed(0)}%</span>`}<span class="tag pill ${tile.cls}">${esc(st.tag)}</span></div>
         <div class="l2">${st.tag === "on a task" ? tile.title + (tile.sub ? ` · ${tile.sub}` : "") : esc(st.detail) + (r.queueDepth ? ` · ${r.queueDepth} waiting` : "")}</div>
+        ${st.tag === "connected" ? `<div class="standby-note" role="status">${esc(standbyOf(r)[1])}</div>` : ""}
         ${(() => { const fl = flagsOf(r, st); return fl.length ? `<div class="flags">${fl.map((f) => `<span class="flag ${f.tone}"${f.tip ? ` title="${esc(f.tip)}"` : ""}>${esc(f.text)}</span>`).join("")}</div>` : ""; })()}
         ${cargoText(r.pick) ? `<div class="l3" title="What it carries: the magnet's box, and the basket's (remembered across restarts)">${esc(cargoText(r.pick))}</div>` : ""}
         ${isOpen ? `<div class="more">
@@ -4265,6 +4303,7 @@ const FROM_BASKET = "__basket__";
   // -- boot ----------------------------------------------------------------------------------------------------------------------
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
   refreshRoster(); loadWaypoints(); loadGateway(); loadSurfaceClasses(); pollSession(); loadVersion(); loadConsoles();
+  if (HUB) pollConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
   // ?recon=splat (or =drop) is a link to the splat or the drop model (docs/real-robot.md), so it
   // opens the 3D cloud tab whatever tab was last used; operator_cloud.js then picks the mode

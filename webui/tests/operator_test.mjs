@@ -44,7 +44,8 @@ try { const h = sessionStorage.getItem('__hubTest'); if (h) window.__sortbotsHub
 window.__noAutoOpen = true; // the card checks below open and close them by hand
 window.ROSLIB = {
   Ros: function (o) { this.url = o && o.url; window.__rosUrls.push(this.url);
-                      this.on = () => {}; this.connect = () => {}; this.close = () => {};
+                      (window.__rosByUrl = window.__rosByUrl || {})[this.url] = this; this.__h = {};
+                      this.on = (ev, cb) => { this.__h[ev] = cb; }; this.connect = () => {}; this.close = () => {};
                       this.callOnConnection = (op) => window.__ops.push({ ...op, via: this.url }); },
   Topic: function (o) { this.name = o.name;
     let mine = null;
@@ -1908,6 +1909,21 @@ async function main() {
   await page.eval(`window.__emitVia('${U1}', '/map', ${JSON.stringify(grid(20, 20, 0.5, 0, 0))})`); await sleep(100);
   check('hub: selecting a robot draws its /map', await page.eval(`(window.__operator.lastMap || {}).info?.width === 20`));
   await page.eval(`window.__published.length = 0; window.__operator.select(null)`);
+  // Connected, no robot stack (2026-12-08): worker2's rosbridge answered while its run had failed
+  // for want of a D435. Its card is greyed with its console's reason, not "Offline".
+  await page.eval(`window.__fakeSession = { state: 'failed', phase: 'failed', phase_label: 'failed', session_id: 's1', scenario: 'real_map_fresh',
+    error: 'run_robot.sh exited 1 — see the log above', reason: 'no RealSense D435 (8086:0b07) on USB' }`);
+  await page.eval(`window.__rosByUrl['${W0}'].__h.connection()`);
+  await sleep(5600);   // the hub polls each robot's console every 5 s
+  const card0 = `document.querySelector('#fleet .robot[data-id="robot_0"]')`;
+  check('hub: a connected robot with no stack is greyed, not offline', await page.eval(`(() => { const c = ${card0};
+    return !!c && c.classList.contains('standby') && !c.classList.contains('offline') && c.querySelector('.tag').textContent === 'connected'; })()`),
+        await page.eval(`(${card0} || {}).className`));
+  check('hub: its card says why, from its console', await page.eval(`((${card0} || document).querySelector('.standby-note') || {}).textContent === 'no RealSense D435 (8086:0b07) on USB'`),
+        await page.eval(`((${card0} || document).querySelector('.standby-note') || {}).textContent`));
+  await page.eval(`window.__rosByUrl['${W0}'].__h.close()`); await sleep(100);
+  check('hub: its link dropping makes it offline again', await page.eval(`(${card0} || { classList: { contains: () => false } }).classList.contains('offline')`));
+  await page.eval(`window.__fakeSession = null`);
   await page.eval(`sessionStorage.removeItem('__hubTest')`);
 
   check('no uncaught page errors', pageErrors.length === 0, pageErrors.join('; '));
