@@ -74,11 +74,17 @@ robots:
   # (robot_3/robot_5 are 4.7 m apart, the x~0 rack between). A run uses the first
   # --robots N entries, so the order here is the order robots are added.
   - id: robot_2
+    # The second worker (2026-12-08): an Orin Nano Super, hostname and tailnet worker2, user
+    # orin1 (the board was set up as orin1 before it joined the fleet). Same build as robot_0.
+    role: worker
+    hosts: [worker2]
     spawn:
       # Open apron south of the racks, ~7.7 m south of robot_0.
       nvidia: [-9.0, 4.0, 0.05]
       # Primitive scene: north-west corner, clear of shelf_2 and pallet_0.
       primitive: [-4.5, 2.8, 0.05]
+      # Its own SLAM origin, like robot_0 and robot_1 (not one frame until maps are aligned).
+      real: [0.0, 0.0, 0.0]
   - id: robot_3
     spawn:
       # North end of robot_1's aisle (between the x~0 and x~3.8 racks),

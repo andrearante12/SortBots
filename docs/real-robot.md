@@ -408,6 +408,14 @@ operator view's REAL/SIM menu lists them under Workers and Support (`configs/con
 | Stack | `sortbots_bringup.launch.py` | `sortbots_support.launch.py` (`run_robot.sh --sensors color`) |
 | Boot scenario | `configs/jetson.yaml` (`real_map_fresh`) | `robots.yaml` `autostart: real_support_drive` |
 
+**A second worker, `robot_2` (2026-12-08):** Jetson `worker2` (hostname and tailnet; user
+`orin1`, the name the board had before it joined the fleet), the same build as `robot_0`.
+Docker keeps its images on the NVMe (`/etc/docker/daemon.json` `data-root:
+/ssd/docker-sortbots`), because the SD card has about 8 GB free and the image doesn't fit. The
+rest of `/ssd` belongs to another project. Adding a worker takes a `role: worker`, `hosts:
+[<hostname>]` and `real:` spawn in `configs/robots.yaml`, plus a `robot:` entry in
+`configs/consoles.yaml` for the hub.
+
 **Which robot a Jetson is.** `scripts/jetson.sh console` passes the host's name into the
 container (`SORTBOTS_HOST`), and `webui/session.py` `console_robot()` matches it against
 `robots.yaml` `hosts:`. `SORTBOTS_ROBOT_ID=robot_1` on the host overrides it. An unknown host

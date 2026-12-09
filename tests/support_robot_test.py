@@ -57,11 +57,13 @@ def test_a_sim_only_robot_is_never_a_real_console(roster):
     assert sm.console_robot(roster, {"SORTBOTS_ROBOT_ID": "robot_2"})["id"] == "robot_0"
 
 
-def test_repo_roster_names_both_real_robots():
+def test_repo_roster_names_every_real_robot():
     env = {"SORTBOTS_HOST": "orin3"}
     assert sm.console_robot(env=env)["id"] == "robot_1"
     assert sm.console_robot(env=env)["role"] == "support"
     assert sm.console_robot(env={"SORTBOTS_HOST": "jetson-orin"})["role"] == "worker"
+    worker2 = sm.console_robot(env={"SORTBOTS_HOST": "worker2"})
+    assert worker2["id"] == "robot_2" and worker2["role"] == "worker"
 
 
 def _validate(tmp_path, raw):
