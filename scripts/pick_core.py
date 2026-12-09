@@ -368,7 +368,9 @@ def load_robot(calib_dir=CALIBRATION_DIR, arm_id="sortbots_arm", head_id="sortbo
     SO101Kin explicitly, so HF_LEROBOT_CALIBRATION doesn't have to point here."""
     root = Path(calib_dir) / "robots"
     arm_dir, head_dir = root / "so_follower", root / "sortbots_head"
-    kin = SO101Kin(offsets=so101_kin.load_offsets(arm_dir / f"{arm_id}_kin_offsets.json"))
+    # the off-axis effector's offset from the same tree, like the joint offsets (2026-12-08)
+    kin = SO101Kin(offsets=so101_kin.load_offsets(arm_dir / f"{arm_id}_kin_offsets.json"),
+                   tool=so101_kin.load_tool(arm_dir / "sortbots_tool.json"))
     if not np.any(kin.off):  # cmd_pick refuses the same way
         raise RuntimeError("no arm joint offsets saved: run `handeye solve` first")
     hc = head_cam.HeadCam.load(head_dir / f"{head_id}_camera.json")
