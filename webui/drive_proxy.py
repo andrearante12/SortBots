@@ -60,6 +60,10 @@ HANDEYE_ARGV = json.loads(os.environ["SORTBOTS_HANDEYE_CMD"]) if os.environ.get(
 # The arm+head board by its USB serial (scripts/arm.sh's ARM_BOARD_SERIAL): present = the arm is plugged in.
 ARM_BOARD_GLOB = "/dev/serial/by-id/*" + os.environ.get("ARM_BOARD_SERIAL", "5B91029024") + "*"
 ARM_GONE_CHECKS = 2  # the board missing this many 0.5 s checks in a row: a re-enumeration blip is shorter
+# How long start_pick watches handeye pick for arm.sh's own refusals (board unplugged, no
+# permission), which exit at once. Polled, so a refusal answers as soon as it lands; a fixed
+# 0.5 s sleep missed one on a loaded CI runner (bash not yet exited, 2026-12-06).
+PICK_REFUSAL_S = 0.5
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
@@ -234,11 +238,15 @@ class DriveProxy:
                                                   env=env, cwd=str(REPO), start_new_session=True, close_fds=True)
             finally:
                 os.close(slave)
-            threading.Thread(target=self._pump_pty, args=(master,), daemon=True).start()
+            pump = threading.Thread(target=self._pump_pty, args=(master,), daemon=True)
+            pump.start()
             self.stopping_pick = False
             threading.Thread(target=self._watch_pick, args=(self.pick_proc,), daemon=True).start()
-        time.sleep(0.5)  # arm.sh's own refusals (board unplugged, no permission) come back at once
+        deadline = time.monotonic() + PICK_REFUSAL_S
+        while time.monotonic() < deadline and self.pick_running():
+            time.sleep(0.05)
         if not self.pick_running():
+            pump.join(timeout=1.0)  # its last words, for the note
             return {"ok": False, "error": self._pick_death_note()}
         return {"ok": True, "starting": True}
 

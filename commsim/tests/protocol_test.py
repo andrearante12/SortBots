@@ -633,3 +633,39 @@ def test_switches_off_reproduce_the_spec():
     net._flush(1)
     net.run(3.0)
     assert not {"Ack", "TaskQuery"} & set(sent)
+
+
+def test_robot_that_lost_a_task_while_isolated_bids_again_on_reannounce():
+    # Real mesh 2026-11-13: one robot, mesh down 30 s. It stopped the task
+    # (lease_lost), the gateway's lease expired too, and after the heal the
+    # gateway re-announced every 5 s, but the robot already knew the task, so
+    # it ignored the repeat and the task sat open for good.
+    net = fleet({1: (1, 0)})
+    net.run(1.0)
+    net.announce(GW, 1, (0, 0), (1, 1))
+    net.run(3.0)
+    assert net.self_owners(1) == [1]
+    net.isolate(1)
+    net.run(30.0)
+    assert [e for e in net.events("stop_task") if e.get("reason") == "lease_lost"]
+    net.heal()
+    net.run(10.0)
+    assert net.self_owners(1) == []          # nobody bids: no peer opens a round
+    net.announce(GW, 1, (0, 0), (1, 1))      # what the gateway's reannounce sends
+    net.run(3.0)
+    assert net.self_owners(1) == [1]
+
+
+def test_reannounce_does_not_disturb_a_claimed_or_backed_off_task():
+    net = fleet({1: (1, 0), 2: (5, 0)})
+    net.run(1.0)
+    net.announce(GW, 1, (0, 0), (1, 1))
+    net.run(3.0)
+    net.announce(GW, 1, (0, 0), (1, 1))
+    net.run(3.0)
+    assert net.self_owners(1) == [1]
+    assert {r.alloc.tasks[1].owner for r in net.robots.values()} == {1}
+    t = net.robots[2].alloc.tasks[1]
+    t.state, t.owner, t.rebid_at = OPEN, None, net.t + 60   # e.g. a failed-task backoff
+    net.robots[2].alloc.on_announce(GW, 1, (0, 0), (1, 1), net.t)
+    assert t.state == OPEN and t.rebid_at == net.t + 60

@@ -84,3 +84,16 @@
       min_height: 0.12
       max_height: 1.5
       enabled: true
+
+# BT timeouts (2026-11-30). Nav2's defaults are 20 ms for a BT node to hear an action server
+# acknowledge a goal (and a service answer), and 1 s to find a service. On the Orin under full
+# load (load ~17 on 6 cores: SLAM, odometry, the person detector, rosbridge) follow_path and the
+# costmap-clear services answered later than that, so a working controller counted as FAILED:
+# the BT ran its recoveries on a robot that had a good path, started spin, wait and backup within
+# 17 ms of each other because each looked failed while it was in fact running (the robot spun
+# AND backed up, a curved reverse), and ran out of retries ("Goal failed", error 0). These are
+# how long a slow server is waited for, not how long anything takes when it is fast.
+/**/bt_navigator:
+  ros__parameters:
+    default_server_timeout: 200
+    wait_for_service_timeout: 2000

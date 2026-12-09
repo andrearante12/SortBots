@@ -31,6 +31,9 @@ class Waypoint:
         self.x = float(spec["x"])
         self.y = float(spec["y"])
         self.yaw = float(spec.get("yaw", 0.0))
+        # "any": arrive facing the way the robot drove in (task_manager aims the goal's heading
+        # along the leg), not at `yaw`, so Nav2 needs no turn on the spot at the end. Absent: yaw.
+        self.heading = "any" if spec.get("heading") == "any" else "fixed"
 
 
 def load_waypoints(platform: str, path: Path | None = None) -> dict[str, Waypoint]:

@@ -5,7 +5,10 @@
 #   scripts/jetson.sh build     # build the image (first time ~10-20 min)
 #   scripts/jetson.sh console   # start the dashboard console in the container
 #   scripts/jetson.sh shell     # a shell in the running container, ROS sourced
-#   scripts/jetson.sh bridge start BUNDLE   # fleet mesh bridge (docs/commsim.md step 7)
+#   scripts/jetson.sh bridge start BUNDLE   # fleet topics onto the mesh: nodes/fleet_udp.py (docs/commsim.md step 7)
+#   scripts/jetson.sh seg start # dynamic_segment's TensorRT server, on the host (stop | status)
+#   scripts/jetson.sh vo start  # GPU visual odometry (cuVSLAM) server, on the host (stop | status)
+#   scripts/jetson.sh record start [NAME]   # full recording for offline work (stop | status), docs/recording.md
 #   scripts/jetson.sh logs      # follow the console's output
 #   scripts/jetson.sh stop      # stop the robot pipeline, the console, the container
 #   scripts/jetson.sh status    # container + camera + console at a glance
@@ -98,6 +101,18 @@ case "${1:-}" in
     done
     [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]] || \
       echo "[jetson] WARNING: clock still not NTP-synced after 2 min; starting anyway (a later jump can strand rosbridge)"
+    # What the host is (power mode, L4T, CUDA/TensorRT, NTP): the container can't see it, so a
+    # recording made from the operator view copies this file in (scripts/recording.py).
+    /usr/bin/python3 "$SCRIPT_DIR/host_specs.py" --out "$REPO_ROOT/data/host/jetson_host.json" || true
+    # dynamic_seg is on by default for robot runs (webui/session.py REAL_RUN_DEFAULTS) and its
+    # models run here on the host: bring the server up with the console, boot included. A
+    # failure only warns: runs still start, without the movers masked.
+    bash "$SCRIPT_DIR/jetson.sh" seg start || \
+      echo "[jetson] WARNING: no dynamic_seg server; robot runs will log that they can't reach it"
+    # Same for the GPU odometry server (runs that say odometry: cuvslam). Idle it holds only a
+    # CUDA context; the tracker is made when a run's gpu_odometry.py connects.
+    bash "$SCRIPT_DIR/jetson.sh" vo start || \
+      echo "[jetson] WARNING: no cuvslam server; odometry: cuvslam runs will have no odometry"
     if running; then
       echo "[jetson] container '$NAME' is already running:  scripts/jetson.sh logs"
       exit 0
@@ -185,8 +200,10 @@ case "${1:-}" in
     ;;
 
   bridge)
-    # The fleet mesh bridge, inside the container (it needs the image's
-    # glibc). BUNDLE is this robot's commsim.hw.deploy folder; it must be
+    # The fleet topics onto the mesh, inside the container, on the console's
+    # DDS (--ipc host + the shm profile above): nodes/fleet_udp.py, plus the
+    # zenoh bridge only if the bundle still has a bridge.json5 (it needs the
+    # image's glibc). BUNDLE is this robot's commsim.hw.deploy folder; it must be
     # under the repo or ~/.ros, the only host paths the container sees.
     running || { echo "[jetson] container '$NAME' is not running:  scripts/jetson.sh console"; exit 1; }
     case "${2:-}" in
@@ -199,6 +216,131 @@ case "${1:-}" in
       stop|status)
         exec docker exec "$NAME" "$REPO_ROOT/scripts/fleet_bridge.sh" "$2" ;;
       *) echo "usage: scripts/jetson.sh bridge start BUNDLE_DIR | stop | status"; exit 2 ;;
+    esac
+    ;;
+
+  seg)
+    # dynamic_segment's TensorRT engines, on the HOST (scripts/dynamic_seg_server.py):
+    # the container has no TensorRT, the host's python3 does (JetPack). cuda-python
+    # goes into models/.pylib (gitignored, beside the engines) on first start.
+    SEG_PID=/tmp/sortbots_seg_server.pid SEG_LOG=/tmp/sortbots_seg_server.log
+    seg_up() { [[ -f "$SEG_PID" ]] && kill -0 "$(cat "$SEG_PID")" 2>/dev/null; }
+    case "${2:-status}" in
+      start)
+        seg_up && { echo "[jetson] seg server already running (pid $(cat "$SEG_PID"))"; exit 0; }
+        ls "$REPO_ROOT"/models/*.engine >/dev/null 2>&1 || {
+          echo "[jetson] no engines in $REPO_ROOT/models: scripts/dynamic_seg_models.sh engines"; exit 1; }
+        /usr/bin/python3 -c 'import tensorrt' 2>/dev/null || {
+          echo "[jetson] the host's python3 has no tensorrt (python3-libnvinfer)"; exit 1; }
+        if ! PYTHONPATH="$REPO_ROOT/models/.pylib" /usr/bin/python3 -c 'import cuda' 2>/dev/null; then
+          echo "[jetson] installing cuda-python into models/.pylib"
+          /usr/bin/python3 -m pip install -q --target "$REPO_ROOT/models/.pylib" "cuda-python>=12.6,<12.7" || exit 1
+        fi
+        PYTHONPATH="$REPO_ROOT/models/.pylib" setsid /usr/bin/python3 "$REPO_ROOT/scripts/dynamic_seg_server.py" \
+          >"$SEG_LOG" 2>&1 < /dev/null &
+        echo $! > "$SEG_PID"
+        sleep 2
+        seg_up && echo "[jetson] seg server up (pid $(cat "$SEG_PID")), log $SEG_LOG" \
+               || { echo "[jetson] seg server died:"; tail -20 "$SEG_LOG"; exit 1; } ;;
+      stop)
+        seg_up && kill "$(cat "$SEG_PID")" && echo "[jetson] seg server stopped" || echo "[jetson] seg server not running"
+        rm -f "$SEG_PID" ;;
+      status)
+        seg_up && echo "[jetson] seg server running (pid $(cat "$SEG_PID"))" || echo "[jetson] seg server not running"
+        [[ -f "$SEG_LOG" ]] && tail -5 "$SEG_LOG" ;;
+      *) echo "usage: scripts/jetson.sh seg start | stop | status"; exit 2 ;;
+    esac
+    ;;
+
+  vo)
+    # gpu_odometry's tracker (scripts/cuvslam_server.py), on the HOST: cuVSLAM ships for
+    # JetPack 6 only as a py3.10 wheel built against the host's CUDA 12.6, which the Jazzy
+    # container has neither of. The wheel goes into models/.cuvslam (gitignored) on first start.
+    VO_PID=/tmp/sortbots_vo_server.pid VO_LOG=/tmp/sortbots_vo_server.log
+    VO_LIB="$REPO_ROOT/models/.cuvslam"
+    VO_WHEEL_VER=17.0.1
+    VO_WHEEL="cuvslam-${VO_WHEEL_VER}+cu12-cp310-cp310-manylinux_2_35_aarch64.whl"
+    vo_up() { [[ -f "$VO_PID" ]] && kill -0 "$(cat "$VO_PID")" 2>/dev/null; }
+    case "${2:-status}" in
+      start)
+        vo_up && { echo "[jetson] vo server already running (pid $(cat "$VO_PID"))"; exit 0; }
+        if ! PYTHONPATH="$VO_LIB" /usr/bin/python3 -c 'import cuvslam' 2>/dev/null; then
+          echo "[jetson] installing cuvslam $VO_WHEEL_VER into models/.cuvslam (NVIDIA's release wheel, ~110 MB)"
+          cache="$HOME/.cache/sortbots/wheels"; mkdir -p "$cache"
+          if [[ ! -f "$cache/$VO_WHEEL" ]]; then
+            curl -fsSL -o "$cache/$VO_WHEEL.part" \
+              "https://github.com/nvidia-isaac/cuVSLAM/releases/download/v$VO_WHEEL_VER/${VO_WHEEL/+/%2B}" || exit 1
+            mv "$cache/$VO_WHEEL.part" "$cache/$VO_WHEEL"
+          fi
+          /usr/bin/python3 -m pip install -q --target "$VO_LIB" "$cache/$VO_WHEEL" || exit 1
+        fi
+        PYTHONPATH="$VO_LIB" setsid /usr/bin/python3 "$REPO_ROOT/scripts/cuvslam_server.py" \
+          >"$VO_LOG" 2>&1 < /dev/null &
+        echo $! > "$VO_PID"
+        sleep 3
+        vo_up && echo "[jetson] vo server up (pid $(cat "$VO_PID")), log $VO_LOG" \
+              || { echo "[jetson] vo server died:"; tail -20 "$VO_LOG"; exit 1; } ;;
+      stop)
+        vo_up && kill "$(cat "$VO_PID")" && echo "[jetson] vo server stopped" || echo "[jetson] vo server not running"
+        rm -f "$VO_PID" ;;
+      status)
+        vo_up && echo "[jetson] vo server running (pid $(cat "$VO_PID"))" || echo "[jetson] vo server not running"
+        [[ -f "$VO_LOG" ]] && tail -5 "$VO_LOG" ;;
+      *) echo "usage: scripts/jetson.sh vo start | stop | status"; exit 2 ;;
+    esac
+    ;;
+
+  record)
+    # A full recording (scripts/recording.py) of whatever runs now: a scenario from the
+    # operator view, the Robot view's driving, or nothing but the drivers. The recorder runs
+    # in the container (it needs ROS); tegrastats runs here beside it, since only the host
+    # sees the power rails and EMC load. Stopping sends one SIGINT and waits for the bag,
+    # the end-of-run graph and the map database copy to finish.
+    REC_TS_PID=/tmp/sortbots_tegrastats.pid
+    rec_up() { running && docker exec "$NAME" pgrep -f "scripts/recording.py record" >/dev/null 2>&1; }
+    case "${2:-status}" in
+      start)
+        running || { echo "[jetson] container '$NAME' is not running:  scripts/jetson.sh console"; exit 1; }
+        rec_up && { echo "[jetson] already recording:  scripts/jetson.sh record status"; exit 1; }
+        name="${3:-$(date +%Y%m%d_%H%M%S)}"
+        out="$REPO_ROOT/data/recordings/$name"
+        [[ -e "$out/bag" ]] && { echo "[jetson] $out already holds a recording; pick another NAME"; exit 1; }
+        mkdir -p "$out"
+        /usr/bin/python3 "$SCRIPT_DIR/host_specs.py" --out "$REPO_ROOT/data/host/jetson_host.json" || true
+        docker exec -d -w "$REPO_ROOT" "$NAME" bash -c \
+          "source /opt/ros/jazzy/setup.bash; export RMW_IMPLEMENTATION=rmw_fastrtps_cpp; \
+           exec python3 scripts/recording.py record --output '$out' ${*:4} >>'$out/recorder.out' 2>&1"
+        if command -v tegrastats >/dev/null; then
+          setsid tegrastats --interval 1000 --logfile "$out/tegrastats.log" >/dev/null 2>&1 < /dev/null &
+          echo $! > "$REC_TS_PID"
+        fi
+        sleep 3
+        if rec_up; then
+          echo "[jetson] recording -> $out"
+          echo "         stop: scripts/jetson.sh record stop   (raw RGB-D is ~1 GB a minute)"
+        else
+          echo "[jetson] the recorder did not start:"; tail -20 "$out/recorder.out" 2>/dev/null
+          [[ -f "$REC_TS_PID" ]] && kill "$(cat "$REC_TS_PID")" 2>/dev/null; rm -f "$REC_TS_PID"
+          exit 1
+        fi ;;
+      stop)
+        if rec_up; then
+          docker exec "$NAME" pkill -INT -f "scripts/recording.py record"
+          echo -n "[jetson] finishing the recording"
+          for _ in $(seq 240); do rec_up || break; echo -n .; sleep 1; done; echo
+          rec_up && echo "[jetson] WARNING: the recorder is still finishing after 4 min; see its recorder.log"
+        else
+          echo "[jetson] not recording"
+        fi
+        [[ -f "$REC_TS_PID" ]] && kill "$(cat "$REC_TS_PID")" 2>/dev/null; rm -f "$REC_TS_PID"
+        last=$(ls -1td "$REPO_ROOT"/data/recordings/*/ 2>/dev/null | head -1)
+        [[ -n "$last" ]] && { tail -1 "$last/recorder.log" 2>/dev/null; du -sh "$last"; } ;;
+      status)
+        rec_up && echo "[jetson] recording" || echo "[jetson] not recording"
+        last=$(ls -1td "$REPO_ROOT"/data/recordings/*/ 2>/dev/null | head -1)
+        [[ -n "$last" ]] && { echo "  latest: $last ($(du -sh "$last" | cut -f1))"; tail -2 "$last/recorder.log" 2>/dev/null; }
+        df -h "$REPO_ROOT" | tail -1 | awk '{print "  disk: " $4 " free of " $2}' ;;
+      *) echo "usage: scripts/jetson.sh record start [NAME [recording.py record options]] | stop | status"; exit 2 ;;
     esac
     ;;
 
@@ -291,7 +433,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
     [[ -z "${1:-}" || "${1:-}" == "-h" || "${1:-}" == "--help" ]] && exit 0
     exit 2
     ;;

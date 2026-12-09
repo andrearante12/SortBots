@@ -180,3 +180,17 @@ def test_probe_names_what_is_wrong(servos, tmp_path):
     assert ft.probe(servos.path, [7, 10], timeout_s=0.2) == ("partial", [10])
     assert ft.probe(servos.path, [20, 21], timeout_s=0.05) == ("no_power", [20, 21])
     assert not servos.writes and not servos.syncs        # a probe never writes
+
+
+def test_a_port_that_vanishes_mid_read_is_an_oserror(monkeypatch):
+    # 2026-11-29: the arm board power-cycled, its USB adapter reset, tcflush raised termios.error
+    # (not an OSError) and arm_driver died instead of reconnecting
+    import termios
+    bus = ft.Bus("/dev/null")
+    bus.fd = 99
+
+    def gone(fd, q):
+        raise termios.error(5, "Input/output error")
+    monkeypatch.setattr(termios, "tcflush", gone)
+    with pytest.raises(OSError):
+        bus.read(7, ft.MODEL_NUMBER, retries=0)

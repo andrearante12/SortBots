@@ -58,7 +58,92 @@ pick:
   # base_driver), forward again after. 0: picks and places never drive the wheels (2026-11-20,
   # asked for after trying 10 cm; also 0 from 2026-11-16 while the base board wasn't fitted).
   base_back_cm: 0
+  # A side face (box on end) the arm can't take flat from here, turned away or too near or far:
+  # strafe the base onto the face's normal at a reach the arm takes flat, look again, up to 3
+  # moves, however long (pick_core ALIGN_*). The wheels move only with the arm at rest.
+  align_base: true
+  # ...and turn the base first, so the face ends up in front of the arm (align_face_pan_deg) and
+  # the carry to the place pose is short: strafing alone left the box beside the robot and the arm
+  # swung ~90 deg round with it (2026-11-28). The turn is about base_link's origin; arm_xy_m is
+  # where the arm's base sits on it, from the camera mount (configs/sensors/d435_real.yaml, whose
+  # x/y are taken as 0, not measured) and the hand-eye head model at the nav pose. Each move is
+  # followed by a fresh look, so a few cm off here only costs another move.
+  align_turn: true
+  align_face_pan_deg: 0.0
+  # A top face is lined up beside the arm instead, alongside the robot: in front, the base had
+  # to drive its nose into the chair the box sat on, came up short, and the magnet landed 6 deg
+  # off flat and the descent failed; with the box at -76 deg of pan, 22 cm out, the same box
+  # picked flat (2026-11-28).
+  align_top_pan_deg: -75.0
+  # Backing up during a line-up is limited only by the 60 cm any move is (pick_core's default is
+  # 10 cm, where the camera can't see): 10 refused an 11 cm back-off next to a chair, and backing
+  # up is wanted (2026-11-28). An ultrasonic sensor on the back is planned to watch behind.
+  align_max_back_m: 0.60
+  arm_xy_m: [0.005, -0.146]
+  # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). Jogged flush
+  # onto a box on end on 2026-11-28: the tip read +15 deg up in arm_state, which is -18 here; the
+  # default 0 is the model's level. Taught side flat poses (`r` in handeye) would replace this.
+  side_pitch_deg: -18.0
+  # A side face's target this much deeper along its normal (radial_mm's twin). Turned to face a box
+  # 31 cm out (2026-11-28) the arm pressed to 8 mm past where the camera put the face, by its
+  # encoders, and still came up a little short of the box: +10. Still short at +10: +20. Back to 0
+  # (2026-11-28): with the stand-off line-up, +20 and the 8 mm press shoved the face 2.9 cm and
+  # pushed standing boxes over; the press alone goes 0.8 cm past it.
+  side_aim_mm: 0.0
+  # Before lifting a side face: pull 2 cm straight back and look. The box stayed put (the magnet
+  # didn't grab): back off, magnet off, no lift, which had dragged standing boxes over.
+  side_hold_check: true
+  # Press a side face until the arm meets it (it lags its goal by 5 mm), up to 40 mm past where the
+  # camera puts it: an 8 mm press with ~1-2 cm of camera error left never touched the box (2026-11-28).
+  # 35 (asked for 5 mm less, 2026-11-29): a light standing box slides ahead of the magnet rather
+  # than stopping the arm, so the press ran to nearly the full 40.
+  side_feel_mm: 35.0
+  # ...and this much higher up the face. +15 made up for the head camera's fit putting side faces
+  # ~5 cm off (low-down top-face touches only, and the old magnet's 47.1 mm length). Refitted with
+  # side-face touches and the uxcell's 38.1 mm on 2026-11-28 (side samples 67 -> 13 mm median): 0.
+  # Then +12: with the press joints soft the arm sags, and two picks after the refit seated 1.0 and
+  # 1.1 cm under the disc centre, too low for a good grip (2026-11-28).
+  side_up_mm: 12.0
+  # Release at the hover above the place pose (the highest of 6/4/2 cm the arm reaches there)
+  # instead of descending onto it: asked for 2026-11-28. Unload still sets the box on the table.
+  place_hover: true
+  # Where in the basket, tried in order (cm from the place pose's magnet point, arm frame, +y
+  # left): the right half, where the place pose is, then the left half, where box 4's disc sat
+  # when laid out by hand (camera, 2026-11-28: +0.8, +15.5). A half the box lands on something in
+  # is taken; with both taken it stacks on the left one.
+  # Then each half 3 cm further out to its side (asked for 2026-11-29: both nearer the basket's ends):
+  # [[0.0, -3.0], [0.8, 18.5]].
+  # Now one spot, the basket's centre, the halves' midpoint (asked for 2026-11-30, package tasks
+  # carry one box at a time). A second box is set down on the first (place_hover lands on it);
+  # with one spot there is no basket look first (place_look needs two).
+  place_spots_cm: [[0.4, 7.75]]
+  # Let go this high over the basket floor's place pose (cm): the hover's 6 cm dropped the boxes
+  # too far (asked for lower, 2026-11-29).
+  place_release_cm: 2.0
+  # With the package lifted (the arm out over the pick, clear of the basket), look in the basket
+  # first: a half with a marker in it is tried last. The touch still decides (a box lying
+  # marker-down shows nothing).
+  place_look: true
+  # Any ArUco marker in view that isn't a package's (or a package's front marker,
+  # head_cam.PACKAGE_LOCATORS) means "a box may be here": drive up to it and look for a package's
+  # top marker, at most twice (asked for 2026-11-28).
+  approach_any_marker: true
   # Aim correction along the line from the arm's base through the target, + = away from the
   # robot. handeye's +1 mm landed ~2 mm short on the first ROS picks (2026-11-16): +3. Still
   # ~1 mm short on the high-box picks (2026-11-20): +4, and a +4 pick still failed short: +7.
   radial_mm: 7.0
+  # Unload sets the package down on a free spot of the table the head camera finds
+  # (scripts/surface_spot.py), no markers at the table; the taught table pose only if no table is
+  # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
+  # comes in over the tallest (place_max_pkg_m), lowers with the press joints soft and lets go on
+  # contact or at the shortest's height (place_min_pkg_m). table_q: the taught pose always.
+  unload_target: free_spot
+  place_max_pkg_m: 0.12
+  place_min_pkg_m: 0.03
+  # surface_spot.DEFAULTS overrides; radius_m is the held package's footprint round the magnet
+  # point (no box sizes known: the biggest box's half-diagonal, roughly)
+  surface: {radius_m: 0.08, clutter_m: 0.02, edge_m: 0.03, max_tilt_deg: 10.0}
+  # Which way the box's top marker ends up on the table: null keeps the pick's wrist roll, "away"
+  # its top edge away from the arm (reads upright from the robot / the aisle), "toward", or degrees.
+  # Off until tried on the robot (the roll changes the carry to the hover): "away" is the plan.
+  place_marker_up: null

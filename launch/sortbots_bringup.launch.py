@@ -127,16 +127,41 @@ def _make_per_robot_actions(
     shared_map_cfg,
     robot_stagger_cfg,
     perception_cfg,
+    dynamic_seg_cfg,
+    seg_policy_cfg,
+    recon_source_cfg,
 ):
     primary_robot_id = robot_id_cfg.perform(context)
     perception = perception_cfg.perform(context)
     if perception not in ("camera", "oracle"):
         raise ValueError(f"perception:={perception!r} — expected camera or oracle")
+    dynamic_seg = dynamic_seg_cfg.perform(context)
+    if dynamic_seg not in ("off", "model", "oracle"):
+        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model or oracle")
+    seg_policy = seg_policy_cfg.perform(context)
+    if seg_policy not in ("open", "strict"):
+        raise ValueError(f"seg_policy:={seg_policy!r} — expected open or strict")
+    recon_source = recon_source_cfg.perform(context)
+    if recon_source not in ("cloud_map", "octomap"):
+        raise ValueError(f"recon_source:={recon_source!r} — expected cloud_map or octomap")
+    # Real only (the sim's head TF comes from Isaac): live = arm_driver publishes the camera mount
+    # from the head's angles, so the head can turn while mapping (2026-11-20).
+    head_tf = context.launch_configurations.get("head_tf", "live")
+    if head_tf not in ("static", "live"):
+        raise ValueError(f"head_tf:={head_tf!r} — expected static or live")
+    fleet_radio = context.launch_configurations.get("fleet_radio", "false")
+    # Real only: what tracks the camera (sortbots_rtabmap_robot.launch.py's odometry).
+    odometry = context.launch_configurations.get("odometry", "rtabmap")
+    if odometry not in ("rtabmap", "cuvslam"):
+        raise ValueError(f"odometry:={odometry!r} — expected rtabmap or cuvslam")
     raw = robot_ids_cfg.perform(context).strip()
     robot_ids = [r.strip() for r in raw.split(",") if r.strip()] if raw else [primary_robot_id]
     platform = platform_cfg.perform(context)
     if platform not in ("sim", "real"):
         raise ValueError(f"platform:={platform!r} — expected sim or real")
+    if dynamic_seg == "oracle" and platform == "real":
+        raise ValueError("dynamic_seg:=oracle is the simulator's ground truth; "
+                         "use model on platform:=real")
     # A real robot has no warehouse scene; its anchor is the `real` spawn
     # entry. Forced rather than trusted so a forgotten scene:= can't anchor
     # hardware at a sim spawn pose (the fused /map would be offset by it).
@@ -190,7 +215,7 @@ def _make_per_robot_actions(
         if platform == "real":
             actions.append(IncludeLaunchDescription(
                 _include("sortbots_realsense.launch.py"),
-                launch_arguments={"robot_id": rid}.items(),
+                launch_arguments={"robot_id": rid, "head_tf": head_tf}.items(),
             ))
 
         # On the real robot the dashboard extras and the obstacle tracker run at nice 10 (as
@@ -253,13 +278,19 @@ def _make_per_robot_actions(
         # drive pad (and later Nav2) drive both platforms. Real only: Isaac drives the sim's
         # wheels itself. It opens the wheel board only while commands arrive, so the Robot
         # view's drive bridge can still have it the rest of the time (nodes/base_driver.py).
+        # With Nav2 on, the base is driving itself, so its wheel odometry becomes
+        # rgbd_odometry's motion guess (the TF <id>/wheel_odom -> base_link; see
+        # base_driver.py and sortbots_rtabmap_robot.launch.py's wheel_odometry). Without it
+        # the pose was visual odometry alone, 0.3-0.9 s late (Nav2 overshot its turns) and
+        # lost whenever the head looked at bare floor (Jetson 2026-11-29).
+        wheel_odom = platform == "real" and as_bool(nav2)
         if platform == "real":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
                     "--robot-id", rid,
-                ],
+                ] + (["--odom-tf"] if wheel_odom else []),
                 output="screen",
             ))
         # The arm's board: the pan/tilt head on /<id>/head_cmd (the camera tile's sliders),
@@ -270,7 +301,7 @@ def _make_per_robot_actions(
                 cmd=[
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "arm_driver.py"),
-                    "--robot-id", rid,
+                    "--robot-id", rid, "--head-tf", head_tf,
                 ],
                 output="screen",
             ))
@@ -288,34 +319,51 @@ def _make_per_robot_actions(
                     # and ~6k floor points a frame (1.5-4.4 m out) were marked as obstacles
                     # (2026-11-19). Matches configs/nav2_real.yaml's min_obstacle_height.
                     "--min-height-m", "0.12",
-                ],
+                ] + (["--live-mount"] if head_tf == "live" else []),   # the mount moves with the head
                 output="screen",
             ))
 
         # Before RTAB-Map: strip movers from depth so SLAM never sees them.
-        # Skipped on the real robot: one robot means no peer to paint into the
-        # map, Nav2 (the other consumer) is off, and on the Orin Nano the
-        # filter was ~1 core plus a 1.6 MB republish per frame (measured
-        # 2026-10-02) — SLAM reads raw camera/depth instead.
-        depth_filter = platform != "real"
+        # Skipped on the real robot unless dynamic_seg is on: one robot means
+        # no peer to paint into the map, Nav2 (the other consumer) is off, and
+        # on the Orin Nano the filter was ~1 core plus a 1.6 MB republish per
+        # frame (measured 2026-10-02) — SLAM reads raw camera/depth instead.
+        # People and carts are the reason to pay that on hardware: with
+        # dynamic_seg the filter is what keeps them out of the map.
+        depth_filter = platform != "real" or dynamic_seg != "off"
         if depth_filter:
+            filter_cmd = [
+                "python3",
+                os.path.join(REPO_ROOT, "nodes", "dynamic_obstacle_filter.py"),
+                "--robot-id", rid,
+            ]
+            if dynamic_seg != "off":
+                filter_cmd += ["--dynamic-seg", "--map-conflict", "--seg-policy", seg_policy]
+            actions.append(ExecuteProcess(cmd=filter_cmd, output="screen"))
+        # Open-vocab detector + SAM over the motion/conflict prompts →
+        # camera/dynamic_seg, which the filter above unions into its mask.
+        if dynamic_seg != "off":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
-                    os.path.join(REPO_ROOT, "nodes", "dynamic_obstacle_filter.py"),
-                    "--robot-id", rid,
+                    os.path.join(REPO_ROOT, "nodes", "dynamic_segment.py"),
+                    "--robot-id", rid, "--platform", platform,
+                    "--mode", dynamic_seg,
                 ],
                 output="screen",
             ))
 
         rtabmap_args = {"robot_id": rid, "use_sim_time": use_sim_time, "rviz": rviz,
-                        "depth_filter": "true" if depth_filter else "false"}
+                        "depth_filter": "true" if depth_filter else "false",
+                        "recon_source": recon_source}
         if platform == "real":
             # Camera-only hardware: no odom publisher and no IMU yet, so
             # RTAB-Map supplies odom itself and must not wait on /imu.
             rtabmap_args["camera_odometry"] = "true"
             rtabmap_args["wait_imu_to_init"] = "false"
             rtabmap_args["slam_role"] = slam_role
+            rtabmap_args["wheel_odometry"] = "true" if wheel_odom else "false"
+            rtabmap_args["odometry"] = odometry
         # Map-lifecycle overrides (localization / an explicit --map path /
         # delete_db_on_start) are a single-robot concept today — see module
         # docstring; every OTHER robot in a multi-robot robot_ids list falls
@@ -388,25 +436,56 @@ def _make_per_robot_actions(
             condition=IfCondition(nav2),
         ))
 
-        # Mesh status broadcaster (self-reported pose — peers must not TF-eavesdrop).
-        actions.append(ExecuteProcess(
-            cmd=[
-                "python3",
-                os.path.join(REPO_ROOT, "nodes", "fleet_radio.py"),
-                "--robot-id", rid,
-            ],
-            output="screen",
-        ))
+        # fleet_tasks:="" follows task_manager: the sim, and the real robot under
+        # run_robot.sh --nav. Without --nav the real robot runs no task_manager,
+        # which also kept it out of the auction: alive on the gateway's board,
+        # never bidding (2026-11-14). run_robot.sh --fleet-tasks starts it anyway.
+        fleet_flag = context.launch_configurations.get("fleet_tasks", "")
+        fleet_cond = IfCondition(fleet_flag) if fleet_flag else IfCondition(task_manager)
+
+        # Mesh status broadcaster (self-reported pose — peers must not TF-eavesdrop). Its readers
+        # (fleet_tasks' liveness, explorer keepouts, the depth filter's peer mask) are all about
+        # OTHER robots, so a lone real robot skips it: ~15% of an Orin core, mostly its Python TF
+        # listener (2026-11-20). fleet_radio:=true (run_robot.sh --fleet) when it has peers, and
+        # an explicit fleet_tasks:=true brings it too: the gateway's board counts a robot alive
+        # by its /fleet/status heartbeat, so an auction bidder without one would read as dead.
+        if platform != "real" or fleet_radio == "true" or fleet_flag == "true":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "fleet_radio.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+            ))
 
         actions.append(ExecuteProcess(
             cmd=[
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "task_manager.py"),
-                "--robot-id", rid,
+                # the platform picks the waypoint set AND the package task's shape (the real
+                # pick's marker + Unload, or the sim's magnet_pick): never left to the env alone
+                "--robot-id", rid, "--platform", platform,
             ],
             output="screen",
             condition=IfCondition(task_manager),
         ))
+
+        # The zone survey: task_manager's look round a pick or drop zone, head tilted down,
+        # before the real pick's own base moves go to work there (nodes/zone_survey.py). Real
+        # only for now: it hands the head back by asking arm_driver for nav mode, and the sim
+        # has no arm_driver, so its head would stay down. task_manager skips the survey when
+        # this isn't running. Idle it is one 5 Hz head_state subscription.
+        if platform == "real":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "zone_survey.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+                condition=IfCondition(task_manager),
+            ))
 
         # Fleet auction (commsim's allocator): wins tasks for this robot and
         # hands them to task_manager as `fleet-<id>`. Every robot bids: tasks
@@ -420,7 +499,7 @@ def _make_per_robot_actions(
                 "--robot-id", rid, "--platform", platform,
             ],
             output="screen",
-            condition=IfCondition(task_manager),
+            condition=fleet_cond,
         ))
 
         # The other half of a PACKAGE task (task_manager.py): it publishes pick_request
@@ -528,6 +607,9 @@ def _make_per_robot_actions(
             "python3",
             os.path.join(REPO_ROOT, "nodes", "recon_cloud_merge.py"),
             "--robot-ids", ",".join(robot_ids),
+            # octomap relays also publish each robot's empty space, which lets
+            # one robot's look clear another robot's ghost (recon_fuse).
+            *(["--clear-with-free"] if recon_source == "octomap" else []),
             "--ros-args", "-p", ["use_sim_time:=", use_sim_time],
         ],
         output="screen",
@@ -556,8 +638,61 @@ def generate_launch_description():
     shared_map = LaunchConfiguration("shared_map")
     robot_stagger_s = LaunchConfiguration("robot_stagger_s")
     perception = LaunchConfiguration("perception")
+    dynamic_seg = LaunchConfiguration("dynamic_seg")
+    seg_policy = LaunchConfiguration("seg_policy")
+    recon_source = LaunchConfiguration("recon_source")
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            "fleet_radio",
+            default_value="false",
+            description=(
+                "Real robot: start nodes/fleet_radio.py (the mesh status heartbeat other robots "
+                "read). Off for a lone robot; true when it has peers. The sim always runs it."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "head_tf",
+            default_value="live",
+            description=(
+                "Real robot: live (nodes/arm_driver.py publishes base_link -> camera_link "
+                "from the head's angles, so the head can turn while mapping) or static (the "
+                "fixed mount in configs/sensors/d435_real.yaml; a head turned in nav pauses "
+                "mapping)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "recon_source",
+            default_value="cloud_map",
+            description=(
+                "3D reconstruction source: cloud_map (grows forever, the default "
+                "until octomap clearing is verified live) or octomap (clears space "
+                "seen through, and fuses robots with each other's free space). "
+                "See nodes/recon_cloud_relay.py and nodes/recon_fuse.py."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "dynamic_seg",
+            default_value="off",
+            description=(
+                "Keep people and other movers out of the map with segment masks "
+                "(nodes/dynamic_segment.py): `off`, `model` (open-vocab detector + "
+                "SAM over the depth filter's motion and map-conflict prompts), or "
+                "`oracle` (the simulator's instance segmentation of its actors; sim "
+                "only, separates the depth-filter half from the model). Anything but "
+                "off also runs the depth filter on platform:=real."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "seg_policy",
+            default_value="open",
+            description=(
+                "dynamic_seg only. open: a frame with no fresh mask goes to SLAM "
+                "unmasked (as without dynamic_seg). strict: depth_static waits for "
+                "each frame's own mask, so fewer frames reach SLAM but none "
+                "unmasked; use it when recording a map to keep."
+            ),
+        ),
         DeclareLaunchArgument(
             "perception",
             default_value="camera",
@@ -658,6 +793,14 @@ def generate_launch_description():
             ),
         ),
         DeclareLaunchArgument(
+            "fleet_tasks",
+            default_value="",
+            description=(
+                "Start each robot's nodes/fleet_tasks.py (the auction) on its "
+                "own: true/false. Empty = follow task_manager."
+            ),
+        ),
+        DeclareLaunchArgument(
             "scripted_pick",
             default_value="true",
             description=(
@@ -699,6 +842,15 @@ def generate_launch_description():
                 "which is read-only and never grows the map. Ignored when "
                 "localization:=true (never deletes what you're localizing "
                 "against — see sortbots_rtabmap_robot.launch.py)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "odometry",
+            default_value="rtabmap",
+            description=(
+                "platform:=real only — rtabmap: rgbd_odometry on the CPU. cuvslam: "
+                "nodes/gpu_odometry.py, tracked on the Jetson's GPU by "
+                "scripts/cuvslam_server.py on the host (scripts/jetson.sh vo start)."
             ),
         ),
         DeclareLaunchArgument(
@@ -754,6 +906,9 @@ def generate_launch_description():
                 shared_map,
                 robot_stagger_s,
                 perception,
+                dynamic_seg,
+                seg_policy,
+                recon_source,
             ],
         ),
     ])

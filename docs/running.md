@@ -111,8 +111,9 @@ python3 scripts/webui_url.py          # print the tailnet URL
 
 Every port binds `0.0.0.0`, so any device on the Tailscale tailnet can reach the
 operator view at `http://<host>.ts.net:8081/`. Use plain http there: the page
-derives its rosbridge and video hosts from its own origin. For a public URL, Tailscale
-Funnel can expose 8081→443, 9090→8443 and 8080→10000. **The control API is not
+derives its rosbridge host from its own origin, and camera frames come from 8081
+itself (`/api/snapshot`). For a public URL, Tailscale Funnel can expose 8081→443 and
+9090→8443; the page no longer uses 8080→10000. **The control API is not
 authenticated, and rosbridge can publish to any topic.** Tailnet ACLs are the only
 perimeter, so treat a Funnel URL as a secret.
 

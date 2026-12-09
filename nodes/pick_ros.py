@@ -12,6 +12,10 @@ thread, through these adapters (pick_core's duck-typed interfaces):
                 gives up if /<id>/base_status doesn't say "driving" soon: handeye's
                 drive_base returning False, which stops the place before the arm swings
 
+    SurfaceQuery  SurfaceSeg: asks nodes/dynamic_segment.py for a surface class's mask
+                (/<id>/surface_query -> /<id>/camera/surface_seg + surface_query/result)
+    pin_in_arm  a map point (a Drop pin) in the arm's frame, from one map -> camera_link lookup
+
 No ROS imports at module level: the tests drive these with fakes.
 """
 from __future__ import annotations
@@ -144,29 +148,127 @@ class MagnetIO:
 
 
 class CmdVelBase:
-    """pick_core's Base: a straight move by publishing cmd_vel, the way the drive pad does.
-    publish(x) sends a Twist with linear.x = x; base_state() is base_driver's last status."""
+    """pick_core's Base: a straight move (or a strafe, move_xy, or a turn in place) by publishing
+    cmd_vel, the way the drive pad does. publish(x, y, w) sends a Twist with linear.x = x,
+    linear.y = y (m/s, forward and left), angular.z = w (rad/s, counter-clockwise);
+    base_state() is base_driver's last status."""
 
     HZ = 20
     START_S = 0.8   # base_driver opens the board on the first command; this long to say "driving"
 
-    def __init__(self, publish, base_state, abort, clock=time):
+    # Closed on odometry (2026-11-29): timed, the line-up's turns and strafes came up 40-60% short
+    # on the real floor (a 23 deg turn left the box 13 deg off, then 8, then 6; a 16 cm strafe
+    # went ~10), so each box took two or three line-ups. With odom(), it drives until the visual
+    # odometry says it has gone that far; odometry stale or lost, it finishes on the clock as before.
+    ODOM_STALE_S = 0.4
+    DONE_M, DONE_DEG = 0.008, 1.0
+    MIN_MPS, MIN_DPS = 0.015, 4.0
+    GAIN_MPS, GAIN_DPS = 1.5, 2.0     # per metre and per degree left to go
+
+    def __init__(self, publish, base_state, abort, clock=time, odom=None):
+        """odom: optional, () -> (x, y, yaw rad, monotonic time it arrived) or None, the base's
+        pose in the odometry frame (None while tracking is lost)."""
         self.publish, self.base_state, self.abort, self.clock = publish, base_state, abort, clock
+        self.odom = odom
 
     def move(self, dist_m, speed_mps):
-        speed = abs(float(speed_mps))
-        if speed <= 0 or dist_m == 0:
+        return self.move_xy(dist_m, 0.0, speed_mps)
+
+    def move_xy(self, dx_m, dy_m, speed_mps):
+        """dx forward, dy left (metres) in one straight line at speed_mps."""
+        speed, dist = abs(float(speed_mps)), math.hypot(dx_m, dy_m)
+        if speed <= 0 or dist == 0:
             return True
-        x = math.copysign(speed, dist_m)
+        if self._odom_now() is not None:
+            return self._drive_to(dx_m, dy_m, 0.0, speed, 0.0, dist / speed)
+        return self._drive(dx_m / dist * speed, dy_m / dist * speed, 0.0, dist / speed)
+
+    def turn(self, deg, dps):
+        """Turn in place, deg counter-clockwise, at dps."""
+        rate = abs(float(dps))
+        if rate <= 0 or deg == 0:
+            return True
+        if self._odom_now() is not None:
+            return self._drive_to(0.0, 0.0, math.radians(deg), 0.0, math.radians(rate), abs(deg) / rate)
+        return self._drive(0.0, 0.0, math.radians(math.copysign(rate, deg)), abs(deg) / rate)
+
+    def _odom_now(self):
+        if self.odom is None:
+            return None
+        o = self.odom()
+        if o is None or self.clock.monotonic() - o[3] > self.ODOM_STALE_S:
+            return None
+        return o
+
+    def _drive_to(self, dx, dy, dyaw, vmax, wmax, nominal_s):
+        """Drive by (dx, dy) in the start frame, or turn dyaw (rad), until the odometry says so.
+        Stale or lost odometry: on at the last command until nominal_s, as _drive. At most
+        2 x nominal_s + 2 s either way: a wheel that slips forever must not drive forever."""
+        o0 = self._odom_now()
+        x0, y0, yaw0 = o0[0], o0[1], o0[2]
+        c0, s0 = math.cos(yaw0), math.sin(yaw0)
         t0 = self.clock.monotonic()
-        end = t0 + abs(dist_m) / speed
+        cap = 2.0 * nominal_s + 2.0
+        dist = math.hypot(dx, dy)
+        # until the odometry says otherwise (and on, should it go stale): the timed move's command
+        cmd = ((dx / dist * vmax, dy / dist * vmax, 0.0) if dist else (0.0, 0.0, math.copysign(wmax, dyaw)))
+        ok = True
+        try:
+            while True:
+                now = self.clock.monotonic()
+                if self.abort.is_set():
+                    ok = False
+                    break
+                if now - t0 > cap:
+                    break
+                o = self._odom_now()
+                if o is None:
+                    if now - t0 >= nominal_s:   # blind: no further than the timed move would go
+                        break
+                else:
+                    gx, gy = o[0] - x0, o[1] - y0
+                    done_x, done_y = c0 * gx + s0 * gy, -s0 * gx + c0 * gy   # in the start frame
+                    turned = (o[2] - yaw0 + math.pi) % (2 * math.pi) - math.pi
+                    ex, ey, eyaw = dx - done_x, dy - done_y, dyaw - turned
+                    e = math.hypot(ex, ey)
+                    # done on what was asked for only: a turn in place shifts the base a few cm
+                    # (it doesn't pivot on base_link), and a strafe turns it a degree or so. Judged on
+                    # both, a finished turn sent zeros until base_driver idled and the pick read
+                    # "base stopped" (2026-11-29).
+                    if (not vmax or e < self.DONE_M) and (not wmax or abs(math.degrees(eyaw)) < self.DONE_DEG):
+                        break
+                    v = 0.0 if e < self.DONE_M else min(vmax, max(self.MIN_MPS, self.GAIN_MPS * e)) if vmax else 0.0
+                    # the error is in the start frame; the wheels go by the frame it has turned to
+                    cr, sr = math.cos(turned), math.sin(turned)
+                    vx, vy = (cr * ex + sr * ey) / max(e, 1e-9) * v, (-sr * ex + cr * ey) / max(e, 1e-9) * v
+                    w = 0.0
+                    if wmax and abs(math.degrees(eyaw)) >= self.DONE_DEG:
+                        w = math.copysign(min(wmax, max(math.radians(self.MIN_DPS),
+                                                        math.radians(self.GAIN_DPS * abs(math.degrees(eyaw))))), eyaw)
+                    cmd = (vx, vy, w)
+                    if not vmax and not wmax:
+                        break
+                self.publish(*cmd)
+                st = self.base_state() or {}
+                if now - t0 > self.START_S and st.get("state") != "driving":
+                    ok = False   # no wheels (board unplugged, busy, error): stop before the arm swings
+                    break
+                self.clock.sleep(1.0 / self.HZ)
+        finally:
+            for _ in range(3):
+                self.publish(0.0, 0.0, 0.0)
+        return ok
+
+    def _drive(self, vx, vy, wz, dur_s):
+        t0 = self.clock.monotonic()
+        end = t0 + dur_s
         ok = True
         try:
             while self.clock.monotonic() < end:
                 if self.abort.is_set():
                     ok = False
                     break
-                self.publish(x)
+                self.publish(vx, vy, wz)
                 st = self.base_state() or {}
                 if self.clock.monotonic() - t0 > self.START_S and st.get("state") != "driving":
                     ok = False   # no wheels (board unplugged, busy, error): stop before the arm swings
@@ -174,5 +276,92 @@ class CmdVelBase:
                 self.clock.sleep(1.0 / self.HZ)
         finally:
             for _ in range(3):
-                self.publish(0.0)
+                self.publish(0.0, 0.0, 0.0)
         return ok
+
+
+# camera_link <- the optical frame: arm_driver.LINK_FROM_OPTICAL (the same numbers; this module
+# can't import the node)
+LINK_FROM_OPTICAL = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+
+
+def arm_in_map(T_map_link, hc, pan_deg, tilt_deg):
+    """map <- the SO-101 arm's base frame (pick_core's frame), 4x4: map -> camera_link as TF has
+    it, through the optical frame, back to the arm by the head model at these head angles. The
+    live head TF is made from the same model, so the two agree whatever the head's angle."""
+    import numpy as np
+    L = np.eye(4)
+    L[:3, :3] = LINK_FROM_OPTICAL
+    return np.asarray(T_map_link, float) @ L @ np.linalg.inv(hc.matrix(pan_deg, tilt_deg))
+
+
+def pin_in_arm(T_map_arm, xy, z_arm):
+    """A map pin (x, y) in the arm's frame, at height z_arm there (the map has no table height:
+    the look goes where a table top would be). Map and arm z are both up on a level robot."""
+    import numpy as np
+    p = (np.linalg.inv(np.asarray(T_map_arm, float)) @ np.array([float(xy[0]), float(xy[1]), 0.0, 1.0]))[:3]
+    p[2] = float(z_arm)
+    return p
+
+
+def tf_matrix(tf):
+    """4x4 of a geometry_msgs/TransformStamped."""
+    import numpy as np
+    q, t = tf.transform.rotation, tf.transform.translation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                  [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                  [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, (t.x, t.y, t.z)
+    return T
+
+
+class SurfaceQuery:
+    """pick_core's SurfaceSeg over nodes/dynamic_segment.py's query: mask(cls) publishes
+    {"cls", "id"} and waits for the answer with that id, and the mask image with its stamp.
+    publish(text) sends on /<id>/surface_query; on_result / on_mask are the two subscriptions'
+    callbacks. The segmenter is off on the robot unless asked for (run_robot.sh --dynamic-seg
+    model): then nothing answers, and the place goes on from the depth alone, saying so."""
+
+    def __init__(self, publish, timeout_s=3.0, clock=time):
+        self.publish, self.timeout_s, self.clock = publish, timeout_s, clock
+        self.lock = threading.Lock()
+        self.result = self.masks = None
+        self.n = 0
+
+    def on_result(self, msg):
+        import json
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        with self.lock:
+            self.result = d
+
+    def on_mask(self, msg):
+        import numpy as np
+        a = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step)[:, :msg.width] > 0
+        with self.lock:
+            self.masks = (msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, a)
+
+    def mask(self, cls):
+        import json
+        self.n += 1
+        qid = f"q{self.n}-{int(self.clock.time() * 1000) % 100000}"
+        with self.lock:
+            self.result = None
+        self.publish(json.dumps({"cls": cls, "id": qid}))
+        t0 = self.clock.monotonic()
+        while self.clock.monotonic() - t0 < self.timeout_s:
+            with self.lock:
+                r, m = self.result, self.masks
+            if r is not None and r.get("id") == qid:
+                if r.get("error"):
+                    return None, r["error"]
+                if not r.get("n"):
+                    return None, f"no {cls} detected"
+                if m is not None and abs(m[0] - float(r.get("stamp", -1))) < 1e-3:
+                    return m[1], ""
+            self.clock.sleep(0.02)
+        return None, f"no answer from the segmenter in {self.timeout_s:.0f} s (is dynamic_seg running?)"

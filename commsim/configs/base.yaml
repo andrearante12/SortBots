@@ -130,13 +130,24 @@ hardware:
   gateway_iface: eth0           # placeholder: the operator laptop's port
   htmode: HT20                  # 20 MHz, matches the model and emulation
   # The robots' own ROS stack (RTAB-Map, RealSense, Nav2) stays on local
-  # Fast DDS, discovery LOCALHOST (scripts/jetson.sh). zenoh-bridge-ros2dds
-  # carries ONLY these topics across the mesh, over the same zenoh
-  # listen/connect/lease settings the emulation measured: a camera or map
-  # topic on the radio would swamp a channel sized for ~1% busy. Names must
-  # match nodes/fleet_radio.py and nodes/fleet_tasks.py (tests/fleet_bridge_test.py).
+  # Fast DDS, discovery LOCALHOST (scripts/jetson.sh). ONLY these topics cross
+  # the mesh: a camera or map topic on the radio would swamp a channel sized
+  # for ~1% busy. Names must match nodes/fleet_radio.py and
+  # nodes/fleet_tasks.py (tests/fleet_bridge_test.py). Each goes either over
+  # nodes/fleet_udp.py (status_transport / tasks_transport udp) or over
+  # zenoh-bridge-ros2dds with the listen/connect/lease the emulation measured.
   ros_bridge:
     topics: [/fleet/status, /fleet/intent, /fleet/tasks]
+    # /fleet/tasks and /fleet/intent. "udp" (2026-11-13): reliable, ordered
+    # UDP in nodes/fleet_udp.py, so no zenoh bridge runs at all. On the
+    # bridge (1.5.1) gateway -> robot /fleet/tasks stopped for good after the
+    # robot's fleet_tasks restarted or a reroute stalled the TCP session, and
+    # 1.6+ duplicates every message per restart instead. "tcp" = the bridge.
+    # The DES models it (sim.py UdpStream, commsim/scripts/udp_sweep.sh,
+    # 2026-11-13): failure scenarios 106/120 on zenoh -> 113/120, capacity
+    # 22 -> 26 robots (V4, with the per-peer liveness neighbor-only Status
+    # needs). The emulation still models it over zenoh.
+    tasks_transport: udp
     # zenoh priority (1 highest .. 7, default 5): task protocol ahead of the
     # 5 Hz Status stream when the link queue backs up during a reroute.
     priorities: {/fleet/tasks: 4}

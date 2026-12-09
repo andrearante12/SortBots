@@ -179,3 +179,91 @@ def test_obstacle_burst_actually_bursts():
     sim.at = lambda t, fn, *a: n.append(t) if fn == sim._publish_obstacle else None
     sim.obstacle_burst(10 * sim.obstacle_rate, 10.0)  # 0.2/s x 10 robots x 10 s ~ 20
     assert 8 <= len(n) <= 40 and all(0 <= t < 10.0 for t in n)
+
+
+# ---- nodes/fleet_udp.py model (UdpStream, variant HW), 2026-11-13 ----------
+
+def _fleet_udp():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(BASE).parents[2] / "nodes"))
+    import fleet_udp
+    return fleet_udp
+
+
+def test_udp_stream_constants_match_the_relay():
+    fu = _fleet_udp()
+    from commsim.des.sim import UdpStream as U
+    assert (U.RTO_MIN_S, U.RTO_MAX_S, U.RESEND_BURST, U.MAX_AGE_S, U.MAX_HELD, U.PROBE_AFTER) == \
+        (fu.RTO_MIN_S, fu.RTO_MAX_S, fu.RESEND_BURST, fu.MAX_AGE_S, fu.MAX_HELD, fu.PROBE_AFTER)
+    assert (R.FLEET_UDP_STATUS, R.FLEET_UDP_DATA, R.FLEET_UDP_ACK) == \
+        (fu.STATUS_H.size, fu.DATA_H.size, fu.ACK_H.size)
+
+
+def _pair(**kw):
+    """Gateway and one robot on a clean fixed link, fleet_udp only."""
+    sim = Sim(load_config(BASE), "HW", n=1, warmup_s=0, steady_s=30, layout="open_floor",
+              fixed_snr={(0, 1): 25.0}, positions=[(0, 0), (5, 0)], **kw)
+    sim.topo()
+    got = []
+    sim.deliver = lambda dst, m, hops, via_bcast=False: got.append(m["data"]["i"])
+    return sim, got, lambda i: sim.publish(1, "Claim", 127, [0], {"i": i})
+
+
+def test_udp_stream_resends_through_an_outage_in_order():
+    sim, got, send = _pair()
+    for i in range(5):
+        sim.at(0.1 * i, send, i)
+    sim.at(1.0, sim.block_link, 0, 1)
+    for i in range(5, 15):
+        sim.at(1.1 + 0.1 * (i - 5), send, i)
+    sim.at(4.0, sim.unblock_link, 0, 1)
+    sim.step(20.0)
+    assert got == list(range(15))
+    assert sim.m["udp_resent"] > 0 and sim.m["udp_expired"] == 0
+    assert not any(f.inflight for f in sim.flows.values())  # zenoh carried nothing
+
+
+def test_udp_stream_gives_up_after_max_age_and_the_receiver_skips_the_gap():
+    sim, got, send = _pair()
+    sim.at(0.1, send, 0)
+    sim.at(0.5, sim.block_link, 0, 1)
+    for i in (1, 2, 3):
+        sim.at(1.0 + 0.1 * i, send, i)
+    sim.at(13.0, sim.unblock_link, 0, 1)
+    sim.at(15.0, send, 4)
+    sim.step(20.0)
+    assert got == [0, 4]  # 1-3 expired; 4 did not wait behind them
+    assert sim.m["udp_expired"] == 3 and sim.m["udp_skipped"] == 3
+
+
+def test_udp_stream_follows_a_restarted_sender():
+    sim, got, send = _pair()
+    for i in range(3):
+        sim.at(0.1 * i, send, i)
+    sim.at(1.0, sim.streams[(1, 0)].restart_sender)  # relay restart: seq back to 1
+    sim.at(1.1, send, 3)
+    sim.step(5.0)
+    assert got == [0, 1, 2, 3]
+
+
+def test_hw_variant_is_clean_and_zenoh_free():
+    cfg = load_config(BASE)
+    r = Sim(cfg, "HW", n=3, warmup_s=5, steady_s=40, layout="open_floor").run()
+    assert r["failed"] == [] and r["tasks_transport"] == "udp" and r["status_hz"] == 5.0
+    assert not any(k.startswith(("seg", "tcp")) for k in r["airtime_share"])
+    assert "udata:Claim" in r["airtime_share"] or "udata:LeaseBeacon" in r["airtime_share"]
+
+
+def test_gateway_heartbeat_keeps_a_lone_robot_bidding():
+    # One robot and the gateway (the demo): without zenoh's transport
+    # liveness the robot hears only the gateway, so fleet_tasks' 1 Hz
+    # heartbeat is all that keeps it from calling itself isolated.
+    cfg = load_config(BASE)
+    isolations = []
+    for heartbeat in (True, False):
+        sim = Sim(cfg, "HW", n=1, warmup_s=5, steady_s=40, layout="open_floor")
+        sim.nodes[1].pos = (10.0, 4.0)
+        sim.fleet_gw = heartbeat
+        isolations.append(sim.run()["isolated_events"])
+    assert isolations[0] == 0 and isolations[1] > 0

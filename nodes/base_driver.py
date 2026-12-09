@@ -11,11 +11,30 @@ view's own numbers); the servo bus is nodes/feetech.py, because lerobot isn't in
 container. Publishes /<id>/base_status (JSON) so the operator view can say why the base
 doesn't move.
 
+Wheel odometry: while it holds the board it reads each wheel's Present_Speed after every
+write, runs the kinematics backwards (drive_bridge.wheel_raw_to_body) and integrates, and
+publishes /<id>/wheel_odom (nav_msgs/Odometry, frame <id>/wheel_odom). With --odom-tf it
+also broadcasts the TF <id>/wheel_odom -> <id>/base_link, which rgbd_odometry then takes
+as its motion guess (guess_frame_id, sortbots_rtabmap_robot.launch.py's wheel_odometry),
+publishing its own correction as <id>/odom -> <id>/wheel_odom above it. That makes the
+tree odom -> wheel_odom -> base_link: Nav2 and everything else still look up
+odom -> base_link and get the chain. Without the flag (mapping runs, where the robot may
+be carried or pushed with its wheels free) only the topic goes out and rgbd_odometry
+keeps odom -> base_link to itself, as before.
+- The board is released when idle (below), so a robot pushed by hand while released is
+  "standing still" to the wheels; a carried one too. That is why the TF is opt-in.
+- When the IMU arrives, an EKF (robot_localization) fusing /<id>/wheel_odom's twist with
+  it should own <id>/wheel_odom -> base_link instead: drop --odom-tf, nothing else moves.
+- A wheel read that fails (no reply in the bus timeout) keeps the last estimate for that
+  tick and is counted in base_status's odom.read_errors; it never stalls the deadman for
+  more than one bus timeout per wheel.
+
 Safety, in the order it bites:
 - Deadman. The wheels ramp to 0 when no cmd_vel has arrived for `ros.watchdog_s`: the pad
   republishes at 10 Hz while held, so a closed tab or a dropped link stops the robot.
 - Speed. Every command is clamped to `ros.speed_level` of drive_base.yaml's speed_levels
   (default 0, the slowest), whatever the publisher asked for: the pad sends the sim's 0.5 m/s.
+  Turning is further capped at `ros.max_turn_dps` when set.
 - The board is held ONLY while driving. It is opened on the first non-zero command and
   released (wheels 0, torque off) after `ros.idle_release_s` stopped, so the Robot view's
   drive bridge and `handeye pick` can take it the rest of the time. A board some other
@@ -48,7 +67,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(REPO / "scripts"))
 import feetech  # noqa: E402
 from drive_bridge import (WHEELS, body_to_wheel_raw, busy_message, clamp_cmd,  # noqa: E402
-                          holders, load_config, ramp)
+                          holders, load_config, ramp, wheel_raw_to_body)
 
 CONTROL_HZ = 50
 RESEND_S = 0.2       # Goal_Velocity re-sent this often unchanged: a sync write is never acked
@@ -57,8 +76,27 @@ STATUS_HZ = 2.0
 PROBE_S = 3.0
 TELEOP_STALE_S = 0.3   # a pad command this much later than the best recent delay is dropped
 TELEOP_BASE_S = 60.0   # how long the best delay is remembered (the two clocks' offset)        # not driving: look for the board (plugged in? powered?) this often
+ODOM_HZ = 30.0       # /wheel_odom and its TF; rgbd_odometry interpolates the TF per image
 
 ROS_DEFAULTS = {"speed_level": 0, "watchdog_s": 0.5, "idle_release_s": 3.0}
+
+
+class WheelOdom:
+    """Planar dead reckoning from body velocity: midpoint heading, which at 50 Hz is well
+    inside what the wheels' own slip will cost."""
+
+    def __init__(self):
+        self.x = self.y = self.yaw = 0.0
+        self.vel = (0.0, 0.0, 0.0)
+
+    def step(self, vel, dt):
+        vx, vy, w = vel
+        mid = self.yaw + 0.5 * w * dt
+        c, s = math.cos(mid), math.sin(mid)
+        self.x += (vx * c - vy * s) * dt
+        self.y += (vx * s + vy * c) * dt
+        self.yaw = math.atan2(math.sin(self.yaw + w * dt), math.cos(self.yaw + w * dt))
+        self.vel = (vx, vy, w)
 
 
 def ros_settings(cfg: dict) -> dict:
@@ -67,6 +105,10 @@ def ros_settings(cfg: dict) -> dict:
     lvl = max(0, min(len(levels) - 1, int(s["speed_level"])))
     s["max_xy"] = float(levels[lvl]["xy_mps"])
     s["max_w"] = math.radians(float(levels[lvl]["theta_dps"]))
+    # A separate turn cap below the level's: the head camera blurs in a fast turn, and
+    # blurred frames cost odometry, the map's keyframes and a splat trained on them.
+    if s.get("max_turn_dps"):
+        s["max_w"] = min(s["max_w"], math.radians(float(s["max_turn_dps"])))
     s["speed_level"] = lvl
     return s
 
@@ -111,6 +153,7 @@ class Drive:
         self.bus = None
         self.target, self.target_at = (0.0, 0.0, 0.0), -1e9
         self.vel = (0.0, 0.0, 0.0)
+        self.measured = (0.0, 0.0, 0.0)   # body velocity from the wheels' Present_Speed
         self.raw, self.sent_at = [0, 0, 0], -1e9
         self.stopped_since = None
         self.next_open = 0.0
@@ -119,6 +162,8 @@ class Drive:
         # unplugged or unpowered used to show only once a drive press failed (2026-11-19).
         self.prober, self.board, self.missing, self.next_probe = prober, "unknown", [], 0.0
         self.estop = False
+        self.odom = WheelOdom()
+        self.read_errors = 0
 
     def set_estop(self, on: bool, now: float):
         """Latch (on) or release the e-stop. Latching drops the target at once; tick() brakes."""
@@ -141,6 +186,23 @@ class Drive:
         return self.target
 
     def tick(self, now, dt):
+        self._tick(now, dt)
+        # Not holding the board: the wheels are torque-off and nobody is driving them, so
+        # the odometry says still (see the module docstring for a robot pushed meanwhile).
+        self.odom.step(self.measured if self.bus is not None else (0.0, 0.0, 0.0), dt)
+
+    def _measure(self):
+        """Present_Speed of each wheel -> body velocity. retries=0: a missed reply costs one
+        bus timeout and the previous estimate, never three."""
+        try:
+            raw = [self.bus.read(sid, feetech.PRESENT_SPEED, sign_bit=15, retries=0)
+                   for sid in self.ids]
+        except (OSError, feetech.BusError):
+            self.read_errors += 1
+            return
+        self.measured = wheel_raw_to_body(raw, self.cfg)
+
+    def _tick(self, now, dt):
         tgt = self._wanted(now)
         moving_wanted = any(abs(v) > 1e-6 for v in tgt)
         if self.estop:
@@ -169,6 +231,7 @@ class Drive:
                 self._lost(now, f"wheel board write failed: {e}")
                 return
             self.raw, self.sent_at = raw, now
+        self._measure()
         if self.estop:
             # Braking, then holding 0 with the board kept (never released while latched).
             self.stopped_since = None
@@ -212,6 +275,7 @@ class Drive:
             self.state, self.message = "error", f"wheel board {self.port}: {e}"
             return
         self.raw, self.sent_at, self.stopped_since = [0, 0, 0], -1e9, None
+        self.measured = (0.0, 0.0, 0.0)
         self.state, self.message = "driving", ""
 
     def _lost(self, now, why):
@@ -238,7 +302,11 @@ class Drive:
         return {"state": self.state, "message": self.message, "port": self.port,
                 "board": self.board, "missing": self.missing, "estop": self.estop,
                 "max_mps": self.ros["max_xy"], "max_dps": round(math.degrees(self.ros["max_w"])),
-                "speed_level": self.ros["speed_level"], "wheels_raw": self.raw}
+                "speed_level": self.ros["speed_level"], "wheels_raw": self.raw,
+                "odom": {"x": round(self.odom.x, 3), "y": round(self.odom.y, 3),
+                         "yaw": round(self.odom.yaw, 3),
+                         "vel": [round(v, 3) for v in self.odom.vel],
+                         "read_errors": self.read_errors}}
 
 
 def stop_once(cfg: dict) -> int:
@@ -264,11 +332,13 @@ def stop_once(cfg: dict) -> int:
     return 0
 
 
-def run_node(robot_id: str, cfg: dict):
+def run_node(robot_id: str, cfg: dict, odom_tf: bool = False):
     import rclpy
-    from geometry_msgs.msg import Twist
+    from geometry_msgs.msg import TransformStamped, Twist
+    from nav_msgs.msg import Odometry
     from rclpy.clock import Clock, ClockType
     from std_msgs.msg import String
+    from tf2_ros import TransformBroadcaster
 
     rclpy.init()
     node = rclpy.create_node(f"base_driver_{robot_id}")
@@ -340,12 +410,45 @@ def run_node(robot_id: str, cfg: dict):
             log.info(f"wheel board: {drive.board}{' (no reply from ' + str(drive.missing) + ')' if drive.missing else ''}")
         status_pub.publish(String(data=json.dumps({**drive.status(), "teleop_lag": lag_state["last"]})))
 
+    odom_frame, base_frame = f"{robot_id}/wheel_odom", f"{robot_id}/base_link"
+    odom_pub = node.create_publisher(Odometry, f"/{robot_id}/wheel_odom", 10)
+    tf_pub = TransformBroadcaster(node) if odom_tf else None
+    # Unmeasured placeholders for a future EKF (the IMU's): wheel slip on omni rollers is
+    # the dominant error, so a few cm/s and a few deg/s, and huge where the base can't move.
+    TWIST_COV = [0.0] * 36
+    for i, v in enumerate((0.03 ** 2, 0.03 ** 2, 1e3, 1e3, 1e3, 0.08 ** 2)):
+        TWIST_COV[i * 7] = v
+
+    def on_odom():
+        # Stamped on the node clock (wall time on the robot: use_sim_time is false there),
+        # the clock the D435's images carry, so rgbd_odometry can look the guess up per image.
+        stamp = node.get_clock().now().to_msg()
+        o = drive.odom
+        qz, qw = math.sin(o.yaw / 2), math.cos(o.yaw / 2)
+        msg = Odometry()
+        msg.header.stamp, msg.header.frame_id, msg.child_frame_id = stamp, odom_frame, base_frame
+        msg.pose.pose.position.x, msg.pose.pose.position.y = o.x, o.y
+        msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = qz, qw
+        msg.twist.twist.linear.x, msg.twist.twist.linear.y, msg.twist.twist.angular.z = o.vel
+        msg.twist.covariance = TWIST_COV
+        odom_pub.publish(msg)
+        if tf_pub is not None:
+            t = TransformStamped()
+            t.header.stamp, t.header.frame_id, t.child_frame_id = stamp, odom_frame, base_frame
+            t.transform.translation.x, t.transform.translation.y = o.x, o.y
+            t.transform.rotation.z, t.transform.rotation.w = qz, qw
+            tf_pub.sendTransform(t)
+
     # Steady clock, not the node clock: this loop is the deadman, it must not stretch with
     # use_sim_time (CLAUDE.md, "A ROS timer follows use_sim_time").
     node.create_timer(1.0 / CONTROL_HZ, on_tick, clock=steady)
     node.create_timer(1.0 / STATUS_HZ, on_status, clock=steady)
+    # Published even while the board is released: rgbd_odometry needs the guess TF for
+    # every image, and a TF that stops on idle would read as a lost transform.
+    node.create_timer(1.0 / ODOM_HZ, on_odom, clock=steady)
     log.info(f"base_driver: /{robot_id}/cmd_vel -> wheels {drive.ids} on {drive.port}, "
-             f"capped at {drive.ros['max_xy']} m/s, {math.degrees(drive.ros['max_w']):.0f} deg/s")
+             f"capped at {drive.ros['max_xy']} m/s, {math.degrees(drive.ros['max_w']):.0f} deg/s; "
+             f"wheel odometry on /{robot_id}/wheel_odom" + (f", TF {odom_frame} -> {base_frame}" if odom_tf else ""))
 
     def _sig(*_):
         drive.release()
@@ -367,11 +470,13 @@ def main(argv=None):
     p.add_argument("--robot-id", default="robot_0")
     p.add_argument("--config", type=Path, default=REPO / "configs" / "drive_base.yaml")
     p.add_argument("--stop", action="store_true", help="zero the wheels and exit (no ROS)")
+    p.add_argument("--odom-tf", action="store_true",
+                   help="also broadcast <id>/wheel_odom -> <id>/base_link (rgbd_odometry's guess)")
     args = p.parse_args(argv)
     cfg = load_config(args.config)
     if args.stop:
         return stop_once(cfg)
-    run_node(args.robot_id, cfg)
+    run_node(args.robot_id, cfg, odom_tf=args.odom_tf)
     return 0
 
 

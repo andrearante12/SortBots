@@ -35,7 +35,8 @@ def test_real_scenario_uses_run_robot_and_only_its_flags(tmp_path):
     argv = sm.launcher_argv(s, s["run"])
     assert argv[0].endswith("scripts/run_robot.sh")
     assert argv[1:] == ["--robot-id", "robot_0", "--resume", "--slam-role", "all",
-                        "--keep-console"]
+                        "--dynamic-seg", "model", "--nav", "--odometry", "cuvslam",
+                        "--keep-console"]   # movers masked, nav + tasks on, odometry on the GPU
     # Defaults come from the real table: no sim keys leak into `run`.
     assert set(s["run"]) == set(sm.REAL_RUN_FLAGS)
 
@@ -91,8 +92,93 @@ def test_detect_platform_env_override(monkeypatch):
         sm.detect_platform()
 
 
+def test_dynamic_seg_and_policy_flags():
+    assert sm.build_argv({"dynamic_seg": "model", "seg_policy": "strict"}, "sim") == [
+        "--dynamic-seg", "model", "--seg-policy", "strict"]
+    assert sm.build_argv({"dynamic_seg": "off", "seg_policy": "open"}, "sim") == []
+    assert sm.build_argv({"dynamic_seg": "model"}, "real") == ["--dynamic-seg", "model"]
+    with pytest.raises(sm.ScenarioError, match="expected one of"):
+        sm.build_argv({"dynamic_seg": "oracle"}, "real")   # no simulator on hardware
+    with pytest.raises(sm.ScenarioError, match="expected one of"):
+        sm.build_argv({"seg_policy": "lenient"}, "sim")
+
+
+def test_recon_source_flag():
+    assert sm.build_argv({"recon_source": "octomap"}, "sim") == ["--recon-source", "octomap"]
+    assert sm.build_argv({"recon_source": "cloud_map"}, "real") == []
+    with pytest.raises(sm.ScenarioError, match="expected one of"):
+        sm.build_argv({"recon_source": "splat"}, "sim")
+
+
+def test_real_fleet_tasks_starts_the_auction_without_task_manager(tmp_path):
+    """The real robot runs no task_manager, which also kept fleet_tasks off:
+    on the gateway's board but never bidding (2026-11-14)."""
+    on = _validate(tmp_path, {"name": "r", "platform": "real", "run": {"fleet_tasks": True}})
+    off = _validate(tmp_path, {"name": "r", "platform": "real", "run": {}})
+    assert "--fleet-tasks" in sm.build_argv(on["run"], "real")
+    assert "--fleet-tasks" not in sm.build_argv(off["run"], "real")
+
+
+def test_real_fleet_demo_drives_its_tasks(tmp_path):
+    """The demo's robot must drive what it wins: --nav brings task_manager, and
+    fleet_tasks with it. The first version (fleet_tasks alone) never moved."""
+    import yaml
+    from pathlib import Path
+    spec = yaml.safe_load((Path(__file__).resolve().parents[1]
+                           / "configs/scenarios/real_fleet_demo.yaml").read_text())
+    argv = sm.build_argv(_validate(tmp_path, spec)["run"], "real")
+    assert "--nav" in argv and "--localize" in argv
+
+
 def test_real_nav_flag_reaches_run_robot():
-    # real_explore: Nav2 + the explorer on the robot (run_robot.sh --nav); off by default.
+    # Nav2 + the explorer + task_manager on the robot (run_robot.sh --nav): on by default since
+    # 2026-11-20 (a queued task waited forever without it); nav: false turns it off.
     import session as sm
-    assert "--nav" in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": True}, "real")
-    assert "--nav" not in sm.build_argv(dict(sm.REAL_RUN_DEFAULTS), "real")
+    assert "--nav" in sm.build_argv(dict(sm.REAL_RUN_DEFAULTS), "real")
+    assert "--nav" in sm.build_argv(sm.config_to_run({"map": "new"}, "real"), "real")   # the launch form's runs too
+    assert "--nav" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": False}, "real")
+
+
+def test_real_runs_mask_movers_with_gpu_odometry_by_default():
+    # dynamic_seg on with odometry on the GPU (2026-12-02), which frees the CPU the detector
+    # starved Nav2 of (2026-11-30). The launch form's runs and presets alike; a scenario can
+    # still turn either back (real_tasks_cpu).
+    import session as sm
+    for run in (dict(sm.REAL_RUN_DEFAULTS), sm.config_to_run({"map": "new"}, "real")):
+        argv = sm.build_argv(run, "real")
+        assert argv[argv.index("--dynamic-seg") + 1] == "model"
+        assert argv[argv.index("--odometry") + 1] == "cuvslam"
+    off = sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off", "odometry": "rtabmap"}, "real")
+    assert "--dynamic-seg" not in off and "--odometry" not in off
+    assert sm.RUN_DEFAULTS["dynamic_seg"] == "off"   # the sim keeps it opt-in
+
+
+def test_real_odometry_flag():
+    # rtabmap is the stock value: no flag, so every existing real run's argv is unchanged
+    assert sm.build_argv({"odometry": "rtabmap"}, "real") == []
+    assert sm.build_argv({"odometry": "cuvslam"}, "real") == ["--odometry", "cuvslam"]
+    with pytest.raises(sm.ScenarioError):
+        sm.build_argv({"odometry": "orb"}, "real")
+
+
+@pytest.mark.parametrize("platform, script, extra", [
+    ("real", "scripts/recording.py record --output", "--session-dir"),
+    ("sim", "scripts/record_explore_bag.sh --output", None),
+])
+def test_record_bag_runs_the_full_recording_on_the_robot(tmp_path, monkeypatch, platform, script, extra):
+    started = []
+
+    class FakePopen:
+        def __init__(self, argv, **kw):
+            started.append(argv)
+            self.pid = 1
+
+    monkeypatch.setattr(sm.subprocess, "Popen", FakePopen)
+    mgr = sm.SessionManager(platform)
+    sub = "recording" if platform == "real" else "bag"
+    mgr._session = {"platform": platform, "dir": str(tmp_path), "run": {"robot_id": "robot_0"},
+                    "bag_dir": str(tmp_path / sub)}
+    mgr._start_bag()
+    cmd = started[0][-1]
+    assert script in cmd and str(tmp_path / sub) in cmd
+    assert (extra in cmd) if extra else ("recording.py" not in cmd)

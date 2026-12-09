@@ -72,6 +72,8 @@ import yaml
 import session as session_mod
 # session.py puts scripts/ on sys.path for this; both are ROS-free by design.
 import maps_lib
+# configs/packages.yaml, the pick's boxes (stdlib + PyYAML, like this file): the Boxes popover.
+import box_registry
 # The test layer (simtest/) — session.py already put the repo root on sys.path.
 from simtest import metrics as simtest_metrics
 from simtest import report as simtest_report
@@ -84,6 +86,7 @@ import fleetsim_editor
 # The fleet replay (Tests tab -> Fleet sim runs): fleetsim's recorded runs,
 # read-only. fleetsim/replay.py is stdlib + simtest; launching is fleetsim_runner's.
 from fleetsim import replay as fleetsim_replay
+from snapshot_proxy import SnapshotProxy
 
 WEBUI_DIR = Path(__file__).resolve().parent
 DEMO_TASKS_CONFIG = WEBUI_DIR.parent / "configs" / "demo_tasks.yaml"
@@ -107,6 +110,10 @@ COMMSIM_OPS = {"move", "obstacle", "link", "node", "send", "range", "layout", "g
                "speed", "pause", "reset"}
 _HUB = None
 _HUB_LOCK = threading.Lock()
+
+# Camera tiles fetch through here, never from web_video_server directly: 3.1.0
+# deadlocks with ~4 /snapshot requests in flight (2026-11-28, webui/snapshot_proxy.py).
+SNAPSHOTS = SnapshotProxy(os.environ.get("SORTBOTS_VIDEO_URL", "http://127.0.0.1:8080"))
 
 
 def _git(*args: str) -> str:
@@ -184,6 +191,32 @@ def _read_comms_gateways() -> dict:
 
 
 CONSOLES_FILE = Path(__file__).resolve().parent.parent / "configs" / "consoles.yaml"
+SEGMENT_CONFIG = Path(__file__).resolve().parent.parent / "configs" / "dynamic_segment.yaml"
+
+
+def _load_surface_classes(path: Path | None = None) -> dict:
+    """configs/dynamic_segment.yaml's surface_classes: what the operator view's Drop tool
+    offers to set a package down on. Anything unreadable falls back to ["table"], the one
+    surface class the export was given (2026-11-28): a broken YAML must not leave the Drop
+    popover with an empty list and nothing to send."""
+    fallback = {"classes": ["table"]}
+    try:
+        raw = yaml.safe_load((path or SEGMENT_CONFIG).read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        return fallback
+    classes = raw.get("surface_classes") if isinstance(raw, dict) else None
+    if not isinstance(classes, list):
+        return fallback
+    classes = [str(c).strip() for c in classes if isinstance(c, (str, int, float)) and str(c).strip()]
+    return {"classes": classes} if classes else fallback
+
+# The robot's Power off button (operator view, REAL only). The console runs in a container
+# with no say over the host, so it only drops this file; the host's sortbots-poweroff.path
+# (scripts/jetson_host_setup.sh step 10) shuts the Jetson down when it appears. Pulling the
+# battery on a running Jetson risks whatever it is writing (maps, bags, docker); on one that is
+# still booting it counts as a failed boot, and after a few in a row the firmware marked the SD
+# card's system unbootable and fell back to a recovery kernel that hung (2026-11-29).
+POWEROFF_REQUEST = Path(__file__).resolve().parent.parent / "data" / "poweroff.request"
 
 
 def _load_consoles(path: Path | None = None) -> list[dict]:
@@ -221,6 +254,22 @@ def _validate_gateway(raw):
     if not (math.isfinite(x) and math.isfinite(y)) or abs(x) > 1e4 or abs(y) > 1e4:
         raise ValueError("gateway x/y out of range")
     return {"x": round(x, 3), "y": round(y, 3)}
+
+
+# The pick's boxes (configs/packages.yaml). SORTBOTS_PACKAGES points the page test at a copy: the
+# real file is committed, and a test run must never rewrite it.
+PACKAGES_FILE = Path(os.environ["SORTBOTS_PACKAGES"]) \
+    if os.environ.get("SORTBOTS_PACKAGES") else box_registry.REGISTRY
+_PACKAGES_LOCK = threading.Lock()
+
+
+def _load_packages() -> dict:
+    """GET /api/packages: the boxes, and `problem` when the file wasn't used (missing or
+    invalid; the pick is then on box_registry.DEFAULT_BOXES, which is what is listed)."""
+    boxes, problem = box_registry.load(PACKAGES_FILE)
+    return {"boxes": boxes, "problem": problem, "file": str(PACKAGES_FILE.relative_to(box_registry.REPO))
+            if PACKAGES_FILE.is_relative_to(box_registry.REPO) else str(PACKAGES_FILE),
+            "id_range": [box_registry.DICT_IDS.start, box_registry.DICT_IDS.stop - 1], "max_mm": box_registry.MAX_MM}
 
 
 def _session_robot_ids(roster: list[str]) -> list[str] | None:
@@ -279,6 +328,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_json(_load_comms_gateway())
         elif route == "/api/consoles":
             self._serve_json({"platform": PLATFORM, "consoles": _load_consoles()})
+        elif route == "/api/packages":
+            self._serve_json(_load_packages())
+        elif route == "/api/surface_classes":
+            self._serve_json(_load_surface_classes())
         elif route == "/api/version":
             now = _git_state()
             self._serve_json({**now, "started": _STARTED,
@@ -320,6 +373,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_drive_state()
         elif route == "/api/drive/frame":
             self._with_drive(self._serve_drive_frame)
+        elif route == "/api/snapshot":
+            self._serve_snapshot()
         elif route == "/":
             # The operator view is the only GUI (the per-robot dashboard,
             # index.html + app.js, was removed 2026-10-23).
@@ -336,10 +391,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._with_control(lambda: self._serve_json(SESSIONS.stop()))
         elif route == "/api/session/finish":
             self._with_control(self._finish_session)
+        elif route == "/api/robot/poweroff":
+            self._robot_poweroff()
         elif route == "/api/nav_waypoints":
             self._save_nav_waypoints()
         elif route == "/api/comms_gateway":
             self._save_comms_gateway()
+        elif route == "/api/packages":
+            self._save_package()
         elif route == "/api/commsim/cmd":
             self._commsim_cmd()
         elif route == "/api/launch/preview":
@@ -417,6 +476,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         jpeg = DRIVE.frame()
         if jpeg is None:
             self._serve_error(503, "no camera frame")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(jpeg)))
+        self.end_headers()
+        self.wfile.write(jpeg)
+
+    def _serve_snapshot(self):
+        topic = parse_qs(urlsplit(self.path).query).get("topic", [""])[0]
+        if not SNAPSHOTS.valid_topic(topic):
+            self._serve_error(400, "bad topic")
+            return
+        jpeg = SNAPSHOTS.get(topic)
+        if jpeg is None:
+            # The tile's onerror retries in 3 s; 502 says it's upstream, not us.
+            self._serve_error(502, "no frame from web_video_server")
             return
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
@@ -564,6 +639,37 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_error(500, f"failed to save the gateway: {exc}")
             return
         self._serve_json(_load_comms_gateway())
+
+    def _save_package(self):
+        # One box per request ({op: upsert, box, was?} or {op: delete, id}), not the whole list
+        # like the waypoints: two operators adding different boxes must not drop each other's.
+        # Not behind --control either: it rewrites one config file and no process starts. The
+        # lock makes read-modify-write one step (ThreadingHTTPServer); box_registry.write is a
+        # rename, so a pick reading it meanwhile sees the old file or the new one.
+        body = self._read_json_body()
+        if body is None:
+            return
+        with _PACKAGES_LOCK:
+            try:
+                boxes = box_registry.read(PACKAGES_FILE)
+            except FileNotFoundError:
+                boxes = [dict(b) for b in box_registry.DEFAULT_BOXES]
+            except (OSError, box_registry.RegistryError) as exc:
+                # a hand edit that doesn't validate: saving on top would replace it with the
+                # defaults plus this one change, and the operator would never know
+                self._serve_error(409, f"{PACKAGES_FILE.name} doesn't validate ({exc}): fix it by hand first")
+                return
+            try:
+                boxes = box_registry.apply(boxes, body.get("op"), body.get("box"),
+                                           body.get("id"), body.get("was"))
+                box_registry.write(boxes, PACKAGES_FILE)
+            except box_registry.RegistryError as exc:
+                self._serve_error(400, str(exc))
+                return
+            except OSError as exc:
+                self._serve_error(500, f"failed to save {PACKAGES_FILE.name}: {exc}")
+                return
+        self._serve_json(_load_packages())
 
     # -- comms overlay: the commsim model (commsim/viz/demo.py) ------------
     # Server-Sent Events out, JSON commands in. ThreadingHTTPServer gives each
@@ -815,6 +921,23 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_error(400, str(exc))
         except session_mod.SessionConflict as exc:
             self._serve_error(409, str(exc))
+
+    def _robot_poweroff(self):
+        """Stop the robot stack, then ask the host to shut the Jetson down."""
+        if PLATFORM != "real":
+            self._serve_error(409, "power off is only for the robot's own console (REAL)")
+            return
+        # Asked to stop first so the bag and maps close while the stack still runs; the
+        # shutdown's own `jetson.sh stop` (sortbots-console.service) finishes the job.
+        if SESSIONS is not None:
+            SESSIONS.stop()
+        try:
+            POWEROFF_REQUEST.parent.mkdir(parents=True, exist_ok=True)
+            POWEROFF_REQUEST.write_text("operator view\n")
+        except OSError as exc:
+            self._serve_error(500, f"couldn't ask the host to power off: {exc}")
+            return
+        self._serve_json({"ok": True})
 
     def _clear_map(self):
         """Wipe the live map (RTAB-Map reset + odometry reset)."""
