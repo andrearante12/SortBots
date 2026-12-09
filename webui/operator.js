@@ -1484,7 +1484,8 @@
         <div class="tp hand" title="Drag to move the hand: up = away, down = toward, left / right; let go and it stops. Keys: arrows"><i class="ax t">away</i><i class="ax b">toward</i><i class="ax l">left</i><i class="ax r">right</i><b class="knob"></b></div>
         <div class="tp z" title="Drag up / down to raise / lower the hand. Keys: Page Up / Page Down"><i class="ax t">up</i><i class="ax b">down</i><b class="knob"></b></div>
         <div class="side">
-          <button type="button" data-wf="1" title="Wrist up (hold, or the Z key)">wrist &#8593;</button><button type="button" data-wf="-1" title="Wrist down (hold, or the X key)">wrist &#8595;</button>
+          <button type="button" data-jog="wf" data-dir="1" title="Wrist up (hold, or the Z key)">wrist &#8593;</button><button type="button" data-jog="wf" data-dir="-1" title="Wrist down (hold, or the X key)">wrist &#8595;</button>
+          <button type="button" data-jog="roll" data-dir="1" title="Wrist roll one way (hold, or the , key). The magnet sits off the roll axis, so it swings round the axis as it turns">roll &#8634;</button><button type="button" data-jog="roll" data-dir="-1" title="Wrist roll the other way (hold, or the . key)">roll &#8635;</button>
           <div class="lv" role="group" aria-label="Arm speed" title="Arm speed (keys 1-4); Space stops the arm"><button type="button" data-lv="0">L1</button><button type="button" data-lv="1">L2</button><button type="button" data-lv="2">L3</button><button type="button" data-lv="3">L4</button></div>
           <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><span class="unl"><button type="button" data-arm-act="unload" aria-haspopup="menu" title="Take packages out of the body onto a free spot of the table the camera sees beside the robot, or the taught table pose if it sees none (the base stays put: drive up to the table first). Pick all, or one box">Unload&#9662;</button><div class="umenu menu" role="menu" hidden></div></span><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="boxes" title="The boxes Pick knows: each one's marker id and where its marker sits from the magnet disc (configs/packages.yaml). Add, edit or delete one">Boxes&#8230;</button><button type="button" data-arm-act="pick_hold" hidden title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" hidden title="Save where the arm is now as the place pose the next Pick uses">Save place</button><div class="hesec"><small>Calibration samples</small><div class="herow"><button type="button" data-arm-act="sample_look" title="Hand-eye sample, step 1: the camera finds the package marker's circle">Look</button><button type="button" data-arm-act="sample_touch" disabled title="Hand-eye sample, step 2: the arm's pose with the magnet on the circle">Touch</button></div><p class="hehint">Look: arm clear of the marker, base, box and head still. Touch: magnet flat and centred on the disc, nothing else moved. Moving the base in between spoils the sample.</p><p class="heout" hidden></p></div></div></details></div>
         </div>
@@ -1746,9 +1747,12 @@
     }
     dragger(pad.querySelector(".tp.hand"), (dx, dy) => { J.out = dz(-dy); J.left = dz(-dx); });
     dragger(pad.querySelector(".tp.z"), (dx, dy) => { J.up = dz(-dy); });
-    for (const b of pad.querySelectorAll("[data-wf]")) {
-      b.addEventListener("pointerdown", (e) => { e.preventDefault(); e.stopPropagation(); b.setPointerCapture(e.pointerId); b.classList.add("held"); J.wf = Number(b.dataset.wf); update(); });
-      for (const n of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(n, () => { b.classList.remove("held"); J.wf = 0; update(); });
+    // Held joint buttons: wrist flex and wrist roll (roll is a plain joint jog in arm_driver; it
+    // was never sent from here while the magnet sat on the roll axis, where turning it did nothing).
+    for (const b of pad.querySelectorAll("[data-jog]")) {
+      const ax = b.dataset.jog;
+      b.addEventListener("pointerdown", (e) => { e.preventDefault(); e.stopPropagation(); b.setPointerCapture(e.pointerId); b.classList.add("held"); J[ax] = Number(b.dataset.dir); update(); });
+      for (const n of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(n, () => { b.classList.remove("held"); J[ax] = 0; update(); });
       b.addEventListener("click", (e) => e.stopPropagation());
     }
     for (const b of pad.querySelectorAll("[data-lv]")) b.addEventListener("click", (e) => {
@@ -1760,14 +1764,15 @@
     addEventListener("blur", () => { if (!live()) return; for (const k in J) J[k] = 0; update(); });
     // Keyboard teleop (2026-11-20): the page's keydown hands keys here while this robot is
     // selected with the Arm pad showing. Arrows move the hand, Page Up/Down raise and lower it,
-    // Z/X tilt the wrist; WASDQE stay the base's. Held keys re-send like a held finger, so
+    // Z/X tilt the wrist, comma/period roll it; WASDQE stay the base's. Held keys re-send like a held finger, so
     // letting go stops the arm through the same deadman. No magnet key: a stray press would
     // drop a package.
     const ARM_KEYS = { arrowup: ["out", 1], arrowdown: ["out", -1], arrowleft: ["left", 1], arrowright: ["left", -1],
-                       pageup: ["up", 1], pagedown: ["up", -1], z: ["wf", 1], x: ["wf", -1] };
+                       pageup: ["up", 1], pagedown: ["up", -1], z: ["wf", 1], x: ["wf", -1],
+                       ",": ["roll", 1], ".": ["roll", -1] };
     const heldKeys = new Set();
     const fromKeys = () => {
-      for (const ax of ["out", "left", "up", "wf"]) {
+      for (const ax of ["out", "left", "up", "wf", "roll"]) {
         let v = 0;
         for (const k of heldKeys) if (ARM_KEYS[k][0] === ax) v += ARM_KEYS[k][1];
         J[ax] = Math.max(-1, Math.min(1, v));
