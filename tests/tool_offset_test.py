@@ -74,3 +74,10 @@ def test_ik_down_puts_the_off_axis_face_on_target():
         assert res is not None, ang
         q, pos_err, tilt = res
         assert np.linalg.norm(kin.tool_point(q, 0.041) - p) < 0.002 and tilt < 2.0
+
+
+def test_fit_tool_with_the_length_held_fits_only_the_angle():
+    true = SO101Kin(offsets=None, tool=(0.066, math.radians(175.0)))
+    s = _samples(true, 0.041, noise_m=0.001)
+    a, L, r, err = H.fit_tool(s, SO101Kin(offsets=None, tool=None), CAM, 0.066, length_m=0.041, fit_length=False)
+    assert abs((math.degrees(a) - 175.0 + 180) % 360 - 180) < 2.0 and L == 0.041 and err.max() < 5.0

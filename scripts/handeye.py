@@ -983,6 +983,7 @@ def take_sample(a, cam, bus, samples, arm_held, lock=contextlib.nullcontext()):
 # The 2026-12-08 effector (hardware Updated_Arm_end.3mf): the magnet's M4 hole is 66 mm off the
 # roll axis, measured in the CAD. The fit holds it unless --fit-radius.
 TOOL_RADIUS_M = 0.066
+TOOL_LENGTH_M = 0.041   # plate's outer face 30 mm + the uxcell magnet's 11 mm
 TOOL_MAX_RMS_MM = 8.0   # as OFFSETS_MAX_RMS_MM: a doubtful fit doesn't get to move every pick
 
 
@@ -1004,7 +1005,8 @@ def cmd_tool(a):
     hc = head_cam.HeadCam.load(hc_path)
     kin = SO101Kin(tool=None)   # the fit is relative to the bare flange
     ang, length, radius, err = head_cam.fit_tool(use, kin, hc, a.radius_m, fit_radius=a.fit_radius,
-                                                 length_m=hc.magnet_m)
+                                                 length_m=a.length_m or hc.magnet_m,
+                                                 fit_length=a.length_m is None)
     rolls = sorted({round(s["arm_deg"][4]) for s in use})
     for i, s, e in zip(idx, use, err):
         flag = "  <-- outlier? (--drop it)" if e > max(3 * float(np.median(err)), 8.0) else ""
@@ -1046,7 +1048,11 @@ def cmd_solve(a):
         raise SystemExit(f"no samples yet ({path}): run `scripts/arm.sh head handeye capture "
                          "--marker-id N` first and take samples with space")
     samples = json.loads(path.read_text())
-    keep = [i for i in range(len(samples)) if i not in set(a.drop)]
+    # --since: only samples taken with the effector now on (the file keeps the older ones, made
+    # with the on-axis magnet of before 2026-12-08, whose tool doesn't match the model now)
+    since = (time.mktime(time.strptime(a.since, "%Y-%m-%dT%H:%M" if "T" in a.since else "%Y-%m-%d"))
+             if a.since else 0.0)
+    keep = [i for i in range(len(samples)) if i not in set(a.drop) and samples[i].get("t", 0) >= since]
     samples = [samples[i] for i in keep]  # numbering below stays the capture's
     kin = SO101Kin()
     pan_axis = None
@@ -2862,6 +2868,8 @@ def main(argv=None):
                    help="flange to marker surface along the tool axis, m (seed, or fixed with --fixed-magnet)")
     s.add_argument("--fixed-magnet", action="store_true", help="don't fit the magnet length")
     s.add_argument("--drop", type=int, nargs="*", default=[], help="sample numbers to leave out")
+    s.add_argument("--since", help="only samples from this time on (YYYY-MM-DD[THH:MM], local): the ones "
+                                   "taken with the end effector now on")
     s.add_argument("--touch-z", type=float,
                    help="height (m, base_link: the arm's mounting surface) of the surface the touches "
                         "were on, e.g. the package top; pins the height that touches on one surface leave loose")
@@ -2876,6 +2884,9 @@ def main(argv=None):
     t.add_argument("--radius-m", type=float, default=TOOL_RADIUS_M,
                    help=f"magnet off the roll axis, m (CAD {TOOL_RADIUS_M}); held unless --fit-radius")
     t.add_argument("--fit-radius", action="store_true", help="fit the radius too")
+    t.add_argument("--length-m", type=float,
+                   help=f"hold the face's length down the axis (CAD {TOOL_LENGTH_M}) instead of fitting it: "
+                        "touches all in one pose region can't tell it from an arm-model error there")
     t.add_argument("--drop", type=int, nargs="*", default=[], help="sample numbers to leave out")
     t.add_argument("--save", action="store_true", help=f"save even if RMS is over {TOOL_MAX_RMS_MM:.0f} mm")
     k = sub.add_parser("check")
