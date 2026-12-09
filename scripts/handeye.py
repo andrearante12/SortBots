@@ -980,6 +980,61 @@ def take_sample(a, cam, bus, samples, arm_held, lock=contextlib.nullcontext()):
     return f"sample {len(samples)} taken (jitter {spread:.1f} mm)"
 
 
+# The 2026-12-08 effector (hardware Updated_Arm_end.3mf): the magnet's M4 hole is 66 mm off the
+# roll axis, measured in the CAD. The fit holds it unless --fit-radius.
+TOOL_RADIUS_M = 0.066
+TOOL_MAX_RMS_MM = 8.0   # as OFFSETS_MAX_RMS_MM: a doubtful fit doesn't get to move every pick
+
+
+def cmd_tool(a):
+    """Fit the off-axis effector (angle about the roll axis, length down it) from touch samples
+    taken WITH IT ON, the head camera held: writes so101_kin.TOOL_FILE and the camera model's
+    magnet length. Old samples were taken with the on-axis magnet, hence --since."""
+    path = calib_dir() / "handeye_samples.json"
+    samples = json.loads(path.read_text()) if path.is_file() else []
+    since = time.mktime(time.strptime(a.since, "%Y-%m-%dT%H:%M" if "T" in a.since else "%Y-%m-%d"))
+    idx = [i for i, s in enumerate(samples)
+           if s.get("kind") == "touch" and s.get("t", 0) >= since and i not in set(a.drop)]
+    if len(idx) < 3:
+        raise SystemExit(f"{len(idx)} touch samples since {a.since} in {path}: take 3 or more with the new "
+                         "effector (operator view, Manip, ... > Calibration samples: Look, then Touch), "
+                         "at a few wrist roll angles")
+    use = [samples[i] for i in idx]
+    hc_path = calib_dir() / f"{a.head_id}_camera.json"
+    hc = head_cam.HeadCam.load(hc_path)
+    kin = SO101Kin(tool=None)   # the fit is relative to the bare flange
+    ang, length, radius, err = head_cam.fit_tool(use, kin, hc, a.radius_m, fit_radius=a.fit_radius,
+                                                 length_m=hc.magnet_m)
+    rolls = sorted({round(s["arm_deg"][4]) for s in use})
+    for i, s, e in zip(idx, use, err):
+        flag = "  <-- outlier? (--drop it)" if e > max(3 * float(np.median(err)), 8.0) else ""
+        print(f"  {i:3d} roll {s['arm_deg'][4]:+7.1f}  err {e:5.1f} mm{flag}")
+    rms = float(np.sqrt(np.mean(err ** 2)))
+    print(f"{len(use)} samples, wrist roll at {rolls} deg")
+    print(f"magnet face: {radius * 1000:.1f} mm off the roll axis at {math.degrees(ang):+.1f} deg (flange frame, "
+          f"roll 0), {length * 1000:.1f} mm down it; RMS {rms:.1f} mm, max {err.max():.1f} mm")
+    if len(rolls) < 2:
+        print("all at one roll angle: the angle is still fitted, but a few touches at other rolls check it")
+    if rms > TOOL_MAX_RMS_MM and not a.save:
+        print(f"NOT saved: RMS over {TOOL_MAX_RMS_MM:.0f} mm (drop outliers, or --save to keep it anyway)")
+        return
+    out = so101_kin.TOOL_FILE
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if out.is_file():
+        out.with_suffix(f".backup-{stamp}.json").write_text(out.read_text())
+    out.write_text(json.dumps({"radius_m": radius, "angle_deg": math.degrees(ang), "length_m": length,
+                               "from": "handeye tool", "n": len(use), "rms_mm": rms, "saved": time.ctime()},
+                              indent=2))
+    print("saved", out)
+    # The pick reads the face's length from the camera model (p[14], hc.magnet_m), so it moves too.
+    hc_path.with_suffix(f".backup-{stamp}.json").write_text(hc_path.read_text())
+    d = json.loads(hc_path.read_text())
+    hc.p[14] = length
+    d.update(hc.to_dict())
+    hc_path.write_text(json.dumps(d, indent=2))
+    print("saved", hc_path, f"(magnet length {length * 1000:.1f} mm). `scripts/calibration.sh save` and commit both")
+
+
 # A fit worse than this doesn't get to rewrite the arm model: the offsets reach teleop and IK.
 # A 28.6 mm fit (two bad touches) did, 2026-11-11.
 OFFSETS_MAX_RMS_MM = 8.0
@@ -2814,6 +2869,15 @@ def main(argv=None):
                    help=f"save the arm joint offsets even if RMS is over {OFFSETS_MAX_RMS_MM:.0f} mm")
     s.add_argument("--no-offsets", action="store_true",
                    help="don't fit the arm's joint offsets (lift/elbow/wrist zero vs the URDF's)")
+    t = sub.add_parser("tool", help="fit the off-axis end effector from touch samples taken with it on")
+    t.add_argument("--since", required=True,
+                   help="only samples from this time on (YYYY-MM-DD or YYYY-MM-DDTHH:MM, local): "
+                        "the ones taken with the new effector")
+    t.add_argument("--radius-m", type=float, default=TOOL_RADIUS_M,
+                   help=f"magnet off the roll axis, m (CAD {TOOL_RADIUS_M}); held unless --fit-radius")
+    t.add_argument("--fit-radius", action="store_true", help="fit the radius too")
+    t.add_argument("--drop", type=int, nargs="*", default=[], help="sample numbers to leave out")
+    t.add_argument("--save", action="store_true", help=f"save even if RMS is over {TOOL_MAX_RMS_MM:.0f} mm")
     k = sub.add_parser("check")
     k.add_argument("--marker-id", type=int, default=None, help="the package's marker (default 10)")
     k.add_argument("--head", type=float, nargs=2, metavar=("PAN", "TILT"),
@@ -2863,7 +2927,7 @@ def main(argv=None):
                     help=f"hold the head here (default {PICK_HEAD[0]:.0f}/{PICK_HEAD[1]:.0f}; "
                          f"HOME, the best-calibrated angle, is {HOME_HEAD[0]}/{HOME_HEAD[1]})")
     a = ap.parse_args(argv)
-    {"capture": cmd_capture, "solve": cmd_solve, "check": cmd_check, "view": cmd_view,
+    {"capture": cmd_capture, "solve": cmd_solve, "tool": cmd_tool, "check": cmd_check, "view": cmd_view,
      "pick": cmd_pick}[a.cmd](a)
 
 
