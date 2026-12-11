@@ -517,6 +517,24 @@ def test_confirmed_pick_goes_ahead_once_a_majority_acks():
     assert not net.robots[1].alloc.committed(1)  # but the item isn't on board yet
 
 
+def test_a_task_won_back_after_a_failed_pick_asks_the_majority_again():
+    # Granted, then the pick failed with nothing on board and the owner
+    # released it (fleet_tasks on FAILED). A stale grant let the next win pick
+    # with no acks, and kept an isolated owner on the task at lease loss.
+    net = _owned_by_1()
+    _ask(net, 1, 1)
+    net.run(0.2)
+    assert _ask(net, 1, 1) is True
+    net.robots[1].alloc.release(1, net.robots[1].now(net.t))
+    net._flush(1)
+    net.run(3.0)
+    assert net.self_owners(1) == [1]  # the closest robot wins it back
+    assert _ask(net, 1, 1) is False   # asks again instead of picking at once
+    net.run(0.2)
+    assert _ask(net, 1, 1) is True
+    assert len([e for e in net.events("pick_granted") if e["robot_id"] == 1]) == 2
+
+
 def test_no_pick_without_the_majority_knowing():
     # Cut off 0.1 s before the shelf: still "has a quorum" for status_timeout_s,
     # but the pick Claim never reaches anyone, so no ack, so no pick. The owner
@@ -669,3 +687,10 @@ def test_reannounce_does_not_disturb_a_claimed_or_backed_off_task():
     t.state, t.owner, t.rebid_at = OPEN, None, net.t + 60   # e.g. a failed-task backoff
     net.robots[2].alloc.on_announce(GW, 1, (0, 0), (1, 1), net.t)
     assert t.state == OPEN and t.rebid_at == net.t + 60
+
+
+def test_complete_or_release_of_a_forgotten_task_is_ignored():
+    a = Allocator(1, Params(), cost_fn=lambda *a: (1.0, 1.0))
+    a.complete(99, 0.0)
+    a.release(99, 0.0)
+    assert a.out == [] and 99 not in a.tasks

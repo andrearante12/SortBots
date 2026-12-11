@@ -302,6 +302,11 @@ class Allocator:
         self.out.append(m)
         t.next_repeat = now + self.p.ack_repeat_s
 
+    def _drop_pick(self, t: TaskView) -> None:
+        """The task is no longer ours: a later win asks the majority again."""
+        t.on_board = t.pick_granted = False
+        t.pick_acks, t.next_repeat = None, -math.inf
+
     def _missing(self, acks: set, now: float, heard_only: bool = True) -> list:
         """Peers that haven't acked: those heard within status_timeout_s, or
         (heard_only False) every peer ever heard. [] means "nobody known":
@@ -414,6 +419,7 @@ class Allocator:
     def _open_bidding(self, t: TaskView, now: float) -> None:
         t.state, t.bids, t.rebid_at = BIDDING, {}, None
         t.owner, t.owner_cost = None, math.inf
+        self._drop_pick(t)
         t.window_end = now + self.p.bid_window_s
         if not self._can_take_new(now) or t.pickup is None:
             return
@@ -538,6 +544,7 @@ class Allocator:
                 return  # incumbent wins the tie-break; sender will yield when it hears us
             if t.owner == self.id:
                 self._event("task_yielded", now, task_id=t.task_id, to=sender)
+                self._drop_pick(t)
         t.state, t.owner, t.owner_cost, t.last_renew = CLAIMED, sender, cost, now
         t.window_end = t.rebid_at = None
         t.bids = {}
@@ -644,15 +651,20 @@ class Allocator:
         self.on_task_event(self.id, task_id, CANCEL, now)
 
     def complete(self, task_id: int, now: float) -> None:
-        t = self.tasks[task_id]
+        t = self.tasks.get(task_id)
+        if t is None:
+            return  # already forgotten (finished_retention_s): nothing to complete
         t.state, t.finished_at, t.owner_missing = DONE, now, False
         self.out.append({"type": "TaskEvent", "task_id": task_id, "kind": COMPLETE})
         if self.p.confirmed_completes:
             t.done_acks, t.next_repeat = set(), now + self.p.ack_repeat_s
 
     def release(self, task_id: int, now: float) -> None:
-        t = self.tasks[task_id]
+        t = self.tasks.get(task_id)
+        if t is None:
+            return  # already forgotten (finished_retention_s): nothing to release
         t.state, t.owner, t.owner_cost = OPEN, None, math.inf
+        self._drop_pick(t)
         self.out.append({"type": "TaskEvent", "task_id": task_id, "kind": RELEASE})
 
     # ---- timers ----------------------------------------------------------
