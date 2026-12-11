@@ -18,8 +18,12 @@ protocol:
   max_open_bids: 3              # commsim sim_log step 17: unlimited stormed the channel
   # Majority quorum: every node in the fleet list, gateway included (team
   # decision 2026-10-20: no duplicate ownership, even across a split). 3 =
-  # the 2-robot + gateway fleet. Change it with the fleet list: too small and
-  # the cut-off side of a split reclaims; too large and nobody can claim.
+  # the 2-robot + gateway fleet. Too small and the cut-off side of a split
+  # reclaims; too large and nobody can claim. Any value > 0 turns it on, and
+  # fleet_tasks.py then sets the size from the fleet: the sim bringup's
+  # robots + 1, or the bundle's fleet_udp.json (--bundle or
+  # SORTBOTS_FLEET_BUNDLE, e.g. `SORTBOTS_FLEET_BUNDLE=~/.ros/bundle/robot_1
+  # scripts/jetson.sh console`). Without either it stays this value and logs a warning.
   quorum_nodes: 3
   # Team decision 2026-11-17 (commsim protocol.py docstring): the robot waits
   # at the shelf (task_manager AWAIT_PICK) until a majority has acknowledged

@@ -167,6 +167,33 @@ def load_config(path: Path | None = None) -> dict:
     return cfg
 
 
+def fleet_quorum(params: Params, bundle: Path | None = None,
+                 fleet_nodes: int | None = None) -> tuple[bool, str] | None:
+    """Set params.quorum_nodes to the deployed fleet's size, gateway included.
+    The config can't know it, and a value below the fleet lets both halves of
+    a split claim one task (3 robots + gateway left at 3: one peer is a
+    "majority"). `fleet_nodes` (the sim bringup's roster) wins, then the
+    bundle's fleet_udp.json, where every other node is a peer. Only when the
+    config turns the quorum on. Returns (checked, line to log), or None."""
+    cfg_n = params.quorum_nodes
+    if cfg_n <= 0:
+        return None
+    if fleet_nodes is not None:
+        n, src = int(fleet_nodes), "--fleet-nodes"
+    elif bundle is not None:
+        f = Path(bundle) / "fleet_udp.json"
+        n, src = len(json.loads(f.read_text())["peers"]) + 1, str(f)
+    else:
+        return False, (f"quorum_nodes {cfg_n} is the config's, unchecked against the fleet: "
+                       "pass --bundle or set SORTBOTS_FLEET_BUNDLE")
+    if n < 1:
+        raise ValueError(f"{src}: a fleet of {n} nodes")
+    params.quorum_nodes = n
+    if n != cfg_n:
+        return False, f"quorum_nodes {n} from {src}, not the config's {cfg_n}"
+    return True, f"quorum_nodes {n} from {src}"
+
+
 def robot_num(robot_id: str) -> int:
     """robot_0 -> 1, robot_1 -> 2, …; 0 is the gateway."""
     if robot_id.startswith("robot_"):
@@ -932,6 +959,13 @@ def main(argv=None):
     # (scripts/fleet_bridge.sh) passes one.
     parser.add_argument("--state-file", type=Path, default=None,
                         help="gateway: keep open and claimed tasks here across restarts")
+    parser.add_argument("--bundle", type=Path,
+                        default=os.environ.get("SORTBOTS_FLEET_BUNDLE") or None,
+                        help="this host's commsim.hw.deploy folder: quorum_nodes is its "
+                             "fleet_udp.json peers + 1 (default: $SORTBOTS_FLEET_BUNDLE)")
+    parser.add_argument("--fleet-nodes", type=int, default=None,
+                        help="quorum_nodes is this many nodes, gateway included "
+                             "(the sim bringup passes its robots + 1)")
     parser.add_argument(
         "--platform", default=os.environ.get("SORTBOTS_PLATFORM", "sim"),
         help="which platform's waypoint set to read from data/nav_waypoints.json "
@@ -955,6 +989,7 @@ def main(argv=None):
 
     cfg = load_config(args.config)
     params = Params.from_config(cfg)
+    quorum_note = fleet_quorum(params, args.bundle, args.fleet_nodes)
     rid = args.robot_id
 
     # Reliable and deep: a lost Claim or Release costs a lease timeout, and a
@@ -1028,6 +1063,9 @@ def main(argv=None):
                 f"fleet_tasks {role} on {TASKS_TOPIC} (wire id {self.core.num}, "
                 f"{len(self.core.waypoints())} {args.platform} waypoints, "
                 f"sim battery {self.sim_battery})")
+            if quorum_note is not None:
+                checked, line = quorum_note
+                (self.get_logger().info if checked else self.get_logger().warning)(line)
 
         # -- inputs --
         def _on_tasks(self, msg):
