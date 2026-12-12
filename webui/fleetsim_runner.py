@@ -12,6 +12,7 @@ from SETTABLE.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,8 +23,12 @@ from fleetsim import config
 from fleetsim.config import ScenarioError
 
 # fleetsim needs numpy and serve.py doesn't, so a console started from conda
-# would otherwise launch a run that dies on import.
-PYTHON = "/usr/bin/python3"
+# would otherwise launch a run that dies on import. Only conda falls back to
+# the system python3: a hardcoded /usr/bin/python3 broke CI, whose setup-python
+# interpreter has numpy while the runner's system one doesn't (2026-12-12).
+# fleetsim_editor.py uses this constant too.
+PYTHON = ("/usr/bin/python3" if (Path(sys.prefix) / "conda-meta").exists()
+          else sys.executable)
 
 MAX_ROBOTS = 200
 MAX_DURATION_S = 3600.0

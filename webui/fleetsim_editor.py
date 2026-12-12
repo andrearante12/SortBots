@@ -20,8 +20,8 @@ then launches. So:
   * values typed as YAML in the page arrive as {"$yaml": text} and are parsed
     here with safe_load, and only plain data survives anywhere in the body
     (no dates, sets, bytes, NaN or infinity);
-  * the floor is built by a /usr/bin/python3 child (fleetsim/preview.py) with
-    a time and memory limit, one at a time, after its size has been checked.
+  * the floor is built by a child interpreter (fleetsim/preview.py, see PYTHON)
+    with a time and memory limit, one at a time, after its size has been checked.
 
 Saving keeps the file's leading comment block (headers carry the scenario's
 rationale, and a YAML round trip drops every comment), and copies each
@@ -48,9 +48,9 @@ from fleetsim import config
 from fleetsim.config import ScenarioError
 from simtest import metrics as metrics_lib
 from simtest import world as world_lib
-
-# fleetsim needs numpy and serve.py doesn't (fleetsim_runner.PYTHON).
-PYTHON = "/usr/bin/python3"
+# fleetsim needs numpy and serve.py doesn't; fleetsim_runner.PYTHON picks an
+# interpreter that has it (conda's would die on import).
+from fleetsim_runner import PYTHON
 MARKER = "$yaml"
 MAX_BODY_BYTES = 512 * 1024
 MAX_TEXT = 8000            # any one string, the description and header included
