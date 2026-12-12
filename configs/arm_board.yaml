@@ -121,7 +121,8 @@ pick:
   # Now one spot, the basket's centre, the halves' midpoint (asked for 2026-11-30, package tasks
   # carry one box at a time). A second box is set down on the first (place_hover lands on it);
   # with one spot there is no basket look first (place_look needs two).
-  place_spots_cm: [[0.4, 7.75]]
+  # +2 cm left (asked for 2026-12-12, the place pose re-taught for the off-axis effector).
+  place_spots_cm: [[0.4, 9.75]]
   # Let go this high over the basket floor's place pose (cm): the hover's 6 cm dropped the boxes
   # too far (asked for lower, 2026-11-29).
   place_release_cm: 2.0
