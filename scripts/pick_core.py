@@ -504,7 +504,7 @@ class MarkerDetector:
                     n = self.face_normal_ransac(depth, min(u, ut) - r_px, max(u, ut) + r_px,
                                                 min(v, vt) - r_px, max(v, vt) + r_px, K)
                 if n is not None:
-                    R = head_cam.align_z(R, n)
+                    R = head_cam.align_z_facing(R, n, centre)
                 m["normal"] = [float(x) for x in R[:, 2]]
                 m["centre"], m["R"] = [float(x) for x in centre], R.tolist()
                 m["target_pt"] = [float(x) for x in np.asarray(centre) + R @ tim]
