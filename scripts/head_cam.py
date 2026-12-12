@@ -367,6 +367,31 @@ def align_z(R, n):
     return (np.eye(3) + k + k @ k / (1 + c)) @ R
 
 
+def align_z_facing(R, n, centre):
+    """align_z, with the depth plane's normal turned toward the camera first (the camera sits at
+    the optical frame's origin; `centre` is the marker there). align_z takes the normal's sign
+    from the marker's own PnP z, and a small marker seen obliquely can have that z more than 90
+    deg out (IPPE's other solution, or plain tilt error): the good depth normal then came out
+    flipped, pointing away from the camera, and the pick refused the lock as a misread ("face
+    turned 135 deg away", box 6's side marker, 2026-12-08). A face the camera sees faces it, so
+    that is the sign. Where PnP's z agrees with it, this is align_z exactly; where it doesn't,
+    the frame is rebuilt on the normal, keeping the marker's in-plane x (its rotation in the
+    image, which even a small marker gets right) projected onto the face."""
+    n = np.asarray(n, float)
+    n = n / np.linalg.norm(n)
+    if float(np.dot(n, -np.asarray(centre, float))) < 0:
+        n = -n
+    if float(np.dot(R[:, 2], n)) >= 0:
+        return align_z(R, n)
+    x = R[:, 0] - np.dot(R[:, 0], n) * n
+    if np.linalg.norm(x) < 1e-6:   # x along the normal: the marker's y carries the in-plane turn
+        y = R[:, 1] - np.dot(R[:, 1], n) * n
+        y /= np.linalg.norm(y)
+        x = np.cross(y, n)
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(n, x), n])
+
+
 # -- picking: the magnet straight down on a point -----------------------------------------------
 DOWN_W = 0.2  # metres of position error one radian of tool tilt is worth in ik_down
 
