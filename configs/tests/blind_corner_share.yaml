@@ -88,7 +88,10 @@ metrics:
     params: {robots: [robot_0]}
   - metric: reaction
     id: reaction_early
-    params: {robots: [robot_0], threat_range_m: 6.0, threat_ttc_s: 8.0}
+    # conflict_margin_m 1.0: unbraked, the worker clears robot_0's line about
+    # 1.2 m ahead of it, which the stock 0.3 m margin does not call a collision
+    # course, so no encounter opened in either arm (6 runs, 2026-12-12).
+    params: {robots: [robot_0], threat_range_m: 6.0, threat_ttc_s: 8.0, conflict_margin_m: 1.0}
   - metric: run_stats
 
 record: [dyn, trk]
