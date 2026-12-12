@@ -222,6 +222,12 @@ function startFakeWorker() {
       });
       return;
     }
+    if (url.pathname.startsWith(`/splats/${MAP}/`) && url.pathname.endsWith('.labels')) {
+      // splat/hide.py's labels of the one-gaussian file: that gaussian is a chair.
+      const body = Buffer.from([1]);
+      res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream', 'Content-Length': body.length });
+      return res.end(body);
+    }
     if (url.pathname.startsWith(`/splats/${MAP}/`)) {
       worker.splatRequests.push(url.pathname);
       const body = url.pathname.includes('sided') ? ONE_SIDED : url.pathname.endsWith('.clean.splat') ? SPLAT.subarray(0, 32 * N_CLEAN) : SPLAT;
@@ -472,6 +478,27 @@ async function browserChecks() {
   await pickJob('plain');
   const pf = await lookFrom(6), pb = await lookFrom(-2);
   check('a splat not marked sided is drawn from both sides', pf > 200 && pb > 200, `${pf} / ${pb} red px`);
+
+  // C4. a splat the worker labelled (splat/hide.py): one Hide button per class, which takes
+  // that class out of the picture and puts it back, with no new download.
+  const hideBtn = `document.querySelector('#splat-hide button[data-cls="chair"]')`;
+  check('no Hide button for a splat without classes', await page.eval(`document.getElementById('splat-hide').hidden`));
+  worker.splats.unshift({ ...worker.splats[0], job: `${MAP}-hideable`, url: `/splats/${MAP}/${MAP}-hideable-sided.splat`,
+    clean_url: `/splats/${MAP}/${MAP}-hideable-sided.clean.splat`, clean_gaussians: 1, clean_sided: false,
+    classes: ['chair'], clean_labels_url: `/splats/${MAP}/${MAP}-hideable-sided.clean.labels` });
+  await page.eval(`localStorage.removeItem('sortbots.splatHide')`);
+  await pickJob('hideable');
+  await waitFor(() => page.eval(`!!${hideBtn}`), { what: 'the Hide chairs button' });
+  check('a labelled splat is drawn whole until asked', (await lookFrom(6)) > 200);
+  const before = worker.splatRequests.length;
+  await page.eval(`${hideBtn}.click()`);
+  await sleep(700);
+  check('Hide chairs takes the chair out', (await page.eval(RED)) === 0 && (await page.eval(`${hideBtn}.getAttribute('aria-pressed')`)) === 'true');
+  await page.eval(`${hideBtn}.click()`);
+  await sleep(700);
+  check('...and puts it back, without loading the splat again', (await page.eval(RED)) > 200 && worker.splatRequests.length === before);
+  await pickJob('plain');
+  check('the button goes with the splat that has the class', await page.eval(`document.getElementById('splat-hide').hidden`));
 
   // D. back to the point cloud: splat hidden, polls stop, the cloud subscribed again.
   await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);

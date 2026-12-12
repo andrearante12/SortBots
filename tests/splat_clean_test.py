@@ -429,3 +429,38 @@ def test_build_marks_sides_only_when_the_job_has_its_cameras(tmp_path):
     assert s["sided"] == 1 and C.side_vectors(out)[0, 2] > 0.98        # the floor faces up
     assert json.loads((tmp_path / C.INFO_NAME).read_text())["sided"] == 1
     assert C.build(tmp_path, {**NO_FILL, "sided": False}, log=lambda m: None)["sided"] == 0
+
+
+# --- a job splat/fill.py has trained on painted views -----------------------------------
+
+def filled(job_dir, cams):
+    (job_dir / "fill").mkdir()
+    (job_dir / "fill" / "views.json").write_text(json.dumps({"c2w": np.asarray(cams).tolist()}))
+
+
+def test_painted_views_count_as_cameras_for_the_side(tmp_path):
+    real = camera((1.0, 0.5, 0.5), (0.5, 0.5, 0.5))
+    (tmp_path / "keyframe_poses.json").write_text(json.dumps([real.tolist()]))
+    assert len(C.read_cameras(tmp_path)) == 1 and C.fill_cameras(tmp_path) is None
+    filled(tmp_path, [camera((0.0, 0.5, 0.5), (0.5, 0.5, 0.5))])
+    assert len(C.read_cameras(tmp_path)) == 2
+    assert len(C.read_cameras(tmp_path, fill=False)) == 1      # what fill.py itself plans from
+    # a wall the robot saw from +x and a painted view showed from -x has no hidden side
+    _, n = C.sides(wall((0.5, 0.5, 0.5)), C.read_cameras(tmp_path))
+    assert n == 0
+    _, n = C.sides(wall((0.5, 0.5, 0.5)), C.read_cameras(tmp_path, fill=False))
+    assert n == 1
+
+
+def test_a_filled_job_keeps_what_is_a_little_further_from_the_cubes(tmp_path):
+    write_drop(tmp_path, floor_cubes())
+    back = gaussian((0.5, 0.5, 0.25))            # 25 cm over the floor's cubes: the back of something
+    far = gaussian((0.5, 0.5, 0.60))             # nothing measured anywhere near
+    under = gaussian((0.5, 0.5, -0.25))          # under the floor: the wider reach is not a taller band
+    np.concatenate([gaussian(ON_FLOOR), back, far, under]).tofile(tmp_path / "model.splat")
+    s = C.build(tmp_path, NO_FILL, log=lambda m: None)
+    assert s["kept"] == 1 and "filled" not in s
+    filled(tmp_path, [camera((1.0, 0.5, 0.5), (0.5, 0.5, 0.5))])
+    s = C.build(tmp_path, NO_FILL, log=lambda m: None)
+    assert s["kept"] == 2 and s["filled"] is True
+    assert s["removed"]["near"] == 1 and s["removed"]["band"] == 1

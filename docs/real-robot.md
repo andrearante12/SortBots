@@ -328,8 +328,8 @@ Without a workstation, the default `--slam-role all` maps on the Jetson at `nice
 
 Since 2026-12-02 visual odometry runs on the Orin's GPU by default, with the person
 detector on (`odometry: cuvslam`, `dynamic_seg: model` in `webui/session.py`'s real
-defaults). Scenario `real_tasks_cpu` brings back the earlier setup, with CPU odometry
-(`rgbd_odometry`) and the detector off, for comparison or as a fallback. If the host
+defaults; the detector is off by default again since 2026-12-08). The launch form's
+Advanced → Odometry → CPU brings back `rgbd_odometry`, for comparison or as a fallback. If the host
 server isn't up, `run_robot.sh` falls back to `rgbd_odometry` and says so. Running
 `run_robot.sh` by hand still defaults to CPU odometry; pass `--odometry cuvslam`.
 `nodes/gpu_odometry.py` replaces `rgbd_odometry` in the container. It publishes the
@@ -428,7 +428,7 @@ its own TF listener and DDS participant, where one composed container would do.
 - Wheel odometry from the base driver (`odom`): the base drives open-loop today, and
   Nav2's odometry is RTAB-Map's visual odometry alone.
 - An MPU6050 driver feeding `imu_filter_madgwick`.
-- cuVSLAM on the D435: the default, but benched offline only (above). Compare against `real_tasks_cpu`.
+- cuVSLAM on the D435: the default, but benched offline only (above). Compare against Odometry → CPU in the launch form.
 - Mesh radios (see [Fleet comms](commsim.md)).
 
 ## The arm, pick and place, and the Robot view on the Jetson
@@ -649,8 +649,57 @@ under the NVIDIA Open Model License. If the host is off or the step fails, the j
 still finishes with the splat as trained, and the job log says so. The drop model is
 built before any of this and never sees a painted pixel.
 
+**Fill (optional): NVIDIA GEN3C.** The head camera is level and at one height, so a table
+is only ever seen from the aisle, at eye level. From above or from its far side the splat
+is smear, Clean can only hide it, and Refine only repaints views a step off the path.
+`scripts/splat.sh build NAME --fill` (or `fill.enabled`) adds a last stage (`splat/fill.py`)
+that puts something there: [GEN3C](https://github.com/nv-tlabs/GEN3C), a video diffusion
+model, is given a camera path that starts on a real keyframe (its photo is the first
+frame), backs off, climbs 2.6 m and swings 35 degrees round what the keyframe was looking
+at, with the cleaned splat rendered along it as "what is known". It paints the 121 frames;
+the splat is then trained on them beside the real keyframes, and cleaned again. Which
+keyframes start a clip is planned from the drop model: the things standing on the floor,
+each looked at from as many quarters of the compass as a path can reach, up to
+`fill.max_clips`.
+
+| | |
+|---|---|
+| From where a clip looked | a table goes from smear to a flat top with separate chairs round it; desks along a wall become legible (seh6040_4, 2026-12-07) |
+| From where none did | unchanged |
+| Time | ~26 min a clip on the Jetson Thor, 12 clips by default: an overnight job, and the worker's queue waits behind it |
+| The whole room | 12 clips, 5 h 30 min: the middle of the room (its table, the desk rows round it) is sharper, the far walls are as they were. 26.96 to 27.09 dB on the real keyframes (seh6040_4, 2026-12-09) |
+| Cost | ~0.3 dB on the real keyframes after two clips (26.96 to 26.70) |
+| What it is | a guess. A painted wall or door was never measured. It is in the splat only: the drop model, its surfaces and every click stay on measured depth |
+
+The fill changes only what the robot saw from close by: the floor cells that
+`fill.close_views` (5) keyframes measured within `fill.close_m` (2 m), about 65 m2 of
+seh6040_4. A painted pixel counts only there and inside the splat's own outline in that
+view, and outside those cells the gaussians are put back as they were trained. Without
+that the clutter along the far walls, seen from across the room and spikes in the splat,
+came out bigger and spikier than before the fill: the video model paints what it is shown
+solid, past the walls it makes things up, and 30,000 more steps sharpen spikes by
+themselves (2026-12-09, three runs).
+
+Clean treats a filled job a little differently: the painted views count as cameras when
+it works out which side a gaussian was seen from (or it would hide the fill again), and
+`clean.fill_margin_m` (0.30) replaces `margin_m` for how far from a measured cube a
+gaussian may be, so the back of a thing measured from the front stays and a wall painted
+where no depth ever was still goes. The trained model is kept as `model.prefill.ply` /
+`.splat` in the job; copying both back over `model.ply` / `model.splat` and running
+`scripts/splat.sh clean NAME` undoes the fill.
+
+GEN3C runs where Fixer does (`SORTBOTS_FIXER_HOST`, same directory and container). Set
+it up once from the workstation with `scripts/gen3c.sh install` (~31 GB there, no login;
+`scripts/gen3c.sh status` checks it). It needs ~47 GB of memory for a clip, one clip at
+a time. A clip that fails (the host is off, SSH wants re-authenticating) is skipped and the
+rest go on; a job whose fill fails keeps the splat it had. Clips already painted are kept
+in the job's `fill/`, so a run that was stopped picks up where it was:
+`scripts/splat.sh fill NAME --dataset DIR` runs the stage by hand on the newest job, for
+which the job's keyframe set must still exist (`worker.keep_dataset`; the worker deletes
+it otherwise, which is why the usual way in is `build --fill`).
+
 ```bash
-/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine (no GPU)
+/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine, fill (no GPU)
 node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
 node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
 ```
@@ -698,6 +747,32 @@ and why it is still off by default:
 - PSNR reads higher (29.6) only because masked pixels count as perfect.
 
 `python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
+
+### Hide chairs: a toggle, not a rebuild
+
+Masking takes chairs out for good. `scripts/splat.sh build NAME --hide` (one job) or
+`hide.enabled: true` (every job) trains the splat with the chairs in, and labels which
+gaussians are one (`splat/hide.py`). The Splat view then shows a **Hide chairs** button
+beside Clean / Raw: pressed, every chair is left out of the picture; pressed again, they
+are back. Nothing is downloaded or rebuilt either way, and the choice is kept across
+splats and reloads.
+
+The labels come from the same detector, SAM and 3D vote as the masks: a 5 cm cube that
+was inside a chair's mask in a quarter of the keyframes that saw it is a chair
+(`classes.bin` in the job), and a gaussian within 7.5 cm of such a cube takes the class
+(`model.labels`, `model.clean.labels`: one byte per gaussian). They hang on position
+alone, so Clean and Fill write them again whenever they rewrite a splat, without the
+keyframes. `hide.classes` lists what gets a button (`[chair]`); a class that is also
+masked in the same build has nothing left to hide.
+
+Run on seh6040_4, 2026-12-08 (`python3 splat/hide.py JOB --dataset DIR` on a copy of the
+unmasked job, 3 min 20 s on CPU): 817 chair detections, 69,062 cubes, 194,783 of the
+572,729 cleaned gaussians labelled. Hidden, the chairs are gone and the desks, floor and
+walls stay. What is left: a hole or a dark smudge in the floor where a chair stood (no
+camera saw under it), a few yellow specks, and rougher desk edges behind them.
+
+It needs the same models and packages as masking. If they are missing the job log says
+so and the splat has no button. The Drop point backdrop always shows the whole room.
 
 ### Drop point: a clean 3D model to click a drop on
 

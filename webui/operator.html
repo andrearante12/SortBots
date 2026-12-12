@@ -459,6 +459,7 @@
   #map-layers .layerbtn.on { color: var(--ink); font-weight: 600; }
   #map-layers .layerbtn[data-layer="people"].on::before { background: #e5484d; border-color: #e5484d; }
   #map-layers .layerbtn[data-layer="costmap"].on::before { background: #8a5cf0; border-color: #8a5cf0; }
+  #map-layers .layerbtn[data-layer="gcostmap"].on::before { background: #b9a2f5; border-color: #8a5cf0; }
   #map { width: 100%; height: 100%; display: block; cursor: crosshair; touch-action: none; }
   .float { position: absolute; background: var(--float); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 8px var(--shadow); }
   #tools button { padding: 5px 11px; font-size: .95rem; line-height: 1.2; }
@@ -516,6 +517,9 @@
   #cloud .cl-bar select { padding: 3px 6px; max-width: 220px; }
   #splat-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   #splat-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  #splat-hide { display: inline-flex; gap: 6px; }
+  #splat-hide[hidden] { display: none; }
+  #splat-hide .btn[aria-pressed="true"] { background: var(--accent, #f5a524); color: #111; border-color: transparent; }
   #splat-status:empty, #splat-msg:empty { display: none; }
   #splat-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   #splat-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
@@ -526,6 +530,7 @@
      at the clicked surface, and a hint on the dark scene. */
   #drop3d-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   #drop3d-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  #drop3d-nochairs-l { display: inline-flex; align-items: center; gap: 4px; font-size: .8rem; color: var(--muted); white-space: nowrap; }
   #drop3d-status:empty, #drop3d-msg:empty { display: none; }
   #drop3d-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   #drop3d-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
@@ -1050,6 +1055,7 @@
   <div id="map-layers" class="float" role="group" aria-label="Map layers">
     <button type="button" class="layerbtn" data-layer="people" aria-pressed="false" title="People: where the segmenter sees movers now, red, fading over 3 s so old positions clear. Kept out of the SLAM map on purpose. Needs dynamic_seg">People</button>
     <button type="button" class="layerbtn" data-layer="costmap" aria-pressed="false" title="Costmap: Nav2's local costmap (raw depth, people included), what the planner avoids right now. Violet: solid = obstacle, faint = keep-out margin">Costmap</button>
+    <button type="button" class="layerbtn" data-layer="gcostmap" aria-pressed="false" title="Whole map: Nav2's global costmap, the whole map (a saved one on a read-only run) with its keep-out margins: everywhere the planner can and can't route. Needs navigation on; refreshed every 5 s">Whole map</button>
   </div>
   <!-- The 3D view (operator_cloud.js): the live fused point cloud, or a Gaussian splat of
        a SAVED map, trained after the run by the splat worker on the workstation's GPU
@@ -1069,6 +1075,7 @@
         </div>
         <span class="sep" aria-hidden="true"></span>
         <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a drop model from"></select>
+        <label id="drop3d-nochairs-l" title="Offer only tops 0.6 m or more over the floor: chair seats (about 0.45 m) are left out, lab benches and tables (0.75 m and up) stay. Applies to the next Build"><input type="checkbox" id="drop3d-nochairs">No chairs</label>
         <button type="button" class="btn small" id="drop3d-build" title="Build a drop model from this saved map on the splat worker (about a minute, no GPU)">Build</button>
         <span class="sep" aria-hidden="true"></span>
         <button type="button" class="btn small" id="drop3d-wp" aria-pressed="false" title="Add a waypoint: click the floor where the robot should stand, drag to set its heading, then pick a nearby surface for it to place on">+ Waypoint</button>
@@ -1081,6 +1088,7 @@
           <button type="button" data-c="clean" class="active" title="Floaters and fog removed: only gaussians on surfaces the map's depth confirms (splat/clean.py)">Clean</button>
           <button type="button" data-c="raw" title="The splat as trained. Includes surfaces the depth camera missed (glass, shiny or far things), and the floaters">Raw</button>
         </div>
+        <span id="splat-hide" role="group" aria-label="Hide a class of things" hidden></span>
         <span class="sep" aria-hidden="true"></span>
         <select id="splat-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a splat from"></select>
         <button type="button" class="btn small" id="splat-build" title="Train a splat from this saved map on the workstation's GPU (a few minutes)">Build</button>
@@ -1245,6 +1253,11 @@
              scenarios.js still drives #lf-preset, so it stays in the DOM, hidden;
              presets remain one command away (scripts/sim_ctl.sh start NAME). -->
         <select id="lf-preset" hidden></select>
+        <!-- On the fleet hub only (webui/hub.py): which robot's own console this form drives. -->
+        <div class="lf-row" id="lf-robot-row" hidden>
+          <span class="lf-k">Robot</span>
+          <select id="lf-robot" title="The robot to start or stop. Its own console runs its stack; the hub passes this form to it"></select>
+        </div>
         <p id="lf-preset-note" class="lf-note"></p>
         <div class="lf-row" data-field="scene">
           <span class="lf-k">Environment</span>
@@ -1275,8 +1288,45 @@
           <span class="lf-k">Exploration</span>
           <label class="lf-check" title="The explorer always runs. Checked: it starts driving to unexplored frontiers as soon as the sim is up. Unchecked: it waits — start it any time with the Explore button or X+click on the map."><input type="checkbox" id="lf-explore"> explore on start</label>
         </div>
+        <!-- The robot stack's switches (real only, webui/session.py REAL_STACK_KEYS, 2026-12-08):
+             what used to take a dozen real_* presets, one control each. -->
+        <div class="lf-row" data-field="nav">
+          <span class="lf-k">Robot stack</span>
+          <label class="lf-check" title="Nav2, the frontier explorer and the task stack: click-to-go, Explore, Guide and queued tasks. Off: SLAM and driving by hand only, and the most CPU left for mapping"><input type="checkbox" id="lf-nav"> navigation</label>
+          <label class="lf-check" data-field="lean" title="The CPU to SLAM: no camera overlays (depth colours, keypoints, obstacle boxes), no live 3D cloud, and no task stack (Explore and Guide still work). Load ~5 instead of 12-14 on the Orin. For mapping and exploring runs"><input type="checkbox" id="lf-lean"> lean</label>
+        </div>
+        <div class="lf-row" data-field="dynamic_seg">
+          <span class="lf-k">People filter</span>
+          <div class="seg lf-seg" id="lf-dynamic_seg">
+            <button type="button" data-v="off" title="No segmenter. People who walk past end up in the map">Off</button>
+            <button type="button" data-v="query" title="The segmenter only answers the Drop tool's table questions; nothing is masked from the map. Little CPU">Tables only</button>
+            <button type="button" data-v="model" title="Masks people (and carts, ...) out of the map, and finds tables. About +7 load on the Orin, and not yet checked after the 2026-12-08 fix for boxes left on monitors">People + tables</button>
+          </div>
+        </div>
         <details id="lf-advanced">
           <summary>Advanced</summary>
+          <div class="lf-row" data-field="odometry">
+            <span class="lf-k">Odometry</span>
+            <div class="seg lf-seg" id="lf-odometry">
+              <button type="button" data-v="cuvslam" title="cuVSLAM on the Jetson's GPU (falls back to the CPU when the host's server is down)">GPU</button>
+              <button type="button" data-v="rtabmap" title="RTAB-Map's rgbd_odometry on the CPU: about half a core more">CPU</button>
+            </div>
+          </div>
+          <div class="lf-row" data-field="camera_fps">
+            <span class="lf-k">Camera</span>
+            <div class="seg lf-seg" id="lf-camera_fps">
+              <button type="button" data-v="15" title="15 fps: the D435's rate with Nav2 up">15 fps</button>
+              <button type="button" data-v="30" title="30 fps: half the turn between frames for odometry and loop matching, and twice the bag. For recording runs">30 fps</button>
+            </div>
+          </div>
+          <div class="lf-row" data-field="slam_role">
+            <span class="lf-k">SLAM on</span>
+            <div class="seg lf-seg" id="lf-slam_role">
+              <button type="button" data-v="all" title="Map on the Jetson">Robot</button>
+              <button type="button" data-v="robot" title="Map on the workstation from the robot's keyframe stream (the workstation's SLAM server must be up)">Workstation</button>
+            </div>
+            <label class="lf-check" data-field="fleet_tasks" title="The fleet task auction without navigation: the robot bids and the gateway's board shows it win; nothing drives the task. Navigation runs it anyway"><input type="checkbox" id="lf-fleet_tasks"> fleet auction</label>
+          </div>
           <div class="lf-row">
             <label class="lf-check" data-field="headless" title="No Isaac window; the dashboard, map and cameras all still work"><input type="checkbox" id="lf-headless"> headless</label>
             <label class="lf-check" data-field="chase_cam" title="Cosmetic 3rd-person view. Each one is another render product: ~30% of real-time factor (0.47x -> 0.33x, scripts/bench_sim.sh)"><input type="checkbox" id="lf-chase_cam"> chase cam</label>

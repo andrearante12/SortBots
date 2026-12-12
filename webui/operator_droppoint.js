@@ -36,6 +36,10 @@
 
   const BIN_STRIDE = 10;           // splat/dropmodel.py BIN_DTYPE: int16 x3, uint8 rgb, pad
   const POLL_MS = 3000;
+  // "No chairs": a build that offers only tops from this height up (splat/worker.py
+  // MIN_HEIGHT_RANGE). Chair seats sit 0.43-0.55 m, lab benches 0.75-0.9 m (seh5040, 2026-12-08).
+  const NO_CHAIRS_MIN_HEIGHT = 0.6;
+  const NO_CHAIRS_KEY = "sortbots.dropNoChairs";
   const TERMINAL = ["done", "failed", "cancelled"];
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
   const SURF = 0x2bb3a3, SURF_HOVER = 0x6ff2df; // teal on the dark scene, brighter under the pointer
@@ -215,7 +219,22 @@
       }
     }
 
+    // The map the running session uses (/api/session map_name, a saved map only). When a session
+    // starts on a map, the view switches to that map's model once, and Build offers that map;
+    // picking another model afterwards sticks (2026-12-08: the Session panel's map and this
+    // picker were unrelated, so a run on seh3040 still showed whichever map was last opened).
+    let followedMap = null;
+    async function sessionMap() {
+      try {
+        const s = await (await fetch("/api/session", { cache: "no-store" })).json();
+        return ["starting", "running"].includes(s.state) ? s.map_name || null : null;
+      } catch (e) { return null; }
+    }
+
     async function refreshLists() {
+      const live = await sessionMap();
+      const follow = !!live && live !== followedMap;
+      if (live) followedMap = live;
       let drops;
       try { ({ drops } = await (await wfetch("/api/drops")).json()); } catch (e) { setReachable(false, e); return false; }
       setReachable(true);
@@ -232,6 +251,9 @@
         const o = document.createElement("option");
         o.value = ""; o.textContent = "(no models yet)";
         ui.pick.appendChild(o);
+      } else if (follow && [...ui.pick.options].some((o) => o.dataset.map === live)) {
+        ui.pick.value = [...ui.pick.options].find((o) => o.dataset.map === live).value; // newest first
+        remember();
       } else if (keep && [...ui.pick.options].some((o) => o.value === keep)) ui.pick.value = keep;
       else {
         // First load: the newest model OF THE MAP last looked at, not the newest of any map
@@ -253,10 +275,16 @@
         const o = document.createElement("option");
         o.value = ""; o.textContent = "(no saved maps)";
         ui.mapSel.appendChild(o);
-      } else if (keepMap && maps.some((m) => m.name === keepMap)) ui.mapSel.value = keepMap;
+      } else if (follow && maps.some((m) => m.name === live)) ui.mapSel.value = live;
+      else if (keepMap && maps.some((m) => m.name === keepMap)) ui.mapSel.value = keepMap;
       ui.mapSel.disabled = !maps.length;
       ui.build.disabled = !maps.length;
-      if (!model) {
+      if (follow && !drops.some((d) => d.map === live)) {
+        const note = maps.some((m) => m.name === live)
+          ? `No drop model of ${live} yet, the map this run uses. Press Build (about a minute).`
+          : `This run uses ${live}, which isn't in this machine's saved maps, so no model can be built here.`;
+        if (!model) message(note); else status(`${live}: no drop model yet`, note);
+      } else if (!model) {
         message(drops.length ? "" : maps.length
           ? "No drop model yet. Pick a saved map and press Build (about a minute)."
           : "No drop model yet, and no saved map to build one from. Save a map first.");
@@ -938,15 +966,17 @@
     async function build() {
       const map = ui.mapSel.value;
       if (!map) return;
+      const noChairs = !!(ui.noChairs && ui.noChairs.checked);
       ui.build.disabled = true;
       try {
         const base = await hooks.workerUrl();
         const job = await (await wfetch("/api/jobs", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ map, source: hooks.sourceFor(base), kind: "drop" }),
+          body: JSON.stringify({ map, source: hooks.sourceFor(base), kind: "drop",
+            ...(noChairs ? { min_height: NO_CHAIRS_MIN_HEIGHT } : {}) }),
         })).json();
         seen.set(job.id, job.state);
-        status(`${map}: queued`);
+        status(`${map}: queued${noChairs ? ", no chairs" : ""}`);
       } catch (e) {
         status("build refused", String(e.message || e));
       } finally {
@@ -955,6 +985,12 @@
     }
     ui.pick.addEventListener("change", () => { remember(); loadPicked(); });
     ui.build.addEventListener("click", build);
+    if (ui.noChairs) {
+      try { ui.noChairs.checked = localStorage.getItem(NO_CHAIRS_KEY) === "1"; } catch (e) { /* private mode */ }
+      ui.noChairs.addEventListener("change", () => {
+        try { localStorage.setItem(NO_CHAIRS_KEY, ui.noChairs.checked ? "1" : "0"); } catch (e) { /* private mode */ }
+      });
+    }
 
     function show() {
       active = true;
@@ -969,7 +1005,8 @@
         refreshLists().then((ok) => { if (ok && active) loadPicked(); });
         poll();
         timer = setInterval(poll, POLL_MS);
-      }
+      } else refreshLists().then((ok) => { if (ok && active) loadPicked(); }); // a session may have started on another map
+      
       hooks.requestRender();
     }
     function hide() {
