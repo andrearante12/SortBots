@@ -166,6 +166,7 @@ case "${1:-}" in
       -e ROS_STATIC_PEERS="${SORTBOTS_WORKSTATION:-}" \
       -e FASTRTPS_DEFAULT_PROFILES_FILE="$REPO_ROOT/configs/dds/fastdds_large_shm.xml" \
       -e SORTBOTS_PLATFORM=real \
+      -e SORTBOTS_FLEET_BUNDLE="${SORTBOTS_FLEET_BUNDLE:-}" \
       -v "$HOME/.ros:$HOME/.ros" \
       -v "$REPO_ROOT:$REPO_ROOT" \
       "${TAILSCALE_MOUNTS[@]}" \

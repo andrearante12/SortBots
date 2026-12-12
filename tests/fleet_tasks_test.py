@@ -848,3 +848,29 @@ def test_sim_gateway_without_a_state_file_writes_nothing(tmp_path, monkeypatch):
     bus.request()
     bus.run(3.0)
     assert list(tmp_path.iterdir()) == []
+
+
+
+def test_quorum_is_the_deployed_fleet_not_the_config(tmp_path):
+    # 3 robots + gateway with the config's 3 left in place: one peer made a
+    # "majority", so both halves of a 2|2 split could own one task.
+    fleet = F.load_config(REPO / "commsim" / "configs" / "base.yaml")
+    fleet["fleet"]["robots"] = 3
+    F.generate(fleet, tmp_path)
+    p = Params.from_config(CFG)
+    assert p.quorum_nodes == 3
+    checked, line = ft.fleet_quorum(p, bundle=tmp_path / "robot_1")
+    assert p.quorum_nodes == 4 and not checked and "not the config's 3" in line
+    p = Params.from_config(CFG)
+    ft.fleet_quorum(p, bundle=tmp_path / "gateway")
+    assert p.quorum_nodes == 4
+    p = Params.from_config(CFG)
+    ft.fleet_quorum(p, bundle=tmp_path / "robot_1", fleet_nodes=7)
+    assert p.quorum_nodes == 7  # the sim bringup's roster wins
+    p = Params.from_config(CFG)
+    assert ft.fleet_quorum(p, fleet_nodes=3) == (True, "quorum_nodes 3 from --fleet-nodes")
+    p = Params.from_config(CFG)
+    checked, line = ft.fleet_quorum(p)  # nothing to check against: kept, and said so
+    assert p.quorum_nodes == 3 and not checked and "SORTBOTS_FLEET_BUNDLE" in line
+    off = Params.from_config({"protocol": {**CFG["protocol"], "quorum_nodes": 0}})
+    assert ft.fleet_quorum(off, fleet_nodes=5) is None and off.quorum_nodes == 0
