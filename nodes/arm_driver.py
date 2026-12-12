@@ -1139,10 +1139,43 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             tfl.unregister() if hasattr(tfl, "unregister") else None
             tmp.destroy_node()
 
+    # The pick's own code, reloaded when its files change on disk: a pick fix used to need the
+    # whole session restarted (camera, RTAB-Map, the map lost) because Python keeps the copy it
+    # imported at the first pick (2026-12-11). Dependencies first, so pick_core binds the new
+    # head_cam. Not feetech (the open bus) or this file. pick_core's process state (cargo,
+    # filled spots, where markers were last seen) is carried across.
+    RELOAD = ("so101_kin", "box_registry", "head_cam", "surface_spot", "pick_core", "pick_ros")
+    KEEP = ("_LAST_SEEN_HEAD", "_FILLED_SPOTS", "_CARGO", "_CARGO_FILE")
+    loaded_mtime = {}
+
+    def reload_pick_code():
+        import importlib
+        mods = [sys.modules[n] for n in RELOAD if n in sys.modules]
+        mt = {m.__name__: os.stat(m.__file__).st_mtime for m in mods}
+        if not loaded_mtime:
+            loaded_mtime.update(mt)
+            return
+        if mt == {n: loaded_mtime.get(n) for n in mt}:
+            return
+        keep = {k: getattr(sys.modules["pick_core"], k) for k in KEEP} if "pick_core" in sys.modules else {}
+        try:
+            for m in mods:
+                importlib.reload(m)
+        except Exception as e:  # noqa: BLE001 - a broken edit must not take the driver down
+            log.error(f"pick code reload failed, still running the old copy where it loaded: {e}")
+            return
+        for k, v in keep.items():
+            setattr(sys.modules["pick_core"], k, v)
+        loaded_mtime.update(mt)
+        pick["robot"] = None   # kin/hc/poses rebuilt from the new classes
+        log.info("pick code changed on disk: reloaded " + ", ".join(m.__name__ for m in mods))
+
     def start_pick(action="auto", task=None):
         """action "auto": the one-button pick and place. "rest": handeye's Go to rest (the old
         page's reset button), the same thread and pausing, so a pad touch interrupts it too.
         "drop" (task: arm_task's drop): Unload onto a free spot of the table at a map pin."""
+        if pick["thread"] is None:
+            reload_pick_code()
         import pick_core
         import pick_ros
         pick_core.cargo_attach(cargo_path)
