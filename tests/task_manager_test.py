@@ -130,7 +130,12 @@ def _install_stubs():
     mod("action_msgs")
     mod("action_msgs.msg", GoalStatus=types.SimpleNamespace(STATUS_SUCCEEDED=4))
     mod("geometry_msgs")
-    mod("geometry_msgs.msg", PoseStamped=_Pose)
+    class _PoseCov:   # Set pose / the Home start: PoseWithCovarianceStamped
+        def __init__(self):
+            self.header = types.SimpleNamespace(frame_id="", stamp=None)
+            self.pose = types.SimpleNamespace(pose=_Pose().pose, covariance=[0.0] * 36)
+
+    mod("geometry_msgs.msg", PoseStamped=_Pose, PoseWithCovarianceStamped=_PoseCov)
     mod("nav2_msgs")
     mod("nav2_msgs.action", NavigateToPose=types.SimpleNamespace(Goal=_Goal))
     mod("nav_msgs")
@@ -536,7 +541,9 @@ def test_real_package_task_runs_the_whole_flow(real):
     answer(real, succeeded=True)
     assert real.state == "PLACING" and survey_cmds(real)[-1]["kind"] == "drop"
     survey_says(real, True)
-    assert requests(real)[-1] == {"cmd": "unload", "id": 10, "task_id": "r1"}
+    # with the drop-off's own pose: arm_driver drives the last of the way onto it
+    assert requests(real)[-1] == {"cmd": "unload", "id": 10, "task_id": "r1",
+                                  "approach": {"x": 3.0, "y": 4.0, "yaw": 1.5}}
     result(real, "placed")
     assert [s["state"] for s in statuses(real)[-2:]] == ["DONE", "IDLE"]
     assert mode_cmds(real)[-1] == {"mode": "nav"}
