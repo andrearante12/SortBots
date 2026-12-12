@@ -41,6 +41,12 @@ sim:
   # The desktop has a GPU but no TensorRT engines unless built there; ort
   # with the CUDA provider if onnxruntime-gpu is installed, else CPU (slow).
   backend: ort
+  # The timer is wall clock and the sim runs at ~0.2-0.5x, so 3 Hz is 0.6-1.5 Hz of sim
+  # time: a 1 m/s walker was most of a metre ahead of their own mask on the camera tile
+  # and in depth_static (2026-11-25, RTX 4070 laptop, person_crossing, oracle). 10 Hz
+  # keeps a mask within ~0.2 sim-s of the frame; the oracle costs nothing, and a model
+  # that can't keep up just runs flat out.
+  rate_hz: 10.0
 real:
   # The engines run on the Jetson HOST (scripts/dynamic_seg_server.py, started by
   # scripts/jetson.sh seg start): the Jazzy container has no TensorRT. Built there

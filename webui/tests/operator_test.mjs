@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-const MOVER_WAIT_MS = 3300; // > operator.js MOVER_KEEP_MS
+const MOVER_WAIT_MS = 1300; // > operator.js MOVER_HOLD_MS
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WEBUI_DIR = path.dirname(HERE);
@@ -30,6 +30,7 @@ const args = process.argv.slice(2);
 const argVal = (name, dflt) => { const i = args.indexOf(name); return i >= 0 && args[i + 1] ? args[i + 1] : dflt; };
 const PORT = Number(argVal('--port', '8201'));
 const CDP_PORT = Number(argVal('--cdp-port', '9231'));
+const ONLY_VP = argVal('--vp', null); // e.g. --vp 1920x1080: one viewport, half the run
 const SCREENSHOT_DIR = args.includes('--screenshot')
   ? path.resolve(argVal('--screenshot', path.join(os.tmpdir(), 'sortbots-operator-shots'))) : null;
 
@@ -273,7 +274,7 @@ async function main() {
     await sleep(150);
   };
 
-  for (const vp of [{ label: '1366x768', w: 1366, h: 768 }, { label: '1920x1080', w: 1920, h: 1080 }]) {
+  for (const vp of [{ label: '1366x768', w: 1366, h: 768 }, { label: '1920x1080', w: 1920, h: 1080 }].filter((v) => !ONLY_VP || v.label === ONLY_VP)) {
     console.log(`\n--- ${vp.label} ---`);
     await page.send('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: false });
     await page.send('Page.navigate', { url: `http://127.0.0.1:${PORT}/operator.html` });
@@ -476,20 +477,47 @@ async function main() {
     check(`${vp.label}: velocity without a world frame is rotated like a position`, close(wBase.vel, [0, 1]), tfm);
     check(`${vp.label}: predicted points go through the world frame's pose, covariance rotates with it`,
       close(wOdom.pred[0], [1, 5, 0]) && close(wBase.pred[0], [1, 1, 3]) && close(wBase.cov, [0.01, 0, 0.04]), tfm);
-    // People layer: the segmented movers (/<id>/movers), fresh then fading out by themselves.
-    const mover = { data: JSON.stringify({ stamp: 1, frame: `${r0}/base_link`, cell_m: 0.1,
-      movers: [{ at: [2, 0], n: 50, cells: [[1.95, -0.05], [1.95, 0.05], [2.05, -0.05], [2.05, 0.05]] }] }) };
+    // People layer: the segmented movers (/<id>/movers) as occupied blocks in the map's ink,
+    // red while moving, each report replacing the last, erased once reports stop.
+    const occPx = (sel, cx, cy, rad) => page.eval(`(() => {
+      const c = document.querySelector(${JSON.stringify(sel)});
+      const hex = getComputedStyle(document.documentElement).getPropertyValue('--map-occ').trim();
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, s = c.width / c.clientWidth;
+      let n = 0;
+      for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
+        if (Math.hypot(x / s - ${cx}, y / s - ${cy}) > ${rad}) continue;
+        const i = (y * c.width + x) * 4;
+        if (Math.abs(d[i] - r) < 6 && Math.abs(d[i + 1] - g) < 6 && Math.abs(d[i + 2] - b) < 6 && d[i + 3] > 200) n++;
+      }
+      return n;
+    })()`);
+    const cellsAt = (x) => [[x - 0.05, -0.05], [x - 0.05, 0.05], [x + 0.05, -0.05], [x + 0.05, 0.05]];
+    const moverAt = (x, stamp) => ({ data: JSON.stringify({ stamp, frame: `${r0}/base_link`, cell_m: 0.1,
+      movers: [{ at: [x, 0], n: 50, cells: cellsAt(x) }] }) });
     const mAt = [-3 + 2 * Math.cos(0.5), 2 + 2 * Math.sin(0.5)];
-    await emit(`/${r0}/movers`, mover);
-    await sleep(300);
     const [mx, my] = await page.eval(`window.__operator.toPx(${mAt[0]}, ${mAt[1]})`);
-    check(`${vp.label}: a segmented person is marked on the map where they stand`, (await redPx('#map', mx, my, 30)) > 20);
+    check(`${vp.label}: no occupied ink where the person will stand`, (await occPx('#map', mx, my, 12)) === 0);
+    await emit(`/${r0}/movers`, moverAt(2, 10));
+    await sleep(300);
+    check(`${vp.label}: a standing person is occupied blocks on the map, in the map's ink`,
+      (await occPx('#map', mx, my, 12)) > 4 && (await redPx('#map', mx, my, 30)) === 0);
+    // 0.5 m further in 0.3 s of sim time (the stamps): the same blob (within MOVER_TRACK_M),
+    // moving, so red; and the old cells are gone, not a trail.
+    const m2 = [-3 + 2.5 * Math.cos(0.5), 2 + 2.5 * Math.sin(0.5)];
+    const [m2x, m2y] = await page.eval(`window.__operator.toPx(${m2[0]}, ${m2[1]})`);
+    await emit(`/${r0}/movers`, moverAt(2.5, 10.3));
+    await sleep(300);
+    check(`${vp.label}: a person who moved is red where they are now`, (await redPx('#map', m2x, m2y, 12)) > 4);
+    // Gray only: at 1366x768 the two spots are ~10 px apart, so the new red blocks fall inside
+    // a 12 px circle around the old spot; a trail would be gray (standing) cells left behind.
+    check(`${vp.label}: ... and nothing is left where they were`, (await occPx('#map', mx, my, 12)) === 0);
     await click('#map-layers [data-layer="people"]');
     await sleep(200);
     check(`${vp.label}: ... and hidden with the People layer off`, (await redPx('#map')) === 0);
     await click('#map-layers [data-layer="people"]');
     await sleep(MOVER_WAIT_MS);
-    check(`${vp.label}: ... and gone a few seconds after the last sighting`, (await redPx('#map')) === 0);
+    check(`${vp.label}: ... and gone a second after the last report`, (await redPx('#map')) === 0 && (await occPx('#map', m2x, m2y, 12)) === 0);
     const cmTopic = `/${r0}/local_costmap/costmap`, subs = () => page.eval(`(window.__topics[${JSON.stringify(cmTopic)}] || []).length`);
     check(`${vp.label}: the costmap isn't fetched while its layer is off`, (await subs()) === 0);
     await click('#map-layers [data-layer="costmap"]');
@@ -614,6 +642,13 @@ async function main() {
     await sleep(300);
     check(`${vp.label}: a walker is drawn at its ground-truth position`, (await greenNear(1, 1, 12)) > 40, String(await greenNear(1, 1, 12)));
     await shot(`${vp.label}-walker`);
+    // The Actors layer hides the answer key so the People layer can be judged alone.
+    await click('#map-layers [data-layer="actors"]');
+    await sleep(200);
+    check(`${vp.label}: ... and hidden with the Actors layer off`, (await greenNear(1, 1, 30)) === 0);
+    await click('#map-layers [data-layer="actors"]');
+    await sleep(200);
+    check(`${vp.label}: ... and back when it is on again`, (await greenNear(1, 1, 12)) > 40);
     await sleep(3600); // > WORLD_TRUTH_TTL_MS with no ground truth
     check(`${vp.label}: walkers vanish when the sim stops sending ground truth`, (await greenNear(1, 1, 30)) === 0);
 

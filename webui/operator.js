@@ -216,6 +216,7 @@
     palette = {
       bg: css("--map-bg"), ink: css("--map-ink"), robotInk: css("--map-robot-ink"),
       unknown: abgr(css("--map-unknown")), free: abgr(css("--map-free")), occ: abgr(css("--map-occ")),
+      occCss: css("--map-occ"), // the People layer paints its blocks in the map's own ink
     };
   }
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
@@ -442,18 +443,27 @@
     }
   }
 
-  // -- map layers: People and Costmap (2026-11-20) ---------------------------------------------
+  // -- map layers: People and Costmap (2026-11-20; blocks, not trails, 2026-11-25) ------------
   // The SLAM map is the permanent record, so movers are kept out of it (depth_static) and a
   // keyframe can't be un-painted. These two are the live picture beside it:
   //   People: /<id>/movers (nodes/dynamic_obstacle_filter.py mover_cells), the segmented
-  //     movers' floor cells. Each report is placed in `map` on arrival and kept MOVER_KEEP_MS,
-  //     fading, so a walker leaves a short trail and where they were clears by itself.
+  //     movers' floor cells, painted as occupied blocks in the map's own ink so a person reads
+  //     as the obstacle they are, and red while they move. Only the newest report is drawn:
+  //     each one replaces the last (held MOVER_HOLD_MS so one missed report doesn't blink),
+  //     nothing trails or fades, and where they were is plain floor again. The red fading
+  //     trail this replaced read as a smear and hid that the person had moved on.
   //   Costmap: Nav2's local costmap (/<id>/local_costmap/costmap, from raw depth, people
   //     included): what the planner avoids right now. Subscribed only while shown (~50 KB a
   //     message through rosbridge).
   // Both remembered per browser; toggled by the buttons over the map (operator.html #map-layers).
-  const MOVER_KEEP_MS = 3000, MOVER_FRESH_MS = 800, COST_INK = [138, 92, 240]; // --tc of .pill.exploring
-  const layers = { people: true, costmap: false };
+  // Moving: the obstacle detector's verdict when one of its moving tracks is within
+  // MOVER_TRACK_M of the blob (it tracks velocity in odom, Kalman-damped, and trails a walker
+  // by up to ~1 m, 2026-11-25); otherwise the blob's own displacement from the nearest blob of
+  // the previous report, over SIM time (the reports' stamps): wall time halved every speed
+  // when the sim ran at 0.5x and a 1.2 m/s walker came out gray. MOVER_MOVING_MPS sits above
+  // the centroid jitter of a standing person (~0.05 m a report at 5 Hz) and well below a walk.
+  const MOVER_HOLD_MS = 1000, MOVER_TRACK_M = 1.5, MOVER_MOVING_MPS = 0.4, COST_INK = [138, 92, 240]; // --tc of .pill.exploring
+  const layers = { people: true, costmap: false, actors: true }; // actors: the sim's TRUE walkers and their routes (drawWorld)
   try { Object.assign(layers, JSON.parse(localStorage.getItem("sortbots.mapLayers") || "{}")); } catch (e) { /* defaults */ }
 
   function onMovers(r, p) {
@@ -461,43 +471,33 @@
     if (!base) return;
     const c = Math.cos(base.yaw), s = Math.sin(base.yaw);
     const toMap = ([x, y]) => [base.x + c * x - s * y, base.y + s * x + c * y];
-    const now = performance.now();
-    r.movers = r.movers.filter((m) => now - m.t < MOVER_KEEP_MS);
-    if (p.movers && p.movers.length) {
-      r.movers.push({ t: now, cell: p.cell_m || 0.1,
-                      blobs: p.movers.map((m) => ({ at: toMap(m.at), cells: m.cells.map(toMap) })) });
+    const now = performance.now(), prev = r.movers[0];
+    const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const blobs = (p.movers || []).map((m) => ({ at: toMap(m.at), cells: m.cells.map(toMap), moving: false }));
+    for (const b of blobs) {
+      if (r.obstaclesMap.some((o) => o.moving && dist(o.at, b.at) <= MOVER_TRACK_M)) { b.moving = true; continue; }
+      if (!prev || !prev.blobs.length) continue;
+      const dt = typeof p.stamp === "number" && typeof prev.stamp === "number" ? p.stamp - prev.stamp : (now - prev.t) / 1000;
+      const d = Math.min(...prev.blobs.map((q) => dist(q.at, b.at)));
+      b.moving = dt > 0 && d <= MOVER_TRACK_M && d / dt >= MOVER_MOVING_MPS;
     }
+    r.movers = blobs.length ? [{ t: now, stamp: p.stamp, cell: p.cell_m || 0.1, blobs }] : [];
     dirty = true;
   }
-  // Older reports first, so the newest cells paint on top.
   function drawMovers() {
     if (!layers.people) return;
-    const now = performance.now();
-    ctx.fillStyle = OBSTACLE_RED; ctx.strokeStyle = OBSTACLE_RED;
     for (const r of robots.values()) {
-      for (const m of r.movers) {
-        const age = now - m.t;
-        if (age >= MOVER_KEEP_MS) continue;
-        const half = Math.max(1.5, (m.cell * view.scale) / 2);
-        ctx.globalAlpha = 0.55 * (1 - age / MOVER_KEEP_MS);
-        for (const b of m.blobs) for (const [x, y] of b.cells) {
+      const m = r.movers[0];
+      if (!m) continue;
+      const half = Math.max(1.5, (m.cell * view.scale) / 2);
+      for (const b of m.blobs) {
+        ctx.fillStyle = b.moving ? OBSTACLE_RED : palette.occCss;
+        for (const [x, y] of b.cells) {
           const [a, bb] = toPx(x, y);
           ctx.save(); ctx.translate(a, bb); ctx.rotate(-view.rot); ctx.fillRect(-half, -half, 2 * half, 2 * half); ctx.restore();
         }
       }
-      // A marker on each mover of the newest report while it's fresh: cells are a few
-      // pixels at fleet zoom, the halo is what's found (as drawObstacles' movers).
-      const last = r.movers[r.movers.length - 1];
-      if (!last || now - last.t > MOVER_FRESH_MS) continue;
-      ctx.globalAlpha = 1; ctx.font = '600 11px "IBM Plex Sans", system-ui, sans-serif'; ctx.textAlign = "center";
-      for (const b of last.blobs) {
-        const [a, bb] = toPx(b.at[0], b.at[1]);
-        ctx.beginPath(); ctx.arc(a, bb, 5, 0, 7); ctx.fill();
-        ctx.globalAlpha = 0.35; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(a, bb, 12, 0, 7); ctx.stroke();
-        ctx.globalAlpha = 1; ctx.fillText("person", a, bb - 16);
-      }
     }
-    ctx.globalAlpha = 1; ctx.lineWidth = 2;
   }
   const moversShown = () => layers.people && [...robots.values()].some((r) => r.movers.length);
 
@@ -781,7 +781,9 @@
       ctx.fillStyle = held ? PACKAGE_HELD_INK : palette.ink;
       ctx.fillText((k.label || k.id) + (held ? " (held)" : ""), lx, ly + Math.max(sx, sy) * view.scale / 2 + 13);
     }
-    for (const a of worldLayout.actors || []) {
+    // The Actors layer (map-layers): off, the walkers and their routes stay hidden so the
+    // People layer can be judged on its own, without the answer drawn under it.
+    for (const a of layers.actors ? worldLayout.actors || [] : []) {
       // The route it walks: dotted and faint, so it never reads as a Nav2 plan.
       ctx.setLineDash([2, 5]); ctx.strokeStyle = rgba(a.color, 0.5); ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -3498,12 +3500,12 @@
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
   try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
   setInterval(loadWaypoints, 10000); // another operator may have added pins
-  // The People layer fades between reports (and after the last one), so it redraws on its own.
+  // The People layer's last report is held MOVER_HOLD_MS, then erased: a person who left the
+  // camera's view is not an obstacle on the map any more.
   setInterval(() => {
     if (!moversShown()) return;
     const now = performance.now();
-    for (const r of robots.values()) r.movers = r.movers.filter((m) => now - m.t < MOVER_KEEP_MS);
-    dirty = true; // once more after the last one goes, to erase it
+    for (const r of robots.values()) if (r.movers.length && now - r.movers[0].t >= MOVER_HOLD_MS) { r.movers = []; dirty = true; }
   }, 100);
   for (const b of document.querySelectorAll("#map-layers [data-layer]")) {
     setLayer(b.dataset.layer, !!layers[b.dataset.layer]);
