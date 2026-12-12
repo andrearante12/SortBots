@@ -80,10 +80,15 @@ pick:
   # up is wanted (2026-11-28). An ultrasonic sensor on the back is planned to watch behind.
   align_max_back_m: 0.60
   arm_xy_m: [0.005, -0.146]
-  # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). Jogged flush
-  # onto a box on end on 2026-11-28: the tip read +15 deg up in arm_state, which is -18 here; the
-  # default 0 is the model's level. Taught side flat poses (`r` in handeye) would replace this.
-  side_pitch_deg: -18.0
+  # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). -18 was
+  # jogged flush on 2026-11-28 with the old magnet and the old arm offsets; after the off-axis
+  # effector's refit (wrist_flex moved 6.8 deg) it pressed side faces ~20 deg off flush and the
+  # magnet slid off the disc (2026-12-11). +2 is the median of the 20 side touches taken flush
+  # with the new effector (spread -6..+12). Taught side flat poses (`r` in handeye) would replace it.
+  side_pitch_deg: 2.0
+  # Top-face magnet pitch, the same way: the code's -4.7 is the old calibration's flush; the six
+  # top touches with the new effector read +0.75 (-1..+1.4).
+  pitch_deg: 1.0
   # A side face's target this much deeper along its normal (radial_mm's twin). Turned to face a box
   # 31 cm out (2026-11-28) the arm pressed to 8 mm past where the camera put the face, by its
   # encoders, and still came up a little short of the box: +10. Still short at +10: +20. Back to 0

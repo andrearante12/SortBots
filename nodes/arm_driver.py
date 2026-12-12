@@ -202,6 +202,7 @@ TORQUE_LIMIT = (48, 2)  # RAM, 0..1000; handeye.py cuts it for the press and res
 def load_config(path: Path) -> dict:
     with open(path) as f:
         cfg = yaml.safe_load(f)
+    cfg["_path"] = str(path)
     head = cfg["head"]
     with open(REPO / head["calibration"]) as f:
         head["cal"] = json.load(f)
@@ -1242,9 +1243,17 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             pick_status(phase, text, busy=True if pick["thread"] else busy,
                         **{k: v for k, v in extra.items() if k in ("state", "magnet", "boxes", "marker")})
 
-        # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only).
+        # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only),
+        # read fresh for every pick: a tuning change there used to need the session restarted
+        # (2026-12-11). The startup copy if the file no longer parses.
         fields = {f.name for f in dataclasses.fields(pick_core.PickConfig)}
-        over = {k: v for k, v in (cfg.get("pick") or {}).items() if k in fields}
+        pick_yaml = cfg.get("pick") or {}
+        try:
+            with open(cfg.get("_path", "")) as f_:
+                pick_yaml = (yaml.safe_load(f_) or {}).get("pick") or {}
+        except (OSError, yaml.YAMLError) as e:
+            log.warning(f"arm_board.yaml not re-read ({e}): the pick settings from startup")
+        over = {k: v for k, v in pick_yaml.items() if k in fields}
         core_ref = []
         core = pick_core.PickCore(io, cam, pick_ros.MagnetIO(magnet), base, kin, hc, poses,
                                   cfg=pick_core.PickConfig(**over), abort=abort, report=report, seg=seg)
