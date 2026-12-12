@@ -522,6 +522,8 @@ class Head:
         if self.pos and now - self.pos_at <= POSE_STALE_S:
             s["pan"] = round(self.to_rad("head_pan", self.pos["head_pan"]), 4)
             s["tilt"] = round(self.to_rad("head_tilt", self.pos["head_tilt"]), 4)
+            # calibrated servo degrees, handeye's head_deg: what the camera model takes
+            s["deg"] = {"head_pan": round(float(self.pos["head_pan"]), 3), "head_tilt": round(float(self.pos["head_tilt"]), 3)}
         # where nav holds it, for the page's "back to the nav pose" key, and whether it's turned
         s["nav"] = {"pan": round(self.nav["head_pan_joint"], 4), "tilt": round(self.nav["head_tilt_joint"], 4)}
         s["looking"] = self.looking
@@ -687,11 +689,15 @@ class Arm:
             self._send(bus, self.q)
 
     def poll(self, bus, now):
-        if not self.engaged:
-            return
+        # Read free as well as held: the joint angles go out on arm_state ("deg") so a recording
+        # can be turned into calibration samples offline, and an arm moved by hand is the
+        # easiest way to cover its poses (2026-12-11). Reading never moves it.
         saved, bus.timeout_s = bus.timeout_s, HELD_READ_TIMEOUT_S
         try:
-            self.pose, self.pose_at = self.kin.pose(self._read_q(bus, retries=0)), now
+            q = self._read_q(bus, retries=0)
+            self.deg, self.deg_at = [round(math.degrees(float(v)), 3) for v in q], now
+            if self.engaged:
+                self.pose, self.pose_at = self.kin.pose(q), now
         except ft.BusError:
             pass
         finally:
@@ -703,6 +709,9 @@ class Arm:
         if self.pose is not None and now - self.pose_at <= POSE_STALE_S:
             x, y, z, p = (float(v) for v in self.pose)
             s["pose"] = {"x": round(x, 4), "y": round(y, 4), "z": round(z, 4), "pitch": round(p, 4)}
+        # lerobot degrees, handeye's arm_deg (pan, lift, elbow, wrist_flex, wrist_roll)
+        if getattr(self, "deg", None) is not None and now - self.deg_at <= POSE_STALE_S:
+            s["deg"] = dict(zip(ARM_JOINTS, self.deg))
         s["level"] = self.level
         return s
 
