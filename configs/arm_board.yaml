@@ -123,8 +123,9 @@ pick:
   # with one spot there is no basket look first (place_look needs two).
   # Back to one box each side, at the ends (asked for 2026-12-07: the centre spot sat the box too
   # near the middle, and two boxes are carried again): the right half first, then the left.
-  # The startup basket check reads both.
-  place_spots_cm: [[0.0, -3.0], [0.8, 18.5]]
+  # The startup basket check reads both. Both 2 cm further left (asked for 2026-12-12, the place
+  # pose re-taught for the off-axis effector).
+  place_spots_cm: [[0.0, -1.0], [0.8, 20.5]]
   # Let go this high over the basket floor's place pose (cm): the hover's 6 cm dropped the boxes
   # too far (asked for lower, 2026-11-29).
   place_release_cm: 2.0
