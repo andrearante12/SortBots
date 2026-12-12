@@ -1296,6 +1296,14 @@ class PickCore:
         if not self.long_ee():
             return self.move_to(rest, label, dps=dps)
         q = self.arm_q()
+        # A place ends with the plate down in the basket, inside its keep-out by design: every Rest
+        # from there was refused at its first step (2026-12-12). Straight up out of it first.
+        b = self.basket_centre()
+        if b is not None and not self.clear_of_body(q):
+            low = float(self.effector_points(q)[:, 2].min())
+            need = float(self.kin.tool_point(q, self.hc.magnet_m)[2]) + (b[2] + self.cfg.basket_rim_m + 0.02 - low)
+            if low < b[2] + self.cfg.basket_rim_m + 0.02 and self.raise_to(need, quiet=True):
+                q = self.arm_q()
         q_roll = np.array([*q[:4], rest[4]])
         sweep = [np.array([*q[:4], r]) for r in np.linspace(q[4], rest[4], 13)]
         fold = [q_roll + (rest - q_roll) * f for f in np.linspace(0.0, 1.0, 21)]
