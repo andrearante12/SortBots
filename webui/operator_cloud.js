@@ -30,7 +30,7 @@
   const MODES = ["cloud", "splat", "drop"];
   let renderer = null, scene, camera, controls, points = null, sub = null;
   let needsRender = true, fitted = false, visible = false;
-  const markers = new Map(); // robot id -> Mesh
+  const markers = new Map(); // robot id -> Group (cone + heading arrowhead)
   // ?recon=splat (or =drop) opens straight into that mode (as on the old dashboard); otherwise
   // the last choice, except on software GL, where splat is never restored by itself (below).
   const QS = new URLSearchParams(location.search);
@@ -306,14 +306,30 @@
     for (const r of list) {
       let m = markers.get(r.id);
       if (!m) {
-        m = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.6, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(r.color) }));
-        m.rotation.x = Math.PI / 2; // ConeGeometry points +y; stand it up along +z
+        // A cone standing on the robot, and an arrowhead ahead of it along the heading. The
+        // cone alone is a dot from above, which is how this view is mostly looked at: it said
+        // where the robot was and not which way it faced (asked for 2026-12-12).
+        const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(r.color) });
+        const cone = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.6, 16), mat);
+        cone.rotation.x = Math.PI / 2; // ConeGeometry points +y; stand it up along +z
+        const head = new THREE.Shape();
+        head.moveTo(0.72, 0); head.lineTo(0.34, 0.2); head.lineTo(0.42, 0); head.lineTo(0.34, -0.2); head.closePath();
+        // Flat, at the cone's mid-height, and drawn over the cloud: a desk between the camera
+        // and the floor must not hide which way the robot points.
+        const arrow = new THREE.Mesh(new THREE.ShapeGeometry(head),
+          new THREE.MeshBasicMaterial({ color: new THREE.Color(r.color), side: THREE.DoubleSide, depthTest: false }));
+        arrow.renderOrder = 3;
+        m = new THREE.Group();
+        m.add(cone, arrow);
         scene.add(m); markers.set(r.id, m);
       }
       m.visible = !!r.pose;
       if (r.pose) {
-        const moved = Math.abs(m.position.x - r.pose.x) > 1e-3 || Math.abs(m.position.y - r.pose.y) > 1e-3;
+        const yaw = r.pose.yaw || 0;
+        const moved = Math.abs(m.position.x - r.pose.x) > 1e-3 || Math.abs(m.position.y - r.pose.y) > 1e-3
+          || Math.abs(m.rotation.z - yaw) > 1e-3;
         m.position.set(r.pose.x, r.pose.y, 0.35);
+        m.rotation.z = yaw;   // the group turns about map z: the arrowhead's +x is the robot's forward
         if (moved) needsRender = true;
       }
       syncPath(r);
