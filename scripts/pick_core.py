@@ -1789,8 +1789,12 @@ class PickCore:
         # roll sets the magnet's height on a side face (66 mm under the wrist at roll 0, over it
         # at 180), and a face 26 cm up read "out of reach from any distance" from the rest
         # roll (2026-12-11). The current roll first: one roll solves it most times.
+        # Quarter turns only (and the roll it's at): all 11 of do_plan's took 75 s on the Jetson
+        # before the base moved (2026-12-11); a side face's reach is about the magnet's height,
+        # which the quarter turns span.
         now = float(self.arm_q()[4])
-        rolls = sorted(self.roll_candidates(now), key=lambda x: abs(x - now))
+        rolls = [now] + [r for r in (0.0, math.pi / 2, -math.pi / 2, math.pi, -math.pi)
+                         if self.lo[4] <= r <= self.hi[4] and abs(r - now) > math.radians(20)]
         keep = {k: st[k] for k in ("face", "axis", "locked")}
         runs, run = [], []
         try:
