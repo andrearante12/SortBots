@@ -72,9 +72,9 @@ case "${1:-}" in
       -e ROS_DOMAIN_ID="$dom" -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
       -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 \
       -e SORTBOTS_PLATFORM=real -e PYTHONUNBUFFERED=1 "${wp[@]}" \
-      -v "$REPO_ROOT:$REPO_ROOT" -v "$STATE_DIR:$STATE_DIR" -w "$REPO_ROOT" \
+      -v "$REPO_ROOT:$REPO_ROOT" -v "$STATE_DIR:$STATE_DIR" -v "$b:$b:ro" -w "$REPO_ROOT" \
       "$IMAGE" bash -c "source /opt/ros/jazzy/setup.bash
-        python3 nodes/fleet_tasks.py --gateway --platform real \
+        python3 nodes/fleet_tasks.py --gateway --platform real --bundle '$b' \
             --state-file '$STATE_DIR/fleet_gateway.json' > /tmp/gateway.log 2>&1 &
         ros2 run rosbridge_server rosbridge_websocket --ros-args -p port:=9090 \
             > /tmp/rosbridge.log 2>&1 &

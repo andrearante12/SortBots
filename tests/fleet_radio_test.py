@@ -71,6 +71,30 @@ def test_active_peer_intents_respects_expiry_and_self():
     assert active[0]["robot_id"] == "robot_1"
 
 
+def test_intent_lives_its_ttl_on_the_receivers_clock():
+    # Sent with the sender's wall clock 2 min behind (chrony not synced yet):
+    # its expires_at is already past here, but the intent has its whole TTL.
+    raw = fr.encode_intent("robot_1", 5.0, 5.0, intent_ttl_s=90.0)
+    it = fr.parse_intent(raw)
+    it["expires_at"] -= 120.0
+    intents = {"robot_1": (it, 1000.0)}
+    kw = dict(now_wall=time.time(), ttl_s=90.0, self_id="robot_0")
+    assert fr.active_peer_intents(intents, now_mono=1060.0, **kw) == [it]
+    assert fr.active_peer_intents(intents, now_mono=1091.0, **kw) == []
+    short = fr.parse_intent(fr.encode_intent("robot_1", 5.0, 5.0, intent_ttl_s=10.0))
+    assert fr.active_peer_intents({"robot_1": (short, 1000.0)}, now_mono=1011.0, **kw) == []
+
+
+def test_same_goal_yields_beyond_the_horizon_with_a_corridor_too():
+    # The goal check is on our TRUE goal at any range (should_yield): a peer
+    # with a corridor ending at the same spot 8 m away still conflicts.
+    peer = {"robot_id": "robot_0", "x": 8.0, "y": 0.0, "priority": 0,
+            "corridor": [[8.0, 5.0], [8.0, 2.0]]}
+    assert fr.should_yield(1, (0.0, 0.0), (8.0, 0.1), [peer], horizon_m=3.0) is peer
+    assert fr.should_yield(1, (0.0, 0.0), (8.0, 3.0), [{**peer, "y": -3.0,
+                           "corridor": [[8.0, -6.0]]}], horizon_m=3.0) is None
+
+
 def test_corridor_points_includes_goal_and_vertices():
     pts = fr.corridor_points([
         {"x": 3.0, "y": 4.0, "corridor": [[1.0, 1.0], [2.0, 2.0]]},

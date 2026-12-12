@@ -1,0 +1,32 @@
+# Space-time planning against path intents, and the intent map check
+# (docs/fleetsim.md "Space-time planning"; fleetsim/spacetime.py).
+#   /usr/bin/python3 -m fleetsim bench spacetime
+# off: no intents. hold: intents, the lower-priority robot holds at a safe
+# spot. spacetime: it plans round the robots that outrank it in space and
+# time. spacetime_check: and checks each intent it hears against its own
+# map (intent.map_check). bench_moved is where maps differ (a pallet nobody
+# knows of, moved four times); elsewhere every map is the truth and the
+# check must score as spacetime does. ~1 h at 12 jobs on the i9-14900HX.
+name: spacetime
+description: >
+  The open-floor, burst, narrow-aisle, dead-end and walker benchmarks at 5,
+  10 and 20 robots, and bench_moved at 10, without intents, with the hold,
+  with space-time planning, and with space-time planning and the map check;
+  three seeds.
+scenarios:
+  - {scenario: bench_steady, robots: [5, 10, 20]}
+  - {scenario: bench_rush, robots: [5, 10, 20]}
+  - {scenario: bench_burst, robots: [5, 10, 20]}
+  - {scenario: bench_narrow, robots: [5, 10, 20]}
+  - {scenario: bench_dead_end, robots: [5, 10, 20]}
+  - {scenario: bench_walkers, robots: [5, 10, 20]}
+  - {scenario: bench_moved, robots: [10]}
+seeds: [1, 2, 3]
+variants:
+  "off": {}
+  hold: {intent.enabled: true}
+  spacetime: {intent.enabled: true, intent.plan: spacetime}
+  spacetime_check: {intent.enabled: true, intent.plan: spacetime, intent.map_check.enabled: true}
+headline: fleet_tasks.per_hour
+also: [fleet_tasks.mean_s, fleet_tasks.wait_pickup_s, nav.blocked_robot_s, nav.wait_s, nav.gave_up,
+       nav.map_fixes, contacts.contacts]

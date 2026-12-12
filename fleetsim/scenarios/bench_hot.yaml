@@ -1,0 +1,39 @@
+# DRAFT for review (2026-11-29). Benchmark: skewed demand. Most pickups come
+# from one corner of the floor, the far top right: the 12 shelves of rows 6
+# to 8 (from the docks), indices 4 to 7 (shelf_[678]_[4567], x > 30, y >
+# 27), weight 8 each against 1 for the other 60 shelves, ~60 % of all
+# tasks, as a fast-moving stock line would. It is the floor where zones are known to
+# lose: a robot that owns the busy aisles falls behind while the others
+# idle in theirs (fleetsim/zones.py; docs/fleetsim.md "Zones and idle
+# spots"). zones.mode idle and soft place more idle spots near the busy
+# aisles, since the spots follow the same weights.
+#
+# Regime: underloaded on the whole (0.003 tasks per robot per second, as
+# bench_steady), so the question is whether a zone scheme lets the busy
+# zone's queue grow. Arrivals stop at 1200 s, the run ends at 1500 s.
+# Network: ideal.
+name: bench_hot
+title: "DRAFT bench: open floor, most tasks from one far corner"
+description: >
+  The default synthetic warehouse, true map, a Poisson stream of 0.003
+  tasks per robot per second until 1200 s from any shelf to any dock, the
+  12 shelves of the far top-right corner eight times as likely as the rest.
+  Fixed 1500 s.
+seed: 1
+duration_s: 1500
+robots: 10
+config:
+  map_share: {prior: truth}
+task_arrival:
+  rate_per_robot_hz: 0.003
+  pickups: "shelf_*"
+  pickup_weights: {"shelf_[678]_[4567]": 8}
+  dropoffs: "dock_*"
+  until_s: 1200
+metrics:
+  - metric: fleet_tasks
+  - metric: contacts
+  - metric: nav
+    pass: {empty_shelf: {eq: 0}}
+  - metric: utilisation
+  - metric: bounds

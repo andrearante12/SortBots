@@ -58,7 +58,7 @@ Robots use a combination of vision and depth based algorithms in order to identi
 [Testing](docs/testing.md) · [Real robot](docs/real-robot.md) · [Mapping movers](docs/mapping-movers.md) ·
 [Manipulation](docs/manipulation.md) · [Arm](docs/arm.md) · [Head camera](docs/head_camera.md) ·
 [Magnet](docs/magnet.md) · [Drive](docs/drive.md) · [Comms](docs/commsim.md) ·
-[Recording](docs/recording.md)
+[Recording](docs/recording.md) · [Fleet sim](docs/fleetsim.md)
 
 ## License
 

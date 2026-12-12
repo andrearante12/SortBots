@@ -63,15 +63,15 @@ MAGIC = 0x5346          # "SF": SortBots Fleet
 VERSION = 1
 STATUS, DATA, ACK = 0, 1, 2
 HEAD = struct.Struct("!HHB")               # magic, version, kind
-STATUS_H = struct.Struct("!HHBI")          # + seq
+STATUS_H = struct.Struct("!HHBQI")         # + stream, seq
 DATA_H = struct.Struct("!HHBQIIB")         # + stream, seq, first held, topic
 ACK_H = struct.Struct("!HHBQI")            # + stream, cumulative seq
 TOPIC_CODE = {TASKS_TOPIC: 1, INTENT_TOPIC: 2}
 CODE_TOPIC = {v: k for k, v in TOPIC_CODE.items()}
 MAX_PACKET = 65507
-# A sender's status seq this far BELOW the last one seen = it restarted
-# (counter back at 0), not a late packet: UDP reordering on the mesh is a
-# few packets.
+# Within one stream (a sender's run), a status seq this far BELOW the last
+# one seen = the counter wrapped, not a late packet: UDP reordering on the
+# mesh is a few packets. A restart is a new stream, like DATA's.
 RESTART_GAP = 64
 
 # Resend timing. Mesh RTT is a few ms (one-way p50 1.8 ms, max 13 ms,
@@ -253,10 +253,11 @@ class Relay:
         # Microseconds of wall clock at start: a restarted relay's stream id
         # is larger than its last one, so its peers can tell old from new.
         stream = int(time.time() * 1e6) if stream is None else stream
+        self.stream = stream
         self.out = {p: Outbox(stream, now) for p in self.peers}
         self.inb = {p: Inbox() for p in self.peers}
         self.seq = 0
-        self.last: dict[str, int] = {}   # status: sender robot_id -> last seq published
+        self.last: dict[str, tuple] = {}  # status: sender robot_id -> (stream, seq, heard)
         self.stats = {"sent": 0, "received": 0, "published": 0, "stale": 0, "bad": 0}
 
     def ours(self, topic: str, raw: str) -> bool:
@@ -269,7 +270,7 @@ class Relay:
         payload = raw.encode()
         self.stats["sent"] += 1
         if topic == STATUS_TOPIC:
-            pkt = STATUS_H.pack(MAGIC, VERSION, STATUS, self.seq) + payload
+            pkt = STATUS_H.pack(MAGIC, VERSION, STATUS, self.stream, self.seq) + payload
             self.seq = (self.seq + 1) & 0xFFFFFFFF
             return [(p, pkt) for p in self.peers]
         pkts = [(p, self.out[p].push(TOPIC_CODE[topic], payload, now)) for p in self.peers]
@@ -288,7 +289,7 @@ class Relay:
             self.out[src].on_ack(stream, cum, now)
             return [], []
         if kind == STATUS and len(pkt) > STATUS_H.size:
-            raw = self._status(pkt)
+            raw = self._status(pkt, now)
             return ([(STATUS_TOPIC, raw)] if raw is not None else []), []
         if kind == DATA and len(pkt) > DATA_H.size:
             _, _, _, stream, seq, first, code = DATA_H.unpack_from(pkt)
@@ -309,11 +310,11 @@ class Relay:
         self.stats["bad"] += 1
         return [], []
 
-    def _status(self, pkt: bytes) -> str | None:
+    def _status(self, pkt: bytes, now: float) -> str | None:
         if STATUS_TOPIC not in self.topics:
             self.stats["bad"] += 1
             return None
-        seq = STATUS_H.unpack_from(pkt)[3]
+        stream, seq = STATUS_H.unpack_from(pkt)[3:5]
         try:
             raw = pkt[STATUS_H.size:].decode()
         except UnicodeDecodeError:
@@ -324,10 +325,15 @@ class Relay:
             return None
         sender = st["robot_id"]
         last = self.last.get(sender)
-        if last is not None and seq <= last and last - seq < RESTART_GAP:
-            self.stats["stale"] += 1
-            return None
-        self.last[sender] = seq
+        if last is not None:
+            l_stream, l_seq, heard = last
+            # Same rule as Inbox.on_data: an older stream is the sender's
+            # previous run, unless the current one has gone quiet.
+            if (stream == l_stream and seq <= l_seq and l_seq - seq < RESTART_GAP) or (
+                    stream < l_stream and now - heard <= STREAM_SILENCE_S):
+                self.stats["stale"] += 1
+                return None
+        self.last[sender] = (stream, seq, now)
         self.stats["published"] += 1
         return raw
 

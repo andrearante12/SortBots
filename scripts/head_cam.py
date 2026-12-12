@@ -116,6 +116,44 @@ def kabsch(src, dst):
     return _T(R, cd - R @ cs)
 
 
+def tool_vec(kin, magnet_m):
+    """The magnet face in the flange frame (homogeneous): kin's effector offset if it has one
+    (so101_kin.TOOL_FILE, the off-axis effector of 2026-12-08), else straight down the axis."""
+    f = getattr(kin, "tool_vec", None)
+    return f(magnet_m) if f else np.array([0.0, 0.0, -magnet_m, 1.0])
+
+
+def fit_tool(samples, kin, hc, radius_m, fit_radius=False, length_m=MAGNET_FACE_M, fit_length=True):
+    """The off-axis effector from touch samples, the head camera HELD: each sample's circle
+    (camera -> base_link) against the flange at its arm angles. Fits the offset's angle about
+    the roll axis and the face's length down it, and the radius only if asked (the CAD's 66 mm
+    is better than a fit on a few samples). Unlike `fit`, the length is well posed here: the
+    camera isn't free to trade height against it, so a camera-height error lands in the length,
+    the same convention every pick already relies on. -> (angle rad, length m, radius m, errors mm)."""
+    pts = np.array([hc.to_base(s["p_cam"], *s["head_deg"]) for s in samples])
+    F = np.array([kin.flange(np.radians(s["arm_deg"])) for s in samples])
+
+    def res(x):
+        a = x[0]
+        L = x[1] if fit_length else length_m
+        r = x[-1] if fit_radius else radius_m
+        v = np.array([r * math.cos(a), r * math.sin(a), -L, 1.0])
+        return ((F @ v)[:, :3] - pts).ravel()
+
+    best = None
+    for a0 in np.radians(np.arange(0, 360, 45)):   # the 4 horn positions and between
+        x0 = np.array([a0] + ([length_m] if fit_length else []) + ([radius_m] if fit_radius else []))
+        x, r = _lm(res, x0, iters=120)
+        cost = float(r @ r)
+        if best is None or cost < best[0]:
+            best = (cost, np.array(x, float))
+    x = best[1]
+    err = np.linalg.norm(res(x).reshape(-1, 3), axis=1) * 1000
+    a = (float(x[0]) + math.pi) % (2 * math.pi) - math.pi
+    return (a, float(x[1]) if fit_length else float(length_m),
+            float(x[-1]) if fit_radius else float(radius_m), err)
+
+
 def tcp_of(kin, sample, magnet_m, off=None):
     """FK magnet face for a sample; `off` = (lift, elbow, wrist) radians added to its angles."""
     q = np.radians(sample["arm_deg"])
@@ -335,6 +373,31 @@ def align_z(R, n):
     return (np.eye(3) + k + k @ k / (1 + c)) @ R
 
 
+def align_z_facing(R, n, centre):
+    """align_z, with the depth plane's normal turned toward the camera first (the camera sits at
+    the optical frame's origin; `centre` is the marker there). align_z takes the normal's sign
+    from the marker's own PnP z, and a small marker seen obliquely can have that z more than 90
+    deg out (IPPE's other solution, or plain tilt error): the good depth normal then came out
+    flipped, pointing away from the camera, and the pick refused the lock as a misread ("face
+    turned 135 deg away", box 6's side marker, 2026-12-08). A face the camera sees faces it, so
+    that is the sign. Where PnP's z agrees with it, this is align_z exactly; where it doesn't,
+    the frame is rebuilt on the normal, keeping the marker's in-plane x (its rotation in the
+    image, which even a small marker gets right) projected onto the face."""
+    n = np.asarray(n, float)
+    n = n / np.linalg.norm(n)
+    if float(np.dot(n, -np.asarray(centre, float))) < 0:
+        n = -n
+    if float(np.dot(R[:, 2], n)) >= 0:
+        return align_z(R, n)
+    x = R[:, 0] - np.dot(R[:, 0], n) * n
+    if np.linalg.norm(x) < 1e-6:   # x along the normal: the marker's y carries the in-plane turn
+        y = R[:, 1] - np.dot(R[:, 1], n) * n
+        y /= np.linalg.norm(y)
+        x = np.cross(y, n)
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(n, x), n])
+
+
 # -- picking: the magnet straight down on a point -----------------------------------------------
 DOWN_W = 0.2  # metres of position error one radian of tool tilt is worth in ik_down
 
@@ -387,9 +450,11 @@ def ik_down(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=0.0,
     face_target = np.asarray(face_target, float)
     up = face_normal_trimmed(arm_radial(face_target), axis, pitch_deg)
 
+    tool = tool_vec(kin, magnet_m)
+
     def res(q4):
         F = kin.flange(np.array([*q4, roll]))
-        face = (F @ np.array([0.0, 0.0, -magnet_m, 1.0]))[:3]
+        face = (F @ tool)[:3]
         # tool = flange -z: straight down means the flange z axis is +z
         return np.concatenate([face - face_target, DOWN_W * (F[:3, 2] - up)])
 
@@ -497,7 +562,7 @@ def ik_down_batch(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=
     differ from the full search's: never use it for a move."""
     face_target = np.asarray(face_target, float)
     up = face_normal_trimmed(arm_radial(face_target), axis, pitch_deg)
-    tool = np.array([0.0, 0.0, -magnet_m, 1.0])
+    tool = tool_vec(kin, magnet_m)
     exact = _flange_many_exact(kin)
 
     def res_many(pts):

@@ -1,0 +1,37 @@
+# Zones and idle spots (docs/fleetsim.md "Zones and idle spots"; #51;
+# fleetsim/zones.py), against today's idle robot that drives back to its
+# home spot on the apron.
+#   /usr/bin/python3 -m fleetsim bench zones
+# idle: idle at the zone's spot, nothing else. idle_nocov: spots chosen
+# for demand alone, not for a radio chain to the gateway (bench_radio is
+# where that can matter). soft_zone / soft_history: bids priced by the zone
+# or by where the robot has picked lately. hard: bids only in its own zone
+# (an idle robot helps a busy zone); hard_nohelp: not even that.
+# bench_rush is overloaded (robots are rarely idle), bench_hot has most
+# tasks in one far corner (where zones are known to lose), bench_dead_robot
+# re-zones after a kill. ~30 min at 12 jobs on the i9-14900HX.
+name: zones
+description: >
+  The open floor underloaded, overloaded, with skewed demand and on the
+  radio, the narrow-aisle floor and the dead-robot floor, at 5, 10 and 20
+  robots (narrow and dead robot at 10 and 20), without zones and with each
+  zone mode; three seeds.
+scenarios:
+  - {scenario: bench_steady, robots: [5, 10, 20]}
+  - {scenario: bench_rush, robots: [5, 10, 20]}
+  - {scenario: bench_hot, robots: [5, 10, 20]}
+  - {scenario: bench_radio, robots: [5, 10, 20]}
+  - {scenario: bench_narrow, robots: [10, 20]}
+  - {scenario: bench_dead_robot, robots: [10, 20]}
+seeds: [1, 2, 3]
+variants:
+  "off": {}
+  idle: {zones.mode: idle}
+  idle_nocov: {zones.mode: idle, zones.coverage: none}
+  soft_zone: {zones.mode: soft}
+  soft_history: {zones.mode: soft, zones.affinity: history}
+  hard: {zones.mode: hard}
+  hard_nohelp: {zones.mode: hard, zones.help: false}
+headline: fleet_tasks.mean_s
+also: [fleet_tasks.per_hour, fleet_tasks.wait_pickup_s, fleet_tasks.p95_s, nav.blocked_robot_s,
+       nav.gave_up, utilisation.home_frac, reach.idle_reach_frac, contacts.contacts]

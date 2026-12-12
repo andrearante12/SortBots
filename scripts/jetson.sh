@@ -195,6 +195,7 @@ print((pick or {}).get("role", "worker"))' "$REPO_ROOT/configs/robots.yaml" 2>/d
       -e SORTBOTS_PLATFORM=real \
       -e SORTBOTS_HOST="$(hostname)" \
       -e SORTBOTS_ROBOT_ID="${SORTBOTS_ROBOT_ID:-}" \
+      -e SORTBOTS_FLEET_BUNDLE="${SORTBOTS_FLEET_BUNDLE:-}" \
       -v "$HOME/.ros:$HOME/.ros" \
       -v "$REPO_ROOT:$REPO_ROOT" \
       "${TAILSCALE_MOUNTS[@]}" \

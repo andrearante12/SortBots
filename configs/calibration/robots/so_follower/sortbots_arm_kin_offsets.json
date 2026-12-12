@@ -1,13 +1,21 @@
 {
   "offsets_deg": {
     "shoulder_pan": 7.648351648351649,
-    "shoulder_lift": -6.75734800812807,
-    "elbow_flex": -1.461088347213545,
-    "wrist_flex": -13.360577580195077,
+    "shoulder_lift": -3.762621082188422,
+    "elbow_flex": 3.4206602853344625,
+    "wrist_flex": -6.523825962208669,
     "wrist_roll": 0.0
   },
-  "from": "handeye solve",
-  "n": 22,
-  "saved": "Thu Nov 12 15:36:55 2026",
-  "limits_widened": "20261115-205518"
+  "from": "camera-held fit with the off-axis effector (handeye solve can't hold the camera yet)",
+  "n": 21,
+  "saved": "Tue Dec  8 23:09:31 2026",
+  "limits_widened": "20261115-205518",
+  "samples_since": "2026-12-08",
+  "dropped": [
+    42,
+    63
+  ],
+  "side_weight": 0.5,
+  "rms_top_mm": 8.489711082128158,
+  "rms_side_mm": 17.108465817317217
 }
