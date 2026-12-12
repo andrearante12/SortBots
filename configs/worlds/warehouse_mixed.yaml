@@ -20,14 +20,27 @@ scenes: [nvidia]
 autostart: true
 
 props:
+  # crate_0 / crate_1 are the colliders (the assets drawn over them have none:
+  # see person_step_out.yaml): two stacked plastic crates (0.62 x 0.50 x 0.44 m
+  # each) and a pallet with one carton.
   - id: crate_0
     shape: box
-    size: [0.8, 0.6, 0.9]
+    size: [0.5, 0.4, 0.85]
     pose: [-9.0, 5.2, 0.0]
+    color: [0.05, 0.25, 0.50]
+  - {id: bin_0a, label: crate, shape: usd, ref: Isaac/Environments/Simple_Warehouse/Props/SM_CratePlastic_A_01.usd,
+     footprint: [0.62, 0.5], height: 0.44, pose: [-9.0, 5.2, 0.0], collider: false}
+  - {id: bin_0b, label: crate, shape: usd, ref: Isaac/Environments/Simple_Warehouse/Props/SM_CratePlastic_A_01.usd,
+     footprint: [0.62, 0.5], height: 0.44, pose: [-9.0, 5.2, 0.0], z: 0.44, collider: false}
   - id: crate_1
     shape: box
-    size: [1.2, 0.8, 1.1]
+    size: [1.1, 0.8, 1.0]
     pose: [-10.0, 3.3, 0.0]
+    color: [0.45, 0.36, 0.24]
+  - {id: pallet_1, label: pallet, shape: usd, ref: Isaac/Environments/Simple_Warehouse/Props/SM_PaletteA_01.usd,
+     footprint: [1.21, 1.0], height: 0.21, pose: [-10.0, 3.3, 0.0], collider: false}
+  - {id: carton_11, label: carton, shape: usd, ref: Isaac/Environments/Simple_Warehouse/Props/SM_CardBoxA_01.usd, scale: 1.7,
+     footprint: [1.19, 0.85], height: 0.85, pose: [-10.0, 3.3, 0.0], z: 0.21, collider: false}
   - id: tote_0
     label: tote
     shape: usd

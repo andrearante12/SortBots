@@ -16,6 +16,14 @@ overrides:
 
 warmup_s: 5
 
+# The clip's camera: low and to the side, on the open floor south of the racks,
+# so the robot, what it meets and the floor markers (predicted path, shared
+# track) are all in frame. The default ride-along view looks almost straight
+# down and loses the mover.
+clip_view:
+  eye: [-8.5, -1.5, 3.2]
+  target: [-8.8, 6.0, 0.6]
+
 goals:
   - robot: robot_0
     pose: [-7.15, 10.0, -1.5708]   # turn from the rack, face down the aisle at the mouth

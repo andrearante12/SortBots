@@ -20,15 +20,21 @@ scenario: moving_obstacles_mapped
 overrides:
   world: person_crossing
   robots: 2
+  # Two full stacks on full-resolution cameras stall on the test machine: the
+  # filtered depth cloud reached the collision monitor too rarely for its 1 s
+  # timeout and both robots crawled at 0.06 m/s (2026-12-12, an RTX 4070
+  # laptop, on main as well as here). At 424x240 they drive normally.
+  half_res_cams: true
 
 warmup_s: 5
 
-# The Tests-tab clip: over the open apron, looking north at where both routes
-# meet. Riding along with robot_0 never showed robot_1; (-3, -3, 9) put the
-# camera inside the building's overhead structure (2026-11-10).
+# The clip's camera: low and to the side, on the open floor south of the racks,
+# so the robot, what it meets and the floor markers (predicted path, shared
+# track) are all in frame. The default ride-along view looks almost straight
+# down and loses the mover.
 clip_view:
-  eye: [-8.5, 1.0, 6.5]
-  target: [-7.0, 7.0, 0.0]
+  eye: [-9.0, -3.5, 4.5]
+  target: [-9.0, 5.0, 0.3]
 
 goals:
   - robot: robot_1

@@ -761,6 +761,14 @@ SIM_VIEW_CONFIG = REPO_ROOT / "configs" / "sim_view.yaml"
 # pull it clear because the NVIDIA warehouse racks have no colliders. The robot stands in
 # free aisle space, so a camera almost straight above it is in the aisle too.
 SIM_VIEW_FOLLOW_BACK_M, SIM_VIEW_FOLLOW_UP_M, SIM_VIEW_FOLLOW_AHEAD_M = 1.2, 5.0, 0.8
+# Floor markers in the Sim view (_WorldRuntime._update_markers): kind -> (how many,
+# radius m, colour). Dots: one per MARKER_DOT_S of predicted path. A shared track's disc
+# is person-sized, so it reads as "something is here" behind whatever hides it.
+MARKERS = {"pred": (36, 0.07, (1.0, 0.72, 0.0)), "shared": (6, 0.40, (0.95, 0.10, 0.75))}
+MARKER_DOT_S, MARKER_THICK_M, MARKER_PARKED_Z = 0.25, 0.02, -5.0
+# Wall clock: a track message older than this is no longer drawn. Tracks arrive at
+# ~3 Hz of wall time at a typical real-time factor, so this is a few missed messages.
+MARKER_STALE_S = 2.0
 
 
 def _look_at(eye, target):
@@ -1399,6 +1407,23 @@ def _label_actor(prim, actor_id: str) -> None:
             emit(f"  world actor {actor_id}: no semantic label ({exc})")
 
 
+def _measured(stage, path: str) -> str:
+    """What a spawned asset really measures, for the run log: an asset's own
+    geometry is opaque to the world file, so its `footprint`/`height` are
+    typed by hand, and stacking one prop on another (`z:`) needs the true
+    height of the one below. World-aligned box, metres, as placed and scaled."""
+    try:
+        from pxr import Usd, UsdGeom
+
+        box = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_]) \
+            .ComputeWorldBound(stage.GetPrimAtPath(path)).ComputeAlignedRange()
+        lo, hi = box.GetMin(), box.GetMax()
+        return (f", measures {hi[0] - lo[0]:.2f} x {hi[1] - lo[1]:.2f} x {hi[2] - lo[2]:.2f} m, "
+                f"z {lo[2]:.2f}..{hi[2]:.2f}")
+    except Exception as exc:  # noqa: BLE001 - a log line must never stop a spawn
+        return f" (not measured: {exc})"
+
+
 def _spawn_world(stage, w: dict) -> tuple[dict, dict]:
     """Author a world's props, actors and packages.
 
@@ -1443,7 +1468,7 @@ def _spawn_world(stage, w: dict) -> tuple[dict, dict]:
             else:
                 if not prop["collider"]:
                     _strip_physics(stage, path)
-                emit(f"  world prop {prop['id']}: {prop['ref']} at ({x}, {y})")
+                emit(f"  world prop {prop['id']}: {prop['ref']} at ({x}, {y}){_measured(stage, path)}")
                 continue
         xf = UsdGeom.Xform.Define(stage, path)
         xf.ClearXformOpOrder()
@@ -1578,6 +1603,16 @@ class _WorldRuntime:
         self.view_dirty = False
         if sim_view:
             self.node.create_subscription(String, "/sim/view_cmd", self._on_view, 10)
+        # Floor markers for the Sim view (see _update_markers): {kind: {robot: (wall, msg)}}.
+        self.marker_msgs: dict = {"pred": {}, "shared": {}}
+        self.marker_ops = None      # {"pred": [translate ops], "shared": [...]}, built on first use
+        self.markers_shown = False
+        if sim_view:
+            for rid in spawn_positions:
+                for kind, topic in (("pred", "obstacle_tracks"), ("shared", "shared_tracks")):
+                    self.node.create_subscription(
+                        String, f"/{rid}/{topic}",
+                        lambda m, k=kind, r=rid: self._on_marker_msg(k, r, m), 1)
         self.world_msg = String(data=json.dumps(self._describe()))
         self.world_pub.publish(self.world_msg)
         self.world_sent_at = time.monotonic()
@@ -1702,6 +1737,100 @@ class _WorldRuntime:
         self.view_dirty = True
         emit(f"  sim view {'on' if want else 'off'}")
 
+    def _on_marker_msg(self, kind: str, rid: str, msg) -> None:
+        try:
+            self.marker_msgs[kind][rid] = (time.monotonic(), self._json.loads(msg.data))
+        except ValueError:
+            pass
+
+    def _build_markers(self) -> dict:
+        import omni.usd
+        from pxr import Gf, UsdGeom
+
+        from build_warehouse import _author_cylinder, _bind, _make_color_material
+
+        stage = omni.usd.get_context().get_stage()
+        for scope in (WORLD_ROOT, f"{WORLD_ROOT}/Looks", f"{WORLD_ROOT}/markers"):
+            UsdGeom.Scope.Define(stage, scope)
+        ops = {}
+        for kind, (count, radius, rgb) in MARKERS.items():
+            mat = _make_color_material(stage, f"{WORLD_ROOT}/Looks/marker_{kind}", rgb)
+            ops[kind] = []
+            for i in range(count):
+                path = f"{WORLD_ROOT}/markers/{kind}_{i}"
+                xf = UsdGeom.Xform.Define(stage, path)
+                xf.ClearXformOpOrder()
+                op = xf.AddTranslateOp()
+                op.Set(Gf.Vec3d(0.0, 0.0, MARKER_PARKED_Z))
+                _bind(_author_cylinder(stage, f"{path}/geom", radius, MARKER_THICK_M,
+                                       (0.0, 0.0, MARKER_THICK_M / 2.0), collider=False), mat)
+                ops[kind].append(op)
+        emit(f"  sim view markers: {', '.join(f'{len(v)} {k}' for k, v in ops.items())}")
+        return ops
+
+    def _update_markers(self) -> None:
+        """What the robots BELIEVE, drawn on the floor while the Sim view is watched: a
+        trail of dots along each moving track's predicted path (the tracker's own
+        constant-velocity prediction, /<id>/obstacle_tracks), and a disc where a robot
+        has been TOLD an obstacle is by a peer (/<id>/shared_tracks, issue #62). Both
+        are otherwise invisible in a clip: the robot just slows, with nothing in frame
+        to say why. Drawn from the live topics, so a clip shows what was computed, not
+        what the world file scripted.
+
+        Only while watched, and parked under the floor otherwise, so an unrecorded run
+        never has them in a robot's own camera. Flat (2 cm), so even while watched they
+        sit inside the depth pipeline's floor band and are not obstacles.
+
+        Frames: a track is in <id>/odom, whose origin is the robot's spawn pose with no
+        rotation (the base is three world-frame joints from there), so adding the spawn
+        xy puts it in the world; shared tracks are in `map`, which IS the world frame
+        (see _teleport)."""
+        if not self.view_on:
+            if self.markers_shown:
+                from pxr import Gf
+
+                for ops in self.marker_ops.values():
+                    for op in ops:
+                        op.Set(Gf.Vec3d(0.0, 0.0, MARKER_PARKED_Z))
+                self.markers_shown = False
+            return
+        from pxr import Gf
+
+        if self.marker_ops is None:
+            self.marker_ops = self._build_markers()
+        now = time.monotonic()
+        pts: dict = {"pred": [], "shared": []}
+        for rid, (at, d) in self.marker_msgs["pred"].items():
+            if now - at > MARKER_STALE_S or rid not in self.spawn:
+                continue
+            sx, sy = self.spawn[rid][:2]
+            for ob in d.get("obstacles") or []:
+                if not (ob.get("moving") and ob.get("confirmed", True)):
+                    continue
+                try:
+                    (px, py), (vx, vy) = ob["pos_w"], ob["vel"]
+                    horizon = float(ob["pred"][-1][0])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                n = max(1, int(round(horizon / MARKER_DOT_S)))
+                pts["pred"] += [(sx + px + vx * MARKER_DOT_S * k, sy + py + vy * MARKER_DOT_S * k)
+                                for k in range(1, n + 1)]
+        for rid, (at, d) in self.marker_msgs["shared"].items():
+            if now - at > MARKER_STALE_S:
+                continue
+            for tr in d.get("tracks") or []:
+                try:
+                    pts["shared"].append((float(tr["p"][0]), float(tr["p"][1])))
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+        for kind, ops in self.marker_ops.items():
+            for i, op in enumerate(ops):
+                if i < len(pts[kind]):
+                    op.Set(Gf.Vec3d(pts[kind][i][0], pts[kind][i][1], 0.0))
+                else:
+                    op.Set(Gf.Vec3d(0.0, 0.0, MARKER_PARKED_Z))
+        self.markers_shown = True
+
     def _steer_view(self, robots: dict | None) -> None:
         """Every physics step while the Sim view is watched: take camera moves straight
         away (the 10 Hz ground-truth tick is ~3 Hz of wall time at this RTF, which a
@@ -1780,6 +1909,7 @@ class _WorldRuntime:
             self._teleport(self.teleports.pop(0), robots)
         if self.view_attr:
             self._view()
+            self._update_markers()
         out = {"t": round(sim_t, 4), "wt": round(self.wt, 4), "running": self.running,
                "world": self.world["name"] if self.world else None,
                "robots": {}, "actors": {}}

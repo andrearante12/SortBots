@@ -21,6 +21,14 @@ overrides:
 
 warmup_s: 5
 
+# The clip's camera: at the aisle mouth looking up the aisle, behind the robot
+# as it drives in, so the mover comes toward the viewer. Low and inside the
+# aisle's free space (a camera behind the robot in an aisle used to end up
+# inside a rack: scripts/spawn_warehouse.py SIM_VIEW_FOLLOW_*).
+clip_view:
+  eye: [-8.0, 6.0, 3.0]
+  target: [-8.0, 13.0, 0.6]
+
 goals:
   - robot: robot_0
     pose: [-7.4, 15.0, 1.5708]   # up the aisle, east side, level with the mover's turn point

@@ -235,7 +235,9 @@ def _shape(raw: dict, what: str, allowed) -> dict:
         # direction of travel, z lifts one whose origin isn't on the floor.
         out["yaw_offset_deg"] = _num(raw.get("yaw_offset_deg", 0.0), f"{what}.yaw_offset_deg",
                                      -360.0, 360.0)
-        out["z"] = _num(raw.get("z", 0.0), f"{what}.z", -1.0, 1.0)
+        # Up to 3 m: a prop stacked on others (cartons on a pallet) sits at the
+        # height of what is under it, which the sim log reports ("measures ...").
+        out["z"] = _num(raw.get("z", 0.0), f"{what}.z", -1.0, 3.0)
         # Where the model's body centre is in its OWN frame: the model is
         # moved by this (before yaw_offset) so that centre lands on the pose.
         off = raw.get("origin_offset", (0.0, 0.0))

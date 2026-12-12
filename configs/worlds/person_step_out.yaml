@@ -26,12 +26,25 @@ scenes: [nvidia]
 autostart: true
 
 props:
-  - id: crate_stack
-    label: crates
+# What a stack is made of. The look is NVIDIA warehouse assets: a pallet
+# (1.21 x 1.00 x 0.21 m) under two cartons (SM_CardBoxA_01 at scale 1.7:
+# 1.19 x 0.85 x 0.85 m each), 1.91 m to the top. Sizes are from the sim log's
+# "world prop ... measures" lines. Those assets carry no colliders, so each
+# stack also has a plain box INSIDE the cartons (`*_core`): it is the
+# collider, and it closes the slits between cartons that a depth camera
+# would otherwise see a person through.
+  - id: stack_core
+    label: pallet stack
     shape: box
-    size: [1.2, 1.0, 1.6]   # tall enough to hide a standing person from the head camera
+    size: [1.1, 0.8, 1.85]   # tall enough to hide a standing person from the head camera
     pose: [-9.2, 7.6, 0.0]
-    color: [0.62, 0.52, 0.36]
+    color: [0.45, 0.36, 0.24]
+  - {id: pallet_a, label: pallet, shape: usd, ref: Isaac/Environments/Simple_Warehouse/Props/SM_PaletteA_01.usd,
+     footprint: [1.21, 1.0], height: 0.21, pose: [-9.2, 7.6, 0.0], collider: false}
+  - {id: carton_a1, label: carton, shape: usd, ref: Isaac/Environments/Simple_Warehouse/Props/SM_CardBoxA_01.usd, scale: 1.7,
+     footprint: [1.19, 0.85], height: 0.85, pose: [-9.2, 7.6, 0.0], z: 0.21, collider: false}
+  - {id: carton_a2, label: carton, shape: usd, ref: Isaac/Environments/Simple_Warehouse/Props/SM_CardBoxA_01.usd, scale: 1.7,
+     footprint: [1.19, 0.85], height: 0.85, pose: [-9.2, 7.6, 0.0], z: 1.06, collider: false}
 
 actors:
   - id: person_0

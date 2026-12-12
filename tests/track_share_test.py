@@ -213,9 +213,9 @@ def test_cloud_marks_where_the_mover_is_and_is_going_wider_when_less_certain():
     rx.on_message(_wire([_track(t=10.0)])[0], 10.0)
     live = rx.live(10.0)
     pts = rx.cloud_points(live)
-    # from the track's position (s = 0 included) to 1.5 s down -y
+    # from the track's position (s = 0 included) to cloud_horizon_s down -y at 1 m/s
     assert pts[:, 1].max() >= 2.0 + 0.2
-    assert pts[:, 1].min() == pytest.approx(2.0 - 1.5 - 0.35, abs=0.15)
+    assert pts[:, 1].min() == pytest.approx(2.0 - rx.cfg["cloud_horizon_s"] - 0.35, abs=0.15)
     later = rx.cloud_points(rx.live(10.8))
     assert np.ptp(later[:, 0]) > np.ptp(pts[:, 0]) + 0.3
     assert np.ptp(later[:, 0]) <= 2.0 + 0.2              # capped at max_radius_m

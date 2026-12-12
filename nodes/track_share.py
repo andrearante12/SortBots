@@ -66,7 +66,7 @@ DEFAULTS = {
     "accel_sigma": 1.0,
     "sigma_gain": 1.0,
     "max_radius_m": 1.0,
-    "cloud_horizon_s": 1.5,
+    "cloud_horizon_s": 2.5,
     "cloud_step_s": 0.1,
     "cloud_cell_m": 0.1,
     "cloud_z_m": 0.5,
