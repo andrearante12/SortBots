@@ -40,13 +40,14 @@ overrides:
 
 warmup_s: 5
 
-# From the open floor south-east of the corner, low: the pallet wall, robot_0
-# coming out of the aisle behind it, the worker's line in front of it and
-# robot_1 at its post, with the floor markers (the worker's predicted path,
-# and the disc where robot_0 has been told the worker is).
+# From the open floor east of the corner, low, looking west-north-west: the
+# pallet wall seen along its length, robot_0 coming out of the aisle on the
+# near side of it, the worker walking in behind it, with the floor markers
+# (the worker's predicted path, and the disc where robot_0 has been told the
+# worker is). From due south the wall is end-on and reads as one stack.
 clip_view:
-  eye: [-7.0, -2.0, 3.4]
-  target: [-9.0, 5.5, 0.6]
+  eye: [-4.0, 1.5, 3.0]
+  target: [-9.0, 5.5, 0.5]
 
 goals:
   - robot: robot_1
