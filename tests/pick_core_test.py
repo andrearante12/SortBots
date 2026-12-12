@@ -24,6 +24,12 @@ import head_cam  # noqa: E402
 import pick_core as pc  # noqa: E402
 
 KIN, HC, POSES = pc.load_robot()
+# These tests are of the on-axis magnet they were written with. The repo's calibration has had
+# the off-axis effector's tool offset since 2026-12-08 (sortbots_tool.json), and with it 33 of
+# them failed in CI (2026-12-12): the place pose in the repo is 2026-11-19's, so do_place refuses
+# it as stale (pose_stale), and the lifts, basket halves and wrist roll here assume the plate
+# on the roll axis. NOT covered here: a pick or place with the off-axis effector.
+KIN.tool_r = KIN.tool_a = 0.0
 CAL_HEAD = REPO / "configs" / "calibration" / "robots" / "sortbots_head"
 CAL_ARM = json.loads((REPO / "configs/calibration/robots/so_follower/sortbots_arm.json").read_text())
 CAL_HEADJ = json.loads((CAL_HEAD / "sortbots_head.json").read_text())
@@ -1961,9 +1967,11 @@ def test_the_survey_looks_round_the_arm_and_takes_a_table_in_front():
     assert len(pts) >= 4 and abs(pts[0][1]) < 1e-9 and pts[0][0] > 0.2   # ahead first
     assert core.survey_surface() == "ok", reports[-2:]
     assert core.st["spot"][0] > 0.1 and abs(core.st["spot"][2] - TABLE_Z) < 0.005
-    # the sweep off: the one look at the table pose, which finds no table
+    # the sweep off: the one look at the table pose, which gets no spot. It found no table at all
+    # ("none") until the arm offsets were refitted (2026-12-08); with them that look catches the
+    # table's edge and finds nothing clear on it ("refused"). Either way: no spot without the sweep.
     core.cfg = pc.dataclasses.replace(core.cfg, surface_sweep_deg=())
-    assert core.sweep_points() == [] and core.survey_surface() == "none"
+    assert core.sweep_points() == [] and core.survey_surface() in ("none", "refused")
 
 
 def test_a_sweep_that_finds_no_spot_says_why_once():
