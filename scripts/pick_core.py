@@ -1447,23 +1447,29 @@ class PickCore:
                         self.say("could only raise the arm part way straight up: drive it up by hand, then PICK "
                                  "again", 20.0)
                     return False
+        # Not handeye's: the centimetre steps are solved first and run as ONE move. One move_to
+        # each (0.5 s at least, then a 0.4 s settle) crawled up a centimetre a second, stopping
+        # and starting, every Rest from a parked arm (2026-12-11).
+        path, qq = [], q
         for _ in range(40):
-            z = kin.tool_point(q, mm)[2]
+            z = kin.tool_point(qq, mm)[2]
             if z >= need:
-                return True
-            goal = kin.pose(q) + np.array([0.0, 0.0, min(0.01, need - z + 0.002), 0.0])
-            q_new, ok = kin.ik(goal, q, lo, hi)
+                break
+            goal = kin.pose(qq) + np.array([0.0, 0.0, min(0.01, need - z + 0.002), 0.0])
+            q_new, ok = kin.ik(goal, qq, lo, hi)
             if not ok:
-                q_new, ok = kin.ik(goal, q, lo, hi, pitch_w=0.001)
+                q_new, ok = kin.ik(goal, qq, lo, hi, pitch_w=0.001)
             if not ok:
-                if not quiet:
-                    self.say("could not raise the arm straight up from here: drive it up by hand, then PICK again",
-                             20.0)
-                return False
-            if not self.move_to(q_new, "MOVING"):
-                return False
-            q = self.arm_q()
-        return kin.tool_point(q, mm)[2] >= need
+                break
+            path.append((float(z), q_new))
+            qq = q_new
+        if path and not self.move_path(path, "MOVING", LIFT_MPS):
+            return False
+        if kin.tool_point(self.arm_q(), mm)[2] >= need - 0.002:
+            return True
+        if not quiet:
+            self.say("could not raise the arm straight up from here: drive it up by hand, then PICK again", 20.0)
+        return False
 
     def go_rest(self):
         """handeye cmd_pick.go_rest: refused with the magnet on; lifts straight up first if well
@@ -1479,9 +1485,15 @@ class PickCore:
         if not st["arm_held"]:
             self.hold(True)
         q = self.arm_q()
-        z_rest = float(kin.tool_point(rest_q, mm)[2])
-        if kin.tool_point(q, mm)[2] < z_rest - 0.02 and np.max(np.abs(q - rest_q)) > math.radians(5):
-            if not self.raise_to(z_rest, quiet=True) and st["flag"] == "ABORTED":
+        # With the off-axis effector the WRIST (the horn) is what has to be up at rest height:
+        # the magnet's own height swings 13 cm with the roll, and move_to_rest turns the wrist
+        # before it folds. Compared magnet to magnet, the plate hanging down read ~10 cm "too
+        # low" from almost anywhere and every Rest started with a lift (2026-12-11).
+        h = (lambda x: kin.flange(x)[2, 3]) if self.long_ee() else (lambda x: float(kin.tool_point(x, mm)[2]))
+        short = h(rest_q) - h(q)
+        if short > 0.02 and np.max(np.abs(q - rest_q)) > math.radians(5):
+            # raising straight up keeps the tilt, so the magnet rises as far as the wrist must
+            if not self.raise_to(float(kin.tool_point(q, mm)[2]) + short, quiet=True) and st["flag"] == "ABORTED":
                 return False
         if not self.move_to_rest(self.cfg.rest_dps):
             return False
