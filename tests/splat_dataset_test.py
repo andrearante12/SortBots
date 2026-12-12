@@ -68,7 +68,8 @@ def test_spawn_anchor_uses_the_bringup_roster():
     np.testing.assert_allclose(T[:3, :3], np.eye(3))
     np.testing.assert_allclose(dataset.spawn_anchor("real", "robot_0")[:3, 3], [0, 0, 0])
     with pytest.raises(dataset.DatasetError):
-        dataset.spawn_anchor("real", "robot_1")   # no real hardware for robot_1
+        dataset.spawn_anchor("real", "robot_3")   # no real hardware for robot_3 (robot_1 is
+                                                  # the UGV support robot since b8d6f64)
 
 
 def test_build_dataset_merges_robots_into_map_frame(tmp_path):

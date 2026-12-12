@@ -35,8 +35,9 @@ def test_real_scenario_uses_run_robot_and_only_its_flags(tmp_path):
     argv = sm.launcher_argv(s, s["run"])
     assert argv[0].endswith("scripts/run_robot.sh")
     assert argv[1:] == ["--robot-id", "robot_0", "--resume", "--slam-role", "all",
-                        "--dynamic-seg", "model", "--nav", "--odometry", "cuvslam",
-                        "--keep-console"]   # movers masked, nav + tasks on, odometry on the GPU
+                        "--nav", "--odometry", "cuvslam",
+                        "--keep-console"]   # nav + tasks on, odometry on the GPU; dynamic_seg off
+                                            # by default since 33ac7c1 (stale tracks masked walls)
     # Defaults come from the real table: no sim keys leak into `run`.
     assert set(s["run"]) == set(sm.REAL_RUN_FLAGS)
 

@@ -1921,15 +1921,17 @@ def test_unload_sets_the_box_down_on_a_free_spot_and_lets_go_on_contact():
     assert any(v == core.cfg.press_torque for *_, v in torques) and torques[-1][2] == pc.FULL_TORQUE
 
 
-def test_unload_with_nothing_under_it_lets_go_at_the_shortest_package():
+def test_unload_with_nothing_under_it_lets_go_at_the_box_height():
     core, bus, reports, released = _unload_onto_table(pkg_h=0.0)
     assert core.unload(10) == "placed", reports[-4:]
-    # nothing to feel: it lets go at the lowest the arm reaches over the spot, which is the shortest
-    # package's height where the arm gets that low (said, where it doesn't)
+    # nothing to feel: it lets go at the lowest the arm reaches over the spot. Box 10's height is
+    # in the registry, so the plan's floor is its own height minus KNOWN_BELOW_M (place_heights,
+    # b57de14), not the generic shortest package (said, where the arm doesn't get that low)
     p = KIN.tool_point(released[-1], HC.magnet_m)
     low = core.spot_path(core.st["spot"])[-1][0]
-    assert abs(p[2] - (core.st["spot"][2] + low)) < 0.006 and low >= core.cfg.place_min_pkg_m - 1e-6
-    assert low <= core.cfg.place_min_pkg_m + 1e-6 or any("reaches down only to" in n for _, n in reports)
+    floor = max(0.0, head_cam.PACKAGE_HEIGHTS_M[10] - pc.KNOWN_BELOW_M)
+    assert abs(p[2] - (core.st["spot"][2] + low)) < 0.006 and low >= floor - 1e-6
+    assert low <= floor + 1e-6 or any("reaches down only to" in n for _, n in reports)
 
 
 def test_unload_refused_at_the_table_keeps_the_box_in_the_body():
@@ -1978,8 +1980,9 @@ if __name__ == "__main__":  # no pytest: run every test_* and report
 
 def test_the_survey_looks_round_the_arm_and_takes_a_table_in_front():
     # a table ahead of the arm and a little to its left, the taught table pose round to the right: one look at the
-    # table pose never saw it (2026-12-07); the sweep looks ahead first
-    core, bus, mag, reports = _spot_core(table=(0.12, 0.45, 0.0, 0.40))
+    # table pose never saw it (2026-12-07; at y 0.0 the refit head calibration's look caught the
+    # table's near-right corner and the survey refused instead, 2026-12-12 — hence y from 0.06)
+    core, bus, mag, reports = _spot_core(table=(0.12, 0.45, 0.06, 0.40))
     core.st["table_q"] = np.radians([94.2418, 54.5934, 21.9341, 19.1648, 2.5055])   # 2026-11-21's
     assert core.look_point()[1] < -0.15                                          # round to the right
     pts = core.sweep_points()
