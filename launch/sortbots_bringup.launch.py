@@ -518,6 +518,10 @@ def _make_per_robot_actions(
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "fleet_tasks.py"),
                 "--robot-id", rid, "--platform", platform,
+                # The quorum is the whole fleet: every robot here plus the
+                # gateway. A real robot's launch holds only itself, so it
+                # reads its bundle instead (SORTBOTS_FLEET_BUNDLE).
+                *([] if platform == "real" else ["--fleet-nodes", str(len(robot_ids) + 1)]),
             ],
             output="screen",
             condition=fleet_cond,
@@ -593,7 +597,7 @@ def _make_per_robot_actions(
     if platform != "real":
         actions.append(ExecuteProcess(
             cmd=["python3", os.path.join(REPO_ROOT, "nodes", "fleet_tasks.py"), "--gateway",
-                 "--platform", platform],
+                 "--platform", platform, "--fleet-nodes", str(len(robot_ids) + 1)],
             output="screen",
             condition=IfCondition(task_manager),
         ))

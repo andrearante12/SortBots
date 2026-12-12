@@ -202,6 +202,7 @@ TORQUE_LIMIT = (48, 2)  # RAM, 0..1000; handeye.py cuts it for the press and res
 def load_config(path: Path) -> dict:
     with open(path) as f:
         cfg = yaml.safe_load(f)
+    cfg["_path"] = str(path)
     head = cfg["head"]
     with open(REPO / head["calibration"]) as f:
         head["cal"] = json.load(f)
@@ -522,6 +523,8 @@ class Head:
         if self.pos and now - self.pos_at <= POSE_STALE_S:
             s["pan"] = round(self.to_rad("head_pan", self.pos["head_pan"]), 4)
             s["tilt"] = round(self.to_rad("head_tilt", self.pos["head_tilt"]), 4)
+            # calibrated servo degrees, handeye's head_deg: what the camera model takes
+            s["deg"] = {"head_pan": round(float(self.pos["head_pan"]), 3), "head_tilt": round(float(self.pos["head_tilt"]), 3)}
         # where nav holds it, for the page's "back to the nav pose" key, and whether it's turned
         s["nav"] = {"pan": round(self.nav["head_pan_joint"], 4), "tilt": round(self.nav["head_tilt_joint"], 4)}
         s["looking"] = self.looking
@@ -687,11 +690,15 @@ class Arm:
             self._send(bus, self.q)
 
     def poll(self, bus, now):
-        if not self.engaged:
-            return
+        # Read free as well as held: the joint angles go out on arm_state ("deg") so a recording
+        # can be turned into calibration samples offline, and an arm moved by hand is the
+        # easiest way to cover its poses (2026-12-11). Reading never moves it.
         saved, bus.timeout_s = bus.timeout_s, HELD_READ_TIMEOUT_S
         try:
-            self.pose, self.pose_at = self.kin.pose(self._read_q(bus, retries=0)), now
+            q = self._read_q(bus, retries=0)
+            self.deg, self.deg_at = [round(math.degrees(float(v)), 3) for v in q], now
+            if self.engaged:
+                self.pose, self.pose_at = self.kin.pose(q), now
         except ft.BusError:
             pass
         finally:
@@ -703,6 +710,9 @@ class Arm:
         if self.pose is not None and now - self.pose_at <= POSE_STALE_S:
             x, y, z, p = (float(v) for v in self.pose)
             s["pose"] = {"x": round(x, 4), "y": round(y, 4), "z": round(z, 4), "pitch": round(p, 4)}
+        # lerobot degrees, handeye's arm_deg (pan, lift, elbow, wrist_flex, wrist_roll)
+        if getattr(self, "deg", None) is not None and now - self.deg_at <= POSE_STALE_S:
+            s["deg"] = dict(zip(ARM_JOINTS, self.deg))
         s["level"] = self.level
         return s
 
@@ -1221,10 +1231,43 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             tfl.unregister() if hasattr(tfl, "unregister") else None
             tmp.destroy_node()
 
+    # The pick's own code, reloaded when its files change on disk: a pick fix used to need the
+    # whole session restarted (camera, RTAB-Map, the map lost) because Python keeps the copy it
+    # imported at the first pick (2026-12-11). Dependencies first, so pick_core binds the new
+    # head_cam. Not feetech (the open bus) or this file. pick_core's process state (cargo,
+    # filled spots, where markers were last seen) is carried across.
+    RELOAD = ("so101_kin", "box_registry", "head_cam", "surface_spot", "pick_core", "pick_ros")
+    KEEP = ("_LAST_SEEN_HEAD", "_FILLED_SPOTS", "_CARGO", "_CARGO_FILE")
+    loaded_mtime = {}
+
+    def reload_pick_code():
+        import importlib
+        mods = [sys.modules[n] for n in RELOAD if n in sys.modules]
+        mt = {m.__name__: os.stat(m.__file__).st_mtime for m in mods}
+        if not loaded_mtime:
+            loaded_mtime.update(mt)
+            return
+        if mt == {n: loaded_mtime.get(n) for n in mt}:
+            return
+        keep = {k: getattr(sys.modules["pick_core"], k) for k in KEEP} if "pick_core" in sys.modules else {}
+        try:
+            for m in mods:
+                importlib.reload(m)
+        except Exception as e:  # noqa: BLE001 - a broken edit must not take the driver down
+            log.error(f"pick code reload failed, still running the old copy where it loaded: {e}")
+            return
+        for k, v in keep.items():
+            setattr(sys.modules["pick_core"], k, v)
+        loaded_mtime.update(mt)
+        pick["robot"] = None   # kin/hc/poses rebuilt from the new classes
+        log.info("pick code changed on disk: reloaded " + ", ".join(m.__name__ for m in mods))
+
     def start_pick(action="auto", task=None):
         """action "auto": the one-button pick and place. "rest": handeye's Go to rest (the old
         page's reset button), the same thread and pausing, so a pad touch interrupts it too.
         "drop" (task: arm_task's drop): Unload onto a free spot of the table at a map pin."""
+        if pick["thread"] is None:
+            reload_pick_code()
         import pick_core
         import pick_ros
         pick_core.cargo_attach(cargo_path)
@@ -1283,9 +1326,17 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             pick_status(phase, text, busy=True if pick["thread"] else busy,
                         **{k: v for k, v in extra.items() if k in ("state", "magnet", "boxes", "marker")})
 
-        # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only).
+        # configs/arm_board.yaml `pick:` overrides handeye's defaults (PickConfig's fields only),
+        # read fresh for every pick: a tuning change there used to need the session restarted
+        # (2026-12-11). The startup copy if the file no longer parses.
         fields = {f.name for f in dataclasses.fields(pick_core.PickConfig)}
-        over = {k: v for k, v in (cfg.get("pick") or {}).items() if k in fields}
+        pick_yaml = cfg.get("pick") or {}
+        try:
+            with open(cfg.get("_path", "")) as f_:
+                pick_yaml = (yaml.safe_load(f_) or {}).get("pick") or {}
+        except (OSError, yaml.YAMLError) as e:
+            log.warning(f"arm_board.yaml not re-read ({e}): the pick settings from startup")
+        over = {k: v for k, v in pick_yaml.items() if k in fields}
         core_ref = []
         core = pick_core.PickCore(io, cam, pick_ros.MagnetIO(magnet), base, kin, hc, poses,
                                   cfg=pick_core.PickConfig(**over), abort=abort, report=report, seg=seg)

@@ -207,6 +207,33 @@ above the table. It helps only when all touches share one surface; raised sample
 - **Synthetic checks** (`tests/head_cam_test.py`): 22 touches with 1.5 mm noise fit at about
   2 mm RMS; offsets of 20 / -15 / 10 deg come back within half a degree.
 
+## Stage 3b: the off-axis effector
+
+The end effector of 2026-12-08 (`Updated_Arm_end.3mf`: horn disc, riser, a plate 25-30 mm
+out) bolts the magnet on 66 mm off the wrist roll axis, face out. The kinematics used to put
+the magnet face straight down the roll axis, where wrist roll moved nothing and so stayed
+locked. Now the face is `(r cos a, r sin a, -length)` in the flange frame, so roll swings it
+round, and the pad has roll buttons (`roll ⟲`/`roll ⟳`, keys `,` `.`). The angle `a`
+depends on which of the horn's 4 holes the part went on, so it's measured, not assumed:
+
+1. Operator view, the robot's Manip pad, `⋯` > Calibration samples: **Look** with the arm
+   clear of a package marker, then put the magnet flat on its circle and **Touch**. Take
+   3-6, a few at different wrist rolls.
+2. On the robot (host lerobot env):
+
+```bash
+scripts/arm.sh head handeye tool --since 2026-12-08            # samples from then on only
+scripts/arm.sh head handeye tool --since 2026-12-08T14:30 --drop 2
+scripts/calibration.sh save                                    # then commit configs/calibration
+```
+
+It holds the head camera model and the CAD radius (66 mm; `--fit-radius` fits it too), fits
+the angle and the face's length down the axis, and writes `so_follower/sortbots_tool.json`
+plus the camera model's magnet length (which is what the pick reads). Restart `arm_driver` /
+the robot stack to load it. With no `sortbots_tool.json` the model is the old on-axis magnet,
+66 mm off where the face really is. `--since` is required because the older samples in
+`handeye_samples.json` were taken with the on-axis magnet. Tests: `tests/tool_offset_test.py`.
+
 ## Stage 4: check
 
 ```bash
