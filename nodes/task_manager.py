@@ -134,7 +134,7 @@ from std_msgs.msg import String
 
 from explorer_handoff import ExplorerHandoff
 from loc_status import LocTracker, incremental_from_param
-from waypoints import Waypoint, load_waypoints, nav_waypoints_file
+from waypoints import Waypoint, home_of, load_waypoints, nav_waypoints_file
 
 STATUS_HEARTBEAT_S = 2.0
 
@@ -317,7 +317,7 @@ class Task:
 
 
 class TaskManager(Node):
-    def __init__(self, robot_id: str, platform: str):
+    def __init__(self, robot_id: str, platform: str, home_start: bool = True):
         super().__init__(f"{robot_id}_task_manager")
         self.robot_id = robot_id
         self.platform = platform
@@ -421,6 +421,9 @@ class TaskManager(Node):
         # operator vouches for the pose (LocTracker.on_set_pose).
         from geometry_msgs.msg import PoseWithCovarianceStamped
         self.create_subscription(PoseWithCovarianceStamped, f"/{robot_id}/initialpose", self._on_set_pose, 10)
+        # Start at Home (_home_start): the same topic, published once per run by us.
+        self._home_pub = self.create_publisher(PoseWithCovarianceStamped, f"/{robot_id}/initialpose", 10)
+        self._home_done = not home_start
         self._mem_client = None
         try:
             from rclpy.parameter_client import AsyncParameterClient
@@ -1075,9 +1078,42 @@ class TaskManager(Node):
         self.loc.on_info(msg.loop_closure_id, msg.proximity_detection_id,
                          dict(zip(msg.stats_keys, msg.stats_values)), time.monotonic())
 
+    def _home_start(self) -> None:
+        """Once per localize run, before anything has placed the robot: if the map has a
+        waypoint named Home, tell RTAB-Map the robot is on it. A robot parked on Home is then
+        localized from the first second and matches from there, with nothing in the room to
+        recognise first; the chairs of seh6040_4 had moved and it never matched at all
+        (2026-12-12). The same message the operator's Set pose sends, with its uncertainty
+        (0.5 m, 15 deg), and Set pose still overrides it. A robot started elsewhere on a map
+        with a Home is WRONG until the operator sets its pose: `--no-home-start` turns this off."""
+        if self._home_done or not self.loc.saw_localizing:
+            return
+        if not self.loc.wants_home():
+            self._home_done = True          # a match or the operator got there first
+            return
+        if self._home_pub.get_subscription_count() < 2:
+            return                          # RTAB-Map is not listening yet (one is our own)
+        self._home_done = True
+        home = home_of(load_waypoints(self.platform))
+        if home is None:
+            return
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = f"{self.robot_id}/map"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x, msg.pose.pose.position.y = home.x, home.y
+        msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = math.sin(home.yaw / 2), math.cos(home.yaw / 2)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = 0.5 ** 2
+        cov[35] = math.radians(15.0) ** 2
+        msg.pose.covariance = cov
+        self.get_logger().info(f"starting at waypoint {home.name!r} ({home.x:.2f}, {home.y:.2f}, "
+                               f"{math.degrees(home.yaw):.0f} deg)")
+        self._home_pub.publish(msg)
+
     def _on_set_pose(self, msg) -> None:
         p = msg.pose.pose.position
-        self.get_logger().info(f"pose set by the operator at ({p.x:.2f}, {p.y:.2f}): localized until a match says otherwise")
+        self.get_logger().info(f"pose set at ({p.x:.2f}, {p.y:.2f}): localized until a match says otherwise")
         self.loc.on_set_pose(time.monotonic())
         self._publish_loc(time.monotonic())
 
@@ -1097,6 +1133,7 @@ class TaskManager(Node):
                 self._mem_future = None
             elif f is None and self.loc.incremental is None and self._mem_client.services_are_ready():
                 self._mem_future = self._mem_client.get_parameters(["Mem/IncrementalMemory"])
+        self._home_start()
         st = self.loc.status(now)
         if st["state"] == "no_slam":
             self.loc.incremental = None
@@ -1134,10 +1171,14 @@ def main() -> None:
         help="which platform's waypoint set to read from data/nav_waypoints.json "
              "(sim or real); default: $SORTBOTS_PLATFORM, else sim",
     )
+    parser.add_argument(
+        "--no-home-start", action="store_true",
+        help="do not take the map's Home waypoint as the starting pose of a localize run",
+    )
     args = parser.parse_args()
 
     rclpy.init()
-    node = TaskManager(args.robot_id, args.platform)
+    node = TaskManager(args.robot_id, args.platform, home_start=not args.no_home_start)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -72,6 +72,12 @@ class LocTracker:
         self.matched_at = now
         self.set_base_m = self.since_m or 0.0
 
+    def wants_home(self) -> bool:
+        """A localize run with no match and no set pose yet: the moment to assume the robot
+        was started on the map's Home waypoint (task_manager._home_start). Once anything has
+        placed it, a match or the operator, Home is never applied over that."""
+        return self.saw_localizing and self.matched_at is None and self.set_base_m is None
+
     def waits_for_match(self) -> bool:
         """A localize run that hasn't matched the saved map yet: task_manager starts no task.
         One started anyway drove to where the robot THOUGHT B was, 0.8 m and 51 deg off the
