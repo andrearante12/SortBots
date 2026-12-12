@@ -140,6 +140,21 @@ The only real-robot difference is that the whole chain is behind `run_robot.sh -
    (`goto`) or a pick-up → drop-off. Pick-up and drop-off are 2 s dwells on the robot: no
    arm. Task state streams on `/robot_0/task_status`.
 
+**Home.** Name a waypoint `Home` and a run on that map starts there: once RTAB-Map is up in
+localization mode and nothing has placed the robot yet, task_manager sends Home's pose to
+`/robot_0/initialpose`, the message Set pose sends (0.5 m, 15 deg). Park the robot on Home,
+facing the way the waypoint points, before starting `real_nav`: it is localized at once (the
+card says "(set)" until the first real match) and nothing has to be put in the room for it,
+no tag and no dock. Put Home where the camera looks at things that stay: a wall, a rack, a
+door frame, not chairs. A robot started somewhere else on a map that has a Home is wrong
+until Set pose corrects it; `task_manager.py --no-home-start` turns the rule off.
+
+**A map without the chairs.** `python3 splat/strip_movers.py maps/NAME/map.db OUT.db` (on the
+workstation, with the models `mask` needs) writes a copy of a map with the visual features on
+chairs, people and carts deleted, so localization matches desks and walls only.
+`seh6040_4_static` is `seh6040_4` through it: 153,501 of 504,201 features gone, the thinnest
+keyframe keeps 156. The occupancy grid is untouched: a mapped chair is still an obstacle.
+
 From a shell in the container (`scripts/jetson.sh shell`), the same without the GUI:
 
 ```bash

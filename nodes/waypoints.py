@@ -41,6 +41,20 @@ class Waypoint:
                       if isinstance(pl, dict) and all(isinstance(pl.get(k), (int, float)) for k in ("x", "y")) else None)
 
 
+HOME_NAME = "home"
+
+
+def home_of(points: dict[str, "Waypoint"]) -> "Waypoint | None":
+    """The waypoint named Home (any case), if the map has one: where the robot is parked
+    before a run on that map. task_manager gives it to RTAB-Map as the starting pose, so a
+    run that starts there is localized at once and needs nothing in the room to say so
+    (no tag, no dock: the claim is no external infrastructure, 2026-12-12)."""
+    for name, wp in points.items():
+        if name.strip().lower() == HOME_NAME:
+            return wp
+    return None
+
+
 def load_waypoints(platform: str, path: Path | None = None) -> dict[str, Waypoint]:
     """Named destinations for `platform` from the working set, keyed by name.
 
