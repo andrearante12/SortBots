@@ -101,8 +101,35 @@ both goals). What sharing buys is read across the two rows of the report:
   the encounter opens (`min_onset_speed_mps`), or it may never open.
 - `clearance` `min_m` is the closest the two ever got.
 
-The worker's `start_at_s` and robot_0's `at_s` hold are estimates until the first live
-run; tune them together in `configs/worlds/blind_corner.yaml`. Not run live yet.
+**Live result (2026-12-12, RTX 4070 laptop, 3 repeats per variant, all 6 passed).**
+
+| | `share_off` | `share_on` |
+|---|---|---|
+| `clearance` `min_m` | 0.52–0.60 m | 1.01–1.39 m |
+| `reaction_early` `time_to_slow_s` | 4.4–4.7 s | 2.6, 2.7 s (one run slowed but not to half speed) |
+| `reaction_early` `max_brake_m` | 2.06–2.20 m | 1.19–2.10 m |
+| robot_0 below 70% of cruise, after the worker starts | 4.5–4.7 s | 3.1–3.4 s |
+| robot_0's own tracker calls the worker moving | 3.8–4.0 s | 3.6–3.8 s |
+
+With sharing robot_0 brakes before its own camera has the worker as a mover. The stock
+`reaction` opens no encounter in either arm: unbraked, the worker clears robot_0's line
+about 1.2 m ahead, which a 0.3 m margin does not call a collision course
+(`reaction_early` uses `conflict_margin_m: 1.0`). robot_1 loses the track when the
+worker passes in front of the pallet wall (about 2.8 s after they start); the warning
+would be longer without that. Two robot stacks at full camera resolution stall on this
+machine (goals time out on `main` too), so the two-robot tests set `half_res_cams`.
+
+**Floor markers in the Sim view.** While the Sim view is being watched or recorded,
+`spawn_warehouse.py` draws orange dots along each moving track's predicted path (from
+`/<id>/obstacle_tracks`) and a magenta disc at each track a robot was told about (from
+`/<id>/shared_tracks`). They are visual only.
+
+**Other live results the same day** (one run each, with `--preview`): `crossing_yield`
+person PASS; `head_on_pass` person and amr PASS; `step_out_stop` no contact and braked
+in 0.3 s, FAIL on `detection` recall 0.26 (floor 0.3); `crossing_yield` forklift FAIL (6
+contacts), `mixed_route` FAIL (4 contacts) and `peer_crossing` FAIL (robots clear each
+other by 1.35 m or more, 1–3 contacts with the person). Forklift and `mixed_route` fail
+the same way on the commit before track sharing.
 
 **The gallery.** The Tests tab has a Gallery view: every test's clip side by side,
 recorded ones first, and a placeholder for a test with none. Record a clip with
