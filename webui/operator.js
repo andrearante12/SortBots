@@ -1539,7 +1539,7 @@
   // Head keys (2026-11-20, replacing the Head tab's pad), vim's: hold H/J/K/L to look left,
   // down, up, right; C centres. They move the sliders, which stay the one source of what is
   // sent, so a key and a drag can't disagree. Tilt > 0 looks down, pan > 0 left.
-  const HEAD_KEY_RAD_S = 1.2, HEAD_KEYS = { h: ["pan", 1], j: ["tilt", 1], k: ["tilt", -1], l: ["pan", -1] };
+  const HEAD_KEY_RAD_S = 1.2, HEAD_KEYS = { h: ["pan", 1], j: ["tilt", -1], k: ["tilt", 1], l: ["pan", -1] };
   function wireHeadKeys(id, c) {
     const setAxis = (key, rad) => {
       const inp = c.head.querySelector(`[data-head="${key}"]`);
