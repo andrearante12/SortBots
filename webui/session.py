@@ -152,6 +152,43 @@ def console_robot(roster_path: Path | None = None, env=None) -> dict:
             "autostart": pick.get("autostart")}
 
 
+# How much of a failed run's log failure_reason reads: the launchers' ERROR lines come at the
+# end, and a stack that got far enough to log megabytes didn't fail on a missing device.
+REASON_TAIL_BYTES = 16384
+REASON_MAX_CHARS = 300
+
+
+def failure_reason(log_path: Path) -> str | None:
+    """A failed run's first `ERROR:` line in the log's tail (failure_reason_text). None when the
+    log has none or can't be read."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - REASON_TAIL_BYTES))
+            return failure_reason_text(f.read().decode("utf-8", "replace"))
+    except OSError:
+        return None
+
+
+def failure_reason_text(text: str) -> str | None:
+    """The first `ERROR:` line in a log's text, with its indented continuation lines joined on
+    (run_robot.sh wraps its messages: "ERROR: no RealSense D435 ... check the cable, and that" /
+    "       the container was started by ..."). The hub uses it on a console's log tail too,
+    for consoles older than the `reason` field."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith("ERROR:"):
+            continue
+        parts = [line[len("ERROR:"):].strip()]
+        for more in lines[i + 1:]:
+            if not more.startswith((" ", "\t")) or not more.strip():
+                break
+            parts.append(more.strip())
+        joined = " ".join(x for x in parts if x)
+        return joined[:REASON_MAX_CHARS] if joined else None
+    return None
+
+
 class ScenarioError(ValueError):
     """A scenario file, or a requested override, is not valid."""
 
@@ -1599,6 +1636,9 @@ class SessionManager:
                 self._session["error"] = (
                     f"{Path(self._session['argv'][0]).name} exited {code} — see the log above"
                 )
+                # The launcher's own words, for a page with no log open: the hub's robot card
+                # (2026-12-08) said only "exited 1" for a robot whose D435 wasn't plugged in.
+                self._session["reason"] = failure_reason(Path(self._session["log"]))
             self._persist()
 
     def _start_bag(self) -> None:
