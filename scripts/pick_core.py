@@ -1785,15 +1785,21 @@ class PickCore:
         e = math.radians(face_elev(n))
         nh = n[:2] / max(1e-6, np.linalg.norm(n[:2])) if toward is None else -np.asarray(toward, float)
         axis = np.array([nh[0] * math.cos(e), nh[1] * math.cos(e), math.sin(e)])
-        roll = float(self.arm_q()[4])
+        # Every roll do_plan would try, not just the wrist's now: with the off-axis effector the
+        # roll sets the magnet's height on a side face (66 mm under the wrist at roll 0, over it
+        # at 180), and a face 26 cm up read "out of reach from any distance" from the rest
+        # roll (2026-12-11). The current roll first: one roll solves it most times.
+        now = float(self.arm_q()[4])
+        rolls = sorted(self.roll_candidates(now), key=lambda x: abs(x - now))
         keep = {k: st[k] for k in ("face", "axis", "locked")}
         runs, run = [], []
         try:
             for r in ALIGN_RADII_M:
                 st["face"], st["axis"] = "side", axis
                 st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r, float(p[2])])
-                if all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0, quick=True) is not None
-                       for d in (0.0, SIDE_HOVER_M, SIDE_HIGH_M)):   # contact first: it fails most
+                if any(all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0, quick=True) is not None
+                           for d in (0.0, SIDE_HOVER_M, SIDE_HIGH_M))   # contact first: it fails most
+                       for roll in rolls):
                     run.append(r)
                 elif run:
                     runs.append(run)
