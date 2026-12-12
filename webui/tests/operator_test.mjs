@@ -1511,6 +1511,19 @@ async function main() {
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keyup', { key: 'PageDown' }))`); await sleep(150);
   const armLast = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)).at(-1) || null)`));
   check('arm keys: letting go stops the arm', !!armLast && armLast.stop === true, JSON.stringify(armLast));
+  // Wrist roll (2026-12-08): the off-axis magnet makes roll matter, so the pad sends it. A held
+  // button and the comma key both jog it; letting go stops.
+  const rollBtn = `window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('[data-jog="roll"][data-dir="1"]')`;
+  // A synthetic pointer has no capture to take: stub it, as the handler only needs it on real touches.
+  await page.eval(`(() => { const b = ${rollBtn}; b.setPointerCapture = () => {}; window.__published.length = 0; b.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 7, bubbles: true })); })()`); await sleep(200);
+  await page.eval(`${rollBtn}.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7, bubbles: true }))`); await sleep(100);
+  const rollJogs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)))`));
+  check('arm pad: the roll button jogs wrist_roll, then stops',
+    rollJogs.some((m) => m.jog && m.jog.roll === 1 && m.jog.wf === 0) && rollJogs.at(-1).stop === true, JSON.stringify(rollJogs.slice(0, 2)));
+  await page.eval(`window.__published.length = 0; window.dispatchEvent(new KeyboardEvent('keydown', { key: '.' }))`); await sleep(150);
+  await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: '.' }))`); await sleep(100);
+  const rollKeys = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)))`));
+  check('arm keys: period rolls the wrist the other way', rollKeys.some((m) => m.jog && m.jog.roll === -1), JSON.stringify(rollKeys.slice(0, 2)));
   // The packages a pick sees, one chip each with what it's doing with it (2026-11-28).
   await emit(`/${r1}/pick_status`, { data: JSON.stringify({ phase: 'HELD', busy: true, note: 'marker 4 in view',
     boxes: [{ id: 4, state: 'picking' }, { id: 10, state: 'next' }] }) }); await sleep(150);

@@ -80,10 +80,15 @@ pick:
   # up is wanted (2026-11-28). An ultrasonic sensor on the back is planned to watch behind.
   align_max_back_m: 0.60
   arm_xy_m: [0.005, -0.146]
-  # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). Jogged flush
-  # onto a box on end on 2026-11-28: the tip read +15 deg up in arm_state, which is -18 here; the
-  # default 0 is the model's level. Taught side flat poses (`r` in handeye) would replace this.
-  side_pitch_deg: -18.0
+  # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). -18 was
+  # jogged flush on 2026-11-28 with the old magnet and the old arm offsets; after the off-axis
+  # effector's refit (wrist_flex moved 6.8 deg) it pressed side faces ~20 deg off flush and the
+  # magnet slid off the disc (2026-12-11). +2 is the median of the 20 side touches taken flush
+  # with the new effector (spread -6..+12). Taught side flat poses (`r` in handeye) would replace it.
+  side_pitch_deg: 2.0
+  # Top-face magnet pitch, the same way: the code's -4.7 is the old calibration's flush; the six
+  # top touches with the new effector read +0.75 (-1..+1.4).
+  pitch_deg: 1.0
   # A side face's target this much deeper along its normal (radial_mm's twin). Turned to face a box
   # 31 cm out (2026-11-28) the arm pressed to 8 mm past where the camera put the face, by its
   # encoders, and still came up a little short of the box: +10. Still short at +10: +20. Back to 0
@@ -116,7 +121,11 @@ pick:
   # Now one spot, the basket's centre, the halves' midpoint (asked for 2026-11-30, package tasks
   # carry one box at a time). A second box is set down on the first (place_hover lands on it);
   # with one spot there is no basket look first (place_look needs two).
-  place_spots_cm: [[0.4, 7.75]]
+  # Back to one box each side, at the ends (asked for 2026-12-07: the centre spot sat the box too
+  # near the middle, and two boxes are carried again): the right half first, then the left.
+  # The startup basket check reads both. Both 2 cm further left (asked for 2026-12-12, the place
+  # pose re-taught for the off-axis effector).
+  place_spots_cm: [[0.0, -1.0], [0.8, 20.5]]
   # Let go this high over the basket floor's place pose (cm): the hover's 6 cm dropped the boxes
   # too far (asked for lower, 2026-11-29).
   place_release_cm: 2.0
@@ -147,3 +156,12 @@ pick:
   # its top edge away from the arm (reads upright from the robot / the aisle), "toward", or degrees.
   # Off until tried on the robot (the roll changes the carry to the hover): "away" is the plan.
   place_marker_up: null
+  # Roll-aware planning for the off-axis magnet (2026-12-08, pick_core do_plan): a grid of wrist
+  # rolls, each kept clear of the head mast and the basket box, scored magnet-outward + joint
+  # margin + a pull to roll_home_deg. false = plan at whatever roll the wrist is at.
+  roll_search: true
+  roll_step_deg: 30.0
+  roll_home_deg: 0.0
+  # the basket box about the place pose's floor point: GUESSED, measure the real one
+  basket_half_m: [0.09, 0.20]
+  basket_rim_m: 0.10
