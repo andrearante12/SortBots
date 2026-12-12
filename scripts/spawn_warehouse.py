@@ -1167,7 +1167,10 @@ def _strip_physics(stage, root_path: str) -> int:
             UsdPhysics.RigidBodyAPI(prim).CreateRigidBodyEnabledAttr(False)
             touched += 1
         if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
-            UsdPhysics.ArticulationRootAPI(prim).CreateArticulationEnabledAttr(False)
+            # UsdPhysics.ArticulationRootAPI has no enabled attribute (the call
+            # here raised AttributeError and Isaac never started: amr_head_on,
+            # 2026-12-12), so the root is removed instead.
+            prim.RemoveAPI(UsdPhysics.ArticulationRootAPI)
             touched += 1
         if prim.IsA(UsdPhysics.Joint):
             UsdPhysics.Joint(prim).CreateJointEnabledAttr(False)
