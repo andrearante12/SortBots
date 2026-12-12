@@ -14,8 +14,8 @@
 # Usage:
 #   scripts/run_robot.sh [--robot-id robot_0] [--localize | --resume]
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
-#                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
-#                        [--odometry rtabmap|cuvslam] [--fleet] [--fleet-tasks]
+#                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model|query] [--seg-policy open|strict]
+#                        [--odometry rtabmap|cuvslam] [--camera-fps 15|30] [--fleet] [--fleet-tasks] [--lean]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -35,6 +35,14 @@
 # --odometry cuvslam tracks the camera on the GPU instead of rgbd_odometry on the CPU:
 # nodes/gpu_odometry.py here, the tracker in scripts/cuvslam_server.py on the Jetson HOST
 # (scripts/jetson.sh vo start; `jetson.sh console` starts it). Same /odom, TF and services.
+#
+# --camera-fps 30 runs the D435 at 30 fps instead of d435_real.yaml's 15: half the turn
+# between frames for odometry and loop matching, twice the bag. Only with the CPU to spare
+# (nav and the segmenter off): real_map_record.
+#
+# --lean gives the CPU to SLAM: none of the page-only nodes (depth colours, keypoints,
+# obstacle boxes, the 3D cloud) and no task_manager; with --nav, Nav2 and the explorer stay.
+# For mapping runs (real_map_lite, real_explore, real_map_record).
 #
 # --nav adds Nav2, the explorer and task_manager (configs/nav2_real.yaml,
 # explorer_real.yaml): the operator view's Explore button, click-to-go and the Tasks
@@ -118,7 +126,8 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 
 ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
-DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap
+DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap; CAMERA_FPS=""
+LEAN=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -128,7 +137,7 @@ while [[ $# -gt 0 ]]; do
     --keep-console) KEEP_CONSOLE=true; shift;;
     --slam-role) SLAM_ROLE="$2"; shift 2;;
     # oracle is the simulator's ground truth; there is none on hardware.
-    --dynamic-seg) [[ "$2" =~ ^(off|model)$ ]] || { echo "[run_robot] --dynamic-seg is off or model, not: $2"; exit 2; }
+    --dynamic-seg) [[ "$2" =~ ^(off|model|query)$ ]] || { echo "[run_robot] --dynamic-seg is off, model or query, not: $2"; exit 2; }
                 DYNAMIC_SEG="$2"; shift 2;;
     --seg-policy) [[ "$2" =~ ^(open|strict)$ ]] || { echo "[run_robot] --seg-policy is open or strict, not: $2"; exit 2; }
                 SEG_POLICY="$2"; shift 2;;
@@ -136,10 +145,13 @@ while [[ $# -gt 0 ]]; do
                 RECON_SOURCE="$2"; shift 2;;
     --odometry) [[ "$2" =~ ^(rtabmap|cuvslam)$ ]] || { echo "[run_robot] --odometry is rtabmap or cuvslam, not: $2"; exit 2; }
                 ODOMETRY="$2"; shift 2;;
+    --camera-fps) [[ "$2" =~ ^(15|30)$ ]] || { echo "[run_robot] --camera-fps is 15 or 30, not: $2"; exit 2; }
+                CAMERA_FPS="$2"; shift 2;;
     --nav)      NAV=true; shift;;
+    --lean)     LEAN=true; shift;;
     --fleet)    FLEET=true; shift;;
     --fleet-tasks) FLEET_TASKS=true; shift;;
-    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
   esac
 done
@@ -210,6 +222,14 @@ ROS_ENV="source '$ROS_SETUP'; \
 # auction off under --nav (found merging main, 2026-11-28).
 FLEET_ARG=""
 [[ -n "$FLEET_TASKS" ]] && FLEET_ARG="fleet_tasks:=$FLEET_TASKS"
+# Only when asked: an empty `camera_fps:=` is a malformed launch argument, and ros2 launch
+# refused the whole bringup over it (2026-12-07).
+CAMERA_FPS_ARG=""
+[[ -n "$CAMERA_FPS" ]] && CAMERA_FPS_ARG="camera_fps:=$CAMERA_FPS"
+# A lean run explores and maps; it queues no tasks, so task_manager (and the fleet auction and
+# zone survey that ride on it) stay off even with --nav.
+TASK_MANAGER=$NAV
+[[ "$LEAN" == "true" ]] && TASK_MANAGER=false
 
 echo "[run_robot] launching RTAB-Map + RealSense D435 for $ROBOT_ID..."
 # use_sim_time:=false — there is no /clock on hardware, and with it true every
@@ -218,12 +238,12 @@ setsid bash -c "$ROS_ENV; \
   exec ros2 launch '$REPO_ROOT/launch/sortbots_bringup.launch.py' \
        platform:=real robot_id:=$ROBOT_ID robot_ids:=$ROBOT_ID \
        use_sim_time:=false rviz:=false \
-       nav2:=$NAV task_manager:=$NAV scripted_pick:=false explore:=$NAV explore_autostart:=false $FLEET_ARG \
+       nav2:=$NAV task_manager:=$TASK_MANAGER scripted_pick:=false explore:=$NAV explore_autostart:=false $FLEET_ARG \
        webui:=$WEBUI dashboard_port:=$DASHBOARD_PORT \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE \
        dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE \
-       fleet_radio:=$FLEET odometry:=$ODOMETRY" \
+       fleet_radio:=$FLEET odometry:=$ODOMETRY lean:=$LEAN $CAMERA_FPS_ARG" \
   >"$BRINGUP_LOG" 2>&1 &
 
 # Wait for the camera for real rather than sleeping a fixed time: the D435

@@ -108,12 +108,42 @@
   const renderEveryIn = $("lf-render_every");
   const worldSel = $("lf-world");
   const startBtn = $("lf-start");
-  const SEGMENTS = { scene: $("lf-scene"), mode: $("lf-mode"), waypoints: $("lf-waypoints") };
+  // The robot stack's segments only exist on operator.html; a page without one skips it.
+  const SEGMENTS = Object.fromEntries(Object.entries({
+    scene: $("lf-scene"), mode: $("lf-mode"), waypoints: $("lf-waypoints"),
+    dynamic_seg: $("lf-dynamic_seg"), odometry: $("lf-odometry"), camera_fps: $("lf-camera_fps"),
+    slam_role: $("lf-slam_role"),
+  }).filter(([, el]) => el));
   // Only the checkboxes this page carries: operator.html has its own copy of
   // this form, and a field it lacks must not take the whole form down.
-  const CHECKS = ["explore", "headless", "chase_cam", "teleop", "bag", "lite_render", "half_res_cams"]
+  const CHECKS = ["explore", "headless", "chase_cam", "teleop", "bag", "lite_render", "half_res_cams",
+    "nav", "lean", "fleet_tasks"]
     .filter((k) => $(`lf-${k}`));
   const CFG_KEY = "sortbots.launchConfig";
+
+  // On the fleet hub (serve.py --hub) every call names the robot whose console it is for: the
+  // hub starts nothing itself, it passes the form to that robot (webui/hub.py CONSOLE_ROUTES).
+  const HUB_ROBOTS = (window.__sortbotsHub && window.__sortbotsHub.robots) || [];
+  const ROBOT_KEY = "sortbots.launchRobot";
+  const robotSel = $("lf-robot");
+  let robotId = null;
+  if (HUB_ROBOTS.length && robotSel) {
+    let saved = null;
+    try { saved = localStorage.getItem(ROBOT_KEY); } catch (e) { /* private window */ }
+    const worker = HUB_ROBOTS.find((r) => r.role === "worker") || HUB_ROBOTS[0];
+    robotId = HUB_ROBOTS.some((r) => r.id === saved) ? saved : worker.id;
+    for (const r of HUB_ROBOTS) option(robotSel, r.id, r.name || r.id);
+    robotSel.value = robotId;
+    $("lf-robot-row").hidden = false;
+    robotSel.addEventListener("change", () => {
+      robotId = robotSel.value;
+      try { localStorage.setItem(ROBOT_KEY, robotId); } catch (e) { /* private window */ }
+      session = null; logSessionId = null; logOffset = null; logEl.textContent = "";
+      loadOptions().then(() => schedulePoll(0));
+    });
+  }
+  const withRobot = (url) => robotId === null ? url
+    : `${url}${url.includes("?") ? "&" : "?"}robot=${encodeURIComponent(robotId)}`;
 
   // Why a saved map can't be loaded, keyed by maps_lib.py's db_state. Shown in
   // the option's own label: a silently-missing entry is the confusing case.
@@ -190,7 +220,7 @@
       el.hidden = !fields.has(el.dataset.field);
     }
     $("lf-advanced").hidden = !["headless", "chase_cam", "teleop", "bag", "waypoints", "render_every", "lite_render",
-                                "half_res_cams"]
+                                "half_res_cams", "odometry", "camera_fps", "slam_role", "fleet_tasks"]
       .some((f) => fields.has(f));
   }
 
@@ -200,7 +230,9 @@
     if (!options) return;
     // "from map" means nothing without a library map: never show it selected
     // on a disabled button (or let the summary claim "map's waypoints").
-    if (cfg.waypoints === "map" && !libraryMap(cfg.map)) cfg.waypoints = "keep";
+    // A new map starts with no pins: "keep" here carried the previous map's
+    // pins into an unrelated frame. The working map keeps its own.
+    if (cfg.waypoints === "map" && !libraryMap(cfg.map)) cfg.waypoints = cfg.map === "new" ? "none" : "keep";
     for (const [key, seg] of Object.entries(SEGMENTS)) {
       for (const b of seg.querySelectorAll("button")) b.classList.toggle("active", b.dataset.v === cfg[key]);
     }
@@ -235,6 +267,9 @@
     }
     if (cfg.map !== "new" && cfg.mode === "extend") {
       notes.push("Runs on a copy: keep what it maps with Save & finish.");
+    }
+    if (fields.has("lean") && cfg.lean && cfg.nav) {
+      notes.push("Lean leaves the task stack out: Explore and Guide work, queued package tasks don't.");
     }
     const world = (options.worlds || []).find((w) => w.name === cfg.world);
     if (world && cfg.explore && fields.has("explore")) {
@@ -285,6 +320,7 @@
     el.addEventListener("change", () => {
       // Picking a library map defaults its waypoints back to the map's own.
       if (el === mapSel && libraryMap(mapSel.value)) cfg.waypoints = "map";
+      else if (el === mapSel && mapSel.value === "new") cfg.waypoints = "none";
       onEdit();
     });
   }
@@ -457,14 +493,14 @@
   // -- API ----------------------------------------------------------------
 
   async function getJson(url) {
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await fetch(withRobot(url), { cache: "no-store" });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(body.error || res.statusText), { status: res.status });
     return body;
   }
 
   async function postJson(url, payload) {
-    const res = await fetch(url, {
+    const res = await fetch(withRobot(url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload || {}),
@@ -487,7 +523,9 @@
       return;
     }
     renderPlatform();
-    if (!hasControl) {
+    if (options.console_error) {
+      renderWarning(options.console_error);
+    } else if (!hasControl) {
       renderWarning(
         "The dashboard console isn't running, so nothing can be launched from here. " +
         (platform === "real"

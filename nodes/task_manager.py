@@ -72,6 +72,13 @@ drives there, then the arm finds a free spot on the table and places it (nodes/a
     task_manager --[[/<robot>/arm_task: {"cmd": "drop", "task_id", "x", "y", "cls"}]]--> arm_driver
     arm_driver   --[[/<robot>/pick_result: {"task_id", "result"}]]--> task_manager
 
+A drop task can also say where to park: `{"drop": {...}, "park": {"name", "x", "y", "yaw"}}`,
+a waypoint with a place on a nearby surface (the 3D view's Drop point mode,
+maps_lib.validate_waypoints `place`). Then Nav2 drives to that pose as the operator set it,
+heading included, and drop_approach is not asked: the operator already chose the side of the
+table to work from. The pose comes in the dispatch, not by name, so a waypoint saved a moment
+before (its POST still in flight) can't race the file read.
+
 Its own topic, not pick_request: there arm_driver takes {"cmd": "cancel"} from anyone and the
 operator's own picks share it, so a task's cancel aborted whatever the arm was doing. On
 arm_task a cancel names its task, and arm_driver stops only that one.
@@ -133,7 +140,10 @@ from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
 from std_msgs.msg import String
 
 from explorer_handoff import ExplorerHandoff
-from waypoints import Waypoint, load_waypoints, nav_waypoints_file
+from loc_status import LocTracker, incremental_from_param
+from waypoints import Waypoint, home_of, load_waypoints, nav_waypoints_file
+
+STATUS_HEARTBEAT_S = 2.0
 
 # Named destinations: the working waypoint set the operator edits live on the
 # map (data/nav_waypoints.json) — nodes/waypoints.py, shared with fleet_tasks.
@@ -241,6 +251,8 @@ def survey_brief(note: str) -> str:
     if "head not there" in n or "no depth" in n:
         return "survey blind"
     return "survey failed"
+# A drop task's park pose and its drop point: at most this far apart (maps_lib.PLACE_MAX_DIST_M).
+PARK_MAX_DIST_M = 2.0
 
 
 class Task:
@@ -267,6 +279,8 @@ class Task:
         self.drop = drop if kind == "drop" else None
         self.kind = kind
         self.stops = stops
+        # a drop task given its parking pose (a waypoint with a place): drive there, no approach search
+        self.parked = kind == "drop" and stops[0] is not None
         # The load is already on board (nodes/fleet_tasks.py re-dispatches a
         # fleet task whose dropoff leg failed): skip the pickup leg and its
         # dwell, drive straight to the dropoff.
@@ -288,7 +302,9 @@ class Task:
 
     def summary(self) -> dict:
         if self.kind == "drop":
-            return {"task_id": self.task_id, "kind": "drop", "drop": dict(self.drop)}
+            park = self.stops[0] if self.parked else None
+            return {"task_id": self.task_id, "kind": "drop", "drop": dict(self.drop),
+                    **({"at": park.name} if park else {})}
         if self.kind == "goto":
             return {"task_id": self.task_id, "kind": "goto", "goto": self.stops[0].name}
         name = lambda s: s.name if s is not None else "here"  # noqa: E731
@@ -309,7 +325,7 @@ class Task:
 
 
 class TaskManager(Node):
-    def __init__(self, robot_id: str, platform: str):
+    def __init__(self, robot_id: str, platform: str, home_start: bool = True):
         super().__init__(f"{robot_id}_task_manager")
         self.robot_id = robot_id
         self.platform = platform
@@ -333,6 +349,10 @@ class TaskManager(Node):
         # learn what this node is still doing after a restart of its own (a
         # fleet task with the load on board is adopted, anything else of the
         # fleet's is cancelled so it gets re-auctioned).
+        # While a task runs, task_status repeats every STATUS_HEARTBEAT_S even with nothing new:
+        # it is otherwise sent only on change, and a 40 s nav leg went quiet long enough for the
+        # operator card to call the robot "Idle" mid-task (2026-12-07).
+        self._status_at = 0.0
         self.status_pub = self.create_publisher(
             String, f"/{robot_id}/task_status",
             QoSProfile(depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
@@ -399,6 +419,33 @@ class TaskManager(Node):
         self._nav_goal_handle = None
         self._nav_result_future = None
 
+        # Localized or not, for the operator card (nodes/loc_status.py says why the robot
+        # keeps this verdict and not the page). rtabmap_msgs is optional: without it there
+        # is simply no chip.
+        self.loc = LocTracker()
+        self._waiting_loc = False
+        self._loc_at = 0.0
+        self.loc_pub = self.create_publisher(String, f"/{robot_id}/loc_status", 10)
+        try:
+            from rtabmap_msgs.msg import Info
+            self.create_subscription(Info, f"/{robot_id}/info", self._on_info, 10)
+        except ImportError:
+            pass
+        # Set pose (the operator view) goes to RTAB-Map's initialpose; the same message says the
+        # operator vouches for the pose (LocTracker.on_set_pose).
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        self.create_subscription(PoseWithCovarianceStamped, f"/{robot_id}/initialpose", self._on_set_pose, 10)
+        # Start at Home (_home_start): the same topic, published once per run by us.
+        self._home_pub = self.create_publisher(PoseWithCovarianceStamped, f"/{robot_id}/initialpose", 10)
+        self._home_done = not home_start
+        self._mem_client = None
+        try:
+            from rclpy.parameter_client import AsyncParameterClient
+            self._mem_client = AsyncParameterClient(self, f"/{robot_id}/rtabmap")
+        except ImportError:
+            pass
+        self._mem_future = None
+
         # Picks up the next queued task when IDLE, and expires the PICKING /
         # PLACING dwells. NavigateToPose transitions are event-driven
         # (callbacks), not polled by this timer.
@@ -422,7 +469,8 @@ class TaskManager(Node):
             elif isinstance(leg, dict):
                 try:
                     out.append(Waypoint({"name": leg.get("name", "pose"), "x": leg["x"],
-                                         "y": leg["y"], "yaw": leg.get("yaw", 0.0)}))
+                                         "y": leg["y"], "yaw": leg.get("yaw", 0.0),
+                                         "heading": leg.get("heading"), "place": leg.get("place")}))
                 except (KeyError, TypeError, ValueError):
                     self._reject(task_id, f"bad pose leg {leg!r}: want {{x, y, yaw}}")
                     return None
@@ -450,7 +498,22 @@ class TaskManager(Node):
                         and isinstance(d.get("cls", "table"), str)):
                     self._reject(task_id, "a drop task needs drop {x, y, cls}: the pin on the map")
                     return
-                task = Task("drop", [None], task_id=task_id,
+                park = payload.get("park")
+                if park is not None:
+                    try:
+                        park = Waypoint({"name": str(park.get("name", "park")), "x": park["x"],
+                                         "y": park["y"], "yaw": park.get("yaw", 0.0)})
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        self._reject(task_id, f"bad park pose {payload.get('park')!r}: want {{name, x, y, yaw}}")
+                        return
+                    if not all(math.isfinite(v) for v in (park.x, park.y, park.yaw)):
+                        self._reject(task_id, "the park pose must be finite numbers")
+                        return
+                    # the same limit maps_lib puts on a waypoint's place: further is not "nearby"
+                    if math.hypot(d["x"] - park.x, d["y"] - park.y) > PARK_MAX_DIST_M:
+                        self._reject(task_id, f"the drop is more than {PARK_MAX_DIST_M:g} m from {park.name}")
+                        return
+                task = Task("drop", [park], task_id=task_id,
                             drop={"x": float(d["x"]), "y": float(d["y"]), "cls": d.get("cls", "table")})
                 self.queue.append(task)
                 self.get_logger().info(f"queued drop task {task.task_id}: {task.drop} (queue depth {len(self.queue)})")
@@ -505,12 +568,11 @@ class TaskManager(Node):
             if stops is None:
                 return
         else:
-            missing = [n for n in names if n not in self.waypoints]
-            if missing:
-                self._reject(task_id, f"unknown waypoint {', '.join(map(repr, missing))} "
-                                      f"(known: {', '.join(sorted(self.waypoints)) or 'none'})")
+            # names or poses, as a package task's legs: a page served by the fleet hub sends the
+            # pose, since its waypoints are saved on the hub and not in this robot's file
+            stops = self._resolve_legs(names, task_id)
+            if stops is None:
                 return
-            stops = [self.waypoints[n] for n in names]
         task = Task(kind, stops, task_id=task_id, carrying=bool(payload.get("carrying", False)),
                     package=package or None, place=place, cargo=cargo,
                     marker=marker, survey=survey)
@@ -584,6 +646,10 @@ class TaskManager(Node):
         # A package task that starts with a pick has no Nav2 leg to wait for (the
         # controller docks on its own), so it runs even when Nav2 is not up at all.
         now = time.monotonic()
+        if (self.current_task is not None or self._waiting_loc) and now - self._status_at >= STATUS_HEARTBEAT_S:
+            self._publish_status()
+        if now - self._loc_at >= STATUS_HEARTBEAT_S:
+            self._publish_loc(now)
         if self._mode_wait is not None:
             w = self._mode_wait
             if self.robot_mode == "nav":
@@ -601,6 +667,17 @@ class TaskManager(Node):
             self._send(self.survey_pub, {"cmd": "cancel"})
             self._end_task("FAILED", brief="survey timeout",
                            reason=f"no zone survey result in {SURVEY_TIMEOUT_SEC:.0f} s")
+            return
+        # A localize run holds the queue until RTAB-Map has matched the saved map once
+        # (loc_status.LocTracker.waits_for_match); the card says so (status "waiting").
+        waiting = self.state == "IDLE" and bool(self.queue) and self.loc.waits_for_match()
+        if waiting != self._waiting_loc:
+            self._waiting_loc = waiting
+            if waiting:
+                self.get_logger().warning("holding the queue: not localized in the saved map yet "
+                                          "(turn the robot toward somewhere it mapped)")
+            self._publish_status()
+        if waiting:
             return
         if (self.state == "IDLE" and self.queue and self.explorer.may_start_task()
                 and (self.nav_client.server_is_ready() or not self.queue[0].first_leg_needs_nav())
@@ -906,7 +983,13 @@ class TaskManager(Node):
         self._set_state("PLACING")
         self._pick_deadline = time.monotonic() + PICK_TIMEOUT_SEC
         if self.real:
-            self._send_pick_request({"cmd": "unload", "id": task.marker, "task_id": task.task_id})
+            # the drop-off's own pose: arm_driver drives the last of the way Nav2 stopped short
+            # of (arm_driver.approach_move); a heading-"any" waypoint keeps the robot's
+            wp = task.stops[1] if len(task.stops) > 1 else None
+            extra = {} if wp is None else {"approach": {
+                "x": wp.x, "y": wp.y, "yaw": None if getattr(wp, "heading", "fixed") == "any" else wp.yaw,
+                **({"place": wp.place} if getattr(wp, "place", None) else {})}}
+            self._send_pick_request({"cmd": "unload", "id": task.marker, "task_id": task.task_id, **extra})
         else:
             self._send_pick_request({"cmd": "detach", "package": task.package,
                                      "task_id": task.task_id, "place": task.place, **task.cargo})
@@ -918,8 +1001,11 @@ class TaskManager(Node):
 
     def _begin_drop(self) -> None:
         """A drop task's start: the approach pose beside the pinned table, from the map now."""
-        import drop_approach   # numpy: only a drop task needs it
         task = self.current_task
+        if task.parked:
+            self.get_logger().info(f"drop {task.task_id}: parking at waypoint {task.stops[0].name}")
+            return self._start_nav(task.stops[0], next_state="NAV_TO_DROPOFF")
+        import drop_approach   # numpy: only a drop task needs it
         m = self._map
         if m is None:
             return self._fail(task, "no /map yet to choose where to park beside the table")
@@ -1030,6 +1116,73 @@ class TaskManager(Node):
         status = self._publish_status()
         self.get_logger().info(f"state -> {state} ({status})")
 
+    def _on_info(self, msg) -> None:
+        self.loc.on_info(msg.loop_closure_id, msg.proximity_detection_id,
+                         dict(zip(msg.stats_keys, msg.stats_values)), time.monotonic())
+
+    def _home_start(self) -> None:
+        """Once per localize run, before anything has placed the robot: if the map has a
+        waypoint named Home, tell RTAB-Map the robot is on it. A robot parked on Home is then
+        localized from the first second and matches from there, with nothing in the room to
+        recognise first; the chairs of seh6040_4 had moved and it never matched at all
+        (2026-12-12). The same message the operator's Set pose sends, with its uncertainty
+        (0.5 m, 15 deg), and Set pose still overrides it. A robot started elsewhere on a map
+        with a Home is WRONG until the operator sets its pose: `--no-home-start` turns this off."""
+        if self._home_done or not self.loc.saw_localizing:
+            return
+        if not self.loc.wants_home():
+            self._home_done = True          # a match or the operator got there first
+            return
+        if self._home_pub.get_subscription_count() < 2:
+            return                          # RTAB-Map is not listening yet (one is our own)
+        self._home_done = True
+        home = home_of(load_waypoints(self.platform))
+        if home is None:
+            return
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = f"{self.robot_id}/map"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x, msg.pose.pose.position.y = home.x, home.y
+        msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = math.sin(home.yaw / 2), math.cos(home.yaw / 2)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = 0.5 ** 2
+        cov[35] = math.radians(15.0) ** 2
+        msg.pose.covariance = cov
+        self.get_logger().info(f"starting at waypoint {home.name!r} ({home.x:.2f}, {home.y:.2f}, "
+                               f"{math.degrees(home.yaw):.0f} deg)")
+        self._home_pub.publish(msg)
+
+    def _on_set_pose(self, msg) -> None:
+        p = msg.pose.pose.position
+        self.get_logger().info(f"pose set at ({p.x:.2f}, {p.y:.2f}): localized until a match says otherwise")
+        self.loc.on_set_pose(time.monotonic())
+        self._publish_loc(time.monotonic())
+
+    def _publish_loc(self, now: float) -> None:
+        self._loc_at = now
+        # Mapping or localizing: asked of rtabmap once it answers, then again only if it
+        # restarts (a run switches mode by restarting the stack, and /info goes quiet).
+        if self._mem_client is not None and self.loc.info_at is not None:
+            f = self._mem_future
+            if f is not None and f.done():
+                try:
+                    vals = f.result().values
+                    self.loc.incremental = incremental_from_param(vals[0].string_value if vals[0].type == 4 else vals[0].bool_value)
+                    self.loc.saw_localizing |= self.loc.incremental is False
+                except Exception:
+                    pass
+                self._mem_future = None
+            elif f is None and self.loc.incremental is None and self._mem_client.services_are_ready():
+                self._mem_future = self._mem_client.get_parameters(["Mem/IncrementalMemory"])
+        self._home_start()
+        st = self.loc.status(now)
+        if st["state"] == "no_slam":
+            self.loc.incremental = None
+        msg = String()
+        msg.data = json.dumps(st)
+        self.loc_pub.publish(msg)
+
     def _publish_status(self, **extra) -> dict:
         # `queue` lists what is waiting, in run order, so the dashboard can
         # show (and cancel) queued tasks it didn't dispatch itself.
@@ -1042,11 +1195,13 @@ class TaskManager(Node):
             **({"step": self.step} if self.current_task and self.step else {}),
             **({"reason": self.reason} if self.reason else {}),
             **({"brief": self.brief} if self.brief else {}),
+            **({"waiting": "localize"} if getattr(self, "_waiting_loc", False) else {}),
             **extra,
         }
         msg = String()
         msg.data = json.dumps(status)
         self.status_pub.publish(msg)
+        self._status_at = time.monotonic()
         return status
 
 
@@ -1058,10 +1213,14 @@ def main() -> None:
         help="which platform's waypoint set to read from data/nav_waypoints.json "
              "(sim or real); default: $SORTBOTS_PLATFORM, else sim",
     )
+    parser.add_argument(
+        "--no-home-start", action="store_true",
+        help="do not take the map's Home waypoint as the starting pose of a localize run",
+    )
     args = parser.parse_args()
 
     rclpy.init()
-    node = TaskManager(args.robot_id, args.platform)
+    node = TaskManager(args.robot_id, args.platform, home_start=not args.no_home_start)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

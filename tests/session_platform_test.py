@@ -34,9 +34,10 @@ def test_real_scenario_uses_run_robot_and_only_its_flags(tmp_path):
                              "run": {"robot_id": "robot_0", "resume": True}})
     argv = sm.launcher_argv(s, s["run"])
     assert argv[0].endswith("scripts/run_robot.sh")
+    # nav + tasks on, odometry on the GPU; the people filter is off by default (session.py,
+    # 2026-11-30 and the launch form 2026-12-08), so no --dynamic-seg
     assert argv[1:] == ["--robot-id", "robot_0", "--resume", "--slam-role", "all",
-                        "--dynamic-seg", "model", "--nav", "--odometry", "cuvslam",
-                        "--keep-console"]   # movers masked, nav + tasks on, odometry on the GPU
+                        "--nav", "--odometry", "cuvslam", "--keep-console"]
     # Defaults come from the real table: no sim keys leak into `run`.
     assert set(s["run"]) == set(sm.REAL_RUN_FLAGS)
 
@@ -139,15 +140,29 @@ def test_real_nav_flag_reaches_run_robot():
     assert "--nav" not in sm.build_argv({**sm.REAL_RUN_DEFAULTS, "nav": False}, "real")
 
 
-def test_real_runs_mask_movers_with_gpu_odometry_by_default():
-    # dynamic_seg on with odometry on the GPU (2026-12-02), which frees the CPU the detector
-    # starved Nav2 of (2026-11-30). The launch form's runs and presets alike; a scenario can
-    # still turn either back (real_tasks_cpu).
+def test_real_runs_default_to_gpu_odometry_and_no_people_filter():
+    # Odometry on the GPU (2026-12-02). dynamic_seg off again (2026-12-08): it masked monitors
+    # and walls as "person" while driving. The launch form's runs and presets alike.
     import session as sm
     for run in (dict(sm.REAL_RUN_DEFAULTS), sm.config_to_run({"map": "new"}, "real")):
         argv = sm.build_argv(run, "real")
-        assert argv[argv.index("--dynamic-seg") + 1] == "model"
+        assert "--dynamic-seg" not in argv
         assert argv[argv.index("--odometry") + 1] == "cuvslam"
+
+
+def test_launch_form_sets_every_robot_stack_switch():
+    # The form's Robot stack settings (2026-12-08) reach the launcher, through the same allowlist.
+    import session as sm
+    cfg = {"map": "new", "nav": False, "lean": True, "dynamic_seg": "model", "odometry": "rtabmap",
+           "camera_fps": "30", "slam_role": "robot", "fleet_tasks": True}
+    argv = sm.build_argv(sm.config_to_run(cfg, "real"), "real")
+    assert "--nav" not in argv and "--lean" in argv and "--fleet-tasks" in argv
+    assert argv[argv.index("--dynamic-seg") + 1] == "model"
+    assert argv[argv.index("--camera-fps") + 1] == "30"
+    assert argv[argv.index("--slam-role") + 1] == "robot"
+    assert "--odometry" not in argv  # rtabmap is the launcher's own default
+    assert sm.run_to_config(sm.config_to_run(cfg, "real"), "real")["config"] == {
+        **cfg, "mode": "extend", "waypoints": "map", "bag": False}
     off = sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off", "odometry": "rtabmap"}, "real")
     assert "--dynamic-seg" not in off and "--odometry" not in off
     assert sm.RUN_DEFAULTS["dynamic_seg"] == "off"   # the sim keeps it opt-in
@@ -182,3 +197,21 @@ def test_record_bag_runs_the_full_recording_on_the_robot(tmp_path, monkeypatch, 
     cmd = started[0][-1]
     assert script in cmd and str(tmp_path / sub) in cmd
     assert (extra in cmd) if extra else ("recording.py" not in cmd)
+
+
+def test_real_camera_fps_flag():
+    # 15 is d435_real.yaml's own rate: no flag, so every older scenario's argv is unchanged
+    assert sm.build_argv({"camera_fps": "15"}, "real") == []
+    assert sm.build_argv({"camera_fps": "30"}, "real") == ["--camera-fps", "30"]
+    assert sm.build_argv({"camera_fps": 30}, "real") == ["--camera-fps", "30"]   # bare YAML int
+    with pytest.raises(sm.ScenarioError):
+        sm.build_argv({"camera_fps": "60"}, "real")
+    assert "--camera-fps" not in sm.build_argv(sm.REAL_RUN_DEFAULTS, "real")
+
+
+def test_the_recording_scenario_records_with_nothing_else_on():
+    sc = sm.get_scenario("real_map_record")
+    argv = sm.launcher_argv(sc, sc["run"])
+    assert "--camera-fps" not in argv      # 15: 30 fps outran the SD card (2026-12-07)
+    assert "--nav" not in argv and "--dynamic-seg" not in argv
+    assert sc["capture"]["bag"] is True

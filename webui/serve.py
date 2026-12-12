@@ -179,7 +179,10 @@ PLATFORM = "sim"
 
 
 def _load_nav_waypoints() -> dict:
-    return {"platform": PLATFORM, "waypoints": maps_lib.read_working_waypoints(PLATFORM)}
+    # "map": whose pins these are (a library map name, or null for a fresh
+    # map's own set) — additive, so the fleet hub's copy of the page is unaffected.
+    return {"platform": PLATFORM, "waypoints": maps_lib.read_working_waypoints(PLATFORM),
+            "map": maps_lib.working_waypoints_owner(PLATFORM)[1]}
 
 
 def _read_comms_gateways() -> dict:
@@ -601,9 +604,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._serve_error(500, f"failed to write preset: {exc}")
 
     def _save_nav_waypoints(self):
-        # Storage lives in maps_lib (data/nav_waypoints.json, the WORKING set;
-        # saving/loading a map snapshots/restores it). Not behind --control: it
-        # only rewrites one JSON file under data/ and
+        # Storage lives in maps_lib (data/nav_waypoints.json, the WORKING set,
+        # which the session switches per map; an edit to a saved map's set is
+        # written through to maps/<name>/waypoints.json). Not behind --control:
+        # it only rewrites small JSON files and
         # needs no ROS shell, so the plain dashboard can place pins too. The
         # client always sends the full list (last write wins) — two operators
         # editing at once is not a case worth a merge protocol.

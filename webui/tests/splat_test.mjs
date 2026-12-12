@@ -48,6 +48,7 @@ const check = (name, pass, detail = '') => {
 
 const MAP = 'seeded_warehouse';
 const N_GAUSSIANS = 2000;
+const N_CLEAN = 1200;   // what the fake worker's cleaned copy keeps
 
 // A 6 m ring of fist-sized gaussians around (2, 3, 1), hue around the ring: the exact
 // 32-byte layout splat/convert.py writes.
@@ -68,6 +69,16 @@ function makeSplat(n) {
   return buf;
 }
 const SPLAT = makeSplat(N_GAUSSIANS);
+// One flat red gaussian standing in the y-z plane at (2, 3, 1), its thin axis (+x, identity
+// quaternion), seen from +x: what splat/clean.py sides() writes into the scales' low bytes.
+const ONE_SIDED = (() => {
+  const b = makeSplat(1);
+  b.writeFloatLE(2, 0); b.writeFloatLE(3, 4); b.writeFloatLE(1, 8);
+  b.writeFloatLE(0.004, 12); b.writeFloatLE(0.4, 16); b.writeFloatLE(0.4, 20);
+  b[12] = 255; b[16] = 128; b[20] = 128;
+  b[24] = 255; b[25] = 0; b[26] = 0; b[27] = 255;
+  return b;
+})();
 
 const tmpDirs = [];
 const tmpDir = (prefix) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
@@ -190,7 +201,10 @@ function startFakeWorker() {
           j.progress = { step: 5000 * j.ticks, iters: 15000, psnr: 24.5, eta_s: 120 };
           if (j.ticks >= 2) {
             j.state = 'done'; j.finished = Date.now() / 1000; delete j.progress;
-            worker.splats.unshift({ ...worker.splats[0], job: j.id, finished: j.finished, url: `/splats/${MAP}/${j.id}.splat` });
+            // A job that ran splat/clean.py: the cleaned copy beside the raw one. The older
+            // splat above has none, as one trained before the cleanup existed.
+            worker.splats.unshift({ ...worker.splats[0], job: j.id, finished: j.finished, url: `/splats/${MAP}/${j.id}.splat`,
+                                    clean_url: `/splats/${MAP}/${j.id}.clean.splat`, clean_gaussians: N_CLEAN });
           }
         }
       }
@@ -208,10 +222,17 @@ function startFakeWorker() {
       });
       return;
     }
+    if (url.pathname.startsWith(`/splats/${MAP}/`) && url.pathname.endsWith('.labels')) {
+      // splat/hide.py's labels of the one-gaussian file: that gaussian is a chair.
+      const body = Buffer.from([1]);
+      res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream', 'Content-Length': body.length });
+      return res.end(body);
+    }
     if (url.pathname.startsWith(`/splats/${MAP}/`)) {
       worker.splatRequests.push(url.pathname);
-      res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream', 'Content-Length': SPLAT.length });
-      return res.end(SPLAT);
+      const body = url.pathname.includes('sided') ? ONE_SIDED : url.pathname.endsWith('.clean.splat') ? SPLAT.subarray(0, 32 * N_CLEAN) : SPLAT;
+      res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream', 'Content-Length': body.length });
+      return res.end(body);
     }
     json({ error: 'no such endpoint' }, 404);
   });
@@ -297,6 +318,8 @@ const STATE = `(() => { const q = (s) => document.querySelector(s);
     msgShown: !q('#splat-msg').hidden && getComputedStyle(q('#splat-msg')).display !== 'none',
     build: q('#splat-build').disabled,
     picks: [...document.querySelectorAll('#splat-pick option')].map((o) => o.value),
+    cleanShown: !q('#splat-clean').hidden,
+    cleanOn: (q('#splat-clean button.active') || {}).textContent,
     maps: [...document.querySelectorAll('#splat-map option')].map((o) => o.value),
     canvas: (q('#cloud canvas.splat-canvas') && getComputedStyle(q('#cloud canvas.splat-canvas')).display) || null,
     cloudSubs: (window.__topics['/fleet/recon_cloud'] || []).length }; })()`;
@@ -341,14 +364,23 @@ async function browserChecks() {
   await page.send('Page.addScriptToEvaluateOnNewDocument', { source: PRESERVE_BUFFER });
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
 
+  let bootView = null;
   const open = async (workerUrl) => {
     await page.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/operator.html?recon=splat&splat_worker=${encodeURIComponent(workerUrl)}` });
     await waitFor(() => page.eval(`!!(window.__operator && window.sortbotsCloud)`), { what: 'operator view' });
+    bootView = await page.eval(`window.__operator.stageView`);
     await page.eval(`window.__operator.setView('3d')`);
   };
 
+  // ?recon=splat must open the 3D cloud tab by itself, even when the last tab used was
+  // another one (a remembered "sim" tab used to win: 2026-12-03).
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/operator.html` });
+  await waitFor(() => page.eval(`!!window.__operator`), { what: 'operator view' });
+  await page.eval(`localStorage.setItem('sortbots.mapView', 'sim')`);
+
   // A. worker down: say so, and how to start it; Build can't be pressed.
   await open(`http://127.0.0.1:${DEAD_PORT}`);
+  check('?recon=splat opens the 3D cloud tab, not the last tab used', bootView === '3d', bootView);
   await waitFor(() => page.eval(`document.getElementById('splat-status').textContent.includes('unreachable')`), { what: 'worker down status' });
   let s = await page.eval(STATE);
   check('?recon=splat opens the 3D view in splat mode', s.mode === 'splat' && s.splatActive && s.ctl, JSON.stringify({ mode: s.mode, ctl: s.ctl }));
@@ -366,6 +398,7 @@ async function browserChecks() {
   check('Build is enabled with a map to build from', s.build === false);
   check('splat canvas is displayed', s.canvas === 'block', s.canvas);
   check('no message over a loaded splat', !s.msgShown, s.msg);
+  check('no Clean / Raw switch for a splat without a cleaned copy', !s.cleanShown);
   // No robot is online in this test: the "waiting for the robots" card must not wash over
   // a saved map's splat (it did, 2026-11-17).
   const card = await page.eval(`(() => { const e = document.getElementById('empty'); return { stage: document.getElementById('stage').classList.contains('splatting'), shown: !!e && !e.hidden && getComputedStyle(e).display !== 'none' }; })()`);
@@ -391,6 +424,81 @@ async function browserChecks() {
   await waitFor(() => worker.splatRequests.length === 2, { what: 'auto-load of the new splat', tries: 60 });
   s = await page.eval(STATE);
   check('a finished job is picked and loaded automatically', s.picks.length === 2 && worker.splatRequests[1].includes(`${MAP}-20261010T000000Z`), worker.splatRequests.join(','));
+
+  // C2. the new job has a cleaned copy: that is what loads, Raw is one click away, and
+  // the older splat (no cleaned copy) still loads raw with the switch gone.
+  const last = () => worker.splatRequests[worker.splatRequests.length - 1];
+  const infoHas = (n) => page.eval(`document.querySelector('#cloud .cloud-info').textContent.includes(${JSON.stringify(n.toLocaleString('en-US') + ' gaussians')})`);
+  await waitFor(() => infoHas(N_CLEAN), { what: 'cleaned splat to load' });
+  s = await page.eval(STATE);
+  check('a splat with a cleaned copy loads it by default', last().endsWith('.clean.splat') && s.cleanShown && s.cleanOn === 'Clean', `${last()} ${s.cleanOn}`);
+  check('info line says how many gaussians were cleaned out', s.info.includes(`${(N_GAUSSIANS - N_CLEAN).toLocaleString('en-US')} cleaned out`), s.info);
+  await page.eval(`document.querySelector('#splat-clean [data-c="raw"]').click()`);
+  await waitFor(() => infoHas(N_GAUSSIANS), { what: 'raw splat to load' });
+  s = await page.eval(STATE);
+  check('Raw loads the splat as trained', last().endsWith('Z.splat') && !last().includes('.clean') && s.cleanOn === 'Raw' && !s.info.includes('cleaned out'), `${last()} ${s.info}`);
+  const nReq = worker.splatRequests.length;
+  await page.eval(`(() => { const p = document.getElementById('splat-pick'); p.value = p.options[1].value; p.dispatchEvent(new Event('change')); })()`);
+  await waitFor(() => worker.splatRequests.length === nReq + 1, { what: 'older splat to load' });
+  s = await page.eval(STATE);
+  check('picking a splat without a cleaned copy hides the switch', !s.cleanShown && !last().includes('.clean'), last());
+  await page.eval(`document.querySelector('#splat-clean [data-c="clean"]').click()`);
+  await page.eval(`(() => { const p = document.getElementById('splat-pick'); p.value = p.options[0].value; p.dispatchEvent(new Event('change')); })()`);
+  await waitFor(() => infoHas(N_CLEAN), { what: 'cleaned splat again' });
+  check('the choice is kept across splats', last().endsWith('.clean.splat'), last());
+
+  // C3. a cleaned copy whose gaussians carry the side they were seen from: drawn from that
+  // side, not from behind. The same bytes in a file not marked sided show from both.
+  const RED = `(() => { const c = document.querySelector('#cloud canvas.splat-canvas'); const gl = c.getContext('webgl2');
+    const px = new Uint8Array(c.width * c.height * 4); gl.readPixels(0, 0, c.width, c.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let n = 0; for (let i = 0; i < px.length; i += 4) if (px[i] > 120 && px[i + 1] < 60) n++; return n; })()`;
+  const lookFrom = async (x) => {
+    await page.eval(`(() => { const c = window.sortbotsCloud.camera, k = window.sortbotsCloud.controls;
+      k.target.set(2, 3, 1); c.position.set(${x}, 3, 1.2); k.update(); k.dispatchEvent({ type: 'change' }); })()`);
+    await sleep(700);
+    return page.eval(RED);
+  };
+  for (const [job, sided] of [['plain', false], ['sided', true]]) {
+    worker.splats.unshift({ ...worker.splats[0], job: `${MAP}-${job}`, url: `/splats/${MAP}/${MAP}-${job}-sided.splat`,
+      clean_url: `/splats/${MAP}/${MAP}-${job}-sided.clean.splat`, clean_gaussians: 1, clean_sided: sided });
+  }
+  await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
+  await page.eval(`document.querySelector('#cl-mode [data-m="splat"]').click()`);
+  const pickJob = async (job) => {
+    await waitFor(() => page.eval(`[...document.querySelectorAll('#splat-pick option')].some((o) => o.value.includes('${job}-sided'))`), { what: `${job} in the list` });
+    const n0 = worker.splatRequests.length;
+    await page.eval(`(() => { const p = document.getElementById('splat-pick'); p.value = [...p.options].find((o) => o.value.includes('${job}-sided')).value; p.dispatchEvent(new Event('change')); })()`);
+    await waitFor(() => worker.splatRequests.length > n0, { what: `${job} to load` });
+    await sleep(500);
+  };
+  await pickJob('sided');
+  const front = await lookFrom(6), behind = await lookFrom(-2);
+  check('a one-sided gaussian is drawn from the side it was seen from', front > 200, `${front} red px`);
+  check('...and not from behind', behind === 0, `${behind} red px`);
+  await pickJob('plain');
+  const pf = await lookFrom(6), pb = await lookFrom(-2);
+  check('a splat not marked sided is drawn from both sides', pf > 200 && pb > 200, `${pf} / ${pb} red px`);
+
+  // C4. a splat the worker labelled (splat/hide.py): one Hide button per class, which takes
+  // that class out of the picture and puts it back, with no new download.
+  const hideBtn = `document.querySelector('#splat-hide button[data-cls="chair"]')`;
+  check('no Hide button for a splat without classes', await page.eval(`document.getElementById('splat-hide').hidden`));
+  worker.splats.unshift({ ...worker.splats[0], job: `${MAP}-hideable`, url: `/splats/${MAP}/${MAP}-hideable-sided.splat`,
+    clean_url: `/splats/${MAP}/${MAP}-hideable-sided.clean.splat`, clean_gaussians: 1, clean_sided: false,
+    classes: ['chair'], clean_labels_url: `/splats/${MAP}/${MAP}-hideable-sided.clean.labels` });
+  await page.eval(`localStorage.removeItem('sortbots.splatHide')`);
+  await pickJob('hideable');
+  await waitFor(() => page.eval(`!!${hideBtn}`), { what: 'the Hide chairs button' });
+  check('a labelled splat is drawn whole until asked', (await lookFrom(6)) > 200);
+  const before = worker.splatRequests.length;
+  await page.eval(`${hideBtn}.click()`);
+  await sleep(700);
+  check('Hide chairs takes the chair out', (await page.eval(RED)) === 0 && (await page.eval(`${hideBtn}.getAttribute('aria-pressed')`)) === 'true');
+  await page.eval(`${hideBtn}.click()`);
+  await sleep(700);
+  check('...and puts it back, without loading the splat again', (await page.eval(RED)) > 200 && worker.splatRequests.length === before);
+  await pickJob('plain');
+  check('the button goes with the splat that has the class', await page.eval(`document.getElementById('splat-hide').hidden`));
 
   // D. back to the point cloud: splat hidden, polls stop, the cloud subscribed again.
   await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);

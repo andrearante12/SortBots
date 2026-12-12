@@ -78,6 +78,79 @@ Copy a recording off the robot over the tailnet:
 rsync -a --info=progress2 jetson-orin:SortBots/data/recordings/aisle_3_people data/recordings/
 ```
 
+## Recording for a reconstruction
+
+The run a splat is built from (`splat/`, [real robot](real-robot.md), Gaussian splats). Two
+things spoiled the SEH 6040 runs of 2026-12-04, and both are mostly decided while driving:
+
+- **Blur.** At 90 deg/s the frames smeared across most of the image. Turns are now capped
+  at 20 deg/s and ramp up over ~0.3 s (`configs/drive_base.yaml`, `ros:`), and the color
+  camera holds a fixed 10 ms exposure instead of stretching it as the room dims
+  (`configs/sensors/d435_real.yaml`, `color:`). That is ~2 px of smear at the cap.
+- **Passes that never join.** `seh6040_4` closed no loop between keyframes more than 20 s
+  apart, so its way back ended 1.6 m and 15 deg off its way out. A closure needs the same
+  place seen **from the same direction**: ORB here matches a view, not its reverse, and a
+  place passed both ways gives nothing to tie. The route below is built around that.
+  RTAB-Map's registrations are now held planar and stricter on the robot
+  (`launch/sortbots_rtabmap_robot.launch.py`, `REAL_GRID_ARGS`), and splat's realign
+  recovers missed closures and votes out false ones offline. Neither can invent a closure
+  the route never offered.
+
+The scenario is **real_map_record**: mapping only (no person detection, no Nav2, so the
+CPU goes to the camera, odometry and RTAB-Map), GPU odometry, the full recording, and the
+camera at 30 fps. 30 fps is about twice the bag, ~1.8 GB a minute (not yet measured: 15 fps
+with the full stack was 0.9), so 15 minutes wants ~30 GB free. If odometry can't keep up at
+30 fps (the pose lags or jumps in the operator view), stop, and run real_map_lite with
+**record bag** ticked instead: the same at 15 fps.
+
+**Before.** Power the servo boards first, then the Jetson. Lights on, and the same lights
+for the whole run. People out of the room: nothing masks them in this scenario. On the
+Jetson, check the disk (`scripts/jetson.sh record status`).
+
+**Start.** Launch real_map_record. With the robot still, look at the camera pane: a sharp
+image, not too dark. If it is dark, raise the exposure live, inside the container
+(`scripts/jetson.sh shell`):
+
+```bash
+ros2 param set /robot_0/camera rgb_camera.exposure 150
+```
+
+Every 100 is another 10 ms and another ~2 px of smear at the turn cap; `rgb_camera.gain`
+goes up to 128. Put what worked into `d435_real.yaml` afterwards. Check
+`ros2 param get /robot_0/camera rgb_camera.enable_auto_exposure` says false once: this
+setting is new and was not tried on the robot before it was committed.
+
+**The head.** Keep it at the nav pose whenever the base moves. Two passes only close if
+the camera looked the same way both times, and a head moved while driving adds its own
+lag (the head angle is up to one read behind the frames). For table tops, stop near the
+table, tilt down slowly (H/J/K/L), hold a second, centre it (C), then drive on.
+
+**The route.** At L1 (0.1 m/s), on the Map view's pad:
+
+1. Start facing a textured spot (a shelf, a poster, a cluttered desk), not a blank wall.
+   Hold still 2 s.
+2. Lap 1: round the room's edge, a body length from the walls, back to the start, ending
+   **facing the way you set out**.
+3. Lap 2: the same lap, **the same way round**. This is the lap that closes on lap 1.
+4. Two or three paths across the middle. End each one by joining a stretch of the lap and
+   driving along it **the lap's way** for a couple of metres, so it ties in.
+5. Finish where you began, facing the starting direction, and hold still 2 s.
+
+Pause a second at corners and junctions. Turn in place only where there is texture in view.
+Never drive at a blank wall up close: visual odometry has nothing to track there.
+
+**Stop.** Save the map from the Map button, then stop the run, and wait for the recording to
+finish (a minute or two). Then, offline:
+
+```bash
+scripts/recording.py info --deep <recording>
+```
+
+Gaps in `camera/rgb` mean the recorder or the camera dropped frames. The splat job's log
+has `prune:` and `realign:` lines: how many of RTAB-Map's closures were dropped, and how
+many were found between passes. A route that closed should show realign closures between
+keyframes minutes apart.
+
 ## Working with one offline
 
 `info` and `export` need no ROS and no robot. They read the bag with the pure-python
@@ -90,6 +163,36 @@ scripts/recording.py info data/recordings/aisle_3_people --deep   # rates, gaps,
 
 `--deep` reads every message and writes `summary.json`. It flags any periodic topic that
 went quiet for over a second, and RGB frames that have no depth frame with the same stamp.
+
+### Load: CPU per process
+
+```bash
+scripts/recording.py load data/recordings/nav_before                              # one run
+scripts/recording.py load data/recordings/nav_before data/recordings/nav_after    # two, and the difference
+```
+
+Reads `system.jsonl` (no ROS, no bag): mean and peak CPU of each process as a percentage of
+one core, the load average, how many cores were busy, a subtotal for the navigation path
+(Nav2's servers and the nodes that feed or drive it, marked `*`), and how many times a Nav2
+loop logged that it missed its rate, counted from `bringup.log` inside the recording's
+window. `--start-s` / `--end-s` cut it to a part of the run, such as the drive.
+
+### A navigation test: always recorded
+
+```bash
+scripts/nav_test.sh base_standing              # on the Jetson host, a --nav scenario up
+scripts/nav_test.sh base_driving --seconds 90  # queue the goal first
+```
+
+Every test of the navigation stack on the robot goes through this, so each one leaves a
+bag: it starts a recording named `nav_<time>_<label>`, waits, stops it, checks that the bag
+closed (it exits 3 and says so if nothing was saved), and prints `load` for it. By default
+the recording leaves out `camera/rgb` and `camera/depth` and isn't compressed: recording
+the raw images costs a core or more, which the test would then report as the stack's own
+load. Everything navigation reads and writes is still in. `--full` records the images too,
+for a run to replay through the stack. Compare CPU only between tests recorded the same
+way, and remember the absolute numbers include the recorder (listed as `ros2 bag record`
+and `recording.py`).
 
 ### Frames: TUM RGB-D export
 

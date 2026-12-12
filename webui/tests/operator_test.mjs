@@ -660,6 +660,12 @@ async function main() {
     check(`${vp.label}: the Costmap layer subscribes to the local costmap`, (await subs()) > 0);
     await click('#map-layers [data-layer="costmap"]');
     check(`${vp.label}: ... and lets go of it when switched off`, (await subs()) === 0);
+    const gTopic = `/${r0}/global_costmap/costmap`, gsubs = () => page.eval(`(window.__topics[${JSON.stringify(gTopic)}] || []).length`);
+    check(`${vp.label}: the whole-map costmap isn't fetched while its layer is off`, (await gsubs()) === 0);
+    await click('#map-layers [data-layer="gcostmap"]');
+    check(`${vp.label}: the Whole map layer subscribes to the global costmap`, (await gsubs()) > 0);
+    await click('#map-layers [data-layer="gcostmap"]');
+    check(`${vp.label}: ... and lets go of it when switched off`, (await gsubs()) === 0);
 
     // That wait also outlasted ONLINE_TTL_MS for both robots; a live one keeps sending /tf.
     await emit('/tf', tf('map', `${r0}/base_link`, -3, 2, 0.5));
@@ -900,6 +906,12 @@ async function main() {
       await page.eval(`['tools', 'coverage', 'test-chip'].every((id) => document.getElementById(id).closest('header'))`));
 
     // -- tasks --------------------------------------------------------------------------------------
+    // A dispatch carries each leg as the waypoint's pose, not its name (f1a46c7): the robot's
+    // own waypoint file doesn't hold the hub's waypoints. Coordinates come from the map clicks
+    // above, so they're compared loosely.
+    const WP_POSE = { A: { x: 1, y: 1, yaw: 0 }, B: { x: -5, y: -5, yaw: Math.PI / 2 } };
+    const isLeg = (leg, name) => !!leg && typeof leg === 'object' && leg.name === name &&
+      ['x', 'y', 'yaw'].every((k) => Math.abs(leg[k] - WP_POSE[name][k]) < 1e-3);
     // A and B are both still placed here (deletion is exercised after the demo
     // fan-out below, which needs both waypoints to resolve its task pairs).
     await page.eval(`document.getElementById('newtask').open = true; document.querySelector('#nt-kind [data-k="pick"]').click()`);
@@ -909,7 +921,7 @@ async function main() {
     const pub = JSON.parse(await page.eval(`JSON.stringify(window.__published)`));
     const disp = pub.find((p) => p.topic === `/${r1}/dispatch_task`);
     const payload = disp && JSON.parse(disp.msg.data);
-    check(`${vp.label}: adding a task dispatches it to the chosen robot`, !!payload && payload.pickup === pick && payload.dropoff === drop && !!payload.task_id, JSON.stringify(payload));
+    check(`${vp.label}: adding a task dispatches it to the chosen robot`, !!payload && isLeg(payload.pickup, pick) && isLeg(payload.dropoff, drop) && !!payload.task_id, JSON.stringify(payload));
     check(`${vp.label}: the new task waits in the list`, /waiting/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 80));
     await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: payload.task_id, state: 'NAV_TO_PICKUP', queue_depth: 0 }) });
     await sleep(200);
@@ -930,7 +942,7 @@ async function main() {
     await page.eval(`document.getElementById('nt-who').value = ${JSON.stringify(r1)}; document.getElementById('nt-from').value = ${JSON.stringify(pick)}; document.getElementById('nt-to').value = ${JSON.stringify(drop)}; document.getElementById('nt-box').value = '10'`);
     await page.eval(`window.__published.length = 0; document.getElementById('task-form').requestSubmit()`);
     const pkgDisp = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/dispatch_task').map((x) => JSON.parse(x.msg.data)))`));
-    check(`${vp.label}: a task with a box dispatches its marker`, pkgDisp.length === 1 && pkgDisp[0].marker === 10 && pkgDisp[0].pickup === pick, JSON.stringify(pkgDisp));
+    check(`${vp.label}: a task with a box dispatches its marker`, pkgDisp.length === 1 && pkgDisp[0].marker === 10 && isLeg(pkgDisp[0].pickup, pick) && isLeg(pkgDisp[0].dropoff, drop), JSON.stringify(pkgDisp));
     const pid = pkgDisp[0] && pkgDisp[0].task_id;
     await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: pid, state: 'PICKING', step: 'survey', queue_depth: 0, task: { task_id: pid, kind: 'pickup', pickup: pick, dropoff: drop, package: '10', marker: 10 } }) });
     await sleep(200);
@@ -992,7 +1004,7 @@ async function main() {
     const moves = JSON.parse(await page.eval(`JSON.stringify(window.__published)`)).filter((x) => /\/dispatch_task$/.test(x.topic));
     const mp = moves.map((x) => JSON.parse(x.msg.data));
     check(`${vp.label}: a route queues one goto per stop, in order, on one robot`,
-          mp.length === 2 && mp[0].goto === 'B' && mp[1].goto === 'A' && moves.every((x) => x.topic === `/${r1}/dispatch_task`) && mp.every((x) => x.task_id), JSON.stringify(mp));
+          mp.length === 2 && isLeg(mp[0].goto, 'B') && isLeg(mp[1].goto, 'A') && moves.every((x) => x.topic === `/${r1}/dispatch_task`) && mp.every((x) => x.task_id), JSON.stringify(mp));
     check(`${vp.label}: queueing clears the route`, (await page.eval(`document.querySelectorAll('#mv-stops li:not(.empty)').length`)) === 0);
     check(`${vp.label}: queued moves are listed`, /Go to B/.test(await $text('#tasks')) && /Go to A/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 120));
 
@@ -1024,6 +1036,7 @@ async function main() {
     const dropOpts = await page.eval(`[...document.querySelectorAll('#drop-cls option')].map((o) => o.value).join(',')`);
     check(`${vp.label}: clicking the map opens the drop confirm`, await visible('#drop-pop'), JSON.stringify(await page.eval(`window.__operator.dropAt`)));
     check(`${vp.label}: ... its classes come from /api/surface_classes`, dropOpts === 'table,shelf', dropOpts);
+    check(`${vp.label}: ... two classes are a choice, so the row shows`, !(await page.eval(`document.getElementById('drop-cls').closest('label').hidden`)));
     check(`${vp.label}: ... and it sends nothing before the confirm`, !(await page.eval(`JSON.stringify(window.__published)`)).includes('"drop"'));
     await shot(`${vp.label}-drop-confirm`);
     await page.eval(`window.__published.length = 0; document.getElementById('drop-cls').value = 'shelf'`);
@@ -1049,6 +1062,7 @@ async function main() {
     await page.eval(`window.__fakeSurfaces = { classes: [] }`);
     await click('#tools [data-t="drop"]'); await sleep(250);
     check(`${vp.label}: an empty class list falls back to table`, (await page.eval(`[...document.querySelectorAll('#drop-cls option')].map((o) => o.value).join(',')`)) === 'table');
+    check(`${vp.label}: one class is no choice, so its row is hidden`, await page.eval(`document.getElementById('drop-cls').closest('label').hidden`));
     await mapPointer(1.5, -3);
     const esc = () => page.eval(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
     await esc(); await sleep(100);

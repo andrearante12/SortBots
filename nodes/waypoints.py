@@ -34,6 +34,25 @@ class Waypoint:
         # "any": arrive facing the way the robot drove in (task_manager aims the goal's heading
         # along the leg), not at `yaw`, so Nav2 needs no turn on the spot at the end. Absent: yaw.
         self.heading = "any" if spec.get("heading") == "any" else "fixed"
+        # the table spot the operator clicked for it (the page's Place on): the place's final
+        # approach parks the arm beside it (arm_driver.approach_goal)
+        pl = spec.get("place")
+        self.place = ({"x": float(pl["x"]), "y": float(pl["y"])}
+                      if isinstance(pl, dict) and all(isinstance(pl.get(k), (int, float)) for k in ("x", "y")) else None)
+
+
+HOME_NAME = "home"
+
+
+def home_of(points: dict[str, "Waypoint"]) -> "Waypoint | None":
+    """The waypoint named Home (any case), if the map has one: where the robot is parked
+    before a run on that map. task_manager gives it to RTAB-Map as the starting pose, so a
+    run that starts there is localized at once and needs nothing in the room to say so
+    (no tag, no dock: the claim is no external infrastructure, 2026-12-12)."""
+    for name, wp in points.items():
+        if name.strip().lower() == HOME_NAME:
+            return wp
+    return None
 
 
 def load_waypoints(platform: str, path: Path | None = None) -> dict[str, Waypoint]:

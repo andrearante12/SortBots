@@ -109,6 +109,10 @@ def ros_settings(cfg: dict) -> dict:
     # blurred frames cost odometry, the map's keyframes and a splat trained on them.
     if s.get("max_turn_dps"):
         s["max_w"] = min(s["max_w"], math.radians(float(s["max_turn_dps"])))
+    # The turn's ramp, ros: over the top level's: a turn that starts at full rate jerks the
+    # camera, and visual odometry loses the frames of the jerk (cuVSLAM's starved frames on
+    # 2026-12-04 were in the turns). The Robot view keeps the top level's, cfg alpha_dps2.
+    s["alpha_dps2"] = float(s.get("alpha_dps2") or cfg.get("alpha_dps2", 180))
     s["speed_level"] = lvl
     return s
 
@@ -221,7 +225,7 @@ class Drive:
         # The e-stop brakes harder than the drive ramp, but still ramps: a step to 0 on this
         # tall base is the tip-over the ramp exists for.
         a = float(self.cfg.get("estop_decel_mps2" if self.estop else "accel_mps2", 3.0 if self.estop else 1.0)) * dt
-        al = math.radians(float(self.cfg.get("alpha_dps2", 180)) * (3.0 if self.estop else 1.0)) * dt
+        al = math.radians(self.ros["alpha_dps2"] * (3.0 if self.estop else 1.0)) * dt
         self.vel = (ramp(self.vel[0], tgt[0], a), ramp(self.vel[1], tgt[1], a), ramp(self.vel[2], tgt[2], al))
         raw = body_to_wheel_raw(*self.vel, self.cfg)
         if raw != self.raw or now - self.sent_at >= RESEND_S:

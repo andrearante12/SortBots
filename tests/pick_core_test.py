@@ -1722,6 +1722,7 @@ def render_table(T, table=TABLE, z=TABLE_Z, boxes=(), tilt_deg=0.0, tops=(), W=8
 
 class TableCam:
     """pick_core's Camera on a FakeBus: the table scene, as seen at the head's angle now."""
+    dump = False   # survey looks aren't saved to data/surface_looks
 
     def __init__(self, bus, **scene):
         self.bus, self.scene, self.n, self.memo = bus, scene, 0, {}
@@ -1895,12 +1896,15 @@ def test_unload_sets_the_box_down_on_a_free_spot_and_lets_go_on_contact():
 def test_unload_with_nothing_under_it_lets_go_at_the_shortest_package():
     core, bus, reports, released = _unload_onto_table(pkg_h=0.0)
     assert core.unload(10) == "placed", reports[-4:]
-    # nothing to feel: it lets go at the lowest the arm reaches over the spot, which is the shortest
-    # package's height where the arm gets that low (said, where it doesn't)
+    # nothing to feel: it lets go at the lowest the arm reaches over the spot, which is the floor
+    # planned for the box it holds (place_heights: just under box 10's own height, since the
+    # place is planned from the carried box, 2026-12-07; the shortest package's for an unknown
+    # box) where the arm gets that low (said, where it doesn't)
     p = KIN.tool_point(released[-1], HC.magnet_m)
     low = core.spot_path(core.st["spot"])[-1][0]
-    assert abs(p[2] - (core.st["spot"][2] + low)) < 0.006 and low >= core.cfg.place_min_pkg_m - 1e-6
-    assert low <= core.cfg.place_min_pkg_m + 1e-6 or any("reaches down only to" in n for _, n in reports)
+    floor = core.place_heights()[2]
+    assert abs(p[2] - (core.st["spot"][2] + low)) < 0.006 and low >= floor - 1e-6
+    assert low <= floor + 1e-6 or any("reaches down only to" in n for _, n in reports)
 
 
 def test_unload_refused_at_the_table_keeps_the_box_in_the_body():
@@ -1945,3 +1949,84 @@ if __name__ == "__main__":  # no pytest: run every test_* and report
             print(f"FAIL {name}")
             traceback.print_exc()
     sys.exit(1 if failed else 0)
+
+
+def test_the_survey_looks_round_the_arm_and_takes_a_table_in_front():
+    # a table ahead of the arm and a little to its left, the taught table pose round to the right: one look at the
+    # table pose never saw it (2026-12-07); the sweep looks ahead first
+    core, bus, mag, reports = _spot_core(table=(0.12, 0.45, 0.0, 0.40))
+    core.st["table_q"] = np.radians([94.2418, 54.5934, 21.9341, 19.1648, 2.5055])   # 2026-11-21's
+    assert core.look_point()[1] < -0.15                                          # round to the right
+    pts = core.sweep_points()
+    assert len(pts) >= 4 and abs(pts[0][1]) < 1e-9 and pts[0][0] > 0.2   # ahead first
+    assert core.survey_surface() == "ok", reports[-2:]
+    assert core.st["spot"][0] > 0.1 and abs(core.st["spot"][2] - TABLE_Z) < 0.005
+    # the sweep off: the one look at the table pose, which finds no table
+    core.cfg = pc.dataclasses.replace(core.cfg, surface_sweep_deg=())
+    assert core.sweep_points() == [] and core.survey_surface() == "none"
+
+
+def test_a_sweep_that_finds_no_spot_says_why_once():
+    core, *_, reports = _spot_core(tilt_deg=20.0)
+    assert core.survey_surface() == "refused"
+    assert "isn't level" in reports[-1][1] and "ways round the arm" in reports[-1][1], reports[-1]
+
+
+def test_a_side_marker_facing_up_lines_up_for_a_side_face_not_a_top():
+    # 2026-12-07, seh3040: box 10 lay on its side on the table, its locator (marker 0) facing
+    # up. Taken as a side marker, the pick lined up for a top 24 cm out at -75 deg, then found
+    # marker 10 upright at the head's limit and lost it.
+    np = __import__("numpy")
+    said = []
+    core = types.SimpleNamespace(st={"boxes": {}}, say=lambda t, *a: said.append(t), box=lambda *a: None,
+                                 aim_head_at=lambda p: None, unloading=False, in_basket=lambda e: False)
+    T = np.eye(4)
+    up = [{"id": 0, "centre": [0.45, -0.30, 0.10], "normal": [0.0, 0.0, 1.0]}]
+    assert pc.PickCore.locate(core, up, T)
+    box, c, n = core.st["approach"]
+    assert box == 10 and abs(n[2]) < 1e-9
+    # the normal points from the box back toward the arm's pan axis
+    assert n[0] < 0 and n[1] > 0
+    assert "on its side" in said[-1]
+    # a locator on an upright box (facing sideways) is still a top-face line-up
+    core.st = {"boxes": {}}
+    side = [{"id": 0, "centre": [0.45, -0.30, 0.10], "normal": [-0.8, 0.6, 0.0]}]
+    assert pc.PickCore.locate(core, side, T)
+    assert len(core.st["approach"]) == 2
+
+
+def test_the_startup_basket_look_corrects_the_cargo_record():
+    # 2026-12-07: the record said box 10 was aboard while it sat on the table; the stack's
+    # startup look now puts what it SEES in the record and takes out what reads empty
+    pc._CARGO_FILE[0] = None
+    pc._CARGO[:] = [{"id": 10, "spot": 0}, {"id": 4, "spot": 1}, {"id": 6, "spot": None}]
+    try:
+        # spot 0 read empty, box 4 seen in spot 1 (as listed), box 7... nothing in spot 2
+        assert pc.cargo_reconcile({1: 4}, {0}) == ([], [10])
+        assert pc.cargo() == [{"id": 4, "spot": 1}, {"id": 6, "spot": None}]
+        # a box seen that wasn't listed goes in; one seen in another spot moves there
+        assert pc.cargo_reconcile({0: 4, 1: 10}, set()) == ([4, 10], [])
+        assert sorted((e["id"], e["spot"]) for e in pc.cargo()) == [(4, 0), (6, None), (10, 1)]
+        # an unread spot (neither seen nor empty) keeps its entry
+        assert pc.cargo_reconcile({}, set()) == ([], [])
+        assert len(pc.cargo()) == 3
+    finally:
+        pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None
+
+
+def test_the_basket_survey_turns_only_the_head_and_reports():
+    pc._CARGO_FILE[0] = None
+    pc._CARGO.clear()
+    try:
+        core, bus, mag, reports = make_core(q_deg=POSES.samples[0]["arm_deg"], head=(0.0, 0.0),
+                                            place_spots_cm=((0.0, 0.0), (0.8, 15.5)))
+        q0 = core.arm_q().copy()
+        out = core.basket_survey(wait_frame_s=1.0)
+        assert out is not None, reports[-3:]
+        seen, empty, words = out
+        assert words.startswith("basket: spot 1")
+        assert np.allclose(core.arm_q(), q0)   # the arm never moved
+        core.st["place_q"] = None
+        assert core.basket_survey(wait_frame_s=0.1) is None
+    finally:
+        pc._CARGO.clear(); pc._FILLED_SPOTS.clear(); pc._CARGO_FILE[0] = None

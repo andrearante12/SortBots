@@ -457,9 +457,18 @@
   //   Costmap: Nav2's local costmap (/<id>/local_costmap/costmap, from raw depth, people
   //     included): what the planner avoids right now. Subscribed only while shown (~50 KB a
   //     message through rosbridge).
-  // Both remembered per browser; toggled by the buttons over the map (operator.html #map-layers).
+  //   Whole map: Nav2's global costmap (/<id>/global_costmap/costmap, 2026-12-08): the saved or
+  //     live SLAM map with its inflation, i.e. everywhere the planner can and can't route, not
+  //     just the patch around the robot. Fainter than the local one, which draws over it.
+  //     Throttled to one message in 5 s: a large map is a large grid through rosbridge.
+  // All remembered per browser; toggled by the buttons over the map (operator.html #map-layers).
   const MOVER_KEEP_MS = 3000, MOVER_FRESH_MS = 800, COST_INK = [138, 92, 240]; // --tc of .pill.exploring
-  const layers = { people: true, costmap: false };
+  const layers = { people: true, costmap: false, gcostmap: false };
+  // The two costmap layers: topic, throttle, and how strong (lethal alpha, ramp scale).
+  const COSTMAPS = {
+    gcostmap: { topic: "global_costmap/costmap", throttle: 5000, lethal: 110, ramp: 0.55, base: 10 },
+    costmap: { topic: "local_costmap/costmap", throttle: 500, lethal: 170, ramp: 0.9, base: 20 },
+  };
   try { Object.assign(layers, JSON.parse(localStorage.getItem("sortbots.mapLayers") || "{}")); } catch (e) { /* defaults */ }
 
   function onMovers(r, p) {
@@ -508,10 +517,11 @@
   const moversShown = () => layers.people && [...robots.values()].some((r) => r.movers.length);
 
   // Rasterised once per message; placed at draw time with the grid frame's live pose.
-  function onCostmap(r, msg) {
+  function onCostmap(r, msg, kind = "costmap") {
     const { width: w, height: h } = msg.info;
     if (!w || !h) return;
-    const off = (r.costmap && r.costmap.canvas) || document.createElement("canvas");
+    const k0 = COSTMAPS[kind], held = r.costmaps[kind];
+    const off = (held && held.canvas) || document.createElement("canvas");
     off.width = w; off.height = h;
     const octx = off.getContext("2d"), img = octx.createImageData(w, h), d = img.data;
     for (let row = 0; row < h; row++) {
@@ -520,18 +530,20 @@
         const v = msg.data[row * w + col];
         if (v <= 0) continue;
         // lethal and inscribed strong; the inflation ramp faint, so it reads as a margin
-        const a = v >= 99 ? 170 : 20 + Math.round(v * 0.9), k = 4 * (dst + col);
+        const a = v >= 99 ? k0.lethal : k0.base + Math.round(v * k0.ramp), k = 4 * (dst + col);
         d[k] = COST_INK[0]; d[k + 1] = COST_INK[1]; d[k + 2] = COST_INK[2]; d[k + 3] = a;
       }
     }
     octx.putImageData(img, 0, 0);
-    r.costmap = { canvas: off, info: msg.info, frame: msg.header.frame_id };
+    r.costmaps[kind] = { canvas: off, info: msg.info, frame: msg.header.frame_id };
     dirty = true;
   }
   function drawCostmaps() {
-    if (!layers.costmap) return;
+    for (const kind of Object.keys(COSTMAPS)) if (layers[kind]) drawCostmap(kind); // whole map first, local over it
+  }
+  function drawCostmap(kind) {
     for (const r of robots.values()) {
-      const cm = r.costmap;
+      const cm = r.costmaps[kind];
       const pose = cm && lookupPose(cm.frame);
       if (!pose) continue;
       const { width: w, height: h, resolution: res, origin } = cm.info;
@@ -545,19 +557,23 @@
     }
   }
   function syncCostmapSub(r) {
-    if (layers.costmap && !r.costmapSub) {
-      r.costmapSub = topic(`/${r.id}/local_costmap/costmap`, "nav_msgs/OccupancyGrid", { throttle_rate: 500, queue_length: 1 });
-      r.costmapSub.subscribe((msg) => onCostmap(r, msg));
-    } else if (!layers.costmap && r.costmapSub) {
-      r.costmapSub.unsubscribe(); r.costmapSub = null; r.costmap = null;
+    for (const [kind, c] of Object.entries(COSTMAPS)) {
+      if (layers[kind] && !r.costmapSubs[kind]) {
+        r.costmapSubs[kind] = topic(`/${r.id}/${c.topic}`, "nav_msgs/OccupancyGrid", { throttle_rate: c.throttle, queue_length: 1 });
+        r.costmapSubs[kind].subscribe((msg) => onCostmap(r, msg, kind));
+      } else if (!layers[kind] && r.costmapSubs[kind]) {
+        r.costmapSubs[kind].unsubscribe(); delete r.costmapSubs[kind]; delete r.costmaps[kind];
+      }
     }
   }
+  // A robot that joins after a layer was switched on gets its subscription here too.
+  setInterval(() => { for (const r of robots.values()) syncCostmapSub(r); }, 2000);
   function setLayer(name, on) {
     layers[name] = on;
     try { localStorage.setItem("sortbots.mapLayers", JSON.stringify(layers)); } catch (e) { /* this tab only */ }
     const b = document.querySelector(`#map-layers [data-layer="${name}"]`);
     if (b) { b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
-    if (name === "costmap") for (const r of robots.values()) syncCostmapSub(r);
+    if (name in COSTMAPS) for (const r of robots.values()) syncCostmapSub(r);
     dirty = true;
   }
 
@@ -903,7 +919,9 @@
       ctx.fillText(nameOf(r.id), a, b + 28);
       ctx.globalAlpha = 1;
     }
+    drawSteer();
     drawDrag();
+    drawPoseDrag();
   }
 
   // The send being dragged: robot -> destination, in the robot's colour, with the
@@ -945,7 +963,7 @@
       id, color: COLORS[robots.size % COLORS.length], pose: null, linkAt: -Infinity, plan: [],
       explore: null, exploreAt: -Infinity, task: null, taskAt: -Infinity, queueDepth: 0,
       nav: null, seenStamp: {}, odom: null, odomAt: -Infinity,
-      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], movers: [], costmap: null, costmapSub: null, subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity, head: null, headAt: -Infinity, arm: null, armAt: -Infinity, mode: null,
+      obstacles: null, obstaclesAt: -Infinity, obstaclesMap: [], movers: [], costmaps: {}, costmapSubs: {}, subs: [], plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity, head: null, headAt: -Infinity, arm: null, armAt: -Infinity, mode: null,
     };
     robots.set(id, r);
     // Kept so removeRobot can drop them when a run leaves this robot out.
@@ -1011,7 +1029,8 @@
       let m;
       try { m = JSON.parse(msg.data); } catch (e) { return; }
       const was = r.mode && r.mode.mode, wasNote = r.mode && r.mode.note;
-      r.mode = m;
+      r.mode = m; r.modeAt = performance.now();
+      if (m.mode !== was) renderFleet();
       if (m.note && m.note !== wasNote) toast(`${nameOf(id)}: ${m.note}`);
       const c = cams.get(id);
       if (c && m.mode !== was) { c.padMode = m.mode === "manip" ? "arm" : "drive"; applyPadMode(c); }
@@ -1019,10 +1038,21 @@
       if (m.mode !== was) drawCamObstacles(id);   // clear or restore the boxes now, not on the next obstacle message
       if (c) syncPickLine(c);
     });
+    // Localized in the saved map or not (task_manager's loc_status, nodes/loc_status.py): the
+    // card's coloured chip. Repeated every 2 s, so silence means no verdict.
+    sub(`/${id}/loc_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
+      let l;
+      try { l = JSON.parse(msg.data); } catch (e) { return; }
+      const was = r.loc && r.loc.state;
+      r.loc = l; r.locAt = performance.now();
+      if (was && was !== l.state && l.state === "localized" && was === "not_localized") toast(`${nameOf(id)}: localized in the map`);
+      renderFleet();
+    });
     sub(`/${id}/pick_status`, "std_msgs/String", { queue_length: 1 }).subscribe((msg) => {
       const was = cargoText(r.pick);
       try { r.pick = JSON.parse(msg.data); } catch (e) { /* keep the last one */ }
-      if (cargoText(r.pick) !== was) renderFleet();
+      r.pickAt = performance.now();
+      renderFleet();   // cheap when nothing on the card changed (renderFleet's signature)
       const c = cams.get(id);
       if (c) { syncPickLine(c); syncSample(c, r.pick); }
     });
@@ -1046,6 +1076,7 @@
     sub(`/${id}/plan`, "nav_msgs/Path").subscribe((msg) => {
       r.plan = (msg.poses || []).map((p) => [p.pose.position.x, p.pose.position.y]);
       dirty = true;
+      if (view3d) syncCloudRobots();
     });
     sub(`/${id}/explore_status`, "std_msgs/String").subscribe((msg) => {
       try { r.explore = JSON.parse(msg.data); } catch (e) { return; }
@@ -1056,6 +1087,7 @@
       try { s = JSON.parse(msg.data); } catch (e) { return; }
       r.task = s; r.taskAt = performance.now(); r.queueDepth = s.queue_depth || 0;
       noteStatus(id, s);
+      if (view3d) syncCloudRobots();   // a finished task takes its path line away
     });
     // Progress of a goal we sent: from each action's GoalStatusArray (roslib drops
     // rosbridge's action_result), same trick as app.js.
@@ -1085,7 +1117,7 @@
     if (!r) return;
     if (open.has(id)) closeRobot(id);
     for (const t of r.subs) t.unsubscribe();
-    if (r.costmapSub) r.costmapSub.unsubscribe();
+    for (const t of Object.values(r.costmapSubs)) t.unsubscribe();
     robots.delete(id);
     dirty = true;
     renderFleet();
@@ -1100,6 +1132,8 @@
     const now = performance.now();
     // DONE / FAILED are one-message transients task_manager publishes just before IDLE.
     const busy = r.task && r.task.state && !FINISHED.includes(r.task.state) && r.task.state !== "IDLE";
+    // task_manager repeats a running task's status every 2 s (STATUS_HEARTBEAT_S); an older one
+    // without the heartbeat sends it only on change, which is what made a long leg read "Idle".
     if (busy && now - r.taskAt < EXPLORE_TTL_MS * 4) {
       const goal = r.task.task && r.task.task.goto;
       return { tag: "on a task", detail: r.task.state === "NAV_TO_GOAL" && goal ? `Going to ${goal}` : TASK_PHASE[r.task.state] || r.task.state };
@@ -1173,8 +1207,10 @@
     DONE: ["done", "done"], FAILED: ["failed", "failed"], CANCELLED: ["cancelled", ""],
   }[t.state] || [t.state.toLowerCase(), "active"]);
   const taskTitle = (t) => (t.kind === "goto" && t.goto ? `Go to ${esc(t.goto)}`
-    : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)})`
-    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}` : `Task ${esc(t.id)}`);
+    : t.kind === "drop" && t.drop ? `Drop on ${esc(t.drop.cls)} (${(+t.drop.x).toFixed(1)}, ${(+t.drop.y).toFixed(1)}${t.drop.height != null ? `, ${(+t.drop.height).toFixed(2)} m up` : ""})${t.park ? ` from ${esc(t.park.name)}` : ""}`
+    : t.pickup ? `${esc(t.pickup)} to ${esc(t.dropoff)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}`
+    : t.carrying && t.dropoff ? `Basket to ${esc(typeof t.dropoff === "string" ? t.dropoff : t.dropoff.name)}${t.marker != null ? ` · box ${esc(t.marker)}` : ""}`
+    : `Task ${esc(t.id)}`);
   const TASK_STEP = { survey: "surveying", pick: "picking", nav_mode: "to nav mode", place: "unloading" };
 
   function renderTasks() {
@@ -1365,6 +1401,68 @@
     return { cls: "idle", title: "No task", sub: (r.queueDepth ? `${r.queueDepth} waiting` : "Ready for work") };
   }
 
+  // The card's flags (2026-12-07): what exactly the robot is doing, beyond the pill. Localized
+  // (loc_status), nav or manip (robot_mode), and the task's current step in words, from the
+  // finest live source: the arm's pick phase while it picks or places, else task_manager's step.
+  const LOC_TTL_MS = 6000, MODE_TTL_MS = 15000, PICK_TTL_MS = 15000;
+  const LOC_FLAG = {
+    localized: ["ok", "Localized"], drifting: ["warn", "Localized"], not_localized: ["bad", "Not localized"], mapping: ["", "Mapping"],
+  };
+  const PICK_DOING = {
+    STARTING: "starting the arm", SEARCHING: "looking for the package", LOOKING: "looking for the package",
+    LOCKED: "locked on", PLANNED: "planning the reach", MOVING: "reaching", HOVERING: "lining up over it",
+    DESCENDING: "lowering onto it", PRESSING: "pressing the magnet on", LIFTING: "lifting it", HOLDING: "holding it", HELD: "holding it",
+    FREE: "letting go", PLACED: "placed", PICKED: "picked up", FAILED: "pick failed", ABORTED: "pick aborted",
+  };
+  const PLACE_DOING = {
+    STARTING: "starting the arm", SEARCHING: "looking for a free spot", LOOKING: "looking for a free spot", PLANNED: "planning the reach",
+    MOVING: "reaching over the table", HOVERING: "lining up", DESCENDING: "lowering onto the table", PRESSING: "touching down",
+    FREE: "letting go", LIFTING: "lifting away", PLACED: "placed",
+  };
+  function doingOf(r, st) {
+    const s = r.task, now = performance.now();
+    if (st.tag !== "on a task" || !s) return "";
+    const p = r.pick && now - (r.pickAt || 0) < PICK_TTL_MS ? r.pick : null;
+    const armStep = s.step === "pick" || s.step === "place" || s.state === "PICKING" || s.state === "PLACING";
+    if (armStep && p && p.phase) {
+      const placing = s.step === "place" || s.state === "PLACING";
+      let w = (placing ? PLACE_DOING : PICK_DOING)[p.phase];
+      if (p.phase === "LOCKED") {
+        const b = (Array.isArray(p.boxes) ? p.boxes : []).find((x) => x.state === "next" || x.state === "picking");
+        w = b ? `locked on box ${b.id}` : "locked on the package";
+      }
+      if (w) return w;
+    }
+    if (s.step === "survey") return "surveying the zone";
+    if (s.step === "nav_mode") return "switching to nav mode";
+    if (/^NAV_TO/.test(s.state)) {
+      const tw = r.odom && now - r.odomAt < ODOM_TTL_MS ? r.odom : null;
+      const still = tw && Math.hypot(tw.linear.x, tw.linear.y) < 0.02 && Math.abs(tw.angular.z) < 0.05;
+      return still ? "navigating · stopped" : "navigating";
+    }
+    return s.step && TASK_STEP[s.step] ? TASK_STEP[s.step] : "";
+  }
+  function flagsOf(r, st) {
+    if (!online(r)) return [];
+    const now = performance.now(), out = [];
+    if (r.loc && now - r.locAt < LOC_TTL_MS && LOC_FLAG[r.loc.state]) {
+      const [tone, label] = LOC_FLAG[r.loc.state], l = r.loc;
+      const tip = l.state === "localized" || l.state === "drifting"
+        ? `${l.set ? `Pose set by hand ${Math.round(l.ago_s || 0)} s ago, no map match since` : `Last matched the saved map ${Math.round(l.ago_s || 0)} s ago`}${l.since_m != null ? `, ${l.since_m.toFixed(1)} m of dead reckoning since` : ""}`
+        : l.state === "not_localized" ? "RTAB-Map hasn't matched the saved map yet: drive it past somewhere it mapped" : "Building a new map, not localizing in a saved one";
+      out.push({ tone, text: (l.state === "drifting" ? `${label} ${l.since_m.toFixed(1)} m ago` : label) + (l.set ? " (set)" : ""), tip });
+    }
+    if (r.mode && r.mode.mode && now - (r.modeAt || 0) < MODE_TTL_MS) {
+      out.push({ tone: "info", text: r.mode.mode === "manip" ? "Manip mode" : "Nav mode", tip: r.mode.mode === "manip" ? "Manipulation mode: the arm is in charge, mapping paused" : "Navigation mode: the base drives, mapping runs" });
+    }
+    if (r.task && r.task.waiting === "localize" && now - (r.taskAt || 0) < LOC_TTL_MS) {
+      out.push({ tone: "warn", text: "Task waits to localize", tip: "The queue starts once RTAB-Map matches the saved map: turn the robot toward somewhere it mapped (the tables)" });
+    }
+    const d = doingOf(r, st);
+    if (d) out.push({ tone: "doing", text: d, tip: r.pick && r.pick.note ? r.pick.note : "" });
+    return out;
+  }
+
   // Live numbers, patched in place every tick (see renderFleet for why not rebuilt).
   function factsOf(r) {
     const now = performance.now(), st = statusOf(r);
@@ -1424,7 +1522,7 @@
       for (const dd of el.querySelectorAll("dd[data-f]")) if (dd.textContent !== f[dd.dataset.f]) dd.textContent = f[dd.dataset.f];
     }
     const rows = list.map((r) => ({ r, st: statusOf(r), isOpen: open.has(r.id), tile: tileOf(r) }));
-    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick)])]);
+    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), explorerUp(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st)])]);
     if (sig === lastFleetSig) return;
     lastFleetSig = sig;
     const onlineN = list.filter(online).length;
@@ -1435,12 +1533,15 @@
       <div class="robot ${isOpen ? "sel" : ""} ${r.id === selected ? "active" : ""} ${online(r) ? "" : "offline"}" data-id="${esc(r.id)}" style="--c:${r.color}">
         <div class="l1" tabindex="0" role="button" aria-expanded="${isOpen}"><span class="sw"></span><span class="name">${esc(nameOf(r.id))}</span>${r.id === selected && open.size > 1 ? `<span class="ctl" title="Map clicks and waypoint sends go to this robot">controls</span>` : ""}${battOf(r) == null ? "" : `<span class="batt ${battOf(r) < LOW_BATTERY_PCT ? "low" : ""}" title="Battery${battOf(r) < LOW_BATTERY_PCT ? ": below the reserve, so it won't bid for new tasks" : ""}">${battOf(r).toFixed(0)}%</span>`}<span class="tag pill ${tile.cls}">${esc(st.tag)}</span></div>
         <div class="l2">${st.tag === "on a task" ? tile.title + (tile.sub ? ` · ${tile.sub}` : "") : esc(st.detail) + (r.queueDepth ? ` · ${r.queueDepth} waiting` : "")}</div>
+        ${(() => { const fl = flagsOf(r, st); return fl.length ? `<div class="flags">${fl.map((f) => `<span class="flag ${f.tone}"${f.tip ? ` title="${esc(f.tip)}"` : ""}>${esc(f.text)}</span>`).join("")}</div>` : ""; })()}
         ${cargoText(r.pick) ? `<div class="l3" title="What it carries: the magnet's box, and the basket's (remembered across restarts)">${esc(cargoText(r.pick))}</div>` : ""}
         ${isOpen ? `<div class="more">
           <div class="cam-slot" data-cam="${esc(r.id)}"></div>
           <dl class="facts" data-id="${esc(r.id)}">${FACTS.map(([k, label]) => `<div${k === "pos" ? ' class="wide"' : k === "obst" || k === "hw" ? ' class="full"' : ""}><dt>${label}</dt><dd data-f="${k}">${esc(f[k])}</dd></div>`).join("")}</dl>
           <div class="acts"><button class="btn small" data-act="stop">Stop</button>
-            <button class="btn small" data-act="explore">${st.tag === "exploring" ? "Stop exploring" : "Explore"}</button>
+            ${st.tag === "exploring" || explorerUp(r)
+              ? `<button class="btn small" data-act="explore">${st.tag === "exploring" ? "Stop exploring" : "Explore"}</button>`
+              : `<button class="btn small" data-act="explore" disabled title="${esc(NO_EXPLORER_TIP)}">Explore</button>`}
             ${busy ? `<button class="btn small" data-act="clear" title="Cancel this robot's current task and everything queued behind it">Clear tasks</button>` : ""}</div>
         </div>` : ""}
       </div>`;
@@ -1477,7 +1578,7 @@
         <span></span><button type="button" data-drive="fwd" aria-label="Forward">&#9650;</button><span></span>
         <button type="button" data-drive="left" aria-label="Strafe left">&#9664;</button><button type="button" data-drive="stop" aria-label="Stop">&#9632;</button><button type="button" data-drive="right" aria-label="Strafe right">&#9654;</button>
         <button type="button" data-drive="rot-left" aria-label="Rotate left">&#8634;</button><button type="button" data-drive="back" aria-label="Back">&#9660;</button><button type="button" data-drive="rot-right" aria-label="Rotate right">&#8635;</button>
-        <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s, 30 deg/s" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s, 60 deg/s" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s, 90 deg/s" hidden>L3</button>
+        <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L3</button>
       </div>
       <div class="pickline" hidden><b></b><span></span><div class="pboxes" hidden></div><div class="pcargo" hidden></div></div>
       <div class="armpad" role="group" aria-label="Move the arm" hidden>
@@ -1626,6 +1727,8 @@
   // speed_levels and the Robot view's gamepad. base_driver clamps to the top one whatever is sent.
   // Each page starts at L1, so a stray touch after a reload never starts fast. The sim keeps
   // DRIVE_LINEAR_MPS (its base's URDF limit): the levels are a real-robot thing.
+  // The turn rates here are asks: base_driver caps every turn at drive_base.yaml's
+  // ros.max_turn_dps (20 deg/s, the head camera blurs faster), so the L buttons' titles say 20.
   const DRIVE_LEVELS = [[0.1, 30], [0.2, 60], [0.3, 90]];
   function driveScale(id) {
     if (platform !== "real") return [1, 1];
@@ -2346,10 +2449,118 @@
     toast(`${nameOf(id)} teleported to ${label}`);
   }
 
+  // Set pose: a lost real robot's starting guess, to RTAB-Map's own /<id>/initialpose (the same
+  // topic RViz's 2D Pose Estimate uses). In localization mode it takes the guess as the robot's
+  // map pose and looks for its next match among the keyframes near there, so it neither has
+  // to be driven around until a view happens to match nor can it lock onto a look-alike table
+  // across the room (seh3040, 2026-12-08: 20-inlier matches did, and every right one after was
+  // rejected). loc_status counts the set pose as localized, flagged "(set)" until a real match
+  // (nodes/loc_status.py): a set pose that only seeded the search left a task waiting for a
+  // match that a changed scene never gave (2026-12-08).
+  // The world `map` and <id>/map are the same frame on a single real robot (map_anchors gives
+  // identity; checked live 2026-12-08), so the clicked point goes in as it is.
+  let poseDrag = null; // {x, y, yaw} while a Set pose drag is out
+  const POSE_SD_M = 0.5, POSE_SD_RAD = 15 * Math.PI / 180;
+  function setPose(x, y, yaw, label) {
+    const id = selected && robots.has(selected) ? selected : robots.size === 1 ? [...robots.keys()][0] : null;
+    if (!id) return toast("Select the robot first (click it on the map)");
+    const cov = new Array(36).fill(0);
+    cov[0] = cov[7] = POSE_SD_M ** 2; cov[35] = POSE_SD_RAD ** 2;
+    publish(`/${id}/initialpose`, "geometry_msgs/PoseWithCovarianceStamped", {
+      header: { frame_id: `${id}/map` },
+      pose: { pose: { position: { x, y, z: 0 }, orientation: { x: 0, y: 0, z: Math.sin(yaw / 2), w: Math.cos(yaw / 2) } }, covariance: cov },
+    });
+    setTool("select");
+    toast(`${nameOf(id)}: pose set at ${label}; localizing from there`);
+  }
+
+  // The Set pose being dragged: where the robot stands, and the way it faces.
+  function drawPoseDrag() {
+    if (!poseDrag) return;
+    const [a, b] = toPx(poseDrag.x, poseDrag.y), yaw = -(poseDrag.yaw + view.rot);
+    ctx.strokeStyle = palette.ink; ctx.fillStyle = palette.ink; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(a, b, 12, 0, 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(a + Math.cos(yaw) * 30, b + Math.sin(yaw) * 30); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(a + Math.cos(yaw) * 36, b + Math.sin(yaw) * 36);
+    ctx.lineTo(a + Math.cos(yaw) * 26 + Math.cos(yaw + Math.PI / 2) * 6, b + Math.sin(yaw) * 26 + Math.sin(yaw + Math.PI / 2) * 6);
+    ctx.lineTo(a + Math.cos(yaw) * 26 - Math.cos(yaw + Math.PI / 2) * 6, b + Math.sin(yaw) * 26 - Math.sin(yaw + Math.PI / 2) * 6);
+    ctx.fill();
+    ctx.font = '600 11px "IBM Plex Sans", system-ui, sans-serif'; ctx.textAlign = "center";
+    ctx.fillText("Robot is here", a, b + 26);
+  }
+
+  // Is an explorer there to hear explore_cmd? It heartbeats explore_status every ~3 s even idle
+  // (nodes/explorer.py _tick). On the real robot it runs only with --nav (run_robot.sh
+  // explore:=$NAV), and of those only real_explore maps (real_nav localizes): in real_map_lite Explore published "start" to no subscriber and nothing
+  // happened, with nothing on the page to say why (2026-12-08). Disabled, it says why.
+  const explorerUp = (r) => performance.now() - r.exploreAt < EXPLORE_TTL_MS;
+  const NO_EXPLORER_TIP = "No explorer in this run. On the real robot it comes with navigation: "
+    + "start \"Real robot \u2014 autonomous explore, fresh map\" (real_explore) from Session to explore.";
   function toggleExplore(id) {
     const r = robots.get(id);
     const exploring = r && r.explore && r.explore.state === "exploring" && performance.now() - r.exploreAt < EXPLORE_TTL_MS;
+    if (!exploring && !(r && explorerUp(r))) return toast(NO_EXPLORER_TIP);
     publishString(`/${id}/explore_cmd`, exploring ? "stop" : "start");
+  }
+
+  // Guide exploring: the explorer's own steering hint (/<id>/explore_hint, nodes/explorer.py
+  // _on_hint), not a Nav2 goal. A goal sent while exploring is preempted by the explorer's
+  // next one a second later; the hint makes frontiers near the clicked area win, so the robot
+  // goes that way and still picks reachable goals there itself. Asked for 2026-12-08: the robot
+  // kept to the disc its first spin had mapped and never found the corridors beyond it.
+  // A hint sent to an idle explorer is only queued (explorer.py), so sending "start" after it
+  // is safe in either arrival order.
+  const STEER_RADIUS_M = 4.0; // explorer.yaml steer_radius_m: the area counts as done when nothing within it is unknown
+  function guideTarget() {
+    return selected && robots.has(selected) ? selected : robots.size === 1 ? [...robots.keys()][0] : null;
+  }
+  function guideExplore(x, y, append) {
+    const id = guideTarget();
+    if (!id) return toast("Select the robot first (click it on the map)");
+    const r = robots.get(id);
+    if (!explorerUp(r)) return toast(NO_EXPLORER_TIP);
+    publishString(`/${id}/explore_hint`, JSON.stringify(append ? { x, y, append: true } : { x, y }));
+    const exploring = r.explore && r.explore.state === "exploring";
+    if (!exploring) publishString(`/${id}/explore_cmd`, "start");
+    toast(`${nameOf(id)}: ${append ? "queued" : "exploring toward"} (${x.toFixed(1)}, ${y.toFixed(1)})${exploring ? "" : "; exploring started"}`);
+    if (!append) setTool("select");
+  }
+  function clearGuide(id) {
+    publishString(`/${id}/explore_hint`, "{}");
+    toast(`${nameOf(id)}: guidance cleared, exploring on its own`);
+  }
+  // The steering a fresh explore_status reports, head first: [{id, x, y, i}].
+  function steerPoints() {
+    const out = [];
+    for (const r of robots.values()) {
+      if (!explorerUp(r) || !r.explore || !Array.isArray(r.explore.steer_queue)) continue;
+      r.explore.steer_queue.forEach((q, i) => out.push({ id: r.id, x: q.x, y: q.y, i }));
+    }
+    return out;
+  }
+  const steerAt = (px, py) => steerPoints().find((s) => {
+    const [a, c] = toPx(s.x, s.y);
+    return Math.hypot(a - px, c - py) < 14;
+  });
+  // Target rings in the robot's colour: the area being worked solid with its 4 m radius
+  // faint, queued ones dashed and numbered.
+  function drawSteer() {
+    for (const s of steerPoints()) {
+      const r = robots.get(s.id), [a, b] = toPx(s.x, s.y);
+      const [ea, eb] = toPx(s.x + STEER_RADIUS_M, s.y), rad = Math.hypot(ea - a, eb - b);
+      ctx.strokeStyle = r.color; ctx.fillStyle = r.color; ctx.lineWidth = 2;
+      if (s.i === 0) {
+        ctx.globalAlpha = 0.25; ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.arc(a, b, rad, 0, 7); ctx.stroke();
+        ctx.globalAlpha = 1; ctx.setLineDash([]);
+      } else ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.arc(a, b, 10, 0, 7); ctx.stroke();
+      ctx.beginPath(); ctx.arc(a, b, 4, 0, 7); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '600 11px "IBM Plex Sans", system-ui, sans-serif'; ctx.textAlign = "center";
+      ctx.fillText(s.i === 0 ? "Explore here" : `then ${s.i + 1}`, a, b - 15);
+    }
   }
 
   // -- which branch is served (serve.py /api/version) --------------------------------------------
@@ -2553,7 +2764,7 @@
       li.innerHTML = `<span class="nm"><b></b><span></span></span><span class="sub"></span><button class="btn small" type="button" data-box-edit>Edit</button><button class="btn small stop" type="button" data-box-del>Delete</button>`;
       li.querySelector(".nm b").textContent = `box ${b.id}`;
       li.querySelector(".nm span").textContent = b.label || "";
-      li.querySelector(".sub").textContent = `${fmtMm(b.right_mm)} R · ${fmtMm(b.above_mm)} up` + (b.locators.length ? ` · loc ${b.locators.join(", ")}` : "");
+      li.querySelector(".sub").textContent = `${fmtMm(b.right_mm)} R · ${fmtMm(b.above_mm)} up` + (b.height_mm != null ? ` · ${fmtMm(b.height_mm)} tall` : "") + (b.locators.length ? ` · loc ${b.locators.join(", ")}` : "");
       li.querySelector(".sub").title = `marker ${fmtMm(b.right_mm)} mm right of and ${fmtMm(b.above_mm)} mm above the magnet centre` + (b.locators.length ? `; locator markers ${b.locators.join(", ")}` : "");
       return li;
     }));
@@ -2565,6 +2776,7 @@
     f.id.value = b ? b.id : ""; f.label.value = b ? b.label : "";
     f.right_mm.value = b ? fmtMm(b.right_mm) : ""; f.above_mm.value = b ? fmtMm(b.above_mm) : "";
     f.locators.value = b ? b.locators.join(", ") : "";
+    f.height_mm.value = b && b.height_mm != null ? fmtMm(b.height_mm) : "";
     for (const i of boxesForm.querySelectorAll("input")) i.removeAttribute("aria-invalid");
     $("#boxes-save").textContent = b ? `Save box ${b.id}` : "Add box";
     $("#boxes-cancel").hidden = !b;
@@ -2607,7 +2819,9 @@
     const right_mm = mm(f.right_mm, "mm right"), above_mm = mm(f.above_mm, "mm above");
     const locs = f.locators.value.split(/[\s,]+/).filter(Boolean);
     if (locs.some((x) => !/^\d+$/.test(x) || Number(x) > 49)) bad(f.locators, "Locator ids: whole numbers 0-49, comma separated");
-    return { id: Number(id), label: f.label.value.trim(), right_mm, above_mm, locators: locs.map(Number) };
+    const hv = f.height_mm.value.trim();
+    if (hv !== "" && (!Number.isFinite(Number(hv)) || Number(hv) < 10 || Number(hv) > 150)) bad(f.height_mm, "Height: 10-150 mm, or empty");
+    return { id: Number(id), label: f.label.value.trim(), right_mm, above_mm, locators: locs.map(Number), ...(hv !== "" ? { height_mm: Number(hv) } : {}) };
   }
   boxesForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2684,6 +2898,8 @@
     const keep = $("#drop-cls").value;
     $("#drop-cls").innerHTML = surfaceClasses.map((c) => `<option>${esc(c)}</option>`).join("");
     if (surfaceClasses.includes(keep)) $("#drop-cls").value = keep;
+    // One class is no choice: keep the select (its value goes in the task), hide the row.
+    $("#drop-cls").closest("label").hidden = surfaceClasses.length < 2;
   }
   function openDropPop(x, y, px, py) {
     if (!selected) return toast("Select the robot carrying the package first, then click where to drop it");
@@ -2712,6 +2928,31 @@
     setTool("select"); renderTasks();
     toast(`Drop on ${drop.cls} queued for ${nameOf(who)}`);
   });
+  // The 3D view's Drop point mode (operator_droppoint.js) sends the same drop task from a
+  // clicked surface; this is all of the operator view it needs.
+  const dropOps = {
+    selected: () => selected,
+    nameOf,
+    colorOf: (id) => (robots.get(id) || {}).color,
+    surfaceClasses: () => surfaceClasses,
+    // Waypoints in 3D: the same list as the map's chips (serve.py /api/nav_waypoints).
+    waypoints: () => waypoints,
+    nextWaypointName,
+    setPose: (x, y, yaw, label) => setPose(x, y, yaw, label),
+    toast,
+    saveWaypoint(wp, prev) {
+      const rest = waypoints.filter((w) => w.name !== (prev || wp.name));
+      saveWaypoints(prev ? waypoints.map((w) => (w.name === prev ? wp : w)) : rest.concat([wp]));
+      toast(prev ? `Saved ${wp.name}` : `Added waypoint ${wp.name}${wp.place ? ", with a place" : ""}`);
+    },
+    // park: a waypoint's pose {name, x, y, yaw} to drive to first (task_manager `park`).
+    queueDrop(drop, park) {
+      const who = queueTask(park ? { drop, park } : { drop }, selected);
+      renderTasks();
+      toast(`Drop on ${drop.cls}${park ? ` from ${park.name}` : ""} queued for ${nameOf(who)}`);
+      return who;
+    },
+  };
   $("#drop-pop").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && e.target.id !== "drop-cancel") { e.preventDefault(); $("#drop-go").click(); }
   });
@@ -2743,6 +2984,9 @@
         platform = body.platform;
         $('#tools [data-t="tp"]').hidden = platform !== "sim";
         if (platform !== "sim" && tool === "tp") setTool("select");
+        $('#tools [data-t="pose"]').hidden = platform !== "real";
+        $("#drop3d-pose").hidden = platform !== "real";
+        if (platform !== "real" && tool === "pose") setTool("select");
         $('#view [data-v="sim"]').hidden = platform !== "sim";
         for (const c of cams.values()) { const pad = c.el.querySelector(".drive"); if (pad && pad.showLevel) pad.showLevel(); }
         if (platform !== "sim" && stageView === "sim") setView("2d");
@@ -2770,6 +3014,8 @@
   let renaming = null; // name of the chip being edited; refreshes leave #wps alone meanwhile
   function renderWaypoints() {
     renderTaskOptions();
+    const cloud = window.sortbotsCloud;
+    if (cloud && cloud.drop) cloud.drop.setWaypoints(waypoints); // the 3D view draws them too
     if (renaming) return; // the 10 s poll would otherwise wipe the input mid-word
     $("#wps").innerHTML = waypoints.length ? waypoints.map((w) =>
       `<span class="wp" data-wp="${esc(w.name)}"><button class="go" data-go="${esc(w.name)}" title="Send the selected robot here">${esc(w.name)}</button><button class="hd" data-hd="${esc(w.name)}" title="${w.heading === "any" ? "Arrives facing the way it drove in (no turn at the end)" : `Arrives facing ${headingDeg(w)}° (map frame)`}: click to change" aria-label="Arrival heading of ${esc(w.name)}">${w.heading === "any" ? "any" : `${headingDeg(w)}°`}</button><button class="ren" data-ren="${esc(w.name)}" title="Rename ${esc(w.name)}" aria-label="Rename ${esc(w.name)}">&#9998;</button><button class="del" data-del="${esc(w.name)}" title="Delete ${esc(w.name)}" aria-label="Delete ${esc(w.name)}">&times;</button></span>`
@@ -2858,17 +3104,22 @@
   // Kept in sync with the map by renderWaypoints().
 
   let moveStops = []; // waypoint names, in order; the route being built
+const FROM_BASKET = "__basket__";
 
   function renderTaskOptions() {
     const keepFrom = $("#nt-from").value, keepTo = $("#nt-to").value;
     const opts = waypoints.map((w) => `<option>${esc(w.name)}</option>`).join("");
-    $("#nt-from").innerHTML = opts || "<option value=''>(no waypoints — place some on the map)</option>";
+    // "From the basket" (2026-12-07): a box already aboard goes straight to the drop-off and is
+    // unloaded there, no pick (task_manager's `carrying`, pickup null).
+    $("#nt-from").innerHTML = opts ? `<option value="${FROM_BASKET}">From the basket (already aboard)</option>` + opts
+      : "<option value=''>(no waypoints — place some on the map)</option>";
     $("#nt-to").innerHTML = opts || "<option value=''>(no waypoints — place some on the map)</option>";
     // Keep the operator's current selections across a refresh where possible.
-    if (waypoints.some((w) => w.name === keepFrom)) $("#nt-from").value = keepFrom;
+    if (keepFrom === FROM_BASKET || waypoints.some((w) => w.name === keepFrom)) $("#nt-from").value = keepFrom;
+    else if (waypoints.length) $("#nt-from").value = waypoints[0].name;
     if (waypoints.some((w) => w.name === keepTo)) $("#nt-to").value = keepTo;
-    // Need at least two distinct waypoints to form a pickup -> dropoff task.
-    $("#nt-add").disabled = waypoints.length < 2;
+    // A pick-up -> drop-off needs two waypoints; a drop-off from the basket needs one.
+    $("#nt-add").disabled = waypoints.length < 1;
     renderMoves();
   }
 
@@ -2914,9 +3165,19 @@
   // One dispatch path for the forms and the demo loader, so a demo task is
   // byte-identical to a hand-added one once queued (same topic, same optimistic
   // row). `spec` is {goto}, {pickup, dropoff} or {drop: {x, y, cls}}; `who` is a robot id.
+  // Each waypoint goes out as its pose, not only its name: task_manager reads names from the
+  // robot's own data/nav_waypoints.json, and a page served by the fleet hub saves its waypoints on
+  // the hub, so the robot rejected them as "unknown waypoint 'B' (known: none)" (2026-12-07).
+  const legOf = (name) => {
+    const w = waypoints.find((x) => x.name === name);
+    return w ? { name: w.name, x: w.x, y: w.y, yaw: w.yaw || 0, ...(w.heading ? { heading: w.heading } : {}),
+      ...(w.place && Number.isFinite(w.place.x) && Number.isFinite(w.place.y) ? { place: { x: w.place.x, y: w.place.y } } : {}) } : name;
+  };
   function queueTask(spec, who) {
     const id = Math.random().toString(16).slice(2, 10);
-    publishString(`/${who}/dispatch_task`, JSON.stringify({ ...spec, task_id: id }));
+    const sent = { ...spec };
+    for (const k of ["goto", "pickup", "dropoff"]) if (typeof sent[k] === "string") sent[k] = legOf(sent[k]);
+    publishString(`/${who}/dispatch_task`, JSON.stringify({ ...sent, task_id: id }));
     tasks.push({ id, kind: spec.goto ? "goto" : spec.drop ? "drop" : "pickup", ...spec, robot: who, state: "QUEUED", at: Date.now() });
     return who;
   }
@@ -2925,12 +3186,29 @@
     ev.preventDefault();
     const pickup = $("#nt-from").value, dropoff = $("#nt-to").value;
     if (!pickup || !dropoff) return;
+    if (pickup === FROM_BASKET) {
+      const box = $("#nt-box").value, who = resolveRobot($("#nt-who").value);
+      if (box === "") return toast("Pick the box to drop off: from the basket needs a box.");
+      if (!who) return toast("No robot is free. Pick the robot carrying the box.");
+      const aboard = ((robots.get(who) || {}).pick || {}).cargo;
+      const listed = Array.isArray(aboard) && aboard.some((c) => Number(c.id) === Number(box));
+      queueTask({ pickup: null, dropoff, marker: Number(box), carrying: true }, who);
+      renderTasks();
+      return toast(`Box ${box}: from ${nameOf(who)}'s basket to ${dropoff}${listed ? "" : " (its basket record doesn't list it: it will unload whatever box it finds)"}`);
+    }
     if (pickup === dropoff) return toast("Pick-up and drop-off can't be the same waypoint.");
     // a box: a package task, straight to a robot (the fleet auction prices nav-only tasks)
     const box = $("#nt-box").value;
     if (box !== "") {
       const who = resolveRobot($("#nt-who").value);
       if (!who) return toast("No robot is free. Pick one to queue the task on it.");
+      // A box the robot's cargo record says is aboard (arm_driver's pick_status): picking it
+      // "again" searched the robot's own basket, or stopped with a stale record taking spot 1
+      // (2026-12-07). Say so before anything moves.
+      const aboard = ((robots.get(who) || {}).pick || {}).cargo;
+      if (Array.isArray(aboard) && aboard.some((c) => Number(c.id) === Number(box))) {
+        return toast(`${nameOf(who)} thinks box ${box} is already in its basket. If it's back on the table, use the arm pad's Unload ▾ → Forget basket first.`);
+      }
       queueTask({ pickup, dropoff, marker: Number(box) }, who);
       renderTasks();
       return toast(`Box ${box}: ${pickup} to ${dropoff} queued for ${nameOf(who)}`);
@@ -3158,7 +3436,7 @@
     for (const r of robots.values()) {
       Object.assign(r, { pose: null, linkAt: -Infinity, plan: [], explore: null, exploreAt: -Infinity, task: null, taskAt: -Infinity,
                          queueDepth: 0, nav: null, seenStamp: {}, odom: null, odomAt: -Infinity, obstacles: null, obstaclesAt: -Infinity,
-                         obstaclesMap: [], movers: [], costmap: null, plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity });
+                         obstaclesMap: [], movers: [], costmaps: {}, plates: null, platesAt: -Infinity, pick: null, boxes: null, boxesAt: -Infinity });
     }
     for (const [id, c] of cams) {
       c.head.hidden = true; c.perc.hidden = true; c.featData = null; drawCamFeatures(id); c.segData = null; drawCamSeg(id);
@@ -3247,7 +3525,7 @@
       const b = $(id);
       b.classList.toggle("active", t === tt); b.setAttribute("aria-pressed", String(t === tt));
     }
-    canvas.style.cursor = t === "wp" || t === "gw" || t === "drop" ? "crosshair" : "grab";
+    canvas.style.cursor = t === "wp" || t === "gw" || t === "drop" || t === "pose" || t === "guide" ? "crosshair" : "grab";
     if (t !== "drop") closeDropPop();
     else loadSurfaceClasses(); // the YAML may have changed since the page loaded
     dirty = true; // the gateway pin shows with its tool
@@ -3280,7 +3558,9 @@
     const [wx, wy] = toWorld(px, py);
     // Pressing on a robot starts a send, not a pan, whatever the tool but waypoints.
     // Nor in Drop: a table can stand right next to the robot that is to use it.
-    const robot = tool === "wp" || tool === "drop" ? null : robotAt(px, py);
+    // Nor in Set pose: the robot's icon is where it is LOST, which is the one place it isn't.
+    // Nor in Guide: the area to explore can be right where the robot stands.
+    const robot = tool === "wp" || tool === "drop" || tool === "pose" || tool === "guide" ? null : robotAt(px, py);
     press = { px, py, wx, wy, moved: false, cx: view.cx, cy: view.cy, robot: robot ? robot.id : null };
     canvas.setPointerCapture(e.pointerId);
   });
@@ -3296,7 +3576,7 @@
     }
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
     if (!press) { // hover: say what a press here would do
-      if (tool !== "wp" && tool !== "drop") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
+      if (tool !== "wp" && tool !== "drop" && tool !== "pose" && tool !== "guide") canvas.style.cursor = robotAt(px, py) ? "pointer" : "grab";
       return;
     }
     if (Math.hypot(px - press.px, py - press.py) > 6) press.moved = true;
@@ -3308,7 +3588,13 @@
       dirty = true;
       return;
     }
-    if (press.moved && (tool === "select" || tool === "tp" || tool === "drop")) { // drag pans
+    if (press.moved && tool === "pose") { // the heading being dragged out (drawPoseDrag)
+      const [wx, wy] = toWorld(px, py);
+      poseDrag = { x: press.wx, y: press.wy, yaw: Math.atan2(wy - press.wy, wx - press.wx) };
+      dirty = true;
+      return;
+    }
+    if (press.moved && (tool === "select" || tool === "tp" || tool === "drop" || tool === "guide")) { // drag pans
       view.moved = true;
       const [ox, oy] = screenToWorldDelta(px - press.px, py - press.py);   // turned with the view
       view.cx = press.cx - ox;
@@ -3344,6 +3630,19 @@
       return;
     }
     if (tool === "drop") { if (!p.moved) openDropPop(p.wx, p.wy, p.px, p.py); return; } // a drag only panned
+    if (tool === "guide") {
+      if (p.moved) return; // a drag only panned
+      const s = steerAt(px, py);
+      if (s) return clearGuide(s.id);
+      return guideExplore(p.wx, p.wy, e.shiftKey);
+    }
+    if (tool === "pose") {
+      const pd = poseDrag; poseDrag = null; dirty = true;
+      if (pd) return setPose(pd.x, pd.y, pd.yaw, `(${pd.x.toFixed(1)}, ${pd.y.toFixed(1)})`);
+      const wp = waypointAt(px, py);
+      if (wp) return setPose(wp.x, wp.y, wp.yaw || 0, wp.name);
+      return toast("Press where the robot really is and drag the way it faces, or click the pin it is on");
+    }
     const [wx, wy] = toWorld(px, py);
     const yaw = p.moved ? Math.atan2(wy - p.wy, wx - p.wx) : 0; // heading from the drag
     if (tool === "wp") {
@@ -3354,7 +3653,7 @@
       saveGateway({ x: p.wx, y: p.wy });
     }
   });
-  canvas.addEventListener("pointercancel", (e) => { untouch(e); press = null; if (drag) { drag = null; dirty = true; } });
+  canvas.addEventListener("pointercancel", (e) => { untouch(e); press = null; poseDrag = null; if (drag) { drag = null; dirty = true; } });
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
@@ -3536,6 +3835,7 @@
     if (e.key === "Escape") {
       if (drag) { drag = null; press = null; dirty = true; canvas.style.cursor = "grab"; return; } // abandon a send mid-drag
       if (tool === "drop") { if (dropAt) closeDropPop(); else setTool("select"); return; } // the confirm first, then the mode
+      if (tool === "guide") { setTool("select"); return; }
       if (!$("#session").hidden) closeSession(); else if (selected) select(null);
       return;
     }
@@ -3545,8 +3845,8 @@
     if (stageView === "drive") return; // map tools have no map to act on
     // { / } (Shift+[ / ]) turn the 2D map 15 deg left / right (the view only; the dial does it by hand)
     if (e.key === "{" || e.key === "}") { e.preventDefault(); return setMapRot(view.rot + (e.key === "{" ? 1 : -1) * Math.PI / 12); }
-    const t = { v: "select", f: "wp", r: "gw", t: "tp", p: "drop" }[e.key.toLowerCase()];
-    if (t && !(t === "tp" && platform !== "sim")) setTool(t);
+    const t = { v: "select", f: "wp", r: "gw", t: "tp", p: "drop", o: "pose", g: "guide" }[e.key.toLowerCase()];
+    if (t && !(t === "tp" && platform !== "sim") && !(t === "pose" && platform !== "real")) setTool(t);
   });
   // The orientation dial: drag around its centre and the map turns by as much as the pointer
   // has (relative, so grabbing it never jumps); Shift snaps to 15 deg; double-click resets.
@@ -3596,7 +3896,7 @@
     $("#comms-sec").hidden = !onMap; // the overlay draws on the 2D map only
     setComms(onMap && commsWanted);
     if (view3d) {
-      if (!cloudMounted) { window.sortbotsCloud.mount($("#cloud"), ros); cloudMounted = true; }
+      if (!cloudMounted) { window.sortbotsCloud.mount($("#cloud"), ros, dropOps); cloudMounted = true; }
       window.sortbotsCloud.show(); syncCloudRobots();
     } else if (cloudMounted) window.sortbotsCloud.hide();
     setSimView(v === "sim");
@@ -3745,7 +4045,12 @@
     try { localStorage.setItem("sortbots.comms", commsWanted ? "on" : "off"); } catch (e) { /* this tab only */ }
   });
 
-  const syncCloudRobots = () => window.sortbotsCloud.setRobots([...robots.values()].map((r) => ({ id: r.id, color: r.color, pose: r.pose })));
+  // The plan goes along only while the robot is moving somewhere (factsOf's rule): once the goal
+  // is done Nav2's last plan lingers, and a stale line read as where it was still going.
+  const syncCloudRobots = () => window.sortbotsCloud.setRobots([...robots.values()].map((r) => ({
+    id: r.id, color: r.color, pose: r.pose,
+    plan: ["on a task", "navigating", "exploring"].includes(statusOf(r).tag) ? r.plan : null,
+  })));
   $("#view").addEventListener("click", (e) => { if (e.target.dataset.v) setView(e.target.dataset.v); });
 
   // -- phone panes ----------------------------------------------------------------------------------
@@ -3900,7 +4205,14 @@
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
   refreshRoster(); loadWaypoints(); loadGateway(); loadSurfaceClasses(); pollSession(); loadVersion(); loadConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
-  try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
+  // ?recon=splat (or =drop) is a link to the splat or the drop model (docs/real-robot.md), so it
+  // opens the 3D cloud tab whatever tab was last used; operator_cloud.js then picks the mode
+  // inside it. Without this a remembered "sim" tab won and the link landed on "Simulation not
+  // running" (2026-12-03). setView("3d") also keeps loadWaypoints' "sim" restore off: that one
+  // only leaves the 2D map.
+  const reconSplat = ["splat", "drop"].includes(new URLSearchParams(location.search).get("recon"));
+  if (reconSplat) setView("3d");
+  else try { const v = localStorage.getItem("sortbots.mapView"); if (v === "3d") setView("3d"); } catch (e) { /* default: 2D */ }
   setInterval(loadWaypoints, 10000); // another operator may have added pins
   // The People layer fades between reports (and after the last one), so it redraws on its own.
   setInterval(() => {

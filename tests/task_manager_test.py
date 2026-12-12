@@ -130,7 +130,12 @@ def _install_stubs():
     mod("action_msgs")
     mod("action_msgs.msg", GoalStatus=types.SimpleNamespace(STATUS_SUCCEEDED=4))
     mod("geometry_msgs")
-    mod("geometry_msgs.msg", PoseStamped=_Pose)
+    class _PoseCov:   # Set pose / the Home start: PoseWithCovarianceStamped
+        def __init__(self):
+            self.header = types.SimpleNamespace(frame_id="", stamp=None)
+            self.pose = types.SimpleNamespace(pose=_Pose().pose, covariance=[0.0] * 36)
+
+    mod("geometry_msgs.msg", PoseStamped=_Pose, PoseWithCovarianceStamped=_PoseCov)
     mod("nav2_msgs")
     mod("nav2_msgs.action", NavigateToPose=types.SimpleNamespace(Goal=_Goal))
     mod("nav_msgs")
@@ -536,7 +541,9 @@ def test_real_package_task_runs_the_whole_flow(real):
     answer(real, succeeded=True)
     assert real.state == "PLACING" and survey_cmds(real)[-1]["kind"] == "drop"
     survey_says(real, True)
-    assert requests(real)[-1] == {"cmd": "unload", "id": 10, "task_id": "r1"}
+    # with the drop-off's own pose: arm_driver drives the last of the way onto it
+    assert requests(real)[-1] == {"cmd": "unload", "id": 10, "task_id": "r1",
+                                  "approach": {"x": 3.0, "y": 4.0, "yaw": 1.5}}
     result(real, "placed")
     assert [s["state"] for s in statuses(real)[-2:]] == ["DONE", "IDLE"]
     assert mode_cmds(real)[-1] == {"mode": "nav"}
@@ -834,3 +841,30 @@ def test_a_real_drop_from_manip_mode_asks_for_nav_first_and_leaves_it_in_nav(rea
     answer(real, succeeded=True)
     real.subs["/robot_0/pick_result"](_Msg(json.dumps({"task_id": "d1", "result": "placed"})))
     assert mode_cmds(real)[-1] == {"mode": "nav"} and statuses(real)[-2]["state"] == "DONE"
+PARK = {"name": "T1", "x": 0.6, "y": -0.6, "yaw": 1.5708}
+
+
+def test_a_drop_with_a_park_pose_drives_there_without_the_map(tm):
+    """A waypoint with a place (the 3D view): the operator chose the pose and heading, so no
+    approach search, and no /map needed."""
+    dispatch(tm, task_id="d1", drop={"x": 0.6, "y": 0.1, "cls": "table"}, park=PARK)
+    assert statuses(tm)[-1]["queue"] == [{"task_id": "d1", "kind": "drop", "at": "T1",
+                                          "drop": {"x": 0.6, "y": 0.1, "cls": "table"}}]
+    tm._tick()
+    assert tm.state == "NAV_TO_DROPOFF"
+    pose = tm.nav_client.goals[-1][0].pose.pose
+    assert (pose.position.x, pose.position.y) == (0.6, -0.6)
+    assert pose.orientation.z == pytest.approx(math.sin(PARK["yaw"] / 2))
+    answer(tm, succeeded=True)
+    assert tm.state == "PLACING"
+    assert arm_tasks(tm) == [{"cmd": "drop", "task_id": "d1", "x": 0.6, "y": 0.1, "cls": "table"}]
+    tm.subs["/robot_0/pick_result"](_Msg(json.dumps({"task_id": "d1", "result": "placed"})))
+    assert [s["state"] for s in statuses(tm)[-2:]] == ["DONE", "IDLE"]
+
+
+@pytest.mark.parametrize("park", [{"x": 0.6}, {"x": "a", "y": 0.0}, "T1", {"x": float("nan"), "y": 0.0},
+                                  {"name": "far", "x": 4.0, "y": 0.1}])
+def test_a_bad_park_pose_is_rejected(tm, park):
+    dispatch(tm, task_id="bad", drop={"x": 0.6, "y": 0.1, "cls": "table"}, park=park)
+    assert statuses(tm)[-1]["rejected"]["task_id"] == "bad"
+    assert not tm.queue

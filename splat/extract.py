@@ -85,7 +85,7 @@ def pick_backend(backend: str) -> str:
 
 
 def run_export(db: Path, out_dir: Path, prefix: str, log, timeout: float = 3600, *,
-               backend: str = "python", poses: str = "auto") -> dict:
+               backend: str = "python", poses: str = "auto", realign=None) -> dict:
     """Export `db`, writing progress to the open file `log`. Raises on failure.
     Returns rtabmap_db's summary (python backend) or {} (rtabmap-export)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -96,7 +96,8 @@ def run_export(db: Path, out_dir: Path, prefix: str, log, timeout: float = 3600,
             log.flush()
         say(f"rtabmap_db export {db} (poses: {poses})")
         try:
-            return rtabmap_db.export(db, out_dir, prefix, log=say, poses_source=poses)
+            return rtabmap_db.export(db, out_dir, prefix, log=say, poses_source=poses,
+                                     realign=realign)
         except rtabmap_db.DbError as e:
             raise RuntimeError(f"rtabmap_db: {e}") from e
     if not jazzy_available():

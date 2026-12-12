@@ -31,6 +31,7 @@ run again on them).
     python3 scripts/recording.py record --output data/recordings/aisle_run
     # anywhere, offline:
     scripts/recording.py info data/recordings/aisle_run --deep
+    scripts/recording.py load data/recordings/before data/recordings/after   # CPU per process
     scripts/recording.py export data/recordings/aisle_run --out /tmp/aisle_tum
     scripts/recording.py replay data/recordings/aisle_run --sensors-only   # ROS sourced
 
@@ -96,8 +97,24 @@ WATCH = ("realsense2_camera", "rgbd_odometry", "rtabmap", "gpu_odometry", "cuvsl
          "dynamic_seg", "dynamic_segment", "dynamic_obstacle_filter", "arm_driver",
          "base_driver", "task_manager", "zone_survey", "package_detector", "obstacle_",
          "controller_server", "planner_server", "bt_navigator", "behavior_server",
-         "rosbridge", "web_video_server", "serve.py", "ros2 bag", "recording.py", "tegrastats")
+         "rosbridge", "web_video_server", "serve.py", "ros2 bag", "recording.py", "tegrastats",
+         # The rest of the navigation path (2026-12-07): each is small on its own and fell
+         # under TOP_N on a busy Orin, so a nav run's samples listed them only now and then
+         # and `load` could not total them.
+         "smoother_server", "waypoint_follower", "velocity_smoother", "collision_monitor",
+         "lifecycle_manager", "component_container", "map_merge", "fleet_tasks", "fleet_radio",
+         "explorer.py")
 TOP_N = 12
+
+# `load`'s "nav path" subtotal: Nav2's servers and the nodes that feed or drive it
+# (process_label names). SLAM, odometry, the camera and the dashboard are not navigation.
+NAV_PATH = ("controller_server", "planner_server", "smoother_server", "behavior_server",
+            "bt_navigator", "waypoint_follower", "velocity_smoother", "collision_monitor",
+            "lifecycle_manager_navigation", "obstacle_cloud.py", "map_merge.py",
+            "task_manager.py", "fleet_tasks.py", "explorer.py", "zone_survey.py", "base_driver.py")
+# A Nav2 loop that ran late says so in the bringup log; the count is the symptom the CPU
+# numbers are there to explain ("Control loop missed its desired rate of 10.0000 Hz").
+MISSED_RATE = re.compile(r"\[(\d{9,}\.\d+)\] \[([^\]]+)\]: .*missed its desired rate")
 
 ROS_PACKAGES = ("rclpy", "rosbag2", "rosbag2_storage_mcap", "realsense2_camera", "librealsense2",
                 "rtabmap_ros", "rtabmap_odom", "rtabmap_slam", "nav2_bringup", "rosbridge_server",
@@ -556,6 +573,63 @@ def process_label(argv: list[str]) -> str:
     return exe
 
 
+def read_system(rec: Path) -> list[dict]:
+    """system.jsonl's rows that carry CPU numbers (the first has none: there is no interval
+    before it). A last line cut short by a hard stop is skipped."""
+    rows = []
+    for line in (rec / "system.jsonl").read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("cpu"):
+            rows.append(row)
+    return rows
+
+
+def load_summary(rows: list[dict], start_s: float = 0.0, end_s: float = 0.0) -> dict:
+    """Mean and peak CPU per process name (% of one core) over system.jsonl rows, between
+    start_s and end_s seconds into them (0: to the end). Processes sharing a name are added
+    up within a sample. A sample that doesn't list a process counts as 0 for it: exact for
+    WATCH's, an undercount of under 0.5% a sample for anything else."""
+    if rows:
+        t0 = rows[0]["t"]
+        rows = [r for r in rows if r["t"] - t0 >= start_s and (not end_s or r["t"] - t0 <= end_s)]
+    n = len(rows)
+    total: dict[str, float] = {}
+    peak: dict[str, float] = {}
+    for r in rows:
+        per: dict[str, float] = {}
+        for p in r.get("procs", []):
+            per[p["name"]] = per.get(p["name"], 0.0) + p["cpu"]
+        for name, cpu in per.items():
+            total[name] = total.get(name, 0.0) + cpu
+            peak[name] = max(peak.get(name, 0.0), cpu)
+    procs = {name: {"mean": round(total[name] / n, 1), "peak": round(peak[name], 1)} for name in total}
+    cores = [sum(v for k, v in r["cpu"].items() if k != "cpu") / 100.0 for r in rows]
+    loads = [float(r["load"][0]) for r in rows if r.get("load")]
+    return {
+        "samples": n,
+        "seconds": round(rows[-1]["t"] - rows[0]["t"], 1) if n else 0.0,
+        "t0": rows[0]["t"] if n else None, "t1": rows[-1]["t"] if n else None,
+        "n_cores": max((len(r["cpu"]) - 1 for r in rows), default=0),
+        "cores_busy": round(sum(cores) / n, 2) if n else 0.0,
+        "load1": round(sum(loads) / len(loads), 2) if loads else None,
+        "nav_path": round(sum(v["mean"] for k, v in procs.items() if k in NAV_PATH), 1),
+        "procs": procs,
+    }
+
+
+def missed_rates(log_text: str, t0: float | None = None, t1: float | None = None) -> dict[str, int]:
+    """How many times each node logged a loop that missed its rate, between two unix times."""
+    out: dict[str, int] = {}
+    for m in MISSED_RATE.finditer(log_text):
+        t = float(m.group(1))
+        if (t0 is None or t >= t0) and (t1 is None or t <= t1):
+            out[m.group(2)] = out.get(m.group(2), 0) + 1
+    return out
+
+
 # --------------------------------------------------------------------------- ROS graph
 
 def _qos(q) -> dict:
@@ -1008,8 +1082,18 @@ def _need_rosbags():
 
 
 def open_reader(bag: Path):
-    from rosbags.highlevel import AnyReader
+    from rosbags.highlevel import AnyReader, anyreader
     from rosbags.typesys import Stores, get_typestore
+    # realsense2_camera_msgs/Metadata's stored definition has a "\r\n" in it, and rosbags refuses
+    # the whole bag over it ("Could not parse", 2026-12-07's first real reconstruction recording):
+    # its line endings normalised before the parse.
+    if not getattr(anyreader.get_types_from_msg, "_crlf", False):
+        parse = anyreader.get_types_from_msg
+
+        def get_types_from_msg(text, name):
+            return parse(text.replace("\r\n", "\n").replace("\r", "\n"), name)
+        get_types_from_msg._crlf = True
+        anyreader.get_types_from_msg = get_types_from_msg
     return AnyReader([bag], default_typestore=get_typestore(Stores.ROS2_JAZZY))
 
 
@@ -1314,6 +1398,62 @@ def cmd_replay(a) -> int:
 
 # --------------------------------------------------------------------------- CLI
 
+def _load_of(rec: Path, a) -> dict:
+    s = load_summary(read_system(rec), a.start_s, a.end_s)
+    man = json.loads((rec / "manifest.json").read_text()) if (rec / "manifest.json").exists() else {}
+    s["name"] = man.get("name") or rec.name
+    s["git"] = "{describe} on {branch}".format(**{"describe": "?", "branch": "?", **man.get("git", {})})
+    log = rec / "bringup.log"
+    s["missed"] = missed_rates(log.read_text(errors="replace"), s["t0"], s["t1"]) if log.exists() else None
+    return s
+
+
+def cmd_load(a) -> int:
+    """How loaded the machine was, per process, from system.jsonl: one recording, or two
+    side by side (before and after a change). Offline, no ROS."""
+    recs = [Path(a.recording)] + ([Path(a.other)] if a.other else [])
+    for r in recs:
+        if not (r / "system.jsonl").exists():
+            print(f"error: no system.jsonl under {r}", file=sys.stderr)
+            return 2
+    sums = [_load_of(r, a) for r in recs]
+    for s in sums:
+        if not s["samples"]:
+            print(f"error: {s['name']} has no CPU samples in that window", file=sys.stderr)
+            return 2
+        print(f"{s['name']}  {s['seconds']:.0f} s, {s['samples']} samples  git {s['git']}")
+        print(f"  load {s['load1']}  cores busy {s['cores_busy']} of {s['n_cores']}  "
+              f"nav path {s['nav_path'] / 100:.2f} cores")
+        if s["missed"] is None:
+            print("  no bringup.log: missed loop rates not counted")
+        else:
+            print("  missed loop rates: " + (", ".join(f"{k} {v}" for k, v in sorted(s["missed"].items()))
+                                             or "none"))
+    names = sorted({n for s in sums for n in s["procs"]},
+                   key=lambda n: -max(s["procs"].get(n, {"mean": 0.0})["mean"] for s in sums))
+    names = [n for n in names if a.all or n in NAV_PATH
+             or max(s["procs"].get(n, {"mean": 0.0})["mean"] for s in sums) >= a.min_cpu]
+    w = max((len(n) for n in names), default=10) + 2
+    mark = lambda n: "*" if n in NAV_PATH else " "
+    if len(sums) == 1:
+        print(f"\n  {'process (* nav path)':<{w}}  mean %  peak %")
+        for n in names:
+            p = sums[0]["procs"][n]
+            print(f" {mark(n)}{n:<{w}}  {p['mean']:6.1f}  {p['peak']:6.1f}")
+    else:
+        print(f"\n  {'process (* nav path)':<{w}}  {'A mean %':>8}  {'B mean %':>8}  {'B - A':>7}")
+        for n in names:
+            x, y = (s["procs"].get(n, {"mean": 0.0})["mean"] for s in sums)
+            print(f" {mark(n)}{n:<{w}}  {x:8.1f}  {y:8.1f}  {y - x:+7.1f}")
+        x, y = (s["nav_path"] for s in sums)
+        print(f"  {'nav path':<{w}}  {x:8.1f}  {y:8.1f}  {y - x:+7.1f}")
+        x, y = (s["cores_busy"] * 100 for s in sums)
+        print(f"  {'all cores':<{w}}  {x:8.1f}  {y:8.1f}  {y - x:+7.1f}")
+    if a.json:
+        write_json(Path(a.json), sums if len(sums) > 1 else sums[0])
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1345,6 +1485,17 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("recording")
     i.add_argument("--deep", action="store_true", help="read every message: gaps, formats, pairing")
     i.set_defaults(func=cmd_info)
+
+    ld = sub.add_parser("load", help="CPU per process from system.jsonl, one recording or two compared (offline)")
+    ld.add_argument("recording")
+    ld.add_argument("other", nargs="?", help="a second recording: A B prints both and B - A")
+    ld.add_argument("--start-s", type=float, default=0.0, help="seconds into the recording")
+    ld.add_argument("--end-s", type=float, default=0.0, help="seconds into the recording (0: to the end)")
+    ld.add_argument("--min-cpu", type=float, default=2.0,
+                    help="leave out processes under this mean %% of a core (the nav path's always show)")
+    ld.add_argument("--all", action="store_true", help="every process a sample listed")
+    ld.add_argument("--json", help="also write the summary here")
+    ld.set_defaults(func=cmd_load)
 
     e = sub.add_parser("export", help="RGB-D frames + poses in TUM layout (offline)")
     e.add_argument("recording")

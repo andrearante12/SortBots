@@ -19,7 +19,28 @@
 # drive pad lagged; odometry, the driver, the obstacle cloud, the tracker and the collision
 # monitor all work per frame. At the explorer's 0.15 m/s and 0.6 rad/s that is still ~2 deg
 # of turn per frame, which visual odometry tracks.
+# A run can ask for another rate (camera_fps:=30, run_robot.sh --camera-fps 30): the recording
+# scenario real_map_record does, with nav and the segmenter off so the CPU has room.
 profile: "848,480,15"
+
+# The color sensor's exposure. On auto (the driver default) the D435 stretches its exposure as
+# the room dims, up to the whole frame time (66 ms at 15 fps), and a turn smears across that:
+# SEH 6040's frames blurred on every turn (2026-12-04). A fixed short exposure caps the smear
+# however the light changes: 20 deg/s (base_driver's turn cap) for 10 ms is 0.2 deg, ~2 px at
+# 848 px over the D435's 87 deg; 30 ms (what the turn cap assumed) was ~6 px. The image is
+# darker, so the gain comes up instead: noise is easier on the splat than blur is.
+#   exposure  in the RGB sensor's own unit, 100 us: 100 = 10 ms. Driver range 1..10000.
+#   gain      0..128.
+#   auto_exposure: true  hands both back to the camera (a room too dark for 10 ms).
+#   auto_exposure_priority false: auto exposure may never drop the frame rate to expose longer.
+# Read once at launch. Change live in the lab with
+#   ros2 param set /robot_0/camera rgb_camera.exposure 150
+# and copy what worked back here.
+color:
+  auto_exposure: false
+  exposure: 100
+  gain: 128
+  auto_exposure_priority: false
 
 # Physical mount: <robot_id>/base_link -> <robot_id>/camera_link, where
 # camera_link is RealSense's own body frame (x forward, y left, z up; its

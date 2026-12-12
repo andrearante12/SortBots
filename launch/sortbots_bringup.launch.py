@@ -136,8 +136,8 @@ def _make_per_robot_actions(
     if perception not in ("camera", "oracle"):
         raise ValueError(f"perception:={perception!r} — expected camera or oracle")
     dynamic_seg = dynamic_seg_cfg.perform(context)
-    if dynamic_seg not in ("off", "model", "oracle"):
-        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model or oracle")
+    if dynamic_seg not in ("off", "model", "oracle", "query"):
+        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model, oracle or query")
     seg_policy = seg_policy_cfg.perform(context)
     if seg_policy not in ("open", "strict"):
         raise ValueError(f"seg_policy:={seg_policy!r} — expected open or strict")
@@ -159,6 +159,17 @@ def _make_per_robot_actions(
     platform = platform_cfg.perform(context)
     if platform not in ("sim", "real"):
         raise ValueError(f"platform:={platform!r} — expected sim or real")
+    # lean (real only): a mapping run's CPU goes to SLAM. The Orin ran at 448% of 600% with every
+    # core near 78% and the GPU idle (2026-12-08, 60 s profile), and a starved stack costs SLAM
+    # frames: the late obstacle cloud stopped the base and Nav2 restarted its own servers mid-
+    # explore. Kept at full quality: the camera, odometry, RTAB-Map, base_driver (the wheel
+    # guess) and arm_driver (the head's live TF), plus Nav2, obstacle_cloud and the explorer
+    # when nav is on. Dropped: what only draws on the page (depth colours, keypoints, obstacle
+    # boxes, the 3D cloud) and the task stack (run_robot.sh --lean passes task_manager:=false).
+    lean = platform == "real" and context.launch_configurations.get("lean", "false").lower() in ("true", "1")
+    # The mover filter in front of RTAB-Map (see the per-robot block): every sim, and a real
+    # robot only with the segmenter masking movers.
+    depth_filter_on = platform != "real" or dynamic_seg in ("model", "oracle")
     if dynamic_seg == "oracle" and platform == "real":
         raise ValueError("dynamic_seg:=oracle is the simulator's ground truth; "
                          "use model on platform:=real")
@@ -215,7 +226,8 @@ def _make_per_robot_actions(
         if platform == "real":
             actions.append(IncludeLaunchDescription(
                 _include("sortbots_realsense.launch.py"),
-                launch_arguments={"robot_id": rid, "head_tf": head_tf}.items(),
+                launch_arguments={"robot_id": rid, "head_tf": head_tf,
+                                  "camera_fps": context.launch_configurations.get("camera_fps", "")}.items(),
             ))
 
         # On the real robot the dashboard extras and the obstacle tracker run at nice 10 (as
@@ -226,8 +238,8 @@ def _make_per_robot_actions(
         # Dashboard camera tiles: a colourised depth view (any platform, it
         # only needs camera/depth) and, on real hardware, RTAB-Map's tracked
         # keypoints as JSON for the canvas overlay (sim never runs
-        # rgbd_odometry, so there is no odom_info to reduce).
-        actions.append(ExecuteProcess(
+        # rgbd_odometry, so there is no odom_info to reduce). Page-only: not in a lean run.
+        if not lean: actions.append(ExecuteProcess(
             cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "depth_colorizer.py"),
@@ -237,7 +249,7 @@ def _make_per_robot_actions(
         ))
         # Both platforms: RTAB-Map's keypoints on real hardware, an ORB stand-in
         # on camera/rgb in sim (no odom_info there). On demand either way.
-        actions.append(ExecuteProcess(
+        if not lean: actions.append(ExecuteProcess(
             cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "feature_overlay.py"),
@@ -250,8 +262,10 @@ def _make_per_robot_actions(
         # differencing: clusters in base_link plus a `moving` flag from odom
         # tracks (docs/architecture.md). Every platform — it reads raw
         # camera/depth, so it doesn't depend on the depth filter below, and the
-        # sensors view draws its boxes over the head camera.
-        actions.append(ExecuteProcess(
+        # sensors view draws its boxes over the head camera. On the real robot only the page
+        # and the mover filter read it (Nav2's obstacles are obstacle_cloud's, nav2_real.yaml),
+        # so a lean run, whose filter is off without dynamic_seg, skips it.
+        if not (lean and not depth_filter_on): actions.append(ExecuteProcess(
             cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "obstacle_detector.py"),
@@ -309,7 +323,9 @@ def _make_per_robot_actions(
         # in front of the robot NOW, independent of odometry and SLAM (and of
         # where SLAM runs). Real robot only for now — sim's Nav2 reads the
         # dynamic_obstacle_filter's clouds below.
-        if platform == "real":
+        # Nav2's costmaps and collision monitor are its only readers, so a lean run without
+        # nav skips it.
+        if platform == "real" and not (lean and not as_bool(nav2)):
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
@@ -330,14 +346,16 @@ def _make_per_robot_actions(
         # frame (measured 2026-10-02) — SLAM reads raw camera/depth instead.
         # People and carts are the reason to pay that on hardware: with
         # dynamic_seg the filter is what keeps them out of the map.
-        depth_filter = platform != "real" or dynamic_seg != "off"
+        # query: the segmenter only answers the place's surface queries, masks no movers, so no
+        # filter on hardware for it (2026-12-07)
+        depth_filter = depth_filter_on
         if depth_filter:
             filter_cmd = [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "dynamic_obstacle_filter.py"),
                 "--robot-id", rid,
             ]
-            if dynamic_seg != "off":
+            if dynamic_seg in ("model", "oracle"):
                 filter_cmd += ["--dynamic-seg", "--map-conflict", "--seg-policy", seg_policy]
             actions.append(ExecuteProcess(cmd=filter_cmd, output="screen"))
         # Open-vocab detector + SAM over the motion/conflict prompts →
@@ -348,8 +366,8 @@ def _make_per_robot_actions(
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "dynamic_segment.py"),
                     "--robot-id", rid, "--platform", platform,
-                    "--mode", dynamic_seg,
-                ],
+                    "--mode", "model" if dynamic_seg == "query" else dynamic_seg,
+                ] + (["--query-only"] if dynamic_seg == "query" else []),
                 output="screen",
             ))
 
@@ -430,6 +448,9 @@ def _make_per_robot_actions(
             nav2_args["overlay_file"] = os.path.join(REPO_ROOT, "configs", "nav2_real.yaml")
             nav2_args["node_prefix"] = "nice -n 10"
             nav2_args["depth_to_cloud"] = "false"
+            # No smoother_server: nothing calls it (sortbots_nav2.launch.py says where that
+            # was checked), and idle it still cost the Orin a costmap copy and a /tf decode.
+            nav2_args["smoother"] = "false"
         actions.append(IncludeLaunchDescription(
             _include("sortbots_nav2.launch.py"),
             launch_arguments=nav2_args.items(),
@@ -596,6 +617,9 @@ def _make_per_robot_actions(
             # startup, leaving every costmap without a map (2026-10-25).
             "--keep-in=" + ";".join(
                 f"{x},{y}" for x, y, _ in (_spawn_pose(scene, rid) for rid in robot_ids)),
+            # An unchanged /map less often on the Orin (configs/map_merge_real.yaml).
+            *(["--overlay", os.path.join(REPO_ROOT, "configs", "map_merge_real.yaml")]
+              if platform == "real" else []),
             # Required, not cosmetic: this node rebroadcasts a TF edge onto
             # /tf (see its own _tick()), so its clock must agree with the
             # rest of the sim-time-stamped tree — see nodes/map_merge.py's
@@ -605,8 +629,9 @@ def _make_per_robot_actions(
         output="screen",
     ))
     # Same anchors, 3D: fuse /<rid>/recon_cloud -> /fleet/recon_cloud for the
-    # dashboard (collaborative fusion, not collaborative SLAM).
-    actions.append(ExecuteProcess(
+    # dashboard (collaborative fusion, not collaborative SLAM). Page-only: not in a lean run
+    # (splats and the drop model read the saved RTAB-Map db, not this).
+    if not lean: actions.append(ExecuteProcess(
         cmd=[
             "python3",
             os.path.join(REPO_ROOT, "nodes", "recon_cloud_merge.py"),
@@ -680,7 +705,7 @@ def generate_launch_description():
             default_value="off",
             description=(
                 "Keep people and other movers out of the map with segment masks "
-                "(nodes/dynamic_segment.py): `off`, `model` (open-vocab detector + "
+                "(nodes/dynamic_segment.py): `off`, `query` (only the place's table queries), `model` (open-vocab detector + "
                 "SAM over the depth filter's motion and map-conflict prompts), or "
                 "`oracle` (the simulator's instance segmentation of its actors; sim "
                 "only, separates the depth-filter half from the model). Anything but "
@@ -855,6 +880,23 @@ def generate_launch_description():
                 "platform:=real only — rtabmap: rgbd_odometry on the CPU. cuvslam: "
                 "nodes/gpu_odometry.py, tracked on the Jetson's GPU by "
                 "scripts/cuvslam_server.py on the host (scripts/jetson.sh vo start)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "lean",
+            default_value="false",
+            description=(
+                "platform:=real only — true: the CPU goes to SLAM. Skips the page-only nodes "
+                "(depth colours, keypoints, obstacle boxes, the 3D cloud merge) and "
+                "obstacle_cloud when nav2 is off; run_robot.sh --lean also turns task_manager off."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "camera_fps",
+            default_value="",
+            description=(
+                "platform:=real only — the D435's frame rate for this run (6, 15 or 30); "
+                "empty keeps configs/sensors/d435_real.yaml's (15)."
             ),
         ),
         DeclareLaunchArgument(

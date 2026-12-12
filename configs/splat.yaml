@@ -6,7 +6,11 @@
 # .splat straight from here (CORS), so on the robot this must be the
 # WORKSTATION's tailnet name, not localhost — the Jetson never stores or serves
 # a splat. Override per page load with ?splat_worker=http://host:8082.
-worker_url: http://localhost:8082
+# The team's worker is the RTX 4070 laptop (`workstation` on the tailnet), so a
+# Jetson-served page reaches it from any browser on the tailnet. The MagicDNS
+# FQDN, not the bare name: a browser outside the tailnet's search domain can't
+# resolve `workstation` alone.
+worker_url: http://workstation.tail0d28f9.ts.net:8082
 
 worker:
   port: 8082
@@ -37,6 +41,17 @@ dataset:
   # loop closures, 0.6 vs 3.8 cm (2026-11-17); a real robot's visual odometry
   # drifts and wants the closures.
   poses: auto
+  # Look for the loop closures RTAB-Map missed between passes over the same place, and
+  # solve the pose graph again with them (splat/realign.py, python backend only; every
+  # key of realign.DEFAULTS may be set under it). Without this a second lap sits
+  # wherever visual odometry drifted to and the splat holds the room twice: seh6040_4
+  # had its way back 1.6 m and 15 deg off its way out (2026-12-06). false turns it off;
+  # a map with no revisit, or no stored features, comes out unchanged either way.
+  realign:
+    enabled: true
+    planar: true           # hold keyframes to the first one's height and tilt: false for a map with a ramp
+    dense: true            # then register overlapping keyframes' depth images (ICP): 16 -> 7.5 cm on seh6040_4
+    prune_rtabmap: true    # first drop RTAB-Map's own closures the solved graph still misses by 15 cm / 5 deg
   stride: 1                # keep every Nth keyframe (RTAB-Map already decimates)
   init_points: 300000      # init cloud budget after voxel downsampling
   init_voxel: 0.03         # m
@@ -51,3 +66,134 @@ train:
   depth_max: 8.0           # m, beyond this D435 depth is mostly noise
   snapshot_every: 3000     # write a viewable model.splat this often while training
   seed: 0
+  # Train a small correction to every keyframe's pose along with the splat. The pose
+  # graph is good to a few centimetres, and that is what paints an edge twice. On
+  # seh6040_4 the corrections were small (median 0.5 cm, 0.27 deg) and worth 1.3 dB
+  # (26.2 -> 27.5). The drop model is built first, from the poses as exported.
+  pose_opt: true
+  pose_lr: 5.0e-5          # Adam, decayed 100x over the run like the means
+  pose_start_iter: 1000    # not before there is a scene to register against
+  # Only when the keyframes are masked (mask: below). At the end, a gaussian that is drawn
+  # but under mask_min_px pixels of it, or under mask_min_frac of it, ever fell on an
+  # unmasked pixel was never trained (the spot a chair stood on): removed.
+  mask_prune: true
+  mask_min_px: 4.0         # summed over all keyframes, at the training resolution
+  mask_min_frac: 0.05
+
+mask:
+  # People, carts and chairs masked out of every keyframe before the drop model and the
+  # trainer read it (splat/movers.py; every key of movers.DEFAULTS may be set here), so
+  # furniture that moved between two passes is not painted twice. Off until tried on a
+  # real map (written 2026-12-07). Needs the detector and SAM of the robot's node in
+  # models/ (scripts/dynamic_seg_models.sh export, then sam) and onnxruntime + opencv in
+  # the splat env; when they are missing the job says so and builds unmasked.
+  enabled: false
+  # Masked on sight, moving or not. Every name must be in configs/dynamic_segment.yaml's
+  # detector.classes. Not box / pallet / bin: that is the stock on the shelves.
+  classes: [person, forklift, pallet jack, robot, cart, trolley, chair]
+  score_min: 0.3
+  grow_px: 6           # of the full image, past SAM's edge: the rim alone trains a ghost
+
+hide:
+  # Label which gaussians are a chair, so the Splat view's Hide buttons can drop them and
+  # bring them back without a rebuild (splat/hide.py; every key of hide.DEFAULTS may be set
+  # here). The splat is trained with the chairs IN: a class listed here should not also be
+  # in mask.classes of a masked build, which trains it out. Same detector and SAM as the
+  # masks, and the same "off until the models are there" (written 2026-12-08). Per build:
+  # scripts/splat.sh build NAME --hide.
+  enabled: false
+  classes: [chair]
+  reach_m: 0.075       # a gaussian this near a voted class cube takes its class
+
+drop:
+  # The clean, clickable model behind the operator view's Drop point mode
+  # (splat/dropmodel.py; every key of dropmodel.DEFAULTS may be set here). A
+  # `kind: drop` job builds only this (no GPU, about a minute); a splat job builds
+  # it too unless with_splat is false.
+  with_splat: true
+  # Build the cubes from the cameras the splat's training corrected (train.pose_opt), so
+  # the tops lie on the tables the splat draws: a splat job rebuilds its model after
+  # training, a drop job takes the cameras of the map's newest splat when they fit its
+  # keyframes. false: always the dataset's own cameras.
+  splat_poses: true
+  voxel_m: 0.04
+  depth_max: 5.0       # m: not less, or a level head camera never sees the floor (dropmodel.DEFAULTS)
+  min_views: 3         # keyframes that must see a cube: one frame's noise is in one frame
+  min_views_above: 6   # ...and this many above the floor: fewer is an object's halo
+  ceiling_m: 2.4       # crop above the floor: the roof is never a drop point
+  min_height: 0.30     # m: flat tops between these heights over the floor are surfaces
+  max_height: 1.6
+  min_area: 0.12       # m^2 (~35 x 35 cm): a package and room to miss by
+  solid_m: 0.12        # a top must survive losing this off every edge: a strip holds no package
+  stack_m: 0.30        # two tops over the same spot closer than this in height are one
+  max_surfaces: 40     # the biggest; a cluttered room has a hundred small flat things
+
+refine:
+  # After training: more steps on views NVIDIA's Fixer has repainted (splat/refine.py;
+  # every key of refine.DEFAULTS may be set here). Fewer streaks and smoother walls when
+  # the camera leaves the recorded path, for ~0.5 dB on the real keyframes: part of
+  # what it shows was painted, not seen. Off by default; one job at a time with
+  # `scripts/splat.sh build NAME --refine`. Needs the fixer host set up once
+  # (scripts/fixer.sh install; SORTBOTS_FIXER_HOST, default thor).
+  enabled: false
+  fixer_cmd: scripts/fixer.sh run   # + IN_DIR OUT_DIR
+  rounds: 1            # a second round added little on seh6040_4
+  views: 160           # off-path views rendered per round
+  keep_frac: 0.7       # train on the views Fixer changed least; the rest it invented
+  iters: 5000          # per round
+  view_frac: 0.35      # of those steps, on a fixed view; the rest on real keyframes
+  weight: 0.5          # loss weight of a fixed view
+
+fill:
+  # After everything else: a video model (NVIDIA GEN3C) paints the room from where no
+  # keyframe looked (from above, from the far side of a table), and the splat is trained
+  # on what it painted (splat/fill.py; every key of fill.DEFAULTS may be set here). Hours:
+  # ~26 min a clip on the Jetson Thor, and the worker's queue waits behind it. What it adds
+  # is a guess, and it is in the splat only: drop points stay on the measured model. Off by
+  # default; one job at a time with `scripts/splat.sh build NAME --fill`. Needs the
+  # generator set up once on the fixer host (scripts/gen3c.sh install, ~31 GB there).
+  enabled: false
+  gen_cmd: scripts/gen3c.sh run   # + CLIP_DIR
+  max_clips: 12        # the plan stops sooner when a clip would add little (min_gain)
+  rise_m: 2.6          # each clip's path: up, back and round what its keyframe looked at
+  back_m: 2.5
+  orbit_deg: 35.0
+  iters_per_clip: 2500
+  view_frac: 0.35      # of the steps, on a painted view; the rest on real keyframes
+  weight: 0.5          # loss weight of a painted view
+
+clean:
+  # The cleaned copy of a trained splat (splat/clean.py; every key of clean.DEFAULTS
+  # may be set here): model.clean.splat beside model.splat, what the Splat view shows
+  # by default (Clean / Raw). A gaussian is kept only when it is near a cube of the
+  # drop model above, i.e. on a surface the depth of 3+ keyframes agrees on. Needs the
+  # drop model, so drop.with_splat must be true. Redo it without retraining after
+  # changing these: scripts/splat.sh clean NAME (seconds, no GPU).
+  enabled: true
+  margin_m: 0.12       # m from the nearest cube's centre: three 4 cm cubes of slack
+  fill_margin_m: 0.30  # ...for a job fill: has painted: the back of a thing is further from its front's cubes
+  ceiling_m: 2.4       # crop above the floor, as the drop model's
+  min_opacity: 0.05    # fainter gaussians are haze: nothing alone, fog in bulk
+  max_scale_m: 0.5     # longest axis: bigger is a smear, not a surface patch
+  needle_ratio: 10.0   # longest / MIDDLE axis (a flat disc on a wall is fine)...
+  needle_min_m: 0.10   # ...and only for gaussians longer than this
+  # The floor. A D435 gives no depth on a shiny floor at a grazing angle, so the cubes
+  # have holes where the trainer got the floor right from colour: a gaussian at the
+  # floor's height inside the room's outline is kept without a cube. Then cells of the
+  # outline with no floor gaussian at all (no keyframe looked there) get a flat patch at
+  # the height and colour of the nearest floor that was seen. Clean only; Raw has none.
+  floor_keep_m: 0.06     # this close to the floor's height counts as on it
+  outline_close_m: 0.6   # the room's outline: the cubes seen from above, gaps this wide closed
+  floor_fill: true
+  fill_cell_m: 0.04      # one patch per cell
+  fill_alpha: 0.30       # a floor gaussian this opaque covers its cell
+  fill_reach_m: 1.5      # no patch further than this from floor that was seen
+  # Which side of a gaussian the cameras saw, written into its scale's low bytes; the viewer
+  # does not draw one from behind (the back of a wall or cabinet is leftover smear, the
+  # robot never looked at it). Needs the job's cameras (keyframe_poses.json).
+  sided: true
+  side_flat_ratio: 0.5   # thinnest / middle axis under this: flat enough to have a side
+  side_range_m: 6.0      # a camera further off than this did not see it
+  side_fov_deg: 50.0     # ...nor one it is this far off the axis of
+  side_both_frac: 0.2    # a flat one: this share of the views from its other face is "both"
+  side_focus: 0.5        # a blob: the views agree when their mean direction is this long

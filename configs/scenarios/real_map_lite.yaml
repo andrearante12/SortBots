@@ -14,9 +14,10 @@ description: >
   A fresh camera map with person detection and navigation off, so the Orin's
   CPU goes to the camera, odometry and RTAB-Map. Use it for maps that need to
   be accurate (drop-point surfaces, splats). Drive with the pad: slowly, close
-  around tables with the head tilted down to see their tops, and finish with
-  a loop back to the start. Keep people out of the room. Save from the Map
-  button before stopping.
+  around tables, stopping to tilt the head down to see their tops (C before
+  driving on), and finish with a loop back to the start, facing the way you
+  set out. Keep people out of the room. Save from the Map button before
+  stopping. To record the run for a splat: real_map_record.
 
 platform: real
 status: ready
@@ -29,6 +30,7 @@ run:
   nav: false
   dynamic_seg: "off"
   odometry: cuvslam
+  lean: true            # the CPU to SLAM: no page-only nodes, no task stack (run_robot.sh --lean)
 
 overrides: [resume]
 

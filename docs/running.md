@@ -61,7 +61,7 @@ scripts/run_demo.sh stop
 | `fleet_scale` | 4+ robots waiting for goals (`robots=` overridable) |
 | `moving_obstacles`, `_mapped`, `_fleet` | worlds with scripted walkers, for watching live and for tests |
 | `pick_bench` | fresh map, no Nav2 goals: the base for pick and place tests ([Pick and place](manipulation.md#pick-and-place-sim)) |
-| `real_map_fresh`, `real_localize`, `real_map_offload` | the Jetson (`platform: real`) |
+| `real_map_fresh` (the default stack), `real_explore`, `real_map_lite`, `real_map_record`, `real_nav`, `real_map_dynseg`, `real_map_offload`, `real_fleet_demo` | the Jetson (`platform: real`). Any other mix: the launch form's Robot stack settings |
 
 A scenario is one YAML file whose filename matches `name`. `run:` accepts only
 allowlisted keys (`RUN_FLAGS` in `webui/session.py`). Unknown keys make the scenario

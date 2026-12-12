@@ -146,6 +146,10 @@ pick:
   # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
   # comes in over the tallest (place_max_pkg_m), lowers with the press joints soft and lets go on
   # contact or at the shortest's height (place_min_pkg_m). table_q: the taught pose always.
+  # free_spot back on for the robot test (2026-12-07), after a few hours on table_q: with the head
+  # at pan -71 deg, tilt 56 deg (the 2026-11-21 table pose is 94 deg round to the side) the
+  # survey put the table at +8 cm in the arm's frame where the taught pose's magnet says ~-5 cm,
+  # and refused it as out of reach. table_q is the fallback if that holds up.
   unload_target: free_spot
   place_max_pkg_m: 0.12
   place_min_pkg_m: 0.03

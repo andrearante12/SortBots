@@ -107,6 +107,8 @@ STATUS_QOS = QoSProfile(
 DEFAULTS = {
     "precheck_path": False,        # plan before committing to a frontier (on for the real robot)
     "min_frontier_cells": 8,       # discard frontier clusters smaller than this
+    "edge_fallback": False,        # nothing at normal size: try the map's edges (_plan_and_send; on for the real robot)
+    "edge_min_cells": 3,           # smallest cluster the edge pass takes
     "alpha": 1.5,                  # score = size / distance**alpha; higher = prefer nearby
     "inflate_radius_m": 0.4,       # matches nav2_params.yaml inflation_layer; keep goals off walls
     "blacklist_radius_m": 0.5,     # suppress candidates within this radius of a blacklisted point
@@ -580,7 +582,13 @@ class ExplorerNode(Node):
         # generation before cancelling so the CANCELED result this produces
         # isn't misread as a navigation failure by _on_nav_result — the same
         # trap the no-replacement path in _tick documents.
-        if self._goal_handle is not None:
+        #
+        # Only while exploring: the map's Guide tool sends the hint and then "start" when the
+        # robot is idle, and the two topics can arrive in either order. Planning here while
+        # stopped would send a goal no one supervises; queued, the start's first tick uses it.
+        if self.state != "exploring":
+            pass
+        elif self._goal_handle is not None:
             superseded = self._goal_handle
             self._cancel_active_goal(cancel_on_server=False)
             if not self._plan_and_send():
@@ -1335,17 +1343,24 @@ class ExplorerNode(Node):
         )
         return True
 
-    def _plan_and_send(self) -> bool:
+    def _plan_and_send(self, edges: bool = False) -> bool:
         """Pick and dispatch the next frontier goal. True iff one went out.
 
         The return value matters: _tick() clears the previous goal WITHOUT
         cancelling it on the server, on the assumption that the replacement
         preempts it. Every early return here breaks that assumption, so
         _tick needs to know.
+
+        edges: the second pass when the normal one finds nothing. Frontier cells right next to
+        obstacles and clusters down to edge_min_cells count, so the robot drives to the edge
+        of what it has mapped instead of ending the run. On the robot the first 360 deg spin
+        left a 4 m disc whose rim was 21% noisy far-range obstacle cells: the 0.4 m margin
+        around them kept 1 frontier of 614 edge cells, that one had no path, and the run
+        ended a minute in (2026-12-08). A goal still keeps goal_clearance_m from obstacles.
         """
         if self._grid is None or self._map_info is None:
             return False
-        if self._maybe_hard_escape_spin():
+        if not edges and self._maybe_hard_escape_spin():
             return False
         pose = self._robot_pose()
         if pose is None:
@@ -1374,9 +1389,10 @@ class ExplorerNode(Node):
         res = info.resolution
 
         unknown, occupied, free = grid_masks(self._grid, self.cfg["occupied_thresh"])
-        inflate_cells = max(0, round(self.cfg["inflate_radius_m"] / res))
+        inflate_cells = 0 if edges else max(0, round(self.cfg["inflate_radius_m"] / res))
         frontiers = find_frontiers(unknown, occupied, free, inflate_cells)
-        frontiers = [f for f in frontiers if f.size >= self.cfg["min_frontier_cells"]]
+        min_cells = self.cfg["edge_min_cells"] if edges else self.cfg["min_frontier_cells"]
+        frontiers = [f for f in frontiers if f.size >= min_cells]
 
         # Where a goal may actually be placed: known free space with clearance
         # from both obstacles and unknown, so Nav2 never has to drive INTO an
@@ -1545,6 +1561,12 @@ class ExplorerNode(Node):
         self._last_clusters = len(frontiers)
         self._last_candidates = len(candidates)
 
+        if not candidates and not edges and self.cfg["edge_fallback"]:
+            self.get_logger().info(
+                "no frontiers at normal size — trying the edges of the map",
+                throttle_duration_sec=10.0,
+            )
+            return self._plan_and_send(edges=True)
         if not candidates:
             self._empty_cycles += 1
             self.get_logger().info(

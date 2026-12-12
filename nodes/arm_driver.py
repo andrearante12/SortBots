@@ -897,6 +897,88 @@ def vo_should_pause(now: float, head_moved_at: float, wheels_raw) -> bool:
 RETREAT_MPS, RETREAT_DPS = 0.08, 20.0
 RETREAT_MIN_M, RETREAT_MIN_DEG = 0.03, 5.0
 RETREAT_MAX_M = 0.9          # farther than the line-up can have gone: odometry jumped, don't drive it
+# ...and then straight back this much more before Nav2 takes over (2026-12-07, seh3040): Nav2 parks
+# at a pick-up nose-in, the table ~0.2 m off the bumper, and the real base needs ~0.3 m round its
+# centre to turn in place. Backed out exactly to that pose, the rotation shim and the spin recovery
+# both said "collision ahead" and the leg to the drop-off failed (error 104) with the box aboard.
+# It came in that way, so behind is where it has just been.
+RETREAT_CLEAR_M = 0.20
+# The startup basket look waits this long after the node starts: the RealSense is still
+# coming up (configs/arm_board.yaml basket_check_delay_s; basket_check_at_start: false skips it)
+BASKET_CHECK_DELAY_S = 15.0
+
+
+# A package task's place: Nav2 can stop up to ~0.55 m short of the drop-off waypoint (the
+# planner's 0.3 m tolerance onto a goal inside the table's inflation, plus the 0.25 m goal
+# checker), and B's unload then found no table in reach: 0.51 m short and 33 deg off on
+# 2026-12-07. The rest is driven by commanded moves, slowly, onto the waypoint's own pose.
+APPROACH_MPS, APPROACH_DPS = 0.08, 20.0
+APPROACH_MIN_M, APPROACH_MIN_DEG = 0.05, 5.0
+APPROACH_MAX_M = 0.7         # farther than Nav2 can have stopped short: a pose jump, don't drive it
+# With the waypoint's table spot (its "place"): the base parks so that spot is this far out from
+# the arm's pan axis, straight out to the arm's side (-90 deg, the arm is on the right): the
+# middle of the side place's 13-37 cm band on table B (pick_core, 2026-12-07). Without one, the
+# approach never backs away: Nav2 had stopped 24 cm PAST a waypoint, nearer the table, and
+# driving back onto the waypoint took the table out of reach (2026-12-07).
+PLACE_REACH_M = 0.24
+ARM_XY_M, PAN_AXIS_X_M = (0.005, -0.146), 0.0388   # configs/arm_board.yaml arm_xy_m, head_cam
+
+
+def approach_goal(goal, now):
+    """The final approach's target pose (x, y, yaw rad or None) and whether it is from the table
+    spot. With goal["place"]: the waypoint's yaw (else the robot's own), the base where the spot
+    lands PLACE_REACH_M out to the arm's side; else the waypoint itself."""
+    yaw = goal.get("yaw")
+    yaw = float(yaw) if isinstance(yaw, (int, float)) else None
+    pl = goal.get("place")
+    if isinstance(pl, dict) and all(isinstance(pl.get(k), (int, float)) for k in ("x", "y")):
+        th = now[2] if yaw is None else yaw
+        ex, ey = ARM_XY_M[0] + PAN_AXIS_X_M, ARM_XY_M[1] - PLACE_REACH_M   # the spot in base_link
+        c, s = math.cos(th), math.sin(th)
+        return (pl["x"] - (c * ex - s * ey), pl["y"] - (s * ex + c * ey), th), True
+    return (float(goal["x"]), float(goal["y"]), yaw), False
+
+
+def approach_move(goal, now):
+    """From pose `now` onto `goal` (x, y, yaw rad or None, map frame): (turn degrees ccw first,
+    then dx forward, dy left in metres in the frame the turn leaves), or None if too small to
+    bother. Turned where it stands, away from the table, then a straight line in: turned at the
+    end the corners swing into the table it was driven up to. yaw None keeps the heading."""
+    gyaw = now[2] if goal[2] is None else goal[2]
+    turn = math.degrees(math.atan2(math.sin(gyaw - now[2]), math.cos(gyaw - now[2])))
+    ex, ey = goal[0] - now[0], goal[1] - now[1]
+    c, s = math.cos(gyaw), math.sin(gyaw)
+    dx, dy = c * ex + s * ey, -s * ex + c * ey
+    if math.hypot(dx, dy) < APPROACH_MIN_M and abs(turn) < APPROACH_MIN_DEG:
+        return None
+    return (turn if abs(turn) >= APPROACH_MIN_DEG else 0.0, dx, dy)
+
+
+class MoveLog:
+    """Wraps pick_core's Base and composes the moves it was told to make into a pose
+    (x, y, yaw rad) from where the pick began: what back_out undoes. Not odometry: the visual
+    odometry restarts its tracker on every head turn, and on 2026-12-07 it had drifted 70 cm over
+    one pick, so the back-out drove "-71 cm forward, +39 cm left" (the line-ups had moved the
+    base ~25 cm) and parked the robot where Nav2 couldn't leave. A move that stops short is still
+    counted in full: over-backing by a few cm is harmless, and the cap still holds."""
+
+    def __init__(self, base):
+        self.base, self.pose = base, (0.0, 0.0, 0.0)
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def move_xy(self, dx, dy, *a, **kw):
+        ok = self.base.move_xy(dx, dy, *a, **kw)
+        x, y, th = self.pose
+        self.pose = (x + math.cos(th) * dx - math.sin(th) * dy, y + math.sin(th) * dx + math.cos(th) * dy, th)
+        return ok
+
+    def turn(self, deg, *a, **kw):
+        ok = self.base.turn(deg, *a, **kw)
+        x, y, th = self.pose
+        self.pose = (x, y, th + math.radians(deg))
+        return ok
 
 
 def retreat_move(start, now):
@@ -1217,8 +1299,9 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             node.create_subscription(CameraInfo, f"/{robot_id}/camera/camera_info", cam.on_info, qos_profile_sensor_data),
         ]
         seg = None
-        if action == "drop":
-            # the segmenter's surface masks (nodes/dynamic_segment.py), subscribed only while this runs
+        if action in ("drop", "unload"):
+            # the segmenter's surface masks (nodes/dynamic_segment.py), subscribed only while this
+            # runs; the unload asks it too (close_in, its survey: 2026-12-07)
             seg = pick_ros.SurfaceQuery(lambda text: query_pub.publish(String(data=text)))
             pick["subs"] += [
                 node.create_subscription(String, f"/{robot_id}/surface_query/result", seg.on_result, 10),
@@ -1226,7 +1309,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             ]
         pick["task"] = task
         abort = pick["abort"]
-        base = pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"])
+        base = MoveLog(pick_ros.CmdVelBase(publish_vel, lambda: base_state["st"], abort, odom=lambda: odom_state["o"]))
 
         said = {"text": "", "boxes": None, "marker": None}
 
@@ -1263,20 +1346,43 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         def back_out(start_pose):
             """After a task's pick: drive back to where the pick began (retreat_move). The box is
             already in the basket, so a back-out that can't run is logged, not a failed pick."""
-            now_pose = odom_state["o"]
-            if start_pose is None or now_pose is None:
-                return log.warning("back-out skipped: no odometry pose at the pick's start or end")
-            mv = retreat_move(start_pose, now_pose)
-            if mv is None:
-                return
+            mv = retreat_move(start_pose, base.pose) or (0.0, 0.0, 0.0)   # commanded moves (MoveLog)
             dx, dy, turn = mv
             if math.hypot(dx, dy) > RETREAT_MAX_M:
                 return log.warning(f"back-out skipped: {math.hypot(dx, dy):.2f} m is more than the line-up "
                                    "can have moved (odometry jumped?)")
-            report("MOVING", f"BACKING OUT to where the pick began: base {dx * 100:+.0f} cm forward, "
-                             f"{dy * 100:+.0f} cm left, then turning {turn:+.0f} deg")
-            if not base.move_xy(dx, dy, RETREAT_MPS) or not base.turn(turn, RETREAT_DPS):
-                log.warning("back-out stopped short (aborted, or the base didn't drive)")
+            if dx or dy or turn:
+                report("MOVING", f"BACKING OUT to where the pick began: base {dx * 100:+.0f} cm forward, "
+                                 f"{dy * 100:+.0f} cm left, then turning {turn:+.0f} deg")
+                if not base.move_xy(dx, dy, RETREAT_MPS) or not base.turn(turn, RETREAT_DPS):
+                    return log.warning("back-out stopped short (aborted, or the base didn't drive)")
+            report("MOVING", f"BACKING OUT {RETREAT_CLEAR_M * 100:.0f} cm more, so Nav2 has room to turn")
+            if not base.move_xy(-RETREAT_CLEAR_M, 0.0, RETREAT_MPS):
+                log.warning("the clearance back-off stopped short (aborted, or the base didn't drive)")
+
+        def final_approach(goal):
+            """A package task's place: the last of the way onto the drop-off waypoint that Nav2
+            left (approach_move). Logged and skipped when it can't run: the unload still looks."""
+            T = lookup_once("map", f"{robot_id}/base_link")
+            if T is None or not all(isinstance(goal.get(k), (int, float)) for k in ("x", "y")):
+                return log.warning("final approach skipped: no map -> base_link (not localized?)")
+            now = (float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
+            target, by_spot = approach_goal(goal, now)
+            mv = approach_move(target, now)
+            if mv is None:
+                return log.info("final approach: already there")
+            turn, dx, dy = mv
+            if not by_spot and dx < 0:
+                log.info(f"final approach: not backing {-dx * 100:.0f} cm away from the table (no table "
+                         "spot on the waypoint): only the turn and the sideways part")
+                dx = 0.0
+            if math.hypot(dx, dy) > APPROACH_MAX_M:
+                return log.warning(f"final approach skipped: {math.hypot(dx, dy):.2f} m is more than Nav2 "
+                                   "can have stopped short (the pose jumped?)")
+            report("MOVING", f"FINAL APPROACH {'beside the table spot' if by_spot else 'onto the drop-off'}: turning {turn:+.0f} deg, then "
+                             f"{dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left")
+            if not base.turn(turn, APPROACH_DPS) or not base.move_xy(dx, dy, APPROACH_MPS):
+                log.warning("final approach stopped short (aborted, or the base didn't drive)")
 
         def run():
             result, note = "failed", ""
@@ -1297,8 +1403,16 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     else:
                         raise_result = None
                     result = raise_result or ("rest" if core.go_rest() else ("aborted" if abort.is_set() else "failed"))
+                elif action == "basket_check":
+                    # the stack's startup look into the basket: the head only, the arm left
+                    # where it is; the cargo record follows what it sees (pick_core.basket_survey)
+                    io.hold(pick_core.HEAD)
+                    core.head_goal = core.head_now()
+                    result = "checked" if core.basket_survey() else "failed"
                 elif action == "unload":
                     # {"all": true}: every box in the cargo; {"id": N}: that box; neither: any box
+                    if isinstance(args.get("approach"), dict):
+                        final_approach(args["approach"])
                     core.start()
                     if args.get("all"):
                         result = core.unload_all()
@@ -1340,7 +1454,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                                  f"is {[round(float(v), 3) for v in look]} m in the arm's frame")
                         result = core.unload(look=look, want=look[:2], cls=task.get("cls"))
                 else:
-                    start_pose = odom_state["o"]      # where Nav2 parked it (retreat_move)
+                    base.pose = start_pose = (0.0, 0.0, 0.0)   # where Nav2 parked it (MoveLog, retreat_move)
                     core.start()
                     # {"id": N}: that box only (a package task); none: every package in view
                     mid = args.get("id")
@@ -1367,7 +1481,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         abort.clear()
         pick["thread"] = threading.Thread(target=run, daemon=True)
         log.info(f"pick: starting {action}")
-        pick_status("STARTING", {"rest": "going to rest", "unload": "unloading onto the table",
+        pick_status("STARTING", {"rest": "going to rest", "basket_check": "looking in the basket", "unload": "unloading onto the table",
                                  "finish": "taking the package from here",
                                  "drop": "setting the package down on the table"}.get(action, "pick and place"),
                     busy=True)
@@ -1462,6 +1576,8 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
             pick_core.cargo_attach(cargo_path)
             pick_core.cargo_clear()
             pick_status("IDLE", "forgot what's in the basket: the next pick feels both halves again")
+        elif cmd.get("cmd") == "basket_check":
+            check_basket()
         elif cmd.get("cmd") == "save_place":
             save_pose("pick_place_pose.json", "place")
         elif cmd.get("cmd") == "save_table":
@@ -1499,6 +1615,36 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         pick_status("SAVED", f"{what} pose saved: release the magnet, then Rest", busy=False)
 
     node.create_subscription(String, f"/{robot_id}/pick_request", on_pick_request, 10)
+
+    def check_basket():
+        """Look in the basket and log what's there (pick_core.basket_survey). Mapping pauses
+        for it unless the head TF is live: a static mount would put the turned head's frames
+        where the nav pose looks. apply_mode resumes it once the look is done."""
+        if pick["thread"] is not None or estop["on"]:
+            return False
+        if not live["on"] and pause_cli.service_is_ready():
+            mode["applied"] = "paused"
+            pause_cli.call_async(Empty.Request())
+        pick["args"] = {"cmd": "basket_check"}
+        start_pick("basket_check")
+        return pick["thread"] is not None
+
+    # On stack start, once: what does the robot carry? The record (data/cargo_<id>.json) is
+    # from the last run, and a basket emptied or filled by hand in between sent a task after
+    # a box that was on the table (2026-12-07). The camera comes up after this node, hence
+    # the wait; basket_survey waits for a frame on top of that.
+    startup = {"at": time.monotonic() + float(cfg.get("basket_check_delay_s", BASKET_CHECK_DELAY_S)),
+               "done": not cfg.get("basket_check_at_start", True) or arm is None or magnet is None}
+
+    def startup_check():
+        if startup["done"] or time.monotonic() < startup["at"]:
+            return
+        if pick["thread"] is not None or head.bus is None:
+            startup["at"] = time.monotonic() + 5.0   # busy, or the board isn't open yet: soon
+            return
+        startup["done"] = True
+        log.info("startup: looking in the basket")
+        check_basket()
 
     def on_arm_task(msg):
         cmd = _json(msg.data) or {}
@@ -1797,6 +1943,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
     # Steady clock: these loops must not stretch with use_sim_time (CLAUDE.md).
     node.create_timer(1.0 / CONTROL_HZ, on_tick, clock=steady)
     node.create_timer(1.0 / STATE_HZ, on_state, clock=steady)
+    node.create_timer(1.0, startup_check, clock=steady)
     log.info(f"arm_driver: head {head.ids}" + (f", arm {list(arm.ids.values())}" if arm else "")
              + (", magnet" if magnet else "") + f" on {head.port}")
 
