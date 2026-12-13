@@ -2745,6 +2745,9 @@ class PickCore:
             # up off it, the base where it is: the robot stays by the table (asked for 2026-12-12)
             self.move_to(path[0][1], "MOVING", dps=PICK_DPS)
         self.go_rest()
+        if self.unloading and getattr(self, "_table_spot", None) is not None:
+            self._table_used = getattr(self, "_table_used", []) + [self._table_spot]
+            self._table_spot = None
         if self.unloading and getattr(self, "_head_pre", None) is not None:
             self.move_head(*self._head_pre)
             self._head_pre = None
@@ -2974,9 +2977,23 @@ class PickCore:
                 fr = self.cam.latest()
         finally:
             self.move_head(*back)
+        # The spots this Unload all has filled (offsets from where it started, cleared after 10 min
+        # idle): a blind look takes the next of here / left / right from them instead. The second
+        # look of a two-box run saw only 90 points at 6 cm, every spot "unseen", twice (2026-12-12)
+        now = self.clock.monotonic()
+        if now - getattr(self, "_table_t", -1e9) > 600.0:
+            self._table_used, self._table_off = [], 0.0
+        self._table_t = now
+
+        def by_memory(why):
+            for o in (0.0, sh, -sh):
+                if all(abs(o - u) > 0.03 for u in self._table_used):
+                    log.info("table spots: %s: by this run's own placements %s the next is %+.0f cm",
+                             why, [round(u * 100) for u in self._table_used], o * 100)
+                    return o - self._table_off
+            return None
         if fr is None or fr.get("depth") is None or fr.get("head_deg") is None:
-            log.info("table spots: no depth frame: the taught pose")
-            return 0.0
+            return by_memory("no depth frame")
         d, K = np.asarray(fr["depth"], float), np.asarray(fr["K"], float)
         vs, us = np.mgrid[0:d.shape[0]:4, 0:d.shape[1]:4]
         z = d[vs, us]
@@ -2986,9 +3003,11 @@ class PickCore:
         P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
         win = P[(np.abs(P[:, 0] - centre[0]) < 0.16) & (np.abs(P[:, 1] - centre[1]) < sh + TABLE_RING_M[1] + 0.02)
                 & (P[:, 2] > tool[2] - 0.25) & (P[:, 2] < tool[2] + 0.05)]
+        log.info("table spots: frame head %s (aimed %.0f/%.0f), %d points, heights %s cm, %d in the window",
+                 [round(float(x)) for x in fr["head_deg"]], aim[0], aim[1], len(P),
+                 np.round(np.percentile(P[:, 2], [5, 50, 95]) * 100, 1) if len(P) else [], len(win))
         if len(win) < 100:
-            log.info("table spots: %d table points in view: the taught pose", len(win))
-            return 0.0
+            return by_memory(f"{len(win)} table points in view")
         # the table: the commonest 1 cm of height in that window (its biggest flat surface). The
         # 20th percentile of a deeper window read 9.3 cm with the table ~18 up, the floor or the
         # robot's front in it, and every spot "taken" (2026-12-12)
@@ -3014,8 +3033,10 @@ class PickCore:
             state = "taken" if up > TABLE_TAKEN_FRAC else "free"
             words.append(f"{name} {state} ({up:.0%} up, table {ref * 100:.1f} cm)")
             if state == "free" and free is None:
-                free = dy
+                free = dy   # what the camera sees is from where the robot is now
         log.info("table spots: table %.1f cm up; %s", table * 100, ", ".join(words))
+        if free is None and all(w.split(" ")[1] == "unseen" for w in words):
+            return by_memory("every spot unseen")
         return free
 
     def look_in_basket(self, q_pl):
@@ -4201,6 +4222,8 @@ class PickCore:
                 log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
                 if not self.drive_xy(0.0, dy):
                     return "aborted" if self.abort.is_set() else "failed"
+                self._table_off = getattr(self, "_table_off", 0.0) + dy
+            self._table_spot = getattr(self, "_table_off", 0.0)
         if not drop and st["place_q"] is not None and self.cam is not None:
             # the head into the basket first, wherever it was left: an earlier run's head on the
             # table (track_box) looked for box 10 there, unseen from all three looks (2026-12-12)
