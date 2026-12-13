@@ -125,7 +125,7 @@ pick:
   # near the middle, and two boxes are carried again): the right half first, then the left.
   # The startup basket check reads both. Both 2 cm further left (asked for 2026-12-12, the place
   # pose re-taught for the off-axis effector).
-  place_spots_cm: [[0.0, -1.0], [1.7, 14.6]]   # spot 2 measured from a pose taught over the other half with arm_end_v9 (2026-12-12); +20.5 was out of reach
+  place_spots_cm: [[1.9, -0.5], [2.8, 16.2]]   # 2 cm further from the arm than taught: the side-held box clipped the arm going down (2026-12-12)
   # Let go this high over the basket floor's place pose (cm): the hover's 6 cm dropped the boxes
   # too far (asked for lower, 2026-11-29).
   place_release_cm: 2.0
