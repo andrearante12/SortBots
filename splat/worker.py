@@ -100,7 +100,7 @@ MIN_HEIGHT_RANGE = (0.1, 1.5)
 # A job's own cube size (m), over drop.voxel_m: the Reconstruction view's Voxel slider. Under 2 cm
 # the D435's depth noise at 3-5 m is bigger than a cube (speckle, holes, 8x the cubes for half
 # the size); over 8 cm a table edge is a guess.
-VOXEL_RANGE = (0.02, 0.08)
+VOXEL_RANGE = (0.01, 0.08)
 MAX_BODY_BYTES = 64 * 1024
 MAX_LOG_CHUNK = 64 * 1024
 

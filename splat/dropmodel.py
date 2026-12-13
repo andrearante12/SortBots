@@ -77,6 +77,7 @@ DEFAULTS = {
     # 10 tops. Bounded, not the whole connected flat band: unbounded it ran out along
     # every ledge and cable tray the bench touches. 0 turns it off.
     "regrow_m": 0.24,
+    "regrow_tol": 0.09,     # ...also through flat cells this far above or below its band
     "stack_m": 0.30,        # two tops over the same spot closer than this in height are one
     # The biggest N. A cluttered room has a hundred small flat things (chair seats, box
     # lids, the top of a monitor); offered all at once they bury the tables.
@@ -321,7 +322,24 @@ def _find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pr
             # of this band's own closed top, so never over an edge or onto what stands on it.
             grow = int(round(c.get("regrow_m", 0.0) / voxel))
             if grow > 0:
-                core = ndimage.binary_dilation(core, np.ones((3, 3), bool), iterations=grow, mask=cells2)
+                # ...and of the bands next to it (regrow_tol): one table is not one height
+                # across a map. Its far end sits a few centimetres off after a second lap,
+                # and a band stopped there (seh5040, 2026-12-12: benches marked in patches).
+                ext = int(round(c.get("regrow_tol", 0.0) / voxel))
+                sl2 = tuple(slice(max(0, a.start - grow), min(d, a.stop + grow)) for a, d in zip(sl, dims[:2]))
+                off = (sl[0].start - sl2[0].start, sl[1].start - sl2[1].start)
+                inner = (slice(off[0], off[0] + cells2.shape[0]), slice(off[1], off[1] + cells2.shape[1]))
+                mask = top[sl2[0], sl2[1], max(0, k0 - ext):min(dims[2], k1 + ext)].any(axis=2) if ext > 0 \
+                    else np.zeros((sl2[0].stop - sl2[0].start, sl2[1].stop - sl2[1].start), bool)
+                if ext > 0:
+                    mask = ndimage.binary_closing(np.pad(mask, 1), iterations=1)[1:-1, 1:-1]
+                mask[inner] |= cells2
+                seed = np.zeros_like(mask)
+                seed[inner] = core
+                core = ndimage.binary_dilation(seed, np.ones((3, 3), bool), iterations=grow, mask=mask)
+                core = ndimage.binary_fill_holes(core)
+                sl = sl2
+                m = flat[sl]
             cells2 = core
             m = m & core
             if not m.any():

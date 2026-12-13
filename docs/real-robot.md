@@ -803,7 +803,7 @@ out to. The flat tops a package can sit on (0.3 to 1.6 m up, 0.12 m² or more, s
 legs or sides) are highlighted. They are found one 6 cm height band at a time, so a bench
 with monitors and boxes on it is still one top (the free part of it); two tops over the
 same spot within 30 cm of height count as one, the bigger; a top must survive losing
-12 cm off every edge (it then takes back the flat cells within 24 cm of what survived, `regrow_m`: the test decides whether there is a top, not its outline); and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). Tops are looked for on cubes of at least 4 cm (`surface_m`) made of whole model cubes, so a model built finer than that for its looks keeps its tops: at 3 cm the cubes alone marked about half the table area. A top's `z` is the height most keyframes measured it at, not the top of its cube layer (that floated the highlight 2 to 4 cm over the table the splat draws). Select the robot, click a top, confirm: the same drop task as
+12 cm off every edge (it then takes back the flat cells within 24 cm of what survived, `regrow_m`, also through flat cells up to 9 cm above or below its band, `regrow_tol`, since one table is not one height across a map: the test decides whether there is a top, not its outline); and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). Tops are looked for on cubes of at least 4 cm (`surface_m`) made of whole model cubes, so a model built finer than that for its looks keeps its tops: at 3 cm the cubes alone marked about half the table area. A top's `z` is the height most keyframes measured it at, not the top of its cube layer (that floated the highlight 2 to 4 cm over the table the splat draws). Select the robot, click a top, confirm: the same drop task as
 the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
 task_manager uses `x, y, cls`. A click off every top does nothing.
 
@@ -826,7 +826,7 @@ beside the list: press it on the map you want at startup, again to clear), else 
 last looked at, else `reconstruction.real.default`. A run started on a saved map still
 switches the view to that map once.
 
-**Voxel** in the bar is the cube size, 2 to 8 cm. Bigger than the model was built at, the
+**Voxel** in the bar is the cube size, 1 to 8 cm. Bigger than the model was built at, the
 view redraws at once: the cubes are merged in the page (`regrid`), nothing is rebuilt and
 the tops stay the build's. Smaller, the value turns amber and says Build: a finer model
 has to be cut again from the keyframes' depth on the worker (a job's `voxel_m`, over

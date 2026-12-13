@@ -438,7 +438,7 @@ def test_drop_job_voxel_size_overrides_the_config(env, monkeypatch):
     seed_map(env["maps"], "warehouse")
     env["cfg"]["drop"] = {"voxel_m": 0.04}
     w = env["make"](isaac=lambda: True)
-    for bad in (0.01, 0.2, "0.03", True):
+    for bad in (0.005, 0.2, "0.03", True):
         with pytest.raises(W.JobError):
             w.submit("warehouse", kind="drop", voxel_m=bad)
     w.submit("warehouse", kind="drop", voxel_m=0.03)

@@ -121,6 +121,13 @@ function pureChecks() {
   const ds = [{ map: 'b', job: 'b-2' }, { map: 'a', job: 'a-2' }, { map: 'b', job: 'b-1' }, { map: 'sim', job: 'sim-1' }];
   check('the list is one entry a map, its newest model', mod.offered(ds, null).map((d) => d.job).join() === 'b-2,a-2,sim-1');
   check('a console with a short list offers only those maps, in its order', mod.offered(ds, ['a', 'b', 'none']).map((d) => d.job).join() === 'a-2,b-2');
+  {
+    // tintSurfaces: only the cubes over a surface's cells and near its height change colour
+    const tp = new Float32Array([0.02, 0.02, 0.80, 0.02, 0.02, 0.20, 0.50, 0.02, 0.80]);
+    const tc = mod.tintSurfaces(tp, new Float32Array(9), [{ z: 0.79, cells: [[0, 0]] }], 0.04, [1, 1, 1], 0.5);
+    check("tintSurfaces colours a top's own cubes and nothing under or beside it",
+      tc[0] === 0.5 && tc[3] === 0 && tc[6] === 0, JSON.stringify([...tc]));
+  }
   const rg = mod.regrid(new Float32Array([0.02, 0.02, 0.02, 0.06, 0.02, 0.02, 0.10, 0.02, 0.02]), new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), 0.08);
   check('regrid: cubes merge into the bigger cell they fall in, at its centre, colours averaged',
         rg.count === 2 && Math.abs(rg.positions[0] - 0.04) < 1e-6 && Math.abs(rg.colors[0] - 0.5) < 1e-6 && Math.abs(rg.positions[3] - 0.12) < 1e-6, JSON.stringify([...rg.positions]));

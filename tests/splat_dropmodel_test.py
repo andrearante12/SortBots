@@ -361,3 +361,18 @@ def test_a_top_built_of_small_cubes_is_found_on_bigger_ones():
     cells = np.asarray(out[0]["cells"])
     assert len(cells) * 0.02 * 0.02 == pytest.approx(out[0]["area_m2"], abs=1e-3)
     assert cells.min() >= 0 and cells[:, 0].max() < 60 and cells[:, 1].max() < 40
+
+
+def test_a_top_runs_on_into_the_part_of_it_a_few_centimetres_higher():
+    # seh5040 (2026-12-12): one bench marked in patches. Its far end was mapped on a later
+    # lap a few centimetres off, outside the band, and too narrow there to be a top alone
+    floor = slab(-10, 60, -10, 50, 0)
+    low = slab(0, 20, 0, 20, 20)                                   # 0.8 x 0.8 m
+    high = slab(20, 24, 0, 20, 23)                                 # 16 cm more of it, 12 cm up
+    cubes = np.concatenate([floor, low, high] + [legs(x, y, 20) for x in (0, 19) for y in (0, 19)])
+    cells = lambda c: {tuple(ij) for s in D.find_surfaces(cubes, 0.04, 0, c, log=lambda m: None) for ij in s["cells"]}
+    apart, joined = cells({**D.DEFAULTS, "regrow_tol": 0.0}), cells({**D.DEFAULTS})
+    assert (10, 10) in apart and (22, 10) not in apart
+    assert (10, 10) in joined and (22, 10) in joined
+    out = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
+    assert len(out) == 1 and abs(out[0]["height"] - 0.80) <= 0.05  # ...at the big part's height

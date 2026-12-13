@@ -43,7 +43,7 @@
   // cubes on the worker from the keyframes' depth, so a new size is a rebuild (about a
   // minute), not a redraw.
   const VOXEL_KEY = "sortbots.dropVoxelCm";
-  const voxelCm = (ui) => (ui.voxel ? Math.min(8, Math.max(2, Number(ui.voxel.value) || 4)) : null);
+  const voxelCm = (ui) => (ui.voxel ? Math.min(8, Math.max(1, Number(ui.voxel.value) || 4)) : null);
   const TERMINAL = ["done", "failed", "cancelled"];
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
   const SURF = 0x2bb3a3, SURF_HOVER = 0x6ff2df; // teal on the dark scene, brighter under the pointer
@@ -122,6 +122,31 @@
     }
     const index = new Uint32Array(buffer.slice(o, o + nt * 12));
     return { positions, colors, index, count: nv, triangles: nt };
+  }
+
+  // The cubes of each surface's own top, in the surface colour: a copy of `colors` with every
+  // cube over one of a surface's cells and within a band of its height blended toward
+  // `rgb` (0..1). The sheet drawn at a top's measured height lies INSIDE its cube layer
+  // (the height most keyframes saw, not the layer's upper face), so the cubes over it
+  // showed through as grey speckle and a table read as patches (2026-12-12). Pure.
+  function tintSurfaces(positions, colors, surfaces, voxel, rgb, mix = 0.55) {
+    const out = new Float32Array(colors);
+    const at = new Map();
+    for (const s of surfaces || []) {
+      for (const [i, j] of s.cells) {
+        const k = (i + 65536) * 131072 + (j + 65536);
+        const zs = at.get(k);
+        if (zs) zs.push(s.z); else at.set(k, [s.z]);
+      }
+    }
+    if (!at.size) return out;
+    const band = Math.max(0.06, 1.5 * voxel);
+    for (let n = 0, o = 0; o < positions.length; n++, o += 3) {
+      const zs = at.get((Math.floor(positions[o] / voxel) + 65536) * 131072 + (Math.floor(positions[o + 1] / voxel) + 65536));
+      if (!zs || !zs.some((z) => Math.abs(positions[o + 2] - z) <= band)) continue;
+      for (let c = 0; c < 3; c++) out[o + c] = out[o + c] * (1 - mix) + rgb[c] * mix;
+    }
+    return out;
   }
 
   // One surface's cells -> triangle positions (two per cell) just over its top. Pure.
@@ -422,6 +447,8 @@
       clearModel();
       model = m;
       const g = new THREE.BufferGeometry();
+      m.colors = tintSurfaces(m.positions, m.colors, m.meta.surfaces, m.meta.voxel,
+        [(SURF >> 16 & 255) / 255, (SURF >> 8 & 255) / 255, (SURF & 255) / 255]);
       g.setAttribute("position", new THREE.BufferAttribute(m.positions, 3));
       g.setAttribute("vcol", new THREE.BufferAttribute(m.colors, 3));
       const mat = new THREE.ShaderMaterial({
@@ -1149,5 +1176,5 @@
     };
   }
 
-  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, sourceFor, resolveWorker, offered, regrid, BIN_STRIDE };
+  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, tintSurfaces, nearbySurfaces, sourceFor, resolveWorker, offered, regrid, BIN_STRIDE };
 })();
