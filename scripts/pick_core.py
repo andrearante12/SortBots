@@ -2990,7 +2990,9 @@ class PickCore:
             if len(h) < 30 or len(ring) < 30:
                 words.append(f"{name} unseen ({len(h)}, {len(ring)} points)")
                 continue
-            ref = float(np.percentile(ring, 20))
+            # never under the view's commonest height: the ring dips off the table's edge (7.8 cm
+            # against a 12.2 cm table read every spot taken, 2026-12-12)
+            ref = max(float(np.percentile(ring, 20)), table)
             up = float(np.mean(h - ref > TABLE_UP_M))
             state = "taken" if up > TABLE_TAKEN_FRAC else "free"
             words.append(f"{name} {state} ({up:.0%} up, table {ref * 100:.1f} cm)")
