@@ -99,6 +99,10 @@ MAX_RES = 4095          # scripts/head.py MAX_RES (STS3215 ticks per turn)
 ALIGN_RADII_M = tuple(round(0.14 + 0.02 * k, 2) for k in range(11))   # 14..34 cm from the pan axis
 ALIGN_OK_YAW_DEG = 5.0      # square enough to stop moving (SIDE_MAX_YAW_DEG is what it refuses)
 ALIGN_MAX_MOVES = 3
+# The wrist roll the last plan took per face kind ("side", "top"): tried alone first by do_plan and
+# side_reach. A side face took -87 every time, and searching all 8 rolls cost 6-9 s a plan plus
+# 13 s a line-up on the Jetson (2026-12-12). Emptied when the module reloads.
+_LAST_ROLL = {}
 # Limits on a line-up move. Taken out on 2026-11-28 and put back the same day: a face misread as
 # turned 125 deg away planned a 108 deg turn and 78 cm straight back, and the robot backed its
 # neck into a table the camera can't see. Backing up is the blind direction, so it gets its own
@@ -1300,6 +1304,19 @@ class PickCore:
         if len(rolls) == 1:
             return self._plan_at(rolls[0], q_now)
         t0 = time.monotonic()
+        last = _LAST_ROLL.get(st.get("face"))
+        if last is not None and any(abs(last - r) < math.radians(1.0) for r in rolls):
+            msgs = []
+            if self._plan_at(last, q_now, quiet=msgs):
+                qs = [st["plan"]["high"]] + [q for _, q in st["plan"]["steps"]]
+                if all(self.clear_of_body(q) for q in qs):
+                    if st.get("face") == "side":
+                        st["side_roll"] = last
+                    log.info("roll search: the last pick's roll %+.0f deg plans, %.1f s", math.degrees(last),
+                             time.monotonic() - t0)
+                    msg = msgs[-1] if msgs else "PLAN ok"
+                    self.say(msg.replace("PLAN ok (", f"PLAN ok (roll {math.degrees(last):+.0f} deg, ", 1), 1e9)
+                    return True
         pre = []
         for r in rolls:
             qc = self.contact_quick(r, q_now)
@@ -1337,6 +1354,7 @@ class PickCore:
                 self.say(msgs[-1], 20.0)
             return ok
         st.update(best[2])
+        _LAST_ROLL[st.get("face")] = best[1]
         if st.get("face") == "side":
             st["side_roll"] = best[1]   # side_reach's roll for this face
         msg = best[3][-1] if best[3] else "PLAN ok"
@@ -2052,11 +2070,13 @@ class PickCore:
                          if self.lo[4] <= r <= self.hi[4] and abs(r - now) > math.radians(20)]
         # the roll the plan search just found for this face, alone: 5 rolls at each of 11 radii
         # took 13 s on the Jetson per line-up, nearly all at radii no roll reaches (2026-12-12)
-        if st.get("side_roll") is not None:
-            rolls = [st["side_roll"]]
+        known = st.get("side_roll") if st.get("side_roll") is not None else _LAST_ROLL.get("side")
+        # the known roll alone first (see _LAST_ROLL); every roll only if it reaches nowhere
+        tries = ([[known]] if known is not None else []) + [rolls]
         keep = {k: st[k] for k in ("face", "axis", "locked")}
-        runs, run = [], []
         try:
+          for rolls in tries:
+            runs, run = [], []
             for r in ALIGN_RADII_M:
                 st["face"], st["axis"] = "side", axis
                 # at the height the plan aims (side_up_mm up the face from what the camera saw):
@@ -2071,11 +2091,13 @@ class PickCore:
                 elif run:
                     runs.append(run)
                     run = []
+            runs.append(run)
+            best = max(runs, key=len)
+            if best:
+                return best[int(round((len(best) - 1) * frac))]
         finally:
             st.update(keep)
-        runs.append(run)
-        best = max(runs, key=len)
-        return best[int(round((len(best) - 1) * frac))] if best else None
+        return None
 
     def align_move(self, p, n):
         """The base move (forward, left, metres in base_link) that puts the shoulder_pan axis on
