@@ -81,6 +81,12 @@ SEARCH_TILT_STEPS = (0, -15, 15)
 SEARCH_DPS, SEARCH_SETTLE_S = 60.0, 0.3
 CLEAR_M = 0.08
 PICK_DPS = 30.0
+# The strain stop (not handeye's): in every full-torque move a joint falling this much further
+# behind its goal than it was at the move's start, two reads in a row (STRAIN_EVERY ticks apart,
+# each a bus read), is held where it is and the move ends. A joint swing through the table's
+# edge overloaded the shoulder lift until its servo cut out (2026-12-12). Moves at the press
+# torque and contact-watched ones lag on purpose and aren't checked.
+STRAIN_LAG_DEG, STRAIN_EVERY = 12.0, 5
 # go_rest always runs empty (it refuses with the magnet on): nothing to swing off the magnet, so
 # faster than a carry; at PICK_DPS the trip back from the basket was ~6 s of every box (2026-11-29)
 REST_DPS = 45.0
@@ -282,6 +288,10 @@ TABLE_BOX_AHEAD_M, TABLE_SPOT_R_M, TABLE_UP_M = 0.05, 0.04, 0.03
 # The unload's carry rolled the wrist to hold the box highest over the table, turned at the basket:
 # off since the arm reaches out over the table first and turns there (out_over, 2026-12-12)
 UNLOAD_HIGH_ROLL = False
+# ...and high first: up at the basket to UNLOAD_OVER_M over the hover above the table pose, out over
+# the table at that height, the wrist turned there, then straight down. One joint swing from the
+# basket to just over the pose cut through the table's edge (2026-12-12, servo 2 cut out).
+UNLOAD_OVER_M = 0.12
 # table_align (not handeye's): before an Unload onto the taught table pose the base turns square to
 # the table's near edge and drives so the edge is table_edge_cm ahead of the arm's base: the pose
 # was taught from there. The edge: per TABLE_EDGE_BIN_M of sideways, the nearest point at the
@@ -909,8 +919,38 @@ class PickCore:
         self.say("ABORTED: holding where it is", 1e9)
         return False
 
+    def _strain_watch(self):
+        """A move's strain stop (STRAIN_LAG_DEG): called each tick with the goal just written
+        (joint -> deg), -> (joint, degrees behind) once a joint is held back, else None. Off while
+        the torque is lowered (torque_limit)."""
+        w = {"n": 0, "base": None, "hits": 0}
+
+        def check(goal):
+            w["n"] += 1
+            if w["n"] % STRAIN_EVERY or getattr(self, "_soft", False):
+                return None
+            pos = self.io.read()
+            lag = {j: abs(float(goal[j]) - float(pos[j])) for j in ARM}
+            if w["base"] is None:
+                w["base"] = lag
+                return None
+            over = [(j, lag[j] - w["base"][j]) for j in ARM if lag[j] - w["base"][j] > STRAIN_LAG_DEG]
+            w["hits"] = w["hits"] + 1 if over else 0
+            return max(over, key=lambda t: t[1]) if w["hits"] >= 2 else None
+        return check
+
+    def _strained(self, hit):
+        """The strain stop's end of a move: held where it is, said, False."""
+        self.freeze()
+        self.st["flag"] = "ABORTED"
+        self.say(f"STOPPED: the {hit[0].replace('_', ' ')} joint is {hit[1]:.0f} deg behind where it was sent: "
+                 "it's against something. Holding where it is", 1e9)
+        return False
+
     def move_to(self, q_goal, label, dps=PICK_DPS):
-        """cmd_pick.move_to: joint-interpolated, smoothstep, 50 Hz; abort holds. True if arrived."""
+        """cmd_pick.move_to: joint-interpolated, smoothstep, 50 Hz; abort holds. True if arrived.
+        Not handeye's: a joint held back stops it (_strain_watch), False."""
+        strain = self._strain_watch()
         start = dict(zip(ARM, np.degrees(self.arm_q())))
         goal = dict(zip(ARM, np.degrees(q_goal)))
         dur = max(0.5, max(abs(goal[j] - start[j]) for j in ARM) / dps)
@@ -919,9 +959,13 @@ class PickCore:
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
             s_ = s_ * s_ * (3 - 2 * s_)
-            self.io.write({j: start[j] + (goal[j] - start[j]) * s_ for j in ARM})
+            cmd = {j: start[j] + (goal[j] - start[j]) * s_ for j in ARM}
+            self.io.write(cmd)
             if self.abort.is_set():
                 return self._aborted()
+            hit = strain(cmd)
+            if hit:
+                return self._strained(hit)
             self.mag.rearm_if_due()
             self.publish()
             if s_ >= 1.0:
@@ -943,6 +987,7 @@ class PickCore:
         cum = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
         dur = max(0.5, cum[-1] / mps)
         self.st["flag"] = label
+        strain = self._strain_watch() if stop_when is None else (lambda g: None)
         t0 = self.clock.monotonic()
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
@@ -956,6 +1001,9 @@ class PickCore:
             if stop_when is not None and stop_when(goal):
                 self.freeze()
                 return True
+            hit = strain(dict(zip(ARM, goal)))
+            if hit:
+                return self._strained(hit)
             self.mag.rearm_if_due()
             self.publish()
             if s_ >= 1.0:
@@ -965,6 +1013,7 @@ class PickCore:
 
     def torque_limit(self, val):
         """cmd_pick.torque_limit"""
+        self._soft = val < FULL_TORQUE   # the strain stop is off while it's lowered
         for j in PRESS_JOINTS:
             self.io.set_torque_limit(j, val)
 
@@ -2605,8 +2654,26 @@ class PickCore:
             # table_back_cm: the box brought up over the pose's height with the base backed off,
             # then driven in to it; up and out the same way after. Swung straight to the pose the
             # box caught the table's edge on the way (2026-12-12).
-            q_in = self.out_over(path[0][1]) if table_hi is None else np.array([*path[0][1][:4], table_hi])
+            # high, out, turned, down (UNLOAD_OVER_M): the column over the hover, as far as it solves
+            up, seed = [], [path[0][1]]
+            for hh in np.arange(path[0][0] + 0.01, path[0][0] + UNLOAD_OVER_M + 1e-9, 0.01):
+                r = self._ik(kin, tool + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]), tilt_tol_deg=3.0, axis=axis)
+                if r is None:
+                    break
+                up.append((hh, r[0]))
+                seed = [r[0]]
+            q_top = up[-1][1] if up else path[0][1]
+            z_top = float(kin.tool_point(q_top, mm)[2])
+            log.info("unload: up to %.0f cm at the basket, out over the table, the wrist turned there, down %.0f cm",
+                     z_top * 100, (up[-1][0] - path[0][0]) * 100 if up else 0.0)
+            self.raise_to(z_top, quiet=True)
+            q_in = self.out_over(q_top) if table_hi is None else np.array([*q_top[:4], table_hi])
             if not self.move_to(q_in, "MOVING", dps=carry_dps):
+                return False
+            if abs(float(q_in[4] - q_top[4])) > math.radians(2.0) and \
+                    not self.move_to(q_top, "MOVING", dps=LONG_EE_ROLL_DPS):
+                return False
+            if up and not self.move_path(up[::-1][1:] + [path[0]], "MOVING", DESCEND_MPS):
                 return False
             # a free spot beside the last box (table_free_shift): strafed there while backed off
             dy = st.get("table_dy") or 0.0
@@ -2618,7 +2685,7 @@ class PickCore:
                     return False
             if table_back and not self.drive_base(table_back):
                 return False
-            if abs(float(q_in[4] - path[0][1][4])) > math.radians(2.0) and \
+            if np.max(np.abs(self.arm_q() - path[0][1])) > math.radians(2.0) and \
                     not self.move_to(path[0][1], "MOVING", dps=LONG_EE_ROLL_DPS):
                 return False
             self.torque_limit(cfg.press_torque)
