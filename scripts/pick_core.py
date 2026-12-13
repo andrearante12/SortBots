@@ -333,6 +333,10 @@ class PickConfig:
     arm_yaw_deg: float = 0.0
     align_turn: bool = False            # turn the base too: the face in front of the arm
     align_face_pan_deg: float = 0.0     # where "in front" is: the bearing from the pan axis
+    # a side face out of reach front-on (the bumper against the table): lined up again with it at
+    # this bearing instead, the robot side-on to the table. None: never. -102 is where the
+    # operator posed the arm on a box 33 cm in (2026-12-12)
+    align_side_pan_deg: float | None = None
     align_top_pan_deg: float | None = None   # a top face's bearing instead (None: align_face_pan_deg)
     arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
     align_max_move_m: float = 0.60      # a longer line-up move is refused: drive nearer by hand
@@ -1888,6 +1892,7 @@ class PickCore:
         before = None   # where the box was before the last move
         moves, allowed, recoveries = 0, ALIGN_MAX_MOVES, 0
         st["side_roll"] = None   # a new box: no roll known yet for side_reach
+        st["sideways"] = False   # front-on first (go_sideways)
         while True:
             st["seen_p"] = st["seen_n"] = None
             planned = self.lock_with_step_aside() and self.do_plan()
@@ -1903,7 +1908,7 @@ class PickCore:
                     return True
                 # Back straight off and line up again (asked for 2026-11-28: a base wedged against
                 # the table came free that way): ALIGN_RECOVERIES times, ALIGN_MAX_MOVES more each.
-                if recoveries < ALIGN_RECOVERIES and getattr(self.base, "move_xy", None) is not None:
+                if recoveries < self.recoveries_front() and getattr(self.base, "move_xy", None) is not None:
                     recoveries += 1
                     allowed = moves + ALIGN_MAX_MOVES
                     self.say(f"the base looks blocked: backing up {ALIGN_RECOVER_BACK_M * 100:.0f} cm and lining up "
@@ -1911,6 +1916,11 @@ class PickCore:
                     if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
                         return False
                     before = None
+                    continue
+                if face_elev(n) < 90.0 - FACE_TOP_DEG and self.go_sideways():
+                    if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                        return False
+                    before, allowed = None, moves + ALIGN_MAX_MOVES
                     continue
                 self.say("the base didn't move the box any nearer (blocked?) and it isn't pickable from here: "
                          "move the robot or the box", 20.0)
@@ -1943,7 +1953,7 @@ class PickCore:
             if moves >= allowed:
                 # back straight off and line up again first (the base against the table edge
                 # kept the box out of reach, 2026-12-12), ALIGN_RECOVERIES times
-                if recoveries < ALIGN_RECOVERIES and getattr(self.base, "move_xy", None) is not None:
+                if recoveries < self.recoveries_front() and getattr(self.base, "move_xy", None) is not None:
                     recoveries += 1
                     allowed = moves + ALIGN_MAX_MOVES
                     self.say(f"still not pickable after {moves} base moves: backing up "
@@ -1952,19 +1962,53 @@ class PickCore:
                         return False
                     before = None
                     continue
+                if self.go_sideways():
+                    if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                        return False
+                    before, allowed = None, moves + ALIGN_MAX_MOVES
+                    continue
                 self.say(f"the side face still isn't pickable after {moves} base moves: line the "
                          "robot up by hand", 20.0)
                 return planned
             move = self.align_move(p, n)
+            if move is None and not planned and self.go_sideways():
+                # out of reach from any distance front-on, or too long a move: side-on instead
+                if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                    return False
+                before, allowed = None, moves + ALIGN_MAX_MOVES
+                continue
             if move is None:
                 return planned   # said why; a plan within SIDE_MAX_YAW_DEG still goes ahead
             if not self.drive_xy(*move) or not self.find_marker():
                 return False
             before, moves = p, moves + 1
 
+    def align_pan(self):
+        """The side face's bearing the line-up aims for: align_face_pan_deg, or align_side_pan_deg
+        once go_sideways switched to it."""
+        return self.cfg.align_side_pan_deg if self.st.get("sideways") else self.cfg.align_face_pan_deg
+
+    def recoveries_front(self):
+        """Straight back-offs before go_sideways: one front-on (a wedged base came free that way,
+        box 10, 2026-12-12), then side-on; ALIGN_RECOVERIES with no side-on to try."""
+        if self.cfg.align_side_pan_deg is None or self.st.get("sideways"):
+            return ALIGN_RECOVERIES
+        return 1
+
+    def go_sideways(self):
+        """Out of reach front-on: back straight off (room to turn by the table) and aim the line-up
+        at align_side_pan_deg. False when off, done already, or with no base: the caller gives up."""
+        st, cfg = self.st, self.cfg
+        if cfg.align_side_pan_deg is None or st.get("sideways") or getattr(self.base, "move_xy", None) is None:
+            return False
+        st["sideways"] = True
+        self.say(f"not reachable front-on: backing up {ALIGN_RECOVER_BACK_M * 100:.0f} cm and lining up side-on "
+                 f"(the box at {cfg.align_side_pan_deg:+.0f} deg of the arm)", 1e9)
+        return True
+
     def face_bearing_off(self, p):
         """Degrees from align_face_pan_deg round to the face centre's bearing from the pan axis."""
-        b = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) - self.cfg.align_face_pan_deg
+        b = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) - self.align_pan()
         return (b + 180.0) % 360.0 - 180.0
 
     def side_reach(self, p, n, frac=0.5, toward=None):
@@ -2024,7 +2068,8 @@ class PickCore:
         the face's normal at side_reach, or None with the reason said (a move under
         ALIGN_MIN_STEP_M is None quietly: already there)."""
         cfg = self.cfg
-        u = np.array([math.cos(math.radians(cfg.align_face_pan_deg)), math.sin(math.radians(cfg.align_face_pan_deg))])
+        pan = self.align_pan()
+        u = np.array([math.cos(math.radians(pan)), math.sin(math.radians(pan))])
         r = (self.side_reach(p, n, ALIGN_TURN_REACH, toward=u) if cfg.align_turn else self.side_reach(p, n))
         if r is None:
             self.say(f"the side face {p[2] * 100:.0f} cm up is out of the arm's flat reach from any distance: "
