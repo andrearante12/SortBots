@@ -645,7 +645,10 @@ class Worker:
             mcfg.pop("enabled", None)
             log("masks (splat/movers.py)")
             try:
-                m = movers.build(ds_dir, mcfg, log=log, should_stop=lambda: job.cancel_requested)
+                if os.environ.get("SORTBOTS_SPLAT_GPU_PYTHON"):
+                    m = self._masks_elsewhere(ds_dir)      # onnxruntime is where torch is
+                else:
+                    m = movers.build(ds_dir, mcfg, log=log, should_stop=lambda: job.cancel_requested)
                 masks = {"masks": {k: m[k] for k in ("masked", "frames", "classes")}}
                 job.result = {**job.result, **masks}
                 log(f"masks: {m['masked']}/{m['frames']} keyframes, "
@@ -827,6 +830,18 @@ class Worker:
                         job.result["clean"] = json.loads(info.read_text())
                 except ValueError:
                     pass
+
+    def _masks_elsewhere(self, ds_dir: Path) -> dict:
+        """movers.build by its command line on the GPU stages' python (_gpu_python): the
+        mask: block of configs/splat.yaml as it is, and no stop until it is done."""
+        r = subprocess.run([*self._gpu_python(), str(HERE / "movers.py"), str(ds_dir)], cwd=str(REPO_ROOT),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            raise movers.MoversError((r.stderr.strip().splitlines() or ["movers.py failed"])[-1][-300:])
+        try:
+            return json.loads(r.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError) as e:
+            raise movers.MoversError(f"movers.py printed no summary ({e})") from e
 
     @staticmethod
     def _gpu_python() -> list[str]:
