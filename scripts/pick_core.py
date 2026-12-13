@@ -435,6 +435,10 @@ def load_robot(calib_dir=CALIBRATION_DIR, arm_id="sortbots_arm", head_id="sortbo
         raise RuntimeError("no arm joint offsets saved: run `handeye solve` first")
     hc = head_cam.HeadCam.load(head_dir / f"{head_id}_camera.json")
     lo, hi = arm_limits(json.loads((arm_dir / f"{arm_id}.json").read_text()))
+    # the end effector's own stop narrows the wrist roll (so101_kin.load_roll_range)
+    rr = so101_kin.load_roll_range(arm_dir / "sortbots_tool.json")
+    if rr is not None:
+        lo[4], hi[4] = max(lo[4], math.radians(rr[0])), min(hi[4], math.radians(rr[1]))
     head_lim = head_limits(json.loads((head_dir / f"{head_id}.json").read_text()))
 
     def jload(name, default):
