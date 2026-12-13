@@ -1,11 +1,11 @@
 {
   "radius_m": 0.066,
-  "angle_deg": -177.04531384271274,
+  "angle_deg": -92.6,
   "length_m": 0.041,
-  "from": "camera-held fit with the arm offsets, same samples",
-  "n": 21,
-  "rms_mm": 41.62863387577718,
-  "saved": "Tue Dec  8 23:09:31 2026",
+  "from": "arm_end_v9 (2026-12-12): angle refit from 3 top touches (samples 70-72), radius and length held from the STL; the v8 fit was -177.0, v9 sits ~84 deg round from it on the horn",
+  "n": 3,
+  "rms_mm": 15.4,
+  "saved": "Sat Dec 12 2026",
   "roll_range_deg": [
     -176.0,
     90.0
