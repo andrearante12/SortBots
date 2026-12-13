@@ -70,6 +70,7 @@ pick:
   # followed by a fresh look, so a few cm off here only costs another move.
   align_turn: true
   align_face_pan_deg: 0.0
+  align_side_pan_deg: -102.0   # side-on to the table when front-on can't reach (the operator's pose on a box 33 cm in, 2026-12-12)
   # A top face is lined up beside the arm instead, alongside the robot: in front, the base had
   # to drive its nose into the chair the box sat on, came up short, and the magnet landed 6 deg
   # off flat and the descent failed; with the box at -76 deg of pan, 22 cm out, the same box
