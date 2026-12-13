@@ -1337,6 +1337,8 @@ class PickCore:
                 self.say(msgs[-1], 20.0)
             return ok
         st.update(best[2])
+        if st.get("face") == "side":
+            st["side_roll"] = best[1]   # side_reach's roll for this face
         msg = best[3][-1] if best[3] else "PLAN ok"
         self.say(msg.replace("PLAN ok (", f"PLAN ok (roll {math.degrees(best[1]):+.0f} deg, ", 1), 1e9)
         return True
@@ -1947,6 +1949,7 @@ class PickCore:
         st, cfg = self.st, self.cfg
         before = None   # where the box was before the last move
         moves, allowed, recoveries = 0, ALIGN_MAX_MOVES, 0
+        st["side_roll"] = None   # a new box: no roll known yet for side_reach
         while True:
             st["seen_p"] = st["seen_n"] = None
             planned = self.lock_with_step_aside() and self.do_plan()
@@ -1994,13 +1997,25 @@ class PickCore:
                 continue
             if abs(face_elev(n)) > FACE_SIDE_DEG:
                 return planned
-            if planned and abs(side_yaw(p, n)) <= ALIGN_OK_YAW_DEG and (
-                    not cfg.align_turn or abs(self.face_bearing_off(p)) <= ALIGN_OK_PAN_DEG):
+            # A plan is picked from here, square or not (the plan approaches square to the arm):
+            # moving on to square it under ALIGN_OK_YAW_DEG drove the base into the table, ~30 s a
+            # move, and the third look then read 13 deg off and gave up (2026-12-12)
+            if planned:
                 return True
             if moves >= allowed:
-                if not planned:
-                    self.say(f"the side face still isn't pickable after {moves} base moves: line the "
-                             "robot up by hand", 20.0)
+                # back straight off and line up again first (the base against the table edge
+                # kept the box out of reach, 2026-12-12), ALIGN_RECOVERIES times
+                if recoveries < ALIGN_RECOVERIES and getattr(self.base, "move_xy", None) is not None:
+                    recoveries += 1
+                    allowed = moves + ALIGN_MAX_MOVES
+                    self.say(f"still not pickable after {moves} base moves: backing up "
+                             f"{ALIGN_RECOVER_BACK_M * 100:.0f} cm and lining up again", 1e9)
+                    if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                        return False
+                    before = None
+                    continue
+                self.say(f"the side face still isn't pickable after {moves} base moves: line the "
+                         "robot up by hand", 20.0)
                 return planned
             move = self.align_move(p, n)
             if move is None:
@@ -2035,6 +2050,10 @@ class PickCore:
         # the plate's quarter turns (plate_roll), as roll_candidates lines its grid up
         rolls = [now] + [r for r in (self.plate_roll(d) for d in (-180.0, -90.0, 0.0, 90.0))
                          if self.lo[4] <= r <= self.hi[4] and abs(r - now) > math.radians(20)]
+        # the roll the plan search just found for this face, alone: 5 rolls at each of 11 radii
+        # took 13 s on the Jetson per line-up, nearly all at radii no roll reaches (2026-12-12)
+        if st.get("side_roll") is not None:
+            rolls = [st["side_roll"]]
         keep = {k: st[k] for k in ("face", "axis", "locked")}
         runs, run = [], []
         try:
