@@ -146,7 +146,7 @@ pick:
   # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
   # comes in over the tallest (place_max_pkg_m), lowers with the press joints soft and lets go on
   # contact or at the shortest's height (place_min_pkg_m). table_q: the taught pose always.
-  unload_target: free_spot
+  unload_target: table_q   # the taught table pose, upright side orientation only for now (2026-12-12)
   place_max_pkg_m: 0.12
   place_min_pkg_m: 0.03
   # surface_spot.DEFAULTS overrides; radius_m is the held package's footprint round the magnet
