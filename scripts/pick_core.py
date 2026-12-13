@@ -2694,6 +2694,9 @@ class PickCore:
             # up off it, the base where it is: the robot stays by the table (asked for 2026-12-12)
             self.move_to(path[0][1], "MOVING", dps=PICK_DPS)
         self.go_rest()
+        if self.unloading and getattr(self, "_head_pre", None) is not None:
+            self.move_head(*self._head_pre)
+            self._head_pre = None
         if not self.unloading and placed_spot is not None and self.cam is not None:
             # The head looks into the basket and confirms the box is there (asked for 2026-12-12)
             seen = self.look_in_basket(q_pl)
@@ -2763,6 +2766,9 @@ class PickCore:
         raised, turned, straight across, at path[0] (the hover over the pose). True if there."""
         kin, mm = self.kin, self.hc.magnet_m
         roll, z_c = float(q_pl[4]), float(kin.tool_point(path[0][1], mm)[2])
+        # the head on the basket again after the place: track_box leaves it on the table, and the
+        # next box of an Unload all was looked for there, unseen (2026-12-12)
+        self._head_pre = (self.head_goal["head_pan"], self.head_goal["head_tilt"]) if self.head_goal else None
         q = self.arm_q()
         up, _ = self._line(q, kin.tool_point(q, mm) + [0, 0, UNLOAD_UP_M], None, float(q[4]), (4.0, 15.0))
         if up and not self.move_path([(0.0, x) for x in up], "LIFTING", LIFT_MPS):
@@ -2926,7 +2932,9 @@ class PickCore:
         # the table: the commonest 1 cm of height in that window (its biggest flat surface). The
         # 20th percentile of a deeper window read 9.3 cm with the table ~18 up, the floor or the
         # robot's front in it, and every spot "taken" (2026-12-12)
-        cnt, edges = np.histogram(win[:, 2], bins=np.arange(tool[2] - 0.15, tool[2] + 0.02 + 1e-9, 0.01))
+        # the table under the box tops: a box placed last time is a flat top at about tool[2], and
+        # read as the table it let every spot through (table 20.3 cm, the real one 12.4, 2026-12-12)
+        cnt, edges = np.histogram(win[:, 2], bins=np.arange(tool[2] - 0.15, tool[2] - 0.04 + 1e-9, 0.01))
         k = int(np.argmax(cnt))
         near = win[(win[:, 2] >= edges[k] - 0.01) & (win[:, 2] < edges[k + 1] + 0.01), 2]
         table = float(np.median(near))
