@@ -552,6 +552,11 @@ class Arm:
         lim = head_limits(self.cal, margin)
         self.lo = [math.radians(lim[j][0]) for j in ARM_JOINTS]
         self.hi = [math.radians(lim[j][1]) for j in ARM_JOINTS]
+        # the end effector's own stop narrows the roll's jog too (so101_kin.load_roll_range)
+        import so101_kin
+        rr = so101_kin.load_roll_range()
+        if rr is not None:
+            self.lo[4], self.hi[4] = max(self.lo[4], math.radians(rr[0])), min(self.hi[4], math.radians(rr[1]))
         if kin is None:
             from so101_kin import SO101Kin
             kin = SO101Kin()
