@@ -327,6 +327,9 @@ class PickConfig:
     top_left_mm: float = 0.0   # not handeye's: a top face's target this far left (seen from the arm)...
     top_up_mm: float = 0.0     # ...and this far higher (a box in the basket, arm_end_v9: 2026-12-12)
     table_back_cm: float = 0.0   # not handeye's: unload onto the table pose from this far back (base), then in
+    # not handeye's: [x_cm, y_cm, roll_deg, radial_mm, left_mm, up_mm] rows, each measured by touch
+    # samples about that point at that roll; a top face takes the nearest row's roll and aim
+    top_aims: list | None = None
     top_roll_deg: float | None = None   # not handeye's: a top face only at this wrist roll (the offsets' own)
     head: tuple = PICK_HEAD
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
@@ -1114,8 +1117,19 @@ class PickCore:
             top = st["face"] == "top"
             st["high_m"], st["hover_m"] = (HIGH_M, HOVER_M) if top else (SIDE_HIGH_M, SIDE_HOVER_M)
             if top:
-                st["locked"] = aim_corrected(raw, cfg.radial_mm / 1000.0)
-                if cfg.top_left_mm or cfg.top_up_mm:
+                st["top_roll"] = None
+                aims = cfg.top_aims or []
+                if aims:
+                    row = min(aims, key=lambda a: math.hypot(raw[0] - a[0] / 100.0, raw[1] - a[1] / 100.0))
+                    st["top_roll"] = math.radians(row[2])
+                    rad = head_cam.arm_radial(raw)
+                    st["locked"] = aim_corrected(raw, row[3] / 1000.0) + np.array(
+                        [-rad[1] * row[4] / 1000.0, rad[0] * row[4] / 1000.0, row[5] / 1000.0])
+                    log.info("top aim: the row at (%.0f, %.0f) cm, roll %+.0f, %+.0f out %+.0f left %+.0f up mm",
+                             *row)
+                else:
+                    st["locked"] = aim_corrected(raw, cfg.radial_mm / 1000.0)
+                if not aims and (cfg.top_left_mm or cfg.top_up_mm):
                     rad = head_cam.arm_radial(raw)
                     st["locked"] = st["locked"] + np.array([-rad[1] * cfg.top_left_mm / 1000.0,
                                                             rad[0] * cfg.top_left_mm / 1000.0, cfg.top_up_mm / 1000.0])
@@ -1467,6 +1481,9 @@ class PickCore:
         # top_roll_deg: the one roll the top_* offsets were measured at. Basket touches at -175
         # agreed within 2-4 mm; at -3 to -39 they spread 10-17 mm, and a correction from one of
         # those missed a box picked at +63 (2026-12-12)
+        if self.st.get("face") == "top" and self.st.get("top_roll") is not None:
+            if self.lo[4] <= self.st["top_roll"] <= self.hi[4]:
+                return [self.st["top_roll"]]
         if self.st.get("face") == "top" and self.cfg.top_roll_deg is not None:
             r = math.radians(self.cfg.top_roll_deg)
             if self.lo[4] <= r <= self.hi[4]:
