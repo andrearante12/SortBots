@@ -517,8 +517,14 @@
     function applyLook(on) {
       splatBehind = on;
       if (points) points.material.colorWrite = !on;
-      // A little fainter over the splat: the real table top should show through its highlight.
-      for (const m of surfMeshes) m.material.opacity = on ? 0.42 : 0.55;
+      // Over the splat the highlight is all there is to see of a top (the cubes are not
+      // drawn, and the tint on them with them), so it is stronger, and raised clear of its
+      // own cube layer: the hidden cubes still write depth, to keep a top behind a wall
+      // hidden, and at the measured height they cut the sheet to speckle (2026-12-12; it
+      // was 0.42, fainter than over the cubes, and hard to make out). Clicks read the
+      // surface's own z, not the sheet's.
+      const lift = on && model ? Math.max(0.03, 1.5 * model.meta.voxel) : 0;
+      for (const m of surfMeshes) { m.material.opacity = on ? 0.72 : 0.55; m.position.z = lift; }
       hooks.requestRender();
     }
     async function syncLook() {
