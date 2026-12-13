@@ -77,7 +77,7 @@ DEFAULTS = {
     # 10 tops. Bounded, not the whole connected flat band: unbounded it ran out along
     # every ledge and cable tray the bench touches. 0 turns it off.
     "regrow_m": 0.24,
-    "regrow_tol": 0.09,     # ...also through flat cells this far above or below its band
+    "regrow_tol": 0.06,     # ...also through flat cells this far above or below its band
     "stack_m": 0.30,        # two tops over the same spot closer than this in height are one
     # The biggest N. A cluttered room has a hundred small flat things (chair seats, box
     # lids, the top of a monitor); offered all at once they bury the tables.
@@ -321,6 +321,7 @@ def _find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pr
             # The flat cells around what survived (DEFAULTS regrow_m): only through cells
             # of this band's own closed top, so never over an edge or onto what stands on it.
             grow = int(round(c.get("regrow_m", 0.0) / voxel))
+            ext_up = int(round(c.get("regrow_tol", 0.0) / voxel)) if grow > 0 else 0
             if grow > 0:
                 # ...and of the bands next to it (regrow_tol): one table is not one height
                 # across a map. Its far end sits a few centimetres off after a second lap,
@@ -340,6 +341,15 @@ def _find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pr
                 core = ndimage.binary_fill_holes(core)
                 sl = sl2
                 m = flat[sl]
+            # Not the cells with something standing on them. Closing and filling holes put
+            # them back (the top is not seen under a box, so it is a hole in it), and the
+            # operator was offered the bag on the bench as bench (seh5040, 2026-12-12).
+            # Anything from just over the top, past the height steps regrow allows, up to
+            # clear_m counts; a hole with nothing over it is still filled.
+            over = min(dims[2], k1 + ext_up)
+            core = core & ~occ[sl[0], sl[1], over:min(dims[2], over + clear)].any(axis=2)
+            if core.sum() < min_cells:
+                continue
             cells2 = core
             m = m & core
             if not m.any():

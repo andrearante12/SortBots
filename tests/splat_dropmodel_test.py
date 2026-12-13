@@ -376,3 +376,18 @@ def test_a_top_runs_on_into_the_part_of_it_a_few_centimetres_higher():
     assert (10, 10) in joined and (22, 10) in joined
     out = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
     assert len(out) == 1 and abs(out[0]["height"] - 0.80) <= 0.05  # ...at the big part's height
+
+
+def test_what_stands_on_a_table_is_not_part_of_its_top():
+    # seh5040 (2026-12-12): a bag on the bench was highlighted as bench. The top under it is
+    # a hole (never seen), filling holes gave it back, and with it the cells under the bag
+    floor = slab(-10, 60, -10, 50, 0)
+    top = slab(0, 30, 0, 20, 20)
+    top = top[~((top[:, 0] >= 12) & (top[:, 0] < 18) & (top[:, 1] >= 7) & (top[:, 1] < 13))]
+    bag = np.concatenate([slab(12, 18, 7, 13, k) for k in range(21, 28)])     # 24 cm square, 28 cm tall
+    hole = (top[:, 0] == 5) & (top[:, 1] == 5)                               # a pinhole, nothing over it
+    cubes = np.concatenate([floor, top[~hole], bag] + [legs(x, y, 20) for x in (0, 29) for y in (0, 19)])
+    out = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
+    cells = {tuple(ij) for s in out for ij in s["cells"]}
+    assert (25, 10) in cells and (5, 5) in cells
+    assert not any((i, j) in cells for i in range(12, 18) for j in range(7, 13))
