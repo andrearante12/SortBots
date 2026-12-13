@@ -261,6 +261,14 @@ UNLOAD_OVER_M = 0.12
 # recorded, at UNLOAD_REPLAY_MPS of magnet travel; then straight down onto the table pose, which
 # was set under the recording's end. The strain stop guards every move of it.
 UNLOAD_MOTION_FILE = "configs/unload_motion.json"
+# unload_carry (asked for 2026-12-12; a joint move from the basket to over the table caught the
+# table's corner): up UNLOAD_UP_M, the wrist tilted UNLOAD_TILT_DEG up, raised to UNLOAD_HIGH_DEG
+# (the operator's own pose 26 cm up, 20 cm out: straight up from the basket is out of reach),
+# the wrist turned to the table pose's roll there, then a straight line across at the hover's
+# height (never under it) to over the table pose, and down.
+UNLOAD_UP_M, UNLOAD_TILT_DEG = 0.03, 15.0
+UNLOAD_HIGH_DEG = (-22.0, -63.0, 26.0, 29.0)
+UNLOAD_ACROSS_MIN = 0.8   # under this share of the line solved: refused, held where it is
 UNLOAD_REPLAY_MPS = 0.06
 # table_align (not handeye's): before an Unload onto the taught table pose the base turns square to
 # the table's near edge and drives so the edge is table_edge_cm ahead of the arm's base: the pose
@@ -2485,8 +2493,8 @@ class PickCore:
             # box went round close to the robot)
             if self.unloading:
                 roll_to = float(self.arm_q()[4])
-            if self.unloading and self.unload_motion() is not None:
-                pass   # the replay (replay_unload) lifts and turns
+            if self.unloading:
+                pass   # unload_carry (or the replay) lifts, tilts and turns
             elif not self.turn_up_high(roll_to, carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
                                     
                                      up_m=0.0 if table_back else CARRY_TURN_UP_M):
@@ -2616,36 +2624,8 @@ class PickCore:
             if motion is not None:
                 if not self.replay_unload(motion):
                     return False
-            else:
-                # high, out, turned, down (UNLOAD_OVER_M): the column over the hover, as far as it solves
-                up, seed = [], [path[0][1]]
-                for hh in np.arange(path[0][0] + 0.01, path[0][0] + UNLOAD_OVER_M + 1e-9, 0.01):
-                    r = self._ik(kin, tool + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]), tilt_tol_deg=3.0, axis=axis)
-                    if r is None:
-                        break
-                    up.append((hh, r[0]))
-                    seed = [r[0]]
-                q_top = up[-1][1] if up else path[0][1]
-                z_top = float(kin.tool_point(q_top, mm)[2])
-                log.info("unload: up to %.0f cm at the basket, out over the table, the wrist turned there, down %.0f cm",
-                         z_top * 100, (up[-1][0] - path[0][0]) * 100 if up else 0.0)
-                self.raise_to(z_top, quiet=True)
-                q_in = self.out_over(q_top) if table_hi is None else np.array([*q_top[:4], table_hi])
-                if not self.move_to(q_in, "MOVING", dps=carry_dps):
-                    return False
-                if abs(float(q_in[4] - q_top[4])) > math.radians(2.0) and \
-                        not self.move_to(q_top, "MOVING", dps=LONG_EE_ROLL_DPS):
-                    return False
-                if up and not self.move_path(up[::-1][1:] + [path[0]], "MOVING", DESCEND_MPS):
-                    return False
-                # a free spot beside the last box (table_free_shift): strafed there while backed off
-                dy = st.get("table_dy") or 0.0
-                if dy:
-                    log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
-                    if not self.base.move_xy(0.0, dy, BASE_SPEED_MPS):
-                        st["flag"] = "ABORTED"
-                        self.say("ABORTED: base stopped", 1e9)
-                        return False
+            elif not self.unload_carry(q_pl, path, tool, axis, lo_f, hi_f):
+                return False
             if table_back and not self.drive_base(table_back):
                 return False
             if np.max(np.abs(self.arm_q() - path[0][1])) > math.radians(2.0) and \
@@ -2711,6 +2691,71 @@ class PickCore:
         if rel and not self.move_path([(0.0, q) for q in rel], "LIFTING", UNLOAD_REPLAY_MPS):
             return False
         return self.move_path([(0.0, q) for q in ab], "MOVING", UNLOAD_REPLAY_MPS)
+
+    def _line(self, q0, p1, a1, roll, tols):
+        """Straight-line poses from q0's magnet to p1, 1 cm apart, the plate's axis swung from
+        q0's to a1 (None: kept), the roll fixed, each at the first tilt tolerance that solves,
+        seeded from the last. -> (poses, the share of the line solved)."""
+        kin, mm = self.kin, self.hc.magnet_m
+        lo_f, hi_f = self.lo - math.radians(2.5), self.hi + math.radians(2.5)
+        p0, a0 = kin.tool_point(q0, mm), kin.flange(q0)[:3, 2]
+        n = max(2, int(np.linalg.norm(p1 - p0) * 100))
+        out, seed = [], [q0]
+        for k in range(1, n + 1):
+            f = k / n
+            ax = kin.flange(seed[0])[:3, 2] if a1 is None else (
+                a0 if math.acos(float(np.clip(a0 @ a1, -1, 1))) < 1e-6 else
+                (math.sin((1 - f) * math.acos(float(np.clip(a0 @ a1, -1, 1)))) * a0 +
+                 math.sin(f * math.acos(float(np.clip(a0 @ a1, -1, 1)))) * a1) /
+                math.sin(math.acos(float(np.clip(a0 @ a1, -1, 1)))))
+            r = None
+            for tol in tols:
+                r = self._ik(kin, p0 + (p1 - p0) * f, seed + list(self.seeds), lo_f, hi_f, mm, roll,
+                             tilt_tol_deg=tol, axis=ax)
+                if r is not None:
+                    break
+            if r is None:
+                return out, (k - 1) / n
+            out.append(r[0])
+            seed = [r[0]]
+        return out, 1.0
+
+    def unload_carry(self, q_pl, path, tool, axis, lo_f, hi_f):
+        """The unload's carry from the basket to over the table pose (UNLOAD_UP_M ...): up, tilted,
+        raised, turned, straight across, at path[0] (the hover over the pose). True if there."""
+        kin, mm = self.kin, self.hc.magnet_m
+        roll, z_c = float(q_pl[4]), float(kin.tool_point(path[0][1], mm)[2])
+        q = self.arm_q()
+        up, _ = self._line(q, kin.tool_point(q, mm) + [0, 0, UNLOAD_UP_M], None, float(q[4]), (4.0, 15.0))
+        if up and not self.move_path([(0.0, x) for x in up], "LIFTING", LIFT_MPS):
+            return False
+        q, best = self.arm_q(), None
+        for sg in (1.0, -1.0):
+            x = q.copy()
+            x[3] += sg * math.radians(UNLOAD_TILT_DEG)
+            if self.lo[3] <= x[3] <= self.hi[3] and (best is None or kin.tool_point(x, mm)[2] > best[0]):
+                best = (float(kin.tool_point(x, mm)[2]), x)
+        if best is not None and not self.move_to(best[1], "LIFTING", dps=20.0):
+            return False
+        h = np.radians([*UNLOAD_HIGH_DEG, 0.0])
+        h[4] = self.arm_q()[4]
+        if not self.move_to(h, "LIFTING", dps=PICK_DPS):
+            return False
+        hr = h.copy()
+        hr[4] = roll
+        if abs(float(h[4] - roll)) > math.radians(2.0) and not self.move_to(hr, "MOVING", dps=LONG_EE_ROLL_DPS):
+            return False
+        across, f = self._line(self.arm_q(), np.array([tool[0], tool[1], z_c]), axis, roll, (4.0, 8.0, 15.0))
+        log.info("unload: up %.0f cm, wrist tilted %.0f deg, raised to %.0f cm, turned to %+.0f deg, across %.0f%% "
+                 "of the way at %.0f cm", UNLOAD_UP_M * 100, UNLOAD_TILT_DEG,
+                 kin.tool_point(hr, mm)[2] * 100, math.degrees(roll), f * 100, z_c * 100)
+        if f < UNLOAD_ACROSS_MIN:
+            self.say(f"NOT placing: no straight way across to the table from up here ({f:.0%} solved): holding "
+                     "the box where it is", 1e9)
+            return False
+        if across and not self.move_path([(0.0, x) for x in across], "MOVING", DESCEND_MPS):
+            return False
+        return self.move_to(path[0][1], "MOVING", dps=20.0)
 
     def out_over(self, q_over):
         """Unload's reach out over the table: q_over's arm with the wrist roll it has now, so the
