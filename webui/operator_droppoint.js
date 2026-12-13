@@ -78,6 +78,33 @@
     return { meta, positions: pos, colors: col, count: n };
   }
 
+  // The model's cubes drawn at a bigger size: every cube centre falls into a cell of `size`
+  // metres, a cell with any cube in it is drawn at its centre in the mean of their colours.
+  // Only ever coarser than the build: what a smaller cube would show was never measured
+  // apart, so a finer look is a rebuild (Build), not a redraw. Pure, for the tests.
+  function regrid(positions, colors, size) {
+    const cells = new Map();
+    const n = positions.length / 3;
+    for (let i = 0; i < n; i++) {
+      const x = Math.floor(positions[i * 3] / size), y = Math.floor(positions[i * 3 + 1] / size), z = Math.floor(positions[i * 3 + 2] / size);
+      // 17 bits an axis (2.6 km of 2 cm cells): one number as the key, no string per cube,
+      // and under 2^53. 21 bits an axis ran past a double's integers and merged cells that
+      // were metres apart: 15 k cubes at 8 cm where there are 70 k (2026-12-12).
+      const k = (x + 65536) * 17179869184 + (y + 65536) * 131072 + (z + 65536);
+      let c = cells.get(k);
+      if (!c) { c = [x, y, z, 0, 0, 0, 0]; cells.set(k, c); }
+      c[3] += colors[i * 3]; c[4] += colors[i * 3 + 1]; c[5] += colors[i * 3 + 2]; c[6]++;
+    }
+    const pos = new Float32Array(cells.size * 3), col = new Float32Array(cells.size * 3);
+    let j = 0;
+    for (const c of cells.values()) {
+      pos[j] = (c[0] + 0.5) * size; pos[j + 1] = (c[1] + 0.5) * size; pos[j + 2] = (c[2] + 0.5) * size;
+      col[j] = c[3] / c[6]; col[j + 1] = c[4] / c[6]; col[j + 2] = c[5] / c[6];
+      j += 3;
+    }
+    return { positions: pos, colors: col, count: cells.size };
+  }
+
   // vendor/xlerobot.bin -> {positions Float32Array (m), colors Float32Array, index Uint32Array}.
   // Pure, for the tests. Layout: scripts/bake_robot_model.py.
   function parseRobot(buffer) {
@@ -414,9 +441,40 @@
         mesh.renderOrder = 1;
         root.add(mesh); surfMeshes.push(mesh);
       }
-      hooks.setInfo(`reconstruction · ${plural(m.count, "voxel")} · ${plural(m.meta.surfaces.length, "surface")}`);
       applyLimits(); frame(); scaleUniform();
+      applyVoxel();
       drawWaypoints();
+      hooks.requestRender();
+    }
+
+    // The Voxel slider, live (2026-12-12: it only set the next Build's size, so moving it
+    // did nothing you could see). Coarser than the model was built: its cubes are drawn
+    // merged to that size at once (regrid). Finer: nothing to draw that was not measured, so
+    // the model stays as built and the bar says to press Build. The tops are not redrawn:
+    // they are the build's, and they are what a drop is checked against.
+    function infoLine() {
+      if (!model) return "reconstruction";
+      const built = +(model.meta.voxel * 100).toFixed(1);
+      const shown = points ? points.geometry.getAttribute("position").count : model.count;
+      const at = shown === model.count ? `${built} cm` : `${voxelCm(ui)} cm, built at ${built} cm`;
+      return `reconstruction · ${plural(shown, "voxel")} at ${at} · ${plural(model.meta.surfaces.length, "surface")}`;
+    }
+    function applyVoxel() {
+      if (!model || !points) return;
+      const cm = voxelCm(ui), built = model.meta.voxel;
+      const size = cm != null && cm / 100 > built + 1e-6 ? cm / 100 : built;
+      const src = size > built ? regrid(model.positions, model.colors, size) : model;
+      const g = points.geometry;
+      g.setAttribute("position", new THREE.BufferAttribute(src.positions, 3));
+      g.setAttribute("vcol", new THREE.BufferAttribute(src.colors, 3));
+      points.material.uniforms.size.value = size * 1.05;
+      if (ui.voxelV) {
+        ui.voxelV.textContent = `${cm} cm`;
+        ui.voxelV.title = cm != null && cm / 100 < built - 1e-6
+          ? `This model was built at ${+(built * 100).toFixed(1)} cm: press Build for ${cm} cm cubes` : "";
+        ui.voxelV.classList.toggle("needs-build", !!ui.voxelV.title);
+      }
+      hooks.setInfo(infoLine());
       hooks.requestRender();
     }
 
@@ -1039,6 +1097,7 @@
       showCm();
       ui.voxel.addEventListener("input", () => {
         showCm();
+        applyVoxel();
         try { localStorage.setItem(VOXEL_KEY, String(voxelCm(ui))); } catch (e) { /* private mode */ }
       });
     }
@@ -1050,8 +1109,8 @@
       loadRobot();
       if (hooks.ops && hooks.ops.waypoints) setWaypoints(hooks.ops.waypoints());
       setTool("drop");
-      if (model) { applyLimits(); frame(); hooks.setInfo(`reconstruction · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
-      else hooks.setInfo("reconstruction");
+      if (model) { applyLimits(); frame(); }
+      hooks.setInfo(infoLine());
       if (!timer) {
         refreshLists().then((ok) => { if (ok && active) loadPicked(); });
         poll();
@@ -1090,5 +1149,5 @@
     };
   }
 
-  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, sourceFor, resolveWorker, offered, BIN_STRIDE };
+  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, sourceFor, resolveWorker, offered, regrid, BIN_STRIDE };
 })();

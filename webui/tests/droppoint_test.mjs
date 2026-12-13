@@ -121,6 +121,9 @@ function pureChecks() {
   const ds = [{ map: 'b', job: 'b-2' }, { map: 'a', job: 'a-2' }, { map: 'b', job: 'b-1' }, { map: 'sim', job: 'sim-1' }];
   check('the list is one entry a map, its newest model', mod.offered(ds, null).map((d) => d.job).join() === 'b-2,a-2,sim-1');
   check('a console with a short list offers only those maps, in its order', mod.offered(ds, ['a', 'b', 'none']).map((d) => d.job).join() === 'a-2,b-2');
+  const rg = mod.regrid(new Float32Array([0.02, 0.02, 0.02, 0.06, 0.02, 0.02, 0.10, 0.02, 0.02]), new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), 0.08);
+  check('regrid: cubes merge into the bigger cell they fall in, at its centre, colours averaged',
+        rg.count === 2 && Math.abs(rg.positions[0] - 0.04) < 1e-6 && Math.abs(rg.colors[0] - 0.5) < 1e-6 && Math.abs(rg.positions[3] - 0.12) < 1e-6, JSON.stringify([...rg.positions]));
   const ab = MODEL.bin.buffer.slice(MODEL.bin.byteOffset, MODEL.bin.byteOffset + MODEL.bin.byteLength);
   const m = mod.parseModel(MODEL.meta, ab);
   check('parseModel: one voxel per 10 bytes', m.count === MODEL.meta.count, m.count);

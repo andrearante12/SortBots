@@ -824,8 +824,11 @@ beside the list: press it on the map you want at startup, again to clear), else 
 last looked at, else `reconstruction.real.default`. A run started on a saved map still
 switches the view to that map once.
 
-**Voxel** in the bar is the cube size of the next Build, 2 to 8 cm (4 by default; a job's
-`voxel_m`, over `drop.voxel_m`). Smaller cubes make a table edge a finer staircase, not a
+**Voxel** in the bar is the cube size, 2 to 8 cm. Bigger than the model was built at, the
+view redraws at once: the cubes are merged in the page (`regrid`), nothing is rebuilt and
+the tops stay the build's. Smaller, the value turns amber and says Build: a finer model
+has to be cut again from the keyframes' depth on the worker (a job's `voxel_m`, over
+`drop.voxel_m`, 4 cm by default). Smaller cubes make a table edge a finer staircase, not a
 straight line, at about four times the cubes for half the size; under the depth camera's
 error (a few cm at 3 to 5 m) the far surfaces go speckled. Each model in the list shows the
 size it was built at.
