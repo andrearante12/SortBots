@@ -262,6 +262,7 @@ SIDE_RETRACT_M, SIDE_CARRY_DPS = 0.08, 15.0
 # wrist in place first to a rest roll chosen clear of the basket, the head mast and the arm's own
 # links (safe_rest), checks the whole move, and goes no faster than these.
 LONG_EE_REST_DPS, LONG_EE_ROLL_DPS = 25.0, 30.0
+CARRY_TURN_UP_M = 0.10   # turn_up_high: the box this far up (as far as solves) before the wrist turns
 SELF_CLEAR_REST_M, SELF_CLEAR_PATH_M = 0.04, 0.02   # plate/magnet from the arm's own links
 # Not handeye's: the free-spot place (PickConfig.unload_target "free_spot"). There are no markers
 # at a drop station and no box heights known (contact only, asked for 2026-11-28): the magnet
@@ -1291,7 +1292,7 @@ class PickCore:
                  math.degrees(float(rest_q[4])), best[2] * 1000)
         return best[1]
 
-    def move_to_rest(self, dps, label="MOVING"):
+    def move_to_rest(self, dps, label="MOVING", toward=None):
         """A move to st["rest_q"]. With the off-axis effector: the wrist turned in place to the
         rest roll first, then the fold, both checked a step at a time against the basket, the
         head mast and the arm's own links (none of it moves if any step clips), at no more than
@@ -1308,19 +1309,88 @@ class PickCore:
             need = float(self.kin.tool_point(q, self.hc.magnet_m)[2]) + (b[2] + self.cfg.basket_rim_m + 0.02 - low)
             if low < b[2] + self.cfg.basket_rim_m + 0.02 and self.raise_to(need, quiet=True):
                 q = self.arm_q()
+        rest0 = rest
+        rest, name = self.rest_from(q, rest0, float(q[4]) if toward is None else toward)
+        # ...and where no roll turns clear from here, the same higher up (a place leaves the
+        # wrist at -174, and the turn to +30 passed the plate 5 mm from the arm, 2026-12-12)
+        z0 = float(self.kin.tool_point(q, self.hc.magnet_m)[2])
+        for up in (0.04, 0.08, 0.12) if name else ():
+            self.raise_to(z0 + up, quiet=True)
+            q = self.arm_q()
+            rest, name = self.rest_from(q, rest0, float(q[4]) if toward is None else toward)
+            if not name:
+                break
+        # ...and failing that, back up to where the carry turned the wrist (turn_up_high), the way
+        # it came: there the plate clears the arm by 9 cm all the way round (2026-12-12)
+        qh = self.st.get("carry_high_q")
+        if name and qh is not None:
+            back = np.array([*qh[:4], q[4]])
+            if self.move_to(back, label, dps=min(dps, LONG_EE_REST_DPS)):
+                q = self.arm_q()
+                rest, name = self.rest_from(q, rest0, float(q[4]) if toward is None else toward)
+        if name:
+            self.say(f"NOT moving to rest: {name} would put the magnet plate into the basket, the head "
+                     "mast or the arm itself. Drive the arm up and out by hand, then Rest", 20.0)
+            return False
         q_roll = np.array([*q[:4], rest[4]])
-        sweep = [np.array([*q[:4], r]) for r in np.linspace(q[4], rest[4], 13)]
-        fold = [q_roll + (rest - q_roll) * f for f in np.linspace(0.0, 1.0, 21)]
-        for name, steps in (("turning the wrist", sweep), ("folding to rest", fold)):
-            for x in steps:
-                if not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M:
-                    self.say(f"NOT moving to rest: {name} would put the magnet plate into the basket, the head "
-                             "mast or the arm itself. Drive the arm up and out by hand, then Rest", 20.0)
-                    return False
         if abs(float(q[4] - rest[4])) > math.radians(2.0):
             if not self.move_to(q_roll, label, dps=LONG_EE_ROLL_DPS):
                 return False
         return self.move_to(rest, label, dps=min(dps, LONG_EE_REST_DPS))
+
+    def turn_up_high(self, roll, dps):
+        """The carry's wrist turn to `roll` (the place pose's), with the off-axis effector: the box
+        raised up to CARRY_TURN_UP_M first and the turn made up there, out from the body, checked
+        a step at a time like move_to_rest's. Via rest, the wrist went -87 (the side pick) up to
+        +30 and back past -87 to the place's -174 (the plastic stop leaves only that way round),
+        and the box on the magnet swung into the body and was knocked off (2026-12-12). False
+        (holding) if it would clip."""
+        q = self.arm_q()
+        if abs(float(q[4]) - roll) <= math.radians(2.0):
+            return True
+        z0 = float(self.kin.tool_point(q, self.hc.magnet_m)[2])
+        self.raise_to(z0 + CARRY_TURN_UP_M, quiet=True)
+        q = self.arm_q()
+        sweep = [np.array([*q[:4], v]) for v in np.linspace(q[4], roll, 13)]
+        if any(not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M for x in sweep):
+            self.say("NOT carrying: turning the wrist to the place's angle here would put the magnet plate into "
+                     "the robot. Holding the package: drive it over the basket by hand, then Release", 1e9)
+            return False
+        self.st["carry_high_q"] = q.copy()
+        log.info("carry: wrist turned %+.0f -> %+.0f deg %.0f cm up", math.degrees(float(q[4])), math.degrees(roll),
+                 float(self.kin.tool_point(q, self.hc.magnet_m)[2]) * 100)
+        return self.move_to(np.array([*q[:4], roll]), "MOVING", dps=min(dps, LONG_EE_ROLL_DPS))
+
+    def rest_from(self, q, rest, prefer):
+        """The rest pose to fold to from q: of the wrist rolls clear at rest (safe_rest's tests),
+        the nearest to `prefer` whose turn in place and fold both stay clear. -> (pose, None), or
+        (the taught one, what clips). The roll can't go round: the plastic stop (roll_range_deg)
+        leaves one way between any two. A fixed rest roll (+30 for arm_end_v9) made every carry
+        turn -87 (the side pick) up to +30 and back past -87 to the place (-174), and the box on
+        the side-held magnet swung into the body and was knocked off; from the place pose, the
+        turn to +30 passed the plate 5 mm from the arm and Rest was refused (2026-12-12)."""
+        step = math.radians(15.0)
+        rolls = [k * step for k in range(int(math.ceil(self.lo[4] / step)), int(math.floor(self.hi[4] / step)) + 1)]
+        rolls.append(float(rest[4]))
+        why = None
+        for r in sorted(rolls, key=lambda r: (abs(r - prefer), r != float(rest[4]))):
+            x = np.array(rest, float)
+            x[4] = r
+            if not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_REST_M:
+                continue
+            q_roll = np.array([*q[:4], r])
+            sweep = [np.array([*q[:4], v]) for v in np.linspace(q[4], r, 13)]
+            fold = [q_roll + (x - q_roll) * f for f in np.linspace(0.0, 1.0, 21)]
+            bad = next((n for n, steps in (("turning the wrist", sweep), ("folding to rest", fold))
+                        if any(not self.clear_of_body(y) or self.self_clearance(y) < SELF_CLEAR_PATH_M for y in steps)),
+                       None)
+            if bad is None:
+                if abs(r - float(rest[4])) > 1e-6:
+                    log.info("rest: wrist roll %+.0f deg from here (%+.0f the fixed one)", math.degrees(r),
+                             math.degrees(float(rest[4])))
+                return x, None
+            why = why or bad
+        return rest, why or "turning the wrist"
 
     def pose_stale(self, q):
         """A taught place or table pose (joint angles) from before the off-axis effector: driven
@@ -2102,7 +2172,11 @@ class PickCore:
                 log.info("place: the side-held box can't come straight back here: slow swing to rest instead")
             elif not self.move_path(back, "MOVING", LIFT_MPS / 2):
                 return False
-        if st["rest_q"] is not None and not self.move_to_rest(carry_dps):
+        if self.long_ee():
+            # Not via rest: up, the wrist turned to the place's roll out there, then straight over
+            if not self.turn_up_high(float(q_pl[4]), carry_dps):
+                return False
+        elif st["rest_q"] is not None and not self.move_to_rest(carry_dps):
             return False
         if not path:
             # the angle can't be kept: the highest pose straight above with it free, then a short
@@ -2225,6 +2299,15 @@ class PickCore:
             cargo_add(self.marker_id, placed_spot)
         self.say("placed: back to rest", 8.0)
         self.go_rest()
+        if not self.unloading and placed_spot is not None and self.cam is not None:
+            # The head looks into the basket and confirms the box is there (asked for 2026-12-12)
+            seen = self.look_in_basket(q_pl)
+            if seen is None:
+                self.say(f"placed in spot {placed_spot + 1}; the head couldn't look to confirm it", 8.0)
+            elif placed_spot in seen:
+                self.say(f"placed: confirmed in spot {placed_spot + 1} of the basket", 8.0)
+            else:
+                self.say(f"placed, but the basket look doesn't see a box in spot {placed_spot + 1}: check it", 1e9)
         if backed:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
