@@ -150,7 +150,7 @@ pick:
   # at pan -71 deg, tilt 56 deg (the 2026-11-21 table pose is 94 deg round to the side) the
   # survey put the table at +8 cm in the arm's frame where the taught pose's magnet says ~-5 cm,
   # and refused it as out of reach. table_q is the fallback if that holds up.
-  unload_target: free_spot
+  unload_target: table_q   # the taught table pose, upright side orientation only for now (2026-12-12)
   place_max_pkg_m: 0.12
   place_min_pkg_m: 0.03
   # surface_spot.DEFAULTS overrides; radius_m is the held package's footprint round the magnet
