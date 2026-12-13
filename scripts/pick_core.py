@@ -231,6 +231,12 @@ PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means 
 PLACE_DEPTH_R_M = 0.035
 PLACE_DEPTH_BELOW_M = 0.01
 PLACE_DEPTH_FRAC = 0.4
+# ...or the top of what stands there (90th percentile) this far up from the place pose's magnet or
+# higher: a box lying flat (~5 cm) never reached the share's line 1 cm under the magnet, which the
+# upright side-held box hangs ~8 cm over the floor from, and read empty; box 10 went on top of
+# box 6 twice. The bare floor reads -7.9 to -8.6 cm, boxes -3.7 to +1.8 (2026-12-12). Relative to
+# the place pose: re-taught at another height, this moves with it.
+PLACE_DEPTH_TOP_M = -0.06
 # Only points a box could be: higher than this over the place pose's magnet is the robot itself
 # (its arm or mast in the look: "spot 1 87% up, top +22.7 cm" on an empty half, 2026-11-29).
 PLACE_DEPTH_ABOVE_M = 0.12
@@ -2287,7 +2293,7 @@ class PickCore:
                 dk = st.get("spots_depth") or []
                 dep = dk[k] if k < len(dk) else None
                 empty = (dep is not None and dep[0] is not None and dep[0] < PLACE_DEPTH_EMPTY_FRAC
-                         and dep[1] < -PLACE_DEPTH_BELOW_M)
+                         and dep[1] < min(-PLACE_DEPTH_BELOW_M, PLACE_DEPTH_TOP_M))
                 down = above[1:]
                 fast = [pt for pt in down if pt[0] >= h_rel + PLACE_FAST_ABOVE_M] if empty else []
                 self.torque_limit(cfg.press_torque)
@@ -2373,7 +2379,7 @@ class PickCore:
         deep = self.basket_depth(fr, tool)
         self.st["spots_depth"] = deep
         for k, (frac, top) in enumerate(deep or ()):
-            if frac is not None and frac > PLACE_DEPTH_FRAC:
+            if (frac is not None and frac > PLACE_DEPTH_FRAC) or (top is not None and top > PLACE_DEPTH_TOP_M):
                 taken.add(k)
         log.info("place: looked in the basket: %d marker sightings; depth %s; spot(s) %s taken", len(pts),
                  "none" if deep is None else ", ".join(
