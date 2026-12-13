@@ -5,5 +5,10 @@
   "from": "camera-held fit with the arm offsets, same samples",
   "n": 21,
   "rms_mm": 41.62863387577718,
-  "saved": "Tue Dec  8 23:09:31 2026"
+  "saved": "Tue Dec  8 23:09:31 2026",
+  "roll_range_deg": [
+    -176.0,
+    90.0
+  ],
+  "roll_range_from": "arm_end_v9 (2026-12-12): jogged to +94.9 just short of its plastic stop, kept 5 deg clear; -176 is the servo's own calibrated limit"
 }
