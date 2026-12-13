@@ -7,7 +7,8 @@
 //          click a drop point on (operator_droppoint.js, splat/dropmodel.py).
 // A third, Splat (a Gaussian splat of the saved map, and the Reconstruction's backdrop), was
 // taken out 2026-12-12: the two views that get used are the live cloud and the voxel model.
-// The worker still trains splats (scripts/splat.sh); nothing here draws them.
+// The splat came back the same day as a LOOK of the Reconstruction (Voxels | Splat in its
+// bar, operator_splat.js): the map's splat as the picture, surfaces and waypoints over it.
 //
 // The cloud is subscribed ONLY while the 3D view is showing in cloud mode. It is up to a
 // few MB of base64 per message, so a hidden view (or one showing the model) must not
@@ -37,7 +38,7 @@
   const QS = new URLSearchParams(location.search);
   const asMode = (m) => (m === "drop" || m === "splat" ? "drop" : null);
   let mode = asMode(QS.get("recon")) || "cloud";
-  let lastBounds = null, grid = null;
+  let lastBounds = null, grid = null, splat = null, backdropOn = false;
   const BG = 0x0a0c10;
 
   function mount(el, rosConn, opsHooks) {
@@ -49,7 +50,8 @@
     if (typeof THREE === "undefined") { info.textContent = "3D view unavailable (three.js didn't load)"; return; }
     // No WebGL (GPU-less browser, acceleration off) throws here. Say so instead of
     // leaving a blank pane that reads like a dead topic (see app.js, same trap).
-    try { renderer = new THREE.WebGLRenderer({ antialias: true }); } catch (e) {
+    // alpha: the Reconstruction's splat look shows through this canvas (showBackdrop).
+    try { renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); } catch (e) {
       info.textContent = "3D view needs WebGL, which this browser isn't providing. Check chrome://gpu.";
       renderer = null; return;
     }
@@ -83,10 +85,19 @@
       try { mode = asMode(localStorage.getItem("sortbots.cloudMode")) || mode; } catch (e) { /* cloud */ }
     }
     const dropBtn = $('#cl-mode [data-m="drop"]');
+    // The Reconstruction's Splat look (2026-12-12, back by request after the Splat mode went):
+    // operator_splat.js draws the map's splat on its own canvas under this one. Its panel
+    // wants the old mode's controls; they are made here and never put on the page.
+    if (window.sortbotsSplat) {
+      const el = (t) => document.createElement(t);
+      splat = window.sortbotsSplat.createPanel(container, {
+        pick: el("select"), mapSel: el("select"), build: el("button"), status: el("span"), msg: el("div"),
+      }, { requestRender: () => { needsRender = true; }, frame: () => {}, setInfo: () => {} });
+    }
     if (window.sortbotsDrop && $("#drop3d-ctl")) {
       drop = window.sortbotsDrop.createPanel(
         { THREE, scene, camera, controls, canvas: renderer.domElement, renderer },
-        { ctl: $("#drop3d-ctl"), pick: $("#drop3d-pick"), startup: $("#drop3d-startup"), mapSel: $("#drop3d-map"), build: $("#drop3d-build"), noChairs: $("#drop3d-nochairs"), voxel: $("#drop3d-voxel"), voxelV: $("#drop3d-voxel-v"),
+        { ctl: $("#drop3d-ctl"), pick: $("#drop3d-pick"), look: $("#drop3d-look"), startup: $("#drop3d-startup"), mapSel: $("#drop3d-map"), build: $("#drop3d-build"), noChairs: $("#drop3d-nochairs"), voxel: $("#drop3d-voxel"), voxelV: $("#drop3d-voxel-v"),
           status: $("#drop3d-status"), msg: $("#drop3d-msg"), hint: $("#drop3d-hint"),
           pop: $("#drop3d-pop"), popAt: $("#drop3d-at"), popCls: $("#drop3d-cls"), popWho: $("#drop3d-who"),
           popGo: $("#drop3d-go"), popCancel: $("#drop3d-cancel"),
@@ -96,6 +107,7 @@
         {
           requestRender: () => { needsRender = true; },
           setInfo: (t) => { if (mode === "drop") { info.textContent = t; info.hidden = false; } },
+          backdrop: splat ? { has: (map) => splat.hasBackdrop(map), show: showBackdrop, hide: hideBackdrop } : null,
           ops,
         });
     } else if (dropBtn) dropBtn.hidden = true;
@@ -122,6 +134,28 @@
   function markStage() {
     const stage = container && container.parentElement;
     if (stage) stage.classList.toggle("splatting", visible && mode === "drop" && !!drop);
+  }
+
+  // The Reconstruction's Splat look: the map's splat on its own canvas UNDER this one, which
+  // then clears to transparent and draws only what goes over it. The grid goes too: it sits
+  // at z = 0, not at the map's floor, and over a photoreal floor it is just lines.
+  async function showBackdrop(map) {
+    const ok = await splat.backdrop(map);
+    // The mode may have changed while the splat downloaded.
+    if (!ok || mode !== "drop" || !visible) { if (ok) splat.backdropOff(); return false; }
+    backdropOn = true;
+    scene.background = null; renderer.setClearColor(0x000000, 0);
+    grid.visible = false;
+    needsRender = true;
+    return true;
+  }
+  function hideBackdrop() {
+    if (!backdropOn) return;
+    backdropOn = false;
+    scene.background = new THREE.Color(BG);
+    grid.visible = true;
+    splat.backdropOff();
+    needsRender = true;
   }
 
   function syncMode() {
@@ -158,6 +192,7 @@
     if (controls.update()) needsRender = true; // damping keeps it moving after a drag
     if (!needsRender) return;
     needsRender = false;
+    if (backdropOn) splat.render(camera);
     renderer.render(scene, camera);
   }
 

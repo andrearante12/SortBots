@@ -482,7 +482,10 @@ the live **Point cloud** and the **Reconstruction**, a voxel model of a saved ma
 drop points on (below; it was called Drop point). The Splat mode, its Clean / Raw and Hide
 chairs buttons and the splat backdrop behind the voxels were taken out, with
 `webui/operator_splat.js` and its test. What follows about viewing a splat in the page is
-history; the worker side is unchanged and still runs.
+history; the worker side is unchanged and still runs. Later the same day the splat came back
+as a look of the Reconstruction: **Voxels | Splat** in its bar, shown when the worker has a
+splat of that map, Voxels by default. Splat draws the map's (cleaned) splat as the picture
+with the surfaces and waypoints over it; `webui/operator_splat.js` is back for that alone.
 
 A splat is a photoreal Gaussian splat of a saved map. It is trained after
 the run, **on a workstation GPU only, never the Jetson**, by the splat worker

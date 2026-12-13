@@ -250,6 +250,11 @@
     let model = null, loadedUrl = null, points = null, timer = null, active = false;
     let reachable = null, hover = null, picked = null, press = null, savedLimits = null;
     const surfMeshes = [];
+    // The look: the voxel model itself (the default since 2026-12-12), or the map's Gaussian
+    // splat as the picture with the surfaces and waypoints over it (hooks.backdrop,
+    // operator_cloud.js). The switch shows only when the worker has a splat of this map.
+    let modelMap = null, lookSeq = 0, splatBehind = false, wantSplat = false;
+    try { wantSplat = localStorage.getItem("sortbots.dropLook") === "splat"; } catch (e) { /* voxels */ }
     const seen = new Map(); // job id -> state, to notice "done"
     const ray = new THREE.Raycaster();
     const pin = makePin();
@@ -433,7 +438,9 @@
       try {
         const meta = await (await fetch(url)).json();
         const buf = await (await fetch(url.replace(/\.json$/, ".bin"))).arrayBuffer();
+        modelMap = (ui.pick.selectedOptions[0] && ui.pick.selectedOptions[0].dataset.map) || meta.map || null;
         show3d(parseModel(meta, buf));
+        syncLook();
         status("");
         message(model.meta.surfaces.length ? "" : "This map has no flat surfaces between "
           + `${model.meta.params.min_height} and ${model.meta.params.max_height} m to drop on.`);
@@ -504,6 +511,36 @@
       hooks.setInfo(infoLine());
       hooks.requestRender();
     }
+
+    // Splat behind, or the cubes themselves. The cubes show until the splat is in (a few
+    // seconds of download), so the view is never empty.
+    function applyLook(on) {
+      splatBehind = on;
+      if (points) points.material.colorWrite = !on;
+      // A little fainter over the splat: the real table top should show through its highlight.
+      for (const m of surfMeshes) m.material.opacity = on ? 0.42 : 0.55;
+      hooks.requestRender();
+    }
+    async function syncLook() {
+      const bd = hooks.backdrop, seq = ++lookSeq;
+      const has = !!(bd && model && modelMap && await bd.has(modelMap));
+      if (seq !== lookSeq) return;
+      if (ui.look) {
+        ui.look.hidden = !has;
+        for (const b of ui.look.querySelectorAll("button")) b.classList.toggle("active", (b.dataset.l === "splat") === wantSplat);
+      }
+      if (!has || !wantSplat || !active) { if (bd) bd.hide(); applyLook(false); return; }
+      const ok = await bd.show(modelMap);
+      if (seq !== lookSeq) return;
+      applyLook(ok && active);
+    }
+    if (ui.look) ui.look.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-l]");
+      if (!b || (b.dataset.l === "splat") === wantSplat) return;
+      wantSplat = b.dataset.l === "splat";
+      try { localStorage.setItem("sortbots.dropLook", wantSplat ? "splat" : "voxels"); } catch (err) { /* this page only */ }
+      syncLook();
+    });
 
     function clearModel() {
       closePop(); closeWpPop();
@@ -1136,7 +1173,7 @@
       loadRobot();
       if (hooks.ops && hooks.ops.waypoints) setWaypoints(hooks.ops.waypoints());
       setTool("drop");
-      if (model) { applyLimits(); frame(); }
+      if (model) { syncLook(); applyLimits(); frame(); }
       hooks.setInfo(infoLine());
       if (!timer) {
         refreshLists().then((ok) => { if (ok && active) loadPicked(); });
@@ -1151,6 +1188,9 @@
       root.visible = false;
       ui.ctl.hidden = true; ui.hint.hidden = true;
       closePop(); closeWpPop(); setHover(null);
+      lookSeq++;
+      if (hooks.backdrop) hooks.backdrop.hide();
+      applyLook(false);
       wpDrag = null; rotDrag = false; controls.enabled = true;
       restoreLimits();
       if (timer) { clearInterval(timer); timer = null; }
