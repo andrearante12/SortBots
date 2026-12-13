@@ -81,6 +81,12 @@ SEARCH_TILT_STEPS = (0, -15, 15)
 SEARCH_DPS, SEARCH_SETTLE_S = 60.0, 0.3
 CLEAR_M = 0.08
 PICK_DPS = 30.0
+# The strain stop (not handeye's): in every full-torque move a joint falling this much further
+# behind its goal than it was at the move's start, two reads in a row (STRAIN_EVERY ticks apart,
+# each a bus read), is held where it is and the move ends. A joint swing through the table's
+# edge overloaded the shoulder lift until its servo cut out (2026-12-12). Moves at the press
+# torque and contact-watched ones lag on purpose and aren't checked.
+STRAIN_LAG_DEG, STRAIN_EVERY = 12.0, 5
 # go_rest always runs empty (it refuses with the magnet on): nothing to swing off the magnet, so
 # faster than a carry; at PICK_DPS the trip back from the basket was ~6 s of every box (2026-11-29)
 REST_DPS = 45.0
@@ -810,8 +816,38 @@ class PickCore:
         self.say("ABORTED: holding where it is", 1e9)
         return False
 
+    def _strain_watch(self):
+        """A move's strain stop (STRAIN_LAG_DEG): called each tick with the goal just written
+        (joint -> deg), -> (joint, degrees behind) once a joint is held back, else None. Off while
+        the torque is lowered (torque_limit)."""
+        w = {"n": 0, "base": None, "hits": 0}
+
+        def check(goal):
+            w["n"] += 1
+            if w["n"] % STRAIN_EVERY or getattr(self, "_soft", False):
+                return None
+            pos = self.io.read()
+            lag = {j: abs(float(goal[j]) - float(pos[j])) for j in ARM}
+            if w["base"] is None:
+                w["base"] = lag
+                return None
+            over = [(j, lag[j] - w["base"][j]) for j in ARM if lag[j] - w["base"][j] > STRAIN_LAG_DEG]
+            w["hits"] = w["hits"] + 1 if over else 0
+            return max(over, key=lambda t: t[1]) if w["hits"] >= 2 else None
+        return check
+
+    def _strained(self, hit):
+        """The strain stop's end of a move: held where it is, said, False."""
+        self.freeze()
+        self.st["flag"] = "ABORTED"
+        self.say(f"STOPPED: the {hit[0].replace('_', ' ')} joint is {hit[1]:.0f} deg behind where it was sent: "
+                 "it's against something. Holding where it is", 1e9)
+        return False
+
     def move_to(self, q_goal, label, dps=PICK_DPS):
-        """cmd_pick.move_to: joint-interpolated, smoothstep, 50 Hz; abort holds. True if arrived."""
+        """cmd_pick.move_to: joint-interpolated, smoothstep, 50 Hz; abort holds. True if arrived.
+        Not handeye's: a joint held back stops it (_strain_watch), False."""
+        strain = self._strain_watch()
         start = dict(zip(ARM, np.degrees(self.arm_q())))
         goal = dict(zip(ARM, np.degrees(q_goal)))
         dur = max(0.5, max(abs(goal[j] - start[j]) for j in ARM) / dps)
@@ -820,9 +856,13 @@ class PickCore:
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
             s_ = s_ * s_ * (3 - 2 * s_)
-            self.io.write({j: start[j] + (goal[j] - start[j]) * s_ for j in ARM})
+            cmd = {j: start[j] + (goal[j] - start[j]) * s_ for j in ARM}
+            self.io.write(cmd)
             if self.abort.is_set():
                 return self._aborted()
+            hit = strain(cmd)
+            if hit:
+                return self._strained(hit)
             self.mag.rearm_if_due()
             self.publish()
             if s_ >= 1.0:
@@ -844,6 +884,7 @@ class PickCore:
         cum = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
         dur = max(0.5, cum[-1] / mps)
         self.st["flag"] = label
+        strain = self._strain_watch() if stop_when is None else (lambda g: None)
         t0 = self.clock.monotonic()
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
@@ -857,6 +898,9 @@ class PickCore:
             if stop_when is not None and stop_when(goal):
                 self.freeze()
                 return True
+            hit = strain(dict(zip(ARM, goal)))
+            if hit:
+                return self._strained(hit)
             self.mag.rearm_if_due()
             self.publish()
             if s_ >= 1.0:
@@ -866,6 +910,7 @@ class PickCore:
 
     def torque_limit(self, val):
         """cmd_pick.torque_limit"""
+        self._soft = val < FULL_TORQUE   # the strain stop is off while it's lowered
         for j in PRESS_JOINTS:
             self.io.set_torque_limit(j, val)
 
