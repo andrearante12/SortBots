@@ -326,6 +326,7 @@ class PickConfig:
     radial_mm: float = 1.0
     top_left_mm: float = 0.0   # not handeye's: a top face's target this far left (seen from the arm)...
     top_up_mm: float = 0.0     # ...and this far higher (a box in the basket, arm_end_v9: 2026-12-12)
+    top_roll_deg: float | None = None   # not handeye's: a top face only at this wrist roll (the offsets' own)
     head: tuple = PICK_HEAD
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
@@ -1461,6 +1462,13 @@ class PickCore:
         sits off the roll axis; else every roll_step_deg multiple inside the joint limits."""
         if not self.cfg.roll_search or getattr(self.kin, "tool_r", 0.0) < 1e-3:
             return [roll_now]
+        # top_roll_deg: the one roll the top_* offsets were measured at. Basket touches at -175
+        # agreed within 2-4 mm; at -3 to -39 they spread 10-17 mm, and a correction from one of
+        # those missed a box picked at +63 (2026-12-12)
+        if self.st.get("face") == "top" and self.cfg.top_roll_deg is not None:
+            r = math.radians(self.cfg.top_roll_deg)
+            if self.lo[4] <= r <= self.hi[4]:
+                return [r]
         # On the plate's own directions, not the joint's: "plate straight down" (and every step
         # from it) is always tried. arm_end_v9 sits 84 deg round from v8 on the horn; on a
         # joint-angle grid its plate-down roll (-87) fell between -90 and -60, and a side face at
