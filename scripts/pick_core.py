@@ -2622,11 +2622,19 @@ class PickCore:
         T = self.hc.matrix(*fr["head_deg"])
         P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
         win = P[(np.abs(P[:, 0] - centre[0]) < 0.15) & (np.abs(P[:, 1] - centre[1]) < sh + 0.10)
-                & (P[:, 2] > tool[2] - 0.25) & (P[:, 2] < tool[2] + 0.05)]
+                & (P[:, 2] > tool[2] - 0.15) & (P[:, 2] < tool[2] + 0.05)]
         if len(win) < 100:
             log.info("table spots: %d table points in view: the taught pose", len(win))
             return 0.0
-        table = float(np.percentile(win[:, 2], 20))
+        # the table: the commonest 1 cm of height in that window (its biggest flat surface). The
+        # 20th percentile of a deeper window read 9.3 cm with the table ~18 up, the floor or the
+        # robot's front in it, and every spot "taken" (2026-12-12)
+        cnt, edges = np.histogram(win[:, 2], bins=np.arange(tool[2] - 0.15, tool[2] + 0.02 + 1e-9, 0.01))
+        k = int(np.argmax(cnt))
+        near = win[(win[:, 2] >= edges[k] - 0.01) & (win[:, 2] < edges[k + 1] + 0.01), 2]
+        table = float(np.median(near))
+        log.info("table spots: heights (cm, points): %s", ", ".join(
+            f"{(edges[i] + 0.005) * 100:.0f}:{c}" for i, c in enumerate(cnt) if c))
         words, free = [], None
         for dy, name in ((0.0, "here"), (sh, "left"), (-sh, "right")):
             h = win[np.linalg.norm(win[:, :2] - (centre + [0.0, dy]), axis=1) < TABLE_SPOT_R_M, 2] - table
