@@ -205,7 +205,8 @@ clean:
   outline_close_m: 0.6   # the room's outline: the cubes seen from above, gaps this wide closed
   floor_fill: true
   fill_cell_m: 0.04      # one patch per cell
-  fill_alpha: 0.30       # a floor gaussian this opaque covers its cell
+  fill_alpha: 0.30       # a floor gaussian this opaque lends a patch its height and colour
+  fill_cover: 0.70       # a cell the floor gaussians together hide less than this much of gets a patch
   fill_reach_m: 1.5      # no patch further than this from floor that was seen
   # Which side of a gaussian the cameras saw, written into its scale's low bytes; the viewer
   # does not draw one from behind (the back of a wall or cabinet is leftover smear, the

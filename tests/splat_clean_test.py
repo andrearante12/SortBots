@@ -464,3 +464,19 @@ def test_a_filled_job_keeps_what_is_a_little_further_from_the_cubes(tmp_path):
     s = C.build(tmp_path, NO_FILL, log=lambda m: None)
     assert s["kept"] == 2 and s["filled"] is True
     assert s["removed"]["near"] == 1 and s["removed"]["band"] == 1
+
+
+def test_a_floor_of_faint_gaussians_is_patched():
+    # seh5040 (2026-12-12): dark blotches all over the cleaned splat's floor. Each cell had
+    # a gaussian over fill_alpha, so it counted as covered, and the dark showed through it
+    ix, iy = np.meshgrid(np.arange(25), np.arange(25))
+    at = [((a + 0.5) * VOXEL, (b + 0.5) * VOXEL, 0.0) for a, b in zip(ix.ravel(), iy.ravel())]
+    faint = np.concatenate([gaussian(p, scale=(0.02, 0.02, 0.002), alpha=40) for p in at])   # 0.16 each
+    out, s = C.clean(faint, (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, None)
+    assert s["floor_patches"] == 0                       # none is opaque enough to lend a patch its colour
+    some = np.concatenate([faint, gaussian(at[0], alpha=200)])
+    out, s = C.clean(some, (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, None)
+    assert s["floor_patches"] == len(faint) - 1 and len(out) == len(some) + len(faint) - 1
+    # ...and eight such in a cell hide enough between them
+    out, s = C.clean(np.concatenate([faint] * 8 + [gaussian(at[0], alpha=200)]), (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, None)
+    assert s["floor_patches"] == 0

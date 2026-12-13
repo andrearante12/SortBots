@@ -92,8 +92,9 @@ DEFAULTS = {
     "floor_keep_m": 0.06,    # this close to the floor's height counts as on it
     "outline_close_m": 0.6,  # the room's outline: the cubes' footprint, gaps this wide closed
     "floor_fill": True,
+    "fill_cover": 0.70,     # a cell the floor gaussians hide less than this much of gets a patch
     "fill_cell_m": 0.04,     # one patch per cell of this size
-    "fill_alpha": 0.30,      # a floor gaussian this opaque covers its cell
+    "fill_alpha": 0.30,      # a floor gaussian this opaque lends a patch its height and colour
     "fill_reach_m": 1.5,     # no patch further than this from floor that was seen
     # the flat tops (drop.json surfaces; top_patches())
     "top_fill": True,
@@ -236,24 +237,33 @@ def floor_patches(kept: np.ndarray, outline: Outline, floor_z: float, cfg: dict)
     c = {**DEFAULTS, **(cfg or {})}
     cell = outline.cell
     alpha = kept["rgba"][:, 3].astype(np.float64) / 255.0
-    on = (np.abs(kept["pos"][:, 2] - floor_z) <= 2 * float(c["floor_keep_m"])) \
-        & (alpha >= float(c["fill_alpha"]))
-    floor = kept[on]
+    at_floor = np.abs(kept["pos"][:, 2] - floor_z) <= 2 * float(c["floor_keep_m"])
+    floor = kept[at_floor & (alpha >= float(c["fill_alpha"]))]   # what a patch takes its height and colour from
     if not len(floor):
         return kept[:0]
-    # A gaussian covers the cells its footprint reaches (its second-longest axis: a floor
-    # gaussian is a disc, and one long streak should not count for its whole length).
-    reach = np.clip(np.sort(floor["scale"], axis=1)[:, 1] / cell, 0, 4).round().astype(int)
-    ij, ok = outline.index(floor["pos"][:, :2])
-    covered = np.zeros(outline.mask.shape, bool)
-    disc = ndimage.generate_binary_structure(2, 1)
+    # How much of each cell the floor gaussians hide, all of them together: 1 - the light
+    # that gets through every one whose footprint reaches the cell (its second-longest
+    # axis: a floor gaussian is a disc, and one long streak should not count for its whole
+    # length). It used to be yes or no, "some gaussian of fill_alpha reaches this cell",
+    # and a floor of thin gaussians passed as covered while the dark behind it showed
+    # through in blotches all over (seh5040, 2026-12-12).
+    thin = kept[at_floor]
+    a = np.clip(thin["rgba"][:, 3].astype(np.float64) / 255.0, 0.0, 0.999)
+    reach = np.clip(np.sort(thin["scale"], axis=1)[:, 1] / cell, 0, 4).round().astype(int)
+    ij, ok = outline.index(thin["pos"][:, :2])
+    through = np.zeros(outline.mask.shape, np.float64)            # sum of log(1 - alpha)
     for r in range(int(reach.max()) + 1):
         sel = ok & (reach == r)
         if not sel.any():
             continue
-        m = np.zeros_like(covered)
-        m[tuple(ij[sel].T)] = True
-        covered |= ndimage.binary_dilation(m, disc, iterations=r) if r else m
+        m = np.zeros_like(through)
+        np.add.at(m, tuple(ij[sel].T), np.log1p(-a[sel]))
+        if r:
+            # ...falling off from its centre as the gaussian does (sigma = r cells).
+            d = np.arange(-2 * r, 2 * r + 1, dtype=np.float64)
+            m = ndimage.convolve(m, np.exp(-(d[:, None] ** 2 + d[None, :] ** 2) / (2.0 * r * r)), mode="constant")
+        through += m
+    covered = (1.0 - np.exp(through)) >= float(c["fill_cover"])
     holes = np.argwhere(outline.mask & ~covered)
     if not len(holes):
         return kept[:0]
