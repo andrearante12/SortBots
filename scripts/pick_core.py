@@ -1359,7 +1359,18 @@ class PickCore:
             r = self.face_ik(self.along(0.0), self.seeds + [q_now], roll, pitch=cfg.pitch_deg, tol=2.0, quick=True)
         else:
             r = self.face_ik(self.along(0.0), self.seeds + [q_now], roll, quick=True)
+            # ...and the shortest press past it (do_approach's last fallback): box 6 at the edge of
+            # reach planned on contact alone, hovered, and the press was refused there; the base
+            # never moved in (2026-12-12)
+            if r is not None and self.face_ik(self.along(-self.min_press_m()), self.seeds + [r[0]], roll,
+                                              quick=True) is None:
+                r = None
         return None if r is None else r[0]
+
+    def min_press_m(self):
+        """The shortest press do_approach settles for past a side face: a third of the press."""
+        cfg = self.cfg
+        return max(cfg.side_press_mm, cfg.side_feel_mm) / 3 / 1000.0
 
     def effector_points(self, q):
         """Base_link points along the effector at q: the horn, the plate's root, its middle, its
@@ -1831,7 +1842,7 @@ class PickCore:
                 st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r,
                                          float(p[2]) + self.cfg.side_up_mm / 1000.0])
                 if any(all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0, quick=True) is not None
-                           for d in (0.0, SIDE_HOVER_M, SIDE_HIGH_M))   # contact first: it fails most
+                           for d in (-self.min_press_m(), 0.0, SIDE_HOVER_M, SIDE_HIGH_M))   # press first: it fails most
                        for roll in rolls):
                     run.append(r)
                 elif run:
