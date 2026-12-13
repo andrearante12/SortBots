@@ -88,6 +88,10 @@ PICK_DPS = 30.0
 # edge overloaded the shoulder lift until its servo cut out (2026-12-12). Moves at the press
 # torque and contact-watched ones lag on purpose and aren't checked.
 STRAIN_LAG_DEG, STRAIN_EVERY = 12.0, 5
+# track_box (not handeye's; for filming): while a box is held, each arm move turns the head onto
+# where the model puts the magnet, every TRACK_EVERY ticks, at most TRACK_STEP_DEG an update, by a
+# search TRACK_SPAN_DEG round its aim now (aim_head_at's full grid took ~100 ms: too slow at 50 Hz)
+TRACK_EVERY, TRACK_STEP_DEG, TRACK_SPAN_DEG = 5, 4.0, 8.0
 # go_rest always runs empty (it refuses with the magnet on): nothing to swing off the magnet, so
 # faster than a carry; at PICK_DPS the trip back from the basket was ~6 s of every box (2026-11-29)
 REST_DPS = 45.0
@@ -366,6 +370,7 @@ class PickConfig:
     pull_in_cm: float = PULL_IN_CM
     pull_in_off_flat_deg: float = PULL_IN_OFF_FLAT_DEG
     wrist_torque: int = WRIST_COMPLY_TORQUE
+    track_box: bool = False   # not handeye's: the head follows a held box through each arm move (filming)
     pitch_deg: float = PICK_PITCH_DEG
     side_pitch_deg: float | None = None   # None: the mean of the taught side flat poses, else 0
     side_press_mm: float = SIDE_PRESS_MM
@@ -911,6 +916,31 @@ class PickCore:
                  "it's against something. Holding where it is", 1e9)
         return False
 
+    def _track(self, goal_deg, tick):
+        """track_box: the head a step onto the magnet at goal_deg (joint -> deg), while holding."""
+        if not self.cfg.track_box or self.st.get("state") != "holding" or tick % TRACK_EVERY:
+            return
+        hc, hg = self.hc, self.head_goal or self.head_now()
+        p = self.kin.tool_point(np.radians([goal_deg[j] for j in ARM]), self.hc.magnet_m)
+
+        def miss(pan, tilt):
+            T = hc.matrix(pan, tilt)
+            d = p - T[:3, 3]
+            return 1.0 - float(T[:3, 2] @ d) / float(np.linalg.norm(d))
+        (plo, phi), (tlo, thi) = self.head_lim["head_pan"], self.head_lim["head_tilt"]
+        best = (miss(hg["head_pan"], hg["head_tilt"]), hg["head_pan"], hg["head_tilt"])
+        for step, span in ((1.0, TRACK_SPAN_DEG), (0.25, 1.0)):
+            c_p, c_t = best[1], best[2]
+            for pan in np.arange(max(plo, c_p - span), min(phi, c_p + span) + 1e-9, step):
+                for tilt in np.arange(max(tlo, c_t - span), min(thi, c_t + span) + 1e-9, step):
+                    e = miss(pan, tilt)
+                    if e < best[0]:
+                        best = (e, float(pan), float(tilt))
+        goal = {"head_pan": hg["head_pan"] + float(np.clip(best[1] - hg["head_pan"], -TRACK_STEP_DEG, TRACK_STEP_DEG)),
+                "head_tilt": hg["head_tilt"] + float(np.clip(best[2] - hg["head_tilt"], -TRACK_STEP_DEG, TRACK_STEP_DEG))}
+        self.io.write(goal)
+        self.head_goal = goal
+
     def move_to(self, q_goal, label, dps=PICK_DPS):
         """cmd_pick.move_to: joint-interpolated, smoothstep, 50 Hz; abort holds. True if arrived.
         Not handeye's: a joint held back stops it (_strain_watch), False."""
@@ -919,12 +949,14 @@ class PickCore:
         goal = dict(zip(ARM, np.degrees(q_goal)))
         dur = max(0.5, max(abs(goal[j] - start[j]) for j in ARM) / dps)
         self.st["flag"] = label
-        t0 = self.clock.monotonic()
+        t0, tick = self.clock.monotonic(), 0
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
             s_ = s_ * s_ * (3 - 2 * s_)
             cmd = {j: start[j] + (goal[j] - start[j]) * s_ for j in ARM}
             self.io.write(cmd)
+            tick += 1
+            self._track(cmd, tick)
             if self.abort.is_set():
                 return self._aborted()
             hit = strain(cmd)
@@ -952,7 +984,7 @@ class PickCore:
         dur = max(0.5, cum[-1] / mps)
         self.st["flag"] = label
         strain = self._strain_watch() if stop_when is None else (lambda g: None)
-        t0 = self.clock.monotonic()
+        t0, tick = self.clock.monotonic(), 0
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
             d = s_ * s_ * (3 - 2 * s_) * cum[-1]
@@ -960,6 +992,8 @@ class PickCore:
             f = 0.0 if cum[i + 1] <= cum[i] else (d - cum[i]) / (cum[i + 1] - cum[i])
             goal = qs[i] + (qs[i + 1] - qs[i]) * f
             self.io.write(dict(zip(ARM, goal)))
+            tick += 1
+            self._track(dict(zip(ARM, goal)), tick)
             if self.abort.is_set():
                 return self._aborted()
             if stop_when is not None and stop_when(goal):
