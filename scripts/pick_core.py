@@ -2632,7 +2632,12 @@ class PickCore:
                 return False
             st["lift_tilt_rad"] = 0.0
         carry_dps = SIDE_CARRY_DPS if st["face"] == "side" else PICK_DPS
-        if st["rest_q"] is not None and not self.move_to_rest(carry_dps):
+        if self.long_ee():
+            # as do_place's carry: the wrist tilted up and turned to the spot's roll there, not via
+            # rest, where the turn swung the box into the body (2026-12-12)
+            if not self.turn_up_high(self.place_roll(spot, float(self.arm_q()[4])), carry_dps):
+                return False
+        elif st["rest_q"] is not None and not self.move_to_rest(carry_dps):
             return False
         roll = self.place_roll(spot, float(self.arm_q()[4]))
         path = self.spot_path(spot, roll) or self.spot_path(spot)
