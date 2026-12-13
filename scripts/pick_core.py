@@ -1852,7 +1852,11 @@ class PickCore:
         try:
             for r in ALIGN_RADII_M:
                 st["face"], st["axis"] = "side", axis
-                st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r, float(p[2])])
+                # at the height the plan aims (side_up_mm up the face from what the camera saw):
+                # at the edge of reach those 12 mm put a line-up at 30 cm that the plan then
+                # couldn't reach, the magnet flush on a face 25 cm up (2026-12-12)
+                st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r,
+                                         float(p[2]) + self.cfg.side_up_mm / 1000.0])
                 if any(all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0, quick=True) is not None
                            for d in (0.0, SIDE_HOVER_M, SIDE_HIGH_M))   # contact first: it fails most
                        for roll in rolls):
