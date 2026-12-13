@@ -57,7 +57,7 @@ pick:
   # Back the base this far off the table between the pick and the place (cmd_vel through
   # base_driver), forward again after. 0: picks and places never drive the wheels (2026-11-20,
   # asked for after trying 10 cm; also 0 from 2026-11-16 while the base board wasn't fitted).
-  base_back_cm: 0
+  base_back_cm: 5   # back off after the pick, before the carry: the side-held box hit the table edge (2026-12-12)
   # A side face (box on end) the arm can't take flat from here, turned away or too near or far:
   # strafe the base onto the face's normal at a reach the arm takes flat, look again, up to 3
   # moves, however long (pick_core ALIGN_*). The wheels move only with the arm at rest.
