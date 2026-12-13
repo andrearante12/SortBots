@@ -299,6 +299,8 @@ class PickConfig:
     side_pitch_deg: float | None = None   # None: the mean of the taught side flat poses, else 0
     side_press_mm: float = SIDE_PRESS_MM
     radial_mm: float = 1.0
+    top_left_mm: float = 0.0   # not handeye's: a top face's target this far left (seen from the arm)...
+    top_up_mm: float = 0.0     # ...and this far higher (a box in the basket, arm_end_v9: 2026-12-12)
     head: tuple = PICK_HEAD
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
@@ -1084,6 +1086,10 @@ class PickCore:
             st["high_m"], st["hover_m"] = (HIGH_M, HOVER_M) if top else (SIDE_HIGH_M, SIDE_HOVER_M)
             if top:
                 st["locked"] = aim_corrected(raw, cfg.radial_mm / 1000.0)
+                if cfg.top_left_mm or cfg.top_up_mm:
+                    rad = head_cam.arm_radial(raw)
+                    st["locked"] = st["locked"] + np.array([-rad[1] * cfg.top_left_mm / 1000.0,
+                                                            rad[0] * cfg.top_left_mm / 1000.0, cfg.top_up_mm / 1000.0])
             else:
                 # "up the face": world up with the normal's part taken out (a side face is within
                 # FACE_SIDE_DEG of vertical, so this is never near zero)
