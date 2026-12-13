@@ -873,3 +873,17 @@ def test_a_failed_hide_does_not_fail_the_job(env, monkeypatch):
     job = run_next(w)
     assert job.state == "done" and "hide" not in job.result and "classes" not in w.splats()[0]
     assert "the splat has no classes to hide" in job.log_path.read_text()
+
+
+def test_gpu_stages_run_on_another_python_when_told(env, monkeypatch):
+    # the Jetson Thor (2026-12-12): the worker's python has no torch, the container beside it does
+    w = env["make"]()
+    job = W.Job(w.root, "warehouse", "local", 300, False)
+    ds = job.dir / "dataset"
+    monkeypatch.delenv("SORTBOTS_SPLAT_GPU_PYTHON", raising=False)
+    assert w._default_train_argv(ds, job)[:2] == [sys.executable, str(W.HERE / "train.py")]
+    monkeypatch.setenv("SORTBOTS_SPLAT_GPU_PYTHON", "scripts/splat_gpu.sh --some flag")
+    assert w._default_train_argv(ds, job) == ["scripts/splat_gpu.sh", "--some", "flag", str(W.HERE / "train.py"),
+                                              str(ds), str(job.dir), "--iters", "300"]
+    assert w._default_refine_argv(ds, job)[:4] == ["scripts/splat_gpu.sh", "--some", "flag", str(W.HERE / "refine.py")]
+    assert w._default_fill_argv(ds, job)[:4] == ["scripts/splat_gpu.sh", "--some", "flag", str(W.HERE / "fill.py")]

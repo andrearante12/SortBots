@@ -62,6 +62,7 @@ import os
 import re
 import shutil
 import signal
+import shlex
 import subprocess
 import sys
 import threading
@@ -827,18 +828,26 @@ class Worker:
                 except ValueError:
                     pass
 
+    @staticmethod
+    def _gpu_python() -> list[str]:
+        """What runs the stages that need torch and a GPU (train, refine, fill): this
+        interpreter, the worker itself being in the `splat` env, or $SORTBOTS_SPLAT_GPU_PYTHON
+        when the worker is not. On the Jetson Thor the worker runs on the system python,
+        which has no torch, and the stages run in the Fixer container beside it
+        (scripts/splat_gpu.sh, 2026-12-12); a relative command is from the repo root."""
+        return shlex.split(os.environ.get("SORTBOTS_SPLAT_GPU_PYTHON", "")) or [sys.executable]
+
     def _default_train_argv(self, ds_dir: Path, job: Job) -> list[str]:
-        # sys.executable: the worker itself runs in the `splat` env.
-        argv = [sys.executable, str(HERE / "train.py"), str(ds_dir), str(job.dir)]
+        argv = [*self._gpu_python(), str(HERE / "train.py"), str(ds_dir), str(job.dir)]
         if job.iters:
             argv += ["--iters", str(job.iters)]
         return argv
 
     def _default_refine_argv(self, ds_dir: Path, job: Job) -> list[str]:
-        return [sys.executable, str(HERE / "refine.py"), str(ds_dir), str(job.dir)]
+        return [*self._gpu_python(), str(HERE / "refine.py"), str(ds_dir), str(job.dir)]
 
     def _default_fill_argv(self, ds_dir: Path, job: Job) -> list[str]:
-        return [sys.executable, str(HERE / "fill.py"), str(job.dir), "--dataset", str(ds_dir)]
+        return [*self._gpu_python(), str(HERE / "fill.py"), str(job.dir), "--dataset", str(ds_dir)]
 
     @staticmethod
     def _cleanup(job: Job, keep: bool) -> None:

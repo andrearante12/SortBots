@@ -81,9 +81,21 @@ cmd_install() {
   echo "[gen3c] installed on $HOST:~/$DIR/GEN3C"
 }
 
+# SORTBOTS_FIXER_HOST=local: this IS the container on the host (scripts/splat_gpu.sh runs
+# fill.py in it on the Jetson Thor, 2026-12-12), so there is nobody to ssh to and nothing
+# to copy: the clip is painted where it lies.
+cmd_run_local() {
+  local clip="$1" g="${SORTBOTS_GEN3C_DIR:-/work/GEN3C}" deps="${SORTBOTS_GEN3C_DEPS:-/work}"
+  [[ -f "$g/checkpoints/GEN3C-Cosmos-7B/model.pt" ]] || die "no GEN3C at $g (is this the fixer container?)" 3
+  (cd "$g" && PYTHONPATH="$deps/pydeps-gen3c:$g:$deps/pydeps" python3 "$REPO_ROOT/splat/gen3c_clip.py" "$clip" 2>&1 \
+      | tr '\r' '\n' | grep -v '^$' | tail -3; exit "${PIPESTATUS[0]}") || die "gen3c failed"
+  echo "[gen3c] $(find "$clip/frames" -maxdepth 1 -name '*.png' | wc -l) frames painted here"
+}
+
 cmd_run() {
   local clip="${1:-}"
   [[ -d "$clip/cond" && -d "$clip/mask" ]] || die "usage: gen3c.sh run CLIP_DIR (with cond/ and mask/)" 2
+  if [[ "$HOST" == "local" ]]; then cmd_run_local "$clip"; return; fi
   cmd_status >/dev/null || exit 3
   container_up || die "could not start the container on $HOST"
   local run="runs/gen3c-$(date -u +%Y%m%dT%H%M%SZ)-$$"
