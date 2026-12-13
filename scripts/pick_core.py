@@ -37,6 +37,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import pathlib
 import math
 import threading
 import time
@@ -255,6 +256,12 @@ UNLOAD_HIGH_ROLL = False
 # the table at that height, the wrist turned there, then straight down. One joint swing from the
 # basket to just over the pose cut through the table's edge (2026-12-12, servo 2 cut out).
 UNLOAD_OVER_M = 0.12
+# ...or the operator's own unload, replayed (configs/unload_motion.json, recorded 2026-12-12): its
+# lift relative to where the pick ended, its climb, wrist turn and reach out over the table as
+# recorded, at UNLOAD_REPLAY_MPS of magnet travel; then straight down onto the table pose, which
+# was set under the recording's end. The strain stop guards every move of it.
+UNLOAD_MOTION_FILE = "configs/unload_motion.json"
+UNLOAD_REPLAY_MPS = 0.06
 # table_align (not handeye's): before an Unload onto the taught table pose the base turns square to
 # the table's near edge and drives so the edge is table_edge_cm ahead of the arm's base: the pose
 # was taught from there. The edge: per TABLE_EDGE_BIN_M of sideways, the nearest point at the
@@ -2478,7 +2485,9 @@ class PickCore:
             # box went round close to the robot)
             if self.unloading:
                 roll_to = float(self.arm_q()[4])
-            if not self.turn_up_high(roll_to, carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
+            if self.unloading and self.unload_motion() is not None:
+                pass   # the replay (replay_unload) lifts and turns
+            elif not self.turn_up_high(roll_to, carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
                                     
                                      up_m=0.0 if table_back else CARRY_TURN_UP_M):
                 return False
@@ -2603,35 +2612,40 @@ class PickCore:
             # table_back_cm: the box brought up over the pose's height with the base backed off,
             # then driven in to it; up and out the same way after. Swung straight to the pose the
             # box caught the table's edge on the way (2026-12-12).
-            # high, out, turned, down (UNLOAD_OVER_M): the column over the hover, as far as it solves
-            up, seed = [], [path[0][1]]
-            for hh in np.arange(path[0][0] + 0.01, path[0][0] + UNLOAD_OVER_M + 1e-9, 0.01):
-                r = self._ik(kin, tool + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]), tilt_tol_deg=3.0, axis=axis)
-                if r is None:
-                    break
-                up.append((hh, r[0]))
-                seed = [r[0]]
-            q_top = up[-1][1] if up else path[0][1]
-            z_top = float(kin.tool_point(q_top, mm)[2])
-            log.info("unload: up to %.0f cm at the basket, out over the table, the wrist turned there, down %.0f cm",
-                     z_top * 100, (up[-1][0] - path[0][0]) * 100 if up else 0.0)
-            self.raise_to(z_top, quiet=True)
-            q_in = self.out_over(q_top) if table_hi is None else np.array([*q_top[:4], table_hi])
-            if not self.move_to(q_in, "MOVING", dps=carry_dps):
-                return False
-            if abs(float(q_in[4] - q_top[4])) > math.radians(2.0) and \
-                    not self.move_to(q_top, "MOVING", dps=LONG_EE_ROLL_DPS):
-                return False
-            if up and not self.move_path(up[::-1][1:] + [path[0]], "MOVING", DESCEND_MPS):
-                return False
-            # a free spot beside the last box (table_free_shift): strafed there while backed off
-            dy = st.get("table_dy") or 0.0
-            if dy:
-                log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
-                if not self.base.move_xy(0.0, dy, BASE_SPEED_MPS):
-                    st["flag"] = "ABORTED"
-                    self.say("ABORTED: base stopped", 1e9)
+            motion = self.unload_motion()
+            if motion is not None:
+                if not self.replay_unload(motion):
                     return False
+            else:
+                # high, out, turned, down (UNLOAD_OVER_M): the column over the hover, as far as it solves
+                up, seed = [], [path[0][1]]
+                for hh in np.arange(path[0][0] + 0.01, path[0][0] + UNLOAD_OVER_M + 1e-9, 0.01):
+                    r = self._ik(kin, tool + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]), tilt_tol_deg=3.0, axis=axis)
+                    if r is None:
+                        break
+                    up.append((hh, r[0]))
+                    seed = [r[0]]
+                q_top = up[-1][1] if up else path[0][1]
+                z_top = float(kin.tool_point(q_top, mm)[2])
+                log.info("unload: up to %.0f cm at the basket, out over the table, the wrist turned there, down %.0f cm",
+                         z_top * 100, (up[-1][0] - path[0][0]) * 100 if up else 0.0)
+                self.raise_to(z_top, quiet=True)
+                q_in = self.out_over(q_top) if table_hi is None else np.array([*q_top[:4], table_hi])
+                if not self.move_to(q_in, "MOVING", dps=carry_dps):
+                    return False
+                if abs(float(q_in[4] - q_top[4])) > math.radians(2.0) and \
+                        not self.move_to(q_top, "MOVING", dps=LONG_EE_ROLL_DPS):
+                    return False
+                if up and not self.move_path(up[::-1][1:] + [path[0]], "MOVING", DESCEND_MPS):
+                    return False
+                # a free spot beside the last box (table_free_shift): strafed there while backed off
+                dy = st.get("table_dy") or 0.0
+                if dy:
+                    log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
+                    if not self.base.move_xy(0.0, dy, BASE_SPEED_MPS):
+                        st["flag"] = "ABORTED"
+                        self.say("ABORTED: base stopped", 1e9)
+                        return False
             if table_back and not self.drive_base(table_back):
                 return False
             if np.max(np.abs(self.arm_q() - path[0][1])) > math.radians(2.0) and \
@@ -2675,6 +2689,28 @@ class PickCore:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
+
+    def unload_motion(self):
+        """UNLOAD_MOTION_FILE's recorded unload ({"lift_rel_deg": [...], "carry_deg": [...]}), or
+        None (no file, unreadable: the up/out carry)."""
+        import json as _json
+        f = pathlib.Path(__file__).resolve().parents[1] / UNLOAD_MOTION_FILE
+        try:
+            m = _json.loads(f.read_text())
+            return m if m.get("carry_deg") else None
+        except (OSError, ValueError):
+            return None
+
+    def replay_unload(self, m):
+        """The recorded unload from where the pick ended: its lift as offsets from here, then its
+        carry as recorded, each one continuous move. True if it got to the end."""
+        q0 = np.degrees(self.arm_q())
+        rel = [np.clip(np.radians(q0 + np.asarray(d, float)), self.lo, self.hi) for d in m.get("lift_rel_deg", [])]
+        ab = [np.radians(np.asarray(q, float)) for q in m["carry_deg"]]
+        log.info("unload: the recorded motion, %d lift and %d carry frames", len(rel), len(ab))
+        if rel and not self.move_path([(0.0, q) for q in rel], "LIFTING", UNLOAD_REPLAY_MPS):
+            return False
+        return self.move_path([(0.0, q) for q in ab], "MOVING", UNLOAD_REPLAY_MPS)
 
     def out_over(self, q_over):
         """Unload's reach out over the table: q_over's arm with the wrist roll it has now, so the
