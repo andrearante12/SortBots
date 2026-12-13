@@ -504,33 +504,24 @@
   @media (max-width: 760px) { #driveview .dv-help { display: none; } }
   /* The map's overlays say nothing about the camera picture. */
   #stage.driving #empty, #stage.driving #link-down { display: none !important; }
-  /* A splat is of a SAVED map, built after the run: it needs no robot online, and the
+  /* The reconstruction is of a SAVED map, built after the run: it needs no robot online, and the
      "waiting for the robots" card would wash over the whole scene (seen 2026-11-17). */
   #stage.splatting #empty, #stage.splatting #link-down { display: none !important; }
   #simview .note { position: absolute; left: 12px; bottom: 10px; font-size: .76rem; color: #8b95a0; background: rgba(10,12,16,.6); padding: 3px 8px; border-radius: 5px; }
   /* Sits on the always-dark 3D scene, so fixed colours rather than theme tokens. */
   #cloud .cloud-info { position: absolute; bottom: 14px; left: 14px; color: #8b95a0; font-size: .8rem; pointer-events: none; z-index: 1; }
-  /* Point cloud vs Gaussian splat (operator_splat.js). The bar is a work surface, so it
-     takes the theme; the message sits on the always-dark scene, so it doesn't. */
+  /* Point cloud vs Reconstruction. The bar is a work surface, so it takes the theme; the
+     messages sit on the always-dark scene, so they don't. */
   #cloud .cl-bar { top: 12px; left: 12px; right: 12px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 5px 8px; font-size: .84rem; z-index: 2; }
   #cloud .cl-bar .seg button { padding: 3px 12px; }
   #cloud .cl-bar select { padding: 3px 6px; max-width: 220px; }
-  #splat-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  #splat-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
-  #splat-hide { display: inline-flex; gap: 6px; }
-  #splat-hide[hidden] { display: none; }
-  #splat-hide .btn[aria-pressed="true"] { background: var(--accent, #f5a524); color: #111; border-color: transparent; }
-  #splat-status:empty, #splat-msg:empty { display: none; }
-  #splat-status { font-size: .8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-  #splat-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 32px; text-align: center; color: #8b95a0; font-size: .9rem; pointer-events: none; z-index: 1; }
-  #cloud canvas.splat-canvas { position: absolute; inset: 0; pointer-events: none; }
-  /* Behind the three.js canvas, in Drop point mode: #cloud isolates, so -1 is still over its own background. */
-  #cloud canvas.splat-canvas.backdrop { z-index: -1; }
-  /* Drop point mode (operator_droppoint.js): the model's controls in the bar, the confirm
+  /* Reconstruction mode (operator_droppoint.js): the model's controls in the bar, the confirm
      at the clicked surface, and a hint on the dark scene. */
   #drop3d-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   #drop3d-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
   #drop3d-nochairs-l { display: inline-flex; align-items: center; gap: 4px; font-size: .8rem; color: var(--muted); white-space: nowrap; }
+  #drop3d-startup { padding: 2px 7px; }
+  #drop3d-startup[aria-pressed="true"] { color: var(--accent, #f5a524); }
   #drop3d-voxel-l { display: inline-flex; align-items: center; gap: 4px; font-size: .8rem; color: var(--muted); white-space: nowrap; }
   #drop3d-voxel { width: 80px; }
   #drop3d-voxel-v { min-width: 3.6em; font-variant-numeric: tabular-nums; }
@@ -928,7 +919,7 @@
   <div id="mode-strip">
     <div class="seg" id="view" role="group" aria-label="Map view">
       <button data-v="2d" class="active" title="Occupancy map: tools, waypoints and routes">Map</button>
-      <button data-v="3d" title="The fleet's 3D point cloud (/fleet/recon_cloud), or a Gaussian splat of a saved map. Drag to orbit, scroll to zoom, right-drag to pan">3D cloud</button>
+      <button data-v="3d" title="The fleet's live 3D point cloud (/fleet/recon_cloud), or the reconstruction of a saved map to set drop points on. Drag to orbit, scroll to zoom, right-drag to pan">3D cloud</button>
       <button data-v="sim" hidden title="What Isaac Sim actually renders: one camera on the whole floor (configs/sim_view.yaml). Rendered only while this view is open, so it costs nothing otherwise">Sim</button>
       <button data-v="drive" hidden title="The real robot: its head camera, driving its base and pick and place from a gamepad (serve.py --drive, on the machine the robot is plugged into)">Robot</button>
     </div>
@@ -1060,49 +1051,32 @@
     <button type="button" class="layerbtn" data-layer="costmap" aria-pressed="false" title="Costmap: Nav2's local costmap (raw depth, people included), what the planner avoids right now. Violet: solid = obstacle, faint = keep-out margin">Costmap</button>
     <button type="button" class="layerbtn" data-layer="gcostmap" aria-pressed="false" title="Whole map: Nav2's global costmap, the whole map (a saved one on a read-only run) with its keep-out margins: everywhere the planner can and can't route. Needs navigation on; refreshed every 5 s">Whole map</button>
   </div>
-  <!-- The 3D view (operator_cloud.js): the live fused point cloud, or a Gaussian splat of
-       a SAVED map, trained after the run by the splat worker on the workstation's GPU
-       (operator_splat.js, splat/worker.py, scripts/splat.sh). -->
+  <!-- The 3D view (operator_cloud.js): the live fused point cloud, or the Reconstruction: a
+       voxel model of a SAVED map with its flat surfaces, built after the run by the worker
+       on the workstation (operator_droppoint.js, splat/worker.py), to set drop points on. -->
   <div id="cloud" hidden>
     <div class="cl-bar float" role="toolbar" aria-label="3D view">
       <div class="seg" id="cl-mode" role="group" aria-label="3D view mode">
         <button type="button" data-m="cloud" class="active" title="The fleet's live point cloud (/fleet/recon_cloud)">Point cloud</button>
-        <button type="button" data-m="splat" title="A photoreal Gaussian splat of a saved map, trained on the workstation's GPU after the run">Splat</button>
-        <button type="button" data-m="drop" title="A clean model of a saved map: click a table or shelf top to set a drop point for the selected robot">Drop point</button>
+        <button type="button" data-m="drop" title="A clean model of a saved map: click a table or shelf top to set a drop point for the selected robot">Reconstruction</button>
       </div>
       <span id="drop3d-ctl" hidden>
-        <select id="drop3d-pick" aria-label="Drop model to show" title="Finished drop models on the splat worker, newest first"></select>
-        <div class="seg" id="drop3d-look" role="group" aria-label="What the model is drawn as" hidden>
-          <button type="button" data-l="splat" class="active" title="The map's splat as the picture, with the drop surfaces over it">Splat</button>
-          <button type="button" data-l="voxels" title="The voxel model itself: what a drop point is checked against">Voxels</button>
-        </div>
+        <select id="drop3d-pick" aria-label="Map to show" title="The map to show: the newest reconstruction of each"></select>
+        <button type="button" class="btn small" id="drop3d-startup" aria-pressed="false" title="Open this map when the page starts (kept in this browser)">☆</button>
         <span class="sep" aria-hidden="true"></span>
-        <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a drop model from"></select>
+        <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a reconstruction from"></select>
         <label id="drop3d-nochairs-l" title="Offer only tops 0.6 m or more over the floor: chair seats (about 0.45 m) are left out, lab benches and tables (0.75 m and up) stay. Applies to the next Build"><input type="checkbox" id="drop3d-nochairs">No chairs</label>
         <label id="drop3d-voxel-l" title="Cube size of the next Build. Smaller: finer table edges, about 4 times the cubes for half the size, and far surfaces go speckled once a cube is smaller than the depth camera's error (a few cm at 3 to 5 m). The model shown is not changed until you press Build">Voxel <input type="range" id="drop3d-voxel" min="2" max="8" step="0.5" value="4"> <span id="drop3d-voxel-v">4 cm</span></label>
-        <button type="button" class="btn small" id="drop3d-build" title="Build a drop model from this saved map on the splat worker (about a minute, no GPU)">Build</button>
+        <button type="button" class="btn small" id="drop3d-build" title="Build a reconstruction of this saved map on the worker (about a minute, no GPU)">Build</button>
         <span class="sep" aria-hidden="true"></span>
         <button type="button" class="btn small" id="drop3d-wp" aria-pressed="false" title="Add a waypoint: click the floor where the robot should stand, drag to set its heading, then pick a nearby surface for it to place on">+ Waypoint</button>
         <button type="button" class="btn small" id="drop3d-pose" hidden aria-pressed="false" title="Set pose (real robot): tell a lost robot where it is. Press the floor where it really stands and drag the way it faces, or click the waypoint it is parked on">Set pose</button>
         <span id="drop3d-status"></span>
       </span>
-      <span id="splat-ctl" hidden>
-        <select id="splat-pick" aria-label="Splat to show" title="Finished splats on the splat worker, newest first"></select>
-        <div class="seg" id="splat-clean" role="group" aria-label="Splat cleanup" hidden>
-          <button type="button" data-c="clean" class="active" title="Floaters and fog removed: only gaussians on surfaces the map's depth confirms (splat/clean.py)">Clean</button>
-          <button type="button" data-c="raw" title="The splat as trained. Includes surfaces the depth camera missed (glass, shiny or far things), and the floaters">Raw</button>
-        </div>
-        <span id="splat-hide" role="group" aria-label="Hide a class of things" hidden></span>
-        <span class="sep" aria-hidden="true"></span>
-        <select id="splat-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a splat from"></select>
-        <button type="button" class="btn small" id="splat-build" title="Train a splat from this saved map on the workstation's GPU (a few minutes)">Build</button>
-      </span>
-      <span id="splat-status"></span>
     </div>
-    <div id="splat-msg"></div>
     <div id="drop3d-msg"></div>
     <div id="drop3d-hint" hidden>Click a highlighted surface to drop there · drag to orbit · right-drag to slide · scroll to zoom</div>
-    <!-- Drop point confirm (operator_droppoint.js): opens at the clicked surface. Same task
+    <!-- Drop confirm (operator_droppoint.js): opens at the clicked surface. Same task
          as the 2D map's Drop tool, so the same choice: which surface class to look for. -->
     <!-- Waypoint in 3D (operator_droppoint.js): the same waypoint list as the map's, plus an
          optional place on a nearby surface (maps_lib.validate_waypoints `place`). -->
@@ -1410,8 +1384,7 @@
 <!-- three.js + OrbitControls (vendored) for the 3D cloud view. -->
 <script src="vendor/three.min.js"></script>
 <script src="vendor/OrbitControls.js"></script>
-<!-- Splat renderer + controls for the 3D view; before operator_cloud.js, which uses it. -->
-<script src="operator_splat.js"></script>
+<!-- The 3D view's Reconstruction mode; before operator_cloud.js, which uses it. -->
 <script src="operator_droppoint.js"></script>
 <script src="operator_cloud.js"></script>
 <script src="operator_comms.js"></script>

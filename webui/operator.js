@@ -2927,7 +2927,7 @@
     setTool("select"); renderTasks();
     toast(`Drop on ${drop.cls} queued for ${nameOf(who)}`);
   });
-  // The 3D view's Drop point mode (operator_droppoint.js) sends the same drop task from a
+  // The 3D view's Reconstruction mode (operator_droppoint.js) sends the same drop task from a
   // clicked surface; this is all of the operator view it needs.
   const dropOps = {
     selected: () => selected,
@@ -4204,7 +4204,8 @@ const FROM_BASKET = "__basket__";
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
   refreshRoster(); loadWaypoints(); loadGateway(); loadSurfaceClasses(); pollSession(); loadVersion(); loadConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
-  // ?recon=splat (or =drop) is a link to the splat or the drop model (docs/real-robot.md), so it
+  // ?recon=drop is a link to the Reconstruction (docs/real-robot.md; ?recon=splat, the mode
+  // removed 2026-12-12, still lands there), so it
   // opens the 3D cloud tab whatever tab was last used; operator_cloud.js then picks the mode
   // inside it. Without this a remembered "sim" tab won and the link landed on "Simulation not
   // running" (2026-12-03). setView("3d") also keeps loadWaypoints' "sim" restore off: that one

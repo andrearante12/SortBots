@@ -12,6 +12,18 @@
 # resolve `workstation` alone.
 worker_url: http://workstation.tail0d28f9.ts.net:8082
 
+# What the operator view's Reconstruction offers, per platform (webui/serve.py hands this
+# console's own platform to the page with the worker URL). `maps`: only these, in this
+# order, in the model list and in Build; without it, every map the worker has a model of.
+# `default`: the map a browser opens on when nobody has pinned one there (the star beside
+# the list). A platform left out is unfiltered: sim offers whatever was built.
+# real, 2026-12-12: the worker also holds the sim warehouses and four takes of SEH 6040,
+# and a real console's list was 28 entries long. seh6040_4 is the take that is used.
+reconstruction:
+  real:
+    maps: [seh3040, seh5040, seh6040_4]
+    default: seh5040
+
 worker:
   port: 8082
   # Artifacts live outside the repo: a splat is 50-300 MB and must not become
