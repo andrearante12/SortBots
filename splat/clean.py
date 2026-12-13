@@ -93,6 +93,7 @@ DEFAULTS = {
     "outline_close_m": 0.6,  # the room's outline: the cubes' footprint, gaps this wide closed
     "floor_fill": True,
     "fill_cover": 0.70,     # a cell the floor gaussians hide less than this much of gets a patch
+    "floor_dark_frac": 0.25, # a floor gaussian darker than this much of the floor's median is a black spot: removed
     "fill_cell_m": 0.04,     # one patch per cell of this size
     "fill_alpha": 0.30,      # a floor gaussian this opaque lends a patch its height and colour
     "fill_reach_m": 1.5,     # no patch further than this from floor that was seen
@@ -521,6 +522,20 @@ def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | No
     keep = np.ones(len(splat), bool)
     for m in masks.values():
         keep &= m
+    # Black spots in the floor: opaque gaussians at the floor's height far darker than the
+    # floor is. The trainer leaves them where it had nothing better (seh5040, 2026-12-12:
+    # 2,979 of them, luminance 0, and the dark blotches all over the floor were these plus
+    # the patches that took their colour from them). They go, and the floor fill below
+    # paints what they leave. Only with the fill: without it they would leave holes.
+    n_dark = 0
+    if outline is not None and c["floor_fill"] and float(c["floor_dark_frac"]) > 0 and keep.any():
+        lum = splat["rgba"][:, :3].astype(np.float64).mean(axis=1)
+        at_floor = keep & (np.abs(splat["pos"][:, 2] - floor_z) <= 2 * float(c["floor_keep_m"])) \
+            & (splat["rgba"][:, 3] >= 255 * float(c["fill_alpha"]))
+        if at_floor.any():
+            dark = at_floor & (lum < float(c["floor_dark_frac"]) * np.median(lum[at_floor]))
+            n_dark = int(dark.sum())
+            keep &= ~dark
     out = splat[keep]
     summary = {
         "gaussians": int(len(splat)),
@@ -531,6 +546,8 @@ def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | No
         "top_patches": 0,
         "tops_filled": 0,
     }
+    if n_dark:
+        summary["floor_dark"] = n_dark
     if outline is not None and c["floor_fill"] and len(out):
         patches = floor_patches(out, outline, floor_z, c)
         summary["floor_patches"] = int(len(patches))

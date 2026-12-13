@@ -480,3 +480,20 @@ def test_a_floor_of_faint_gaussians_is_patched():
     # ...and eight such in a cell hide enough between them
     out, s = C.clean(np.concatenate([faint] * 8 + [gaussian(at[0], alpha=200)]), (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, None)
     assert s["floor_patches"] == 0
+
+
+def test_black_spots_in_the_floor_are_removed_and_painted_over():
+    # seh5040 (2026-12-12): opaque black gaussians at the floor's height, and the floor
+    # patches beside them took their colour
+    ix, iy = np.meshgrid(np.arange(25), np.arange(25))
+    at = [((a + 0.5) * VOXEL, (b + 0.5) * VOXEL, 0.0) for a, b in zip(ix.ravel(), iy.ravel())]
+    floor = np.concatenate([gaussian(p, scale=(0.02, 0.02, 0.002)) for p in at])   # each covers its own cell
+    black = np.arange(len(floor)) % 7 == 0
+    floor["rgba"][black, :3] = 0
+    out, s = C.clean(floor, (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, None)
+    assert s["floor_dark"] == int(black.sum()) and s["kept"] == int((~black).sum())
+    assert s["floor_patches"] == int(black.sum())
+    assert (out["rgba"][:, :3] == 120).all()                       # the floor's own colour everywhere
+    # not without the fill: they would leave holes
+    out, s = C.clean(floor, (floor_cubes() + 0.5) * VOXEL, FLOOR_Z, NO_FILL)
+    assert "floor_dark" not in s and len(out) == len(floor)
