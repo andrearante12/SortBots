@@ -3784,8 +3784,16 @@ class PickCore:
             queued = tuple(i for i in left if st["boxes"].get(i) == "next")
             if not queued:
                 queued = self.quick_look(left)
-                if not queued:
+            if not queued:
+                # a full head sweep for the rest: one in view at the start meant no sweep then, and
+                # the other box, never seen, ended the run after one (twice, 2026-12-12)
+                st["state"], st["plan"], st["visible"] = "lock", None, {}
+                self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
+                self.head_goal = self.head_now()
+                if not self.find_marker(search=True) or self.abort.is_set():
+                    log.info("pick: placed %s; no other box found in a sweep", ", ".join(map(str, done)))
                     break
+                queued = (self.marker_id,)
             self.say(f"placed marker {done[-1]}; next: marker {', '.join(map(str, queued))}", 8.0)
             self.find_ids, self.marker_id = (queued if len(queued) > 1 else None), queued[0]
             st["state"], st["plan"], st["visible"] = "lock", None, {}
