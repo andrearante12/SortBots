@@ -141,7 +141,12 @@ pick:
   # Aim correction along the line from the arm's base through the target, + = away from the
   # robot. handeye's +1 mm landed ~2 mm short on the first ROS picks (2026-11-16): +3. Still
   # ~1 mm short on the high-box picks (2026-11-20): +4, and a +4 pick still failed short: +7.
-  radial_mm: 7.0
+  # arm_end_v9, a top face in the basket (the unload): a touch sample there put the real magnet
+  # 13 mm further out, 11 mm left and 15 mm lower than the model, the press went too deep and missed
+  # the disc (2026-12-12; one sample, 21 cm up the error is the other way). Was radial 7.
+  radial_mm: -13.0
+  top_left_mm: -11.0
+  top_up_mm: 15.0
   # Unload sets the package down on a free spot of the table the head camera finds
   # (scripts/surface_spot.py), no markers at the table; the taught table pose only if no table is
   # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
