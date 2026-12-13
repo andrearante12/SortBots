@@ -1380,7 +1380,7 @@ class PickCore:
                 return False
         return self.move_to(rest, label, dps=min(dps, LONG_EE_REST_DPS))
 
-    def turn_up_high(self, roll, dps, tilt=True):
+    def turn_up_high(self, roll, dps, tilt=True, up_m=CARRY_TURN_UP_M):
         """The carry's wrist turn to `roll` (the place pose's), with the off-axis effector: the box
         raised up to CARRY_TURN_UP_M first and the turn made up there, out from the body, checked
         a step at a time like move_to_rest's. Via rest, the wrist went -87 (the side pick) up to
@@ -1408,7 +1408,8 @@ class PickCore:
             if not self.move_to(q_t, "MOVING", dps=min(dps, LONG_EE_ROLL_DPS)):
                 return False
         else:
-            self.raise_to(z0 + CARRY_TURN_UP_M, quiet=True)
+            if up_m > 0.0:
+                self.raise_to(z0 + up_m, quiet=True)
         q = self.arm_q()
         if clips(q):
             self.say("NOT carrying: turning the wrist to the place's angle here would put the magnet plate into "
@@ -2252,12 +2253,25 @@ class PickCore:
         # off the magnet (2026-12-12, the operator's order).
         if self.unloading and self.base is not None and cfg.table_back_cm:
             table_back = cfg.table_back_cm / 100.0
-            log.info("unload: base back %.0f cm, arm up, wrist turned, then in to the table pose", table_back * 100)
-            if not self.drive_base(-table_back):
+            log.info("unload: base back %.0f cm while the arm goes up, wrist turned, then in to the table pose",
+                     table_back * 100)
+            # both at once (asked for 2026-12-12): the base on its own thread, the arm here
+            import threading
+            res = {}
+            th = threading.Thread(target=lambda: res.update(ok=bool(self.base.move(-table_back, BASE_SPEED_MPS))),
+                                  daemon=True)
+            th.start()
+            if self.long_ee():
+                self.raise_to(float(self.kin.tool_point(self.arm_q(), mm)[2]) + CARRY_TURN_UP_M, quiet=True)
+            th.join()
+            if not res.get("ok"):
+                st["flag"] = "ABORTED"
+                self.say("ABORTED: base stopped", 1e9)
                 return False
         if self.long_ee():
             # Not via rest: up, the wrist turned to the place's roll out there, then straight over
-            if not self.turn_up_high(float(q_pl[4]), carry_dps, tilt=not table_back):
+            if not self.turn_up_high(float(q_pl[4]), carry_dps, tilt=not table_back,
+                                     up_m=0.0 if table_back else CARRY_TURN_UP_M):
                 return False
         elif st["rest_q"] is not None and not self.move_to_rest(carry_dps):
             return False
