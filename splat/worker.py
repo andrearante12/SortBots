@@ -38,7 +38,7 @@ HTTP (default :8082):
   GET  /api/jobs                    newest first
   GET  /api/jobs/<id>               one job
   GET  /api/jobs/<id>/log?offset=N  log tail, same shape as serve.py's session log
-  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?, mask?, min_height?, fill?, hide?}
+  POST /api/jobs                    {map, source?="local", kind?="splat"|"drop", iters?, force?, refine?, mask?, min_height?, voxel_m?, fill?, hide?}
   POST /api/jobs/<id>/cancel
   GET  /api/splats                  finished models, newest first
   GET  /splats/<map>/<job|latest>.splat
@@ -97,6 +97,10 @@ KINDS = ("splat", "drop")
 # pass the 0.30 default, lab benches are 0.75-0.9 m. Height is enough for that room, and unlike
 # the mover masks (mask) it doesn't eat the bench edge behind every chair.
 MIN_HEIGHT_RANGE = (0.1, 1.5)
+# A job's own cube size (m), over drop.voxel_m: the Drop point view's Voxel slider. Under 2 cm
+# the D435's depth noise at 3-5 m is bigger than a cube (speckle, holes, 8x the cubes for half
+# the size); over 8 cm a table edge is a guess.
+VOXEL_RANGE = (0.02, 0.08)
 MAX_BODY_BYTES = 64 * 1024
 MAX_LOG_CHUNK = 64 * 1024
 
@@ -232,6 +236,7 @@ class Job:
                  force: bool, job_id: str | None = None, kind: str = "splat",
                  refine: bool | None = None, mask: bool | None = None,
                  min_height: float | None = None,
+                 voxel_m: float | None = None,
                  fill: bool | None = None,
                  hide: bool | None = None):
         self.id = job_id or f"{map_name}-{utcstamp()}"
@@ -243,6 +248,7 @@ class Job:
         self.refine = refine            # None: as configs/splat.yaml refine.enabled says
         self.mask = mask                # None: as mask.enabled says
         self.min_height = min_height    # None: as drop.min_height says (MIN_HEIGHT_RANGE)
+        self.voxel_m = voxel_m          # None: as drop.voxel_m says (VOXEL_RANGE)
         self.fill = fill                # None: as fill.enabled says
         self.hide = hide                # None: as hide.enabled says
         self.dir = root / map_name / self.id
@@ -264,7 +270,7 @@ class Job:
             "state": self.state,
             "error": self.error, "created": self.created, "finished": self.finished,
             "iters": self.iters, "result": self.result, "refine": self.refine, "mask": self.mask,
-            "min_height": self.min_height,
+            "min_height": self.min_height, "voxel_m": self.voxel_m,
             "fill": self.fill, "hide": self.hide,
         }
         prog = self.dir / "progress.json"
@@ -326,6 +332,7 @@ class Worker:
             j.finished = d.get("finished")
             j.result = d.get("result") or {}
             j.min_height = d.get("min_height")
+            j.voxel_m = d.get("voxel_m")
             j.state = d.get("state", "failed")
             j.error = d.get("error")
             if j.state not in TERMINAL:
@@ -336,7 +343,8 @@ class Worker:
     # -- API -------------------------------------------------------------
 
     def submit(self, map_name, source="local", iters=None, force=False, kind="splat",
-               refine=None, mask=None, min_height=None, fill=None, hide=None) -> Job:
+               refine=None, mask=None, min_height=None, fill=None, hide=None,
+               voxel_m=None) -> Job:
 
 
         if not isinstance(map_name, str) or not NAME_RX.match(map_name):
@@ -357,6 +365,12 @@ class Worker:
                     or not (lo <= min_height <= hi):
                 raise JobError(f"min_height must be a number of metres in [{lo}, {hi}]")
             min_height = float(min_height)
+        if voxel_m is not None:
+            lo, hi = VOXEL_RANGE
+            if isinstance(voxel_m, bool) or not isinstance(voxel_m, (int, float)) \
+                    or not (lo <= voxel_m <= hi):
+                raise JobError(f"voxel_m must be a number of metres in [{lo}, {hi}]")
+            voxel_m = float(voxel_m)
         if fill is not None and not isinstance(fill, bool):
             raise JobError("fill must be true or false")
         if hide is not None and not isinstance(hide, bool):
@@ -366,11 +380,11 @@ class Worker:
                 if j is not None and j.map == map_name and j.source == source and j.kind == kind:
                     raise JobError(f"{map_name} is already queued or building ({j.id})")
             job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask,
-                      min_height=min_height, fill=fill, hide=hide)
+                      min_height=min_height, fill=fill, hide=hide, voxel_m=voxel_m)
             while job.id in self.jobs:   # two submits in the same second
                 time.sleep(1.0)
                 job = Job(self.root, map_name, source, iters, bool(force), kind=kind, refine=refine, mask=mask,
-                      min_height=min_height, fill=fill, hide=hide)
+                      min_height=min_height, fill=fill, hide=hide, voxel_m=voxel_m)
             self.jobs[job.id] = job
             self.queue.append(job)
             job.persist()
@@ -469,7 +483,7 @@ class Worker:
                 continue
             out.append({"map": j.map, "job": j.id, "source": j.source, "kind": j.kind,
                         "finished": j.finished, "count": d.get("count"),
-                        "surfaces": len(d.get("surfaces") or []),
+                        "surfaces": len(d.get("surfaces") or []), "voxel": d.get("voxel"),
                         "url": f"/drops/{j.map}/{j.id}.json"})
         return out
 
@@ -646,6 +660,9 @@ class Worker:
         if job.min_height is not None:
             drop_cfg["min_height"] = job.min_height
             log(f"  tops only from {job.min_height:.2f} m up (this job's min_height)")
+        if job.voxel_m is not None:
+            drop_cfg["voxel_m"] = job.voxel_m
+            log(f"  {job.voxel_m * 100:g} cm cubes (this job's voxel_m)")
         with_splat = drop_cfg.pop("with_splat", True)
         splat_poses = drop_cfg.pop("splat_poses", True)
         if job.kind == "drop" or with_splat:
@@ -900,7 +917,8 @@ class Handler(BaseHTTPRequestHandler):
                 job = WORKER.submit(body.get("map"), body.get("source") or "local",
                                     body.get("iters"), bool(body.get("force")),
                                     body.get("kind") or "splat", body.get("refine"),
-                                    body.get("mask"), body.get("min_height"), body.get("fill"), body.get("hide"))
+                                    body.get("mask"), body.get("min_height"), body.get("fill"), body.get("hide"),
+                                    body.get("voxel_m"))
             except JobError as e:
                 self._error(400, str(e))
                 return

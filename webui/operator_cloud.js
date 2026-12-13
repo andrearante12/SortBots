@@ -117,7 +117,7 @@
     if (window.sortbotsDrop && $("#drop3d-ctl")) {
       drop = window.sortbotsDrop.createPanel(
         { THREE, scene, camera, controls, canvas: renderer.domElement, renderer },
-        { ctl: $("#drop3d-ctl"), pick: $("#drop3d-pick"), look: $("#drop3d-look"), mapSel: $("#drop3d-map"), build: $("#drop3d-build"), noChairs: $("#drop3d-nochairs"),
+        { ctl: $("#drop3d-ctl"), pick: $("#drop3d-pick"), look: $("#drop3d-look"), mapSel: $("#drop3d-map"), build: $("#drop3d-build"), noChairs: $("#drop3d-nochairs"), voxel: $("#drop3d-voxel"), voxelV: $("#drop3d-voxel-v"),
           status: $("#drop3d-status"), msg: $("#drop3d-msg"), hint: $("#drop3d-hint"),
           pop: $("#drop3d-pop"), popAt: $("#drop3d-at"), popCls: $("#drop3d-cls"), popWho: $("#drop3d-who"),
           popGo: $("#drop3d-go"), popCancel: $("#drop3d-cancel"),

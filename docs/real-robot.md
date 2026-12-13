@@ -816,6 +816,12 @@ The model comes from a `kind: "drop"` job: **Build** in the Drop point bar, or
 GPU, no Isaac wait. A splat job builds one too (`configs/splat.yaml` `drop.with_splat`).
 `?recon=drop` opens straight into this mode.
 
+**Voxel** in the bar is the cube size of the next Build, 2 to 8 cm (4 by default; a job's
+`voxel_m`, over `drop.voxel_m`). Smaller cubes make a table edge a finer staircase, not a
+straight line, at about four times the cubes for half the size; under the depth camera's
+error (a few cm at 3 to 5 m) the far surfaces go speckled. Each model in the list shows the
+size it was built at.
+
 **Measured** (RTX 4070 Laptop, 2026-12-03): `warehouse`, 1,160 keyframes: 17 s for the model
 (65 s for the job with extraction), 476 k voxels (4.8 MB), 93 surfaces at the shelf levels
 (0.20, 0.64, 0.96, 1.08 m ...). `fleet_warehouse_test`: 1.3 s, 71 k voxels, 11 surfaces. The

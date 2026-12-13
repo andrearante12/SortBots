@@ -429,6 +429,23 @@ def test_drop_job_min_height_overrides_the_config(env, monkeypatch):
     assert job.to_dict()["min_height"] == 0.6
     assert env["make"]().jobs[job.id].min_height == 0.6
 
+
+def test_drop_job_voxel_size_overrides_the_config(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["drop"] = {"voxel_m": 0.04}
+    w = env["make"](isaac=lambda: True)
+    for bad in (0.01, 0.2, "0.03", True):
+        with pytest.raises(W.JobError):
+            w.submit("warehouse", kind="drop", voxel_m=bad)
+    w.submit("warehouse", kind="drop", voxel_m=0.03)
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert calls == [{"voxel_m": 0.03}]
+    assert job.to_dict()["voxel_m"] == 0.03
+    assert env["make"]().jobs[job.id].voxel_m == 0.03
+
 def test_splat_job_builds_a_drop_model_too(env, monkeypatch):
     calls = []
     fake_dropmodel(monkeypatch, calls)

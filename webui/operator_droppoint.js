@@ -40,6 +40,12 @@
   // MIN_HEIGHT_RANGE). Chair seats sit 0.43-0.55 m, lab benches 0.75-0.9 m (seh5040, 2026-12-08).
   const NO_CHAIRS_MIN_HEIGHT = 0.6;
   const NO_CHAIRS_KEY = "sortbots.dropNoChairs";
+  // The Voxel slider: the next Build's cube size in cm (splat/worker.py VOXEL_RANGE holds the
+  // limits; the slider's own min/max in operator.html repeat them). The model is cut into
+  // cubes on the worker from the keyframes' depth, so a new size is a rebuild (about a
+  // minute), not a redraw.
+  const VOXEL_KEY = "sortbots.dropVoxelCm";
+  const voxelCm = (ui) => (ui.voxel ? Math.min(8, Math.max(2, Number(ui.voxel.value) || 4)) : null);
   const TERMINAL = ["done", "failed", "cancelled"];
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
   const SURF = 0x2bb3a3, SURF_HOVER = 0x6ff2df; // teal on the dark scene, brighter under the pointer
@@ -243,7 +249,9 @@
       for (const d of drops) {
         const o = document.createElement("option");
         o.value = d.url; o.dataset.map = d.map;
-        o.textContent = `${d.map} · ${plural(d.surfaces, "surface")}`;
+        // The cube size too: two builds of one map differ by nothing else you can read here.
+        const cm = d.voxel ? ` · ${+(d.voxel * 100).toFixed(1)} cm` : "";
+        o.textContent = `${d.map} · ${plural(d.surfaces, "surface")}${cm}`;
         o.title = `${d.job} · ${(d.count || 0).toLocaleString()} voxels · from ${d.source}`;
         ui.pick.appendChild(o);
       }
@@ -967,16 +975,18 @@
       const map = ui.mapSel.value;
       if (!map) return;
       const noChairs = !!(ui.noChairs && ui.noChairs.checked);
+      const cm = voxelCm(ui);
       ui.build.disabled = true;
       try {
         const base = await hooks.workerUrl();
         const job = await (await wfetch("/api/jobs", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ map, source: hooks.sourceFor(base), kind: "drop",
-            ...(noChairs ? { min_height: NO_CHAIRS_MIN_HEIGHT } : {}) }),
+            ...(noChairs ? { min_height: NO_CHAIRS_MIN_HEIGHT } : {}),
+            ...(cm != null ? { voxel_m: cm / 100 } : {}) }),
         })).json();
         seen.set(job.id, job.state);
-        status(`${map}: queued${noChairs ? ", no chairs" : ""}`);
+        status(`${map}: queued${noChairs ? ", no chairs" : ""}${cm != null ? `, ${cm} cm cubes` : ""}`);
       } catch (e) {
         status("build refused", String(e.message || e));
       } finally {
@@ -989,6 +999,16 @@
       try { ui.noChairs.checked = localStorage.getItem(NO_CHAIRS_KEY) === "1"; } catch (e) { /* private mode */ }
       ui.noChairs.addEventListener("change", () => {
         try { localStorage.setItem(NO_CHAIRS_KEY, ui.noChairs.checked ? "1" : "0"); } catch (e) { /* private mode */ }
+      });
+    }
+
+    if (ui.voxel) {
+      const showCm = () => { if (ui.voxelV) ui.voxelV.textContent = `${voxelCm(ui)} cm`; };
+      try { const v = Number(localStorage.getItem(VOXEL_KEY)); if (v >= 2 && v <= 8) ui.voxel.value = String(v); } catch (e) { /* private mode */ }
+      showCm();
+      ui.voxel.addEventListener("input", () => {
+        showCm();
+        try { localStorage.setItem(VOXEL_KEY, String(voxelCm(ui))); } catch (e) { /* private mode */ }
       });
     }
 
