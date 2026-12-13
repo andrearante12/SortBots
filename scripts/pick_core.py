@@ -236,6 +236,13 @@ PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means 
 # place pose's magnet less PLACE_DEPTH_BELOW_M is a box (the place pose holds a box's side face
 # at about its middle, so the floor is half a box below it and a box's top well above).
 PLACE_DEPTH_R_M = 0.035
+# table_free_shift (not handeye's): an Unload onto the taught table pose takes the first free one
+# of "here", table_spot_shift_cm left, and right, the base strafed there with the box held up. A
+# spot is read from depth this far round where the box would land, TABLE_BOX_AHEAD_M past the
+# plate; taken with over TABLE_TAKEN_FRAC of its points TABLE_UP_M over the table (the 20th
+# percentile height round the spots), off the table with under TABLE_ON_FRAC at the table's height.
+TABLE_BOX_AHEAD_M, TABLE_SPOT_R_M, TABLE_UP_M = 0.05, 0.04, 0.03
+TABLE_TAKEN_FRAC, TABLE_ON_FRAC = 0.3, 0.5
 PLACE_DEPTH_BELOW_M = 0.01
 PLACE_DEPTH_FRAC = 0.4
 # ...or the top of what stands there (90th percentile) this far up from the place pose's magnet or
@@ -330,6 +337,7 @@ class PickConfig:
     radial_mm: float = 1.0
     top_left_mm: float = 0.0   # not handeye's: a top face's target this far left (seen from the arm)...
     top_up_mm: float = 0.0     # ...and this far higher (a box in the basket, arm_end_v9: 2026-12-12)
+    table_spot_shift_cm: float = 0.0   # table_free_shift's spots either side; 0: the taught pose only
     table_back_cm: float = 0.0   # not handeye's: unload onto the table pose from this far back (base), then in
     # not handeye's: [x_cm, y_cm, roll_deg, radial_mm, left_mm, up_mm] rows, each measured by touch
     # samples about that point at that roll; a top face takes the nearest row's roll and aim
@@ -2532,6 +2540,14 @@ class PickCore:
             q_in = path[0][1] if table_hi is None else np.array([*path[0][1][:4], table_hi])
             if not self.move_to(q_in, "MOVING", dps=carry_dps):
                 return False
+            # a free spot beside the last box (table_free_shift): strafed there while backed off
+            dy = st.get("table_dy") or 0.0
+            if dy:
+                log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
+                if not self.base.move_xy(0.0, dy, BASE_SPEED_MPS):
+                    st["flag"] = "ABORTED"
+                    self.say("ABORTED: base stopped", 1e9)
+                    return False
             if table_back and not self.drive_base(table_back):
                 return False
             if table_hi is not None and not self.move_to(path[0][1], "MOVING", dps=LONG_EE_ROLL_DPS):
@@ -2574,6 +2590,56 @@ class PickCore:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
+
+    def table_free_shift(self):
+        """Before an Unload onto the taught table pose: the head on where its box would land, depth
+        read at "here" and table_spot_shift_cm left and right of it. -> the first free one's
+        sideways shift (m, + left: the base strafes that far), None when none is, 0.0 when it
+        can't tell (no camera, no depth, too few table points): the taught pose, as before."""
+        st, cfg, kin, mm = self.st, self.cfg, self.kin, self.hc.magnet_m
+        q = st["table_q"]
+        tool = kin.tool_point(q, mm)
+        ax = kin.flange(q)[:3, 2]
+        fwd = -ax[:2] / max(1e-6, float(np.linalg.norm(ax[:2])))   # the plate faces the box
+        centre = tool[:2] + fwd * TABLE_BOX_AHEAD_M
+        sh = cfg.table_spot_shift_cm / 100.0
+        back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
+        if self.cam is None or not self.move_head(*self.aim_head_at(np.array([*centre, tool[2] - 0.05]))):
+            return 0.0
+        try:
+            self.clock.sleep(0.5)   # the frames from mid-turn carry the old head angle
+            fr = self.cam.latest()
+        finally:
+            self.move_head(*back)
+        if fr is None or fr.get("depth") is None or fr.get("head_deg") is None:
+            log.info("table spots: no depth frame: the taught pose")
+            return 0.0
+        d, K = np.asarray(fr["depth"], float), np.asarray(fr["K"], float)
+        vs, us = np.mgrid[0:d.shape[0]:4, 0:d.shape[1]:4]
+        z = d[vs, us]
+        ok = (z > 0.1) & (z < 1.5)
+        u, v, z = us[ok], vs[ok], z[ok]
+        T = self.hc.matrix(*fr["head_deg"])
+        P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
+        win = P[(np.abs(P[:, 0] - centre[0]) < 0.15) & (np.abs(P[:, 1] - centre[1]) < sh + 0.10)
+                & (P[:, 2] > tool[2] - 0.25) & (P[:, 2] < tool[2] + 0.05)]
+        if len(win) < 100:
+            log.info("table spots: %d table points in view: the taught pose", len(win))
+            return 0.0
+        table = float(np.percentile(win[:, 2], 20))
+        words, free = [], None
+        for dy, name in ((0.0, "here"), (sh, "left"), (-sh, "right")):
+            h = win[np.linalg.norm(win[:, :2] - (centre + [0.0, dy]), axis=1) < TABLE_SPOT_R_M, 2] - table
+            if len(h) < 30:
+                words.append(f"{name} unseen")
+                continue
+            up, on = float(np.mean(h > TABLE_UP_M)), float(np.mean(np.abs(h) < 0.02))
+            state = "taken" if up > TABLE_TAKEN_FRAC else "off the table" if on < TABLE_ON_FRAC else "free"
+            words.append(f"{name} {state} ({up:.0%} up)")
+            if state == "free" and free is None:
+                free = dy
+        log.info("table spots: table %.1f cm up; %s", table * 100, ", ".join(words))
+        return free
 
     def look_in_basket(self, q_pl):
         """Not handeye's (place_look): with the package lifted, the arm is out over the pick, clear
@@ -3558,6 +3624,20 @@ class PickCore:
             _FILLED_SPOTS.clear()
         # the table first, the arm at rest and nothing held: a refusal leaves the box in the body
         drop = look is not None
+        st["table_dy"] = 0.0
+        if (not drop and cfg.unload_target == "table_q" and cfg.table_spot_shift_cm and st["table_q"] is not None
+                and getattr(self.base, "move_xy", None) is not None):
+            if not st["arm_held"]:
+                self.hold(True)
+            if st["rest_q"] is not None and np.max(np.abs(self.arm_q() - st["rest_q"])) > math.radians(3) \
+                    and not self.go_rest():
+                return "failed"
+            dy = self.table_free_shift()
+            if dy is None:
+                self.say(f"NOT unloading: the table is taken here and {cfg.table_spot_shift_cm:.0f} cm either side: "
+                         "move the robot along the table, or clear it", 20.0)
+                return "failed"
+            st["table_dy"] = dy
         if cfg.unload_target == "free_spot" or drop:
             if not st["arm_held"]:
                 self.hold(True)
