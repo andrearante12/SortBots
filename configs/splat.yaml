@@ -6,11 +6,15 @@
 # .splat straight from here (CORS), so on the robot this must be the
 # WORKSTATION's tailnet name, not localhost — the Jetson never stores or serves
 # a splat. Override per page load with ?splat_worker=http://host:8082.
-# The team's worker is the RTX 4070 laptop (`workstation` on the tailnet), so a
-# Jetson-served page reaches it from any browser on the tailnet. The MagicDNS
+# The team's worker is the Jetson Thor (`thor` on the tailnet) from 2026-12-12; before
+# that the RTX 4070 laptop (`workstation`). On Thor it runs on the system python3
+# (numpy, scipy, yaml, PIL, cv2: all a `kind: drop` job needs, and those are what the
+# operator view's Reconstruction is built from); splat TRAINING is not set up there, so
+# `scripts/splat.sh build` of a splat still wants a machine with the splat env.
+# A Jetson-served page reaches it from any browser on the tailnet. The MagicDNS
 # FQDN, not the bare name: a browser outside the tailnet's search domain can't
-# resolve `workstation` alone.
-worker_url: http://workstation.tail0d28f9.ts.net:8082
+# resolve `thor` alone.
+worker_url: http://thor.tail0d28f9.ts.net:8082
 
 # What the operator view's Reconstruction offers, per platform (webui/serve.py hands this
 # console's own platform to the page with the worker URL). `maps`: only these, in this

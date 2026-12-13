@@ -558,7 +558,9 @@ with no stored
 features, comes out unchanged. Not yet measured: a splat trained on realigned poses.
 
 **The real robot.** Save the map on the Jetson as usual. `worker_url` points at the team's
-worker, the RTX 4070 laptop: `http://workstation.tail0d28f9.ts.net:8082`. So the Jetson's
+worker, the Jetson Thor from 2026-12-12: `http://thor.tail0d28f9.ts.net:8082` (the RTX 4070
+laptop, `workstation`, before that; Thor's worker builds reconstructions, `kind: drop`,
+on its system python3, and has no splat training env). So the Jetson's
 operator view reaches it from any browser on the tailnet, and **Build** sends the Jetson's
 address as the source, so the worker pulls the DB over the tailnet
 (`GET /api/maps/<name>/db`, sha256-checked). For a different worker, set
