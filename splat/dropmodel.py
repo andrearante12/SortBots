@@ -68,6 +68,14 @@ DEFAULTS = {
     "flat_tol": 0.06,       # m: a sheet thicker than this is not one flat top
     "min_area": 0.12,       # m^2 (~35 x 35 cm): a package and room to miss by
     "solid_m": 0.12,        # a top must survive losing this much off every edge (strips don't)
+    # ...and what survived then takes back the flat cells within this of it. solid_m decides
+    # WHETHER there is a top; it must not also decide its outline. A bench with a keyboard
+    # and a monitor on it is a wide top with notches, and shaving 12 cm off every notch and
+    # giving back only what a square can left clearly flat bench unmarked: seh5040,
+    # 2026-12-12, 5.5 of 11.1 m2 of clear table-height top marked; 7.2 with this, the same
+    # 10 tops. Bounded, not the whole connected flat band: unbounded it ran out along
+    # every ledge and cable tray the bench touches. 0 turns it off.
+    "regrow_m": 0.24,
     "stack_m": 0.30,        # two tops over the same spot closer than this in height are one
     # The biggest N. A cluttered room has a hundred small flat things (chair seats, box
     # lids, the top of a monitor); offered all at once they bury the tables.
@@ -271,6 +279,11 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
                                           iterations=solid)[solid + 1:-solid - 1, solid + 1:-solid - 1]
             if core.sum() < min_cells:
                 continue
+            # The flat cells around what survived (DEFAULTS regrow_m): only through cells
+            # of this band's own closed top, so never over an edge or onto what stands on it.
+            grow = int(round(c.get("regrow_m", 0.0) / voxel))
+            if grow > 0:
+                core = ndimage.binary_dilation(core, np.ones((3, 3), bool), iterations=grow, mask=cells2)
             cells2 = core
             m = m & core
             if not m.any():

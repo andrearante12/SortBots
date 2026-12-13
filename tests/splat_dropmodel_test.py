@@ -243,6 +243,19 @@ def test_a_table_with_something_on_it_is_still_a_surface():
     assert sum(s["area_m2"] for s in out if s["height"] > 0.9) < 0.3     # the box's slope is not a table
 
 
+def test_a_top_with_a_notch_keeps_the_flat_part_beside_it():
+    # seh5040 (2026-12-12): clearly flat bench beside a keyboard was left unmarked, because
+    # the 12 cm shaved off every edge came back only where a square fits
+    floor = slab(-10, 60, -10, 50, 0)
+    top = slab(0, 30, 0, 20, 20)                                   # 1.2 x 0.8 m
+    tongue = slab(30, 34, 8, 12, 20)                               # a 16 x 16 cm corner sticking out
+    cubes = np.concatenate([floor, top, tongue, *[legs(x, y, 20) for x in (0, 29) for y in (0, 19)]])
+    cells = lambda c: {tuple(ij) for s in D.find_surfaces(cubes, 0.04, 0, c, log=lambda m: None) for ij in s["cells"]}
+    off, on = cells({**D.DEFAULTS, "regrow_m": 0.0}), cells({**D.DEFAULTS})
+    assert (32, 10) not in off and (32, 10) in on
+    assert off < on and all(0 <= i < 34 and 0 <= j < 20 for i, j in on)    # never past the top's own cells
+
+
 def test_a_strip_is_not_a_surface_and_only_the_biggest_are_kept():
     floor = slab(-10, 120, -10, 40, 0)
     strip = np.concatenate([slab(0, 60, 0, 2, 20), legs(0, 0, 20), legs(59, 1, 20)])    # 2.4 m x 8 cm: 0.19 m2
