@@ -2916,13 +2916,17 @@ class PickCore:
         try:
             # a frame whose head angle is the aim's: 0.5 s after the head swung over from the basket
             # one still carried the basket's, every spot "unseen" (2026-12-12)
+            # A frame's head_deg is the head's LAST READING (RosCamera): read it here, or a frame of
+            # the table carried the basket's angle and every spot read "unseen" (2026-12-12)
             self.clock.sleep(0.5)
+            self.head_now()
             fr = self.cam.latest()
             t_end = self.clock.monotonic() + 3.0
             while (fr is None or fr.get("head_deg") is None
                    or max(abs(fr["head_deg"][0] - aim[0]), abs(fr["head_deg"][1] - aim[1])) > 3.0) \
                     and self.clock.monotonic() < t_end:
                 self.clock.sleep(0.2)
+                self.head_now()
                 fr = self.cam.latest()
         finally:
             self.move_head(*back)
@@ -3972,6 +3976,16 @@ class PickCore:
         # the table first, the arm at rest and nothing held: a refusal leaves the box in the body
         drop = look is not None
         st["table_dy"] = 0.0
+        if getattr(self, "_need_box", False) and not drop:
+            # a later box of an Unload all with no cargo list: one in the basket first, or the
+            # table look strafed 30 cm for a box that wasn't there (2026-12-12)
+            self._need_box = False
+            if st["place_q"] is not None and self.cam is not None:
+                pb = self.kin.tool_point(st["place_q"], self.hc.magnet_m)
+                self.move_head(*self.aim_head_at(np.array([pb[0], pb[1], pb[2] - 0.05])))
+            if not self.find_marker(search=False):
+                log.info("unload: no more boxes in the basket")
+                return "failed"
         if (not drop and cfg.unload_target == "table_q" and (cfg.table_spot_shift_cm or cfg.table_align)
                 and st["table_q"] is not None
                 and getattr(self.base, "move_xy", None) is not None):
@@ -4040,7 +4054,9 @@ class PickCore:
         todo = [e["id"] for e in reversed(_CARGO)][:most]
         out = []
         for mid in (todo or [None] * most):
+            self._need_box = bool(out) and mid is None
             r = self.unload(mid)
+            self._need_box = False
             if r != "placed":
                 if r == "failed" and out and not todo:   # nothing more to find in the body
                     break
