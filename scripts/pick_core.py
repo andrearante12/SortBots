@@ -1335,9 +1335,21 @@ class PickCore:
         sits off the roll axis; else every roll_step_deg multiple inside the joint limits."""
         if not self.cfg.roll_search or getattr(self.kin, "tool_r", 0.0) < 1e-3:
             return [roll_now]
+        # On the plate's own directions, not the joint's: "plate straight down" (and every step
+        # from it) is always tried. arm_end_v9 sits 84 deg round from v8 on the horn; on a
+        # joint-angle grid its plate-down roll (-87) fell between -90 and -60, and a side face at
+        # the edge of reach (30 cm out, 24 cm up) that only plate-down reaches solved at no roll
+        # (2026-12-12).
         step = math.radians(self.cfg.roll_step_deg)
+        phase = self.plate_roll(-180.0) % step
         lo, hi = float(self.lo[4]), float(self.hi[4])
-        return [k * step for k in range(int(math.ceil(lo / step)), int(math.floor(hi / step)) + 1)]
+        return [k * step + phase for k in range(int(math.ceil((lo - phase) / step)), int(math.floor((hi - phase) / step)) + 1)]
+
+    def plate_roll(self, dir_deg):
+        """The wrist roll (radians, wrapped to +-pi) that points the off-axis plate `dir_deg` round
+        the roll axis in the flange frame (-180: straight down at the rest of the arm's zero)."""
+        r = math.radians(dir_deg) - float(getattr(self.kin, "tool_a", 0.0))
+        return (r + math.pi) % (2 * math.pi) - math.pi
 
     def contact_quick(self, roll, q_now):
         """Joint angles with the magnet flat on the locked face at this roll, the quick search;
@@ -1805,7 +1817,8 @@ class PickCore:
         # before the base moved (2026-12-11); a side face's reach is about the magnet's height,
         # which the quarter turns span.
         now = float(self.arm_q()[4])
-        rolls = [now] + [r for r in (0.0, math.pi / 2, -math.pi / 2, math.pi, -math.pi)
+        # the plate's quarter turns (plate_roll), as roll_candidates lines its grid up
+        rolls = [now] + [r for r in (self.plate_roll(d) for d in (-180.0, -90.0, 0.0, 90.0))
                          if self.lo[4] <= r <= self.hi[4] and abs(r - now) > math.radians(20)]
         keep = {k: st[k] for k in ("face", "axis", "locked")}
         runs, run = [], []
