@@ -242,6 +242,9 @@ PLACE_DEPTH_R_M = 0.035
 # plate; taken with over TABLE_TAKEN_FRAC of its points TABLE_UP_M over the table (the 20th
 # percentile height round the spots), off the table with under TABLE_ON_FRAC at the table's height.
 TABLE_BOX_AHEAD_M, TABLE_SPOT_R_M, TABLE_UP_M = 0.05, 0.04, 0.03
+# The unload's carry rolled the wrist to hold the box highest over the table, turned at the basket:
+# off since the arm reaches out over the table first and turns there (out_over, 2026-12-12)
+UNLOAD_HIGH_ROLL = False
 # table_align (not handeye's): before an Unload onto the taught table pose the base turns square to
 # the table's near edge and drives so the edge is table_edge_cm ahead of the arm's base: the pose
 # was taught from there. The edge: per TABLE_EDGE_BIN_M of sideways, the nearest point at the
@@ -2405,7 +2408,7 @@ class PickCore:
         # 2026-12-12): table_hi is that roll at the pose over the table, or None
         roll_to = float(q_pl[4])
         table_hi = None
-        if self.unloading and path and self.long_ee():   # with or without the back-off (dropped 2026-12-12)
+        if UNLOAD_HIGH_ROLL and self.unloading and path and self.long_ee():
             best = None
             for r in np.radians(np.arange(math.degrees(self.lo[4]), math.degrees(self.hi[4]) + 1e-6, 5.0)):
                 x = np.array([*path[0][1][:4], r])
@@ -2420,7 +2423,12 @@ class PickCore:
                 log.info("unload: wrist at %+.0f deg on the way in (plate %.0f cm up), %+.0f at the table",
                          math.degrees(table_hi), best[0] * 100, math.degrees(float(q_pl[4])))
         if self.long_ee():
-            # Not via rest: up, the wrist turned to the place's roll out there, then straight over
+            # Not via rest: up, the wrist turned to the place's roll out there, then straight over.
+            # An Unload only tilts up here, its roll kept: the arm reaches out over the table first
+            # and turns there, away from the body (asked for 2026-12-12; turned by the basket, the
+            # box went round close to the robot)
+            if self.unloading:
+                roll_to = float(self.arm_q()[4])
             if not self.turn_up_high(roll_to, carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
                                     
                                      up_m=0.0 if table_back else CARRY_TURN_UP_M):
@@ -2546,7 +2554,7 @@ class PickCore:
             # table_back_cm: the box brought up over the pose's height with the base backed off,
             # then driven in to it; up and out the same way after. Swung straight to the pose the
             # box caught the table's edge on the way (2026-12-12).
-            q_in = path[0][1] if table_hi is None else np.array([*path[0][1][:4], table_hi])
+            q_in = self.out_over(path[0][1]) if table_hi is None else np.array([*path[0][1][:4], table_hi])
             if not self.move_to(q_in, "MOVING", dps=carry_dps):
                 return False
             # a free spot beside the last box (table_free_shift): strafed there while backed off
@@ -2559,7 +2567,8 @@ class PickCore:
                     return False
             if table_back and not self.drive_base(table_back):
                 return False
-            if table_hi is not None and not self.move_to(path[0][1], "MOVING", dps=LONG_EE_ROLL_DPS):
+            if abs(float(q_in[4] - path[0][1][4])) > math.radians(2.0) and \
+                    not self.move_to(path[0][1], "MOVING", dps=LONG_EE_ROLL_DPS):
                 return False
             self.torque_limit(cfg.press_torque)
             try:
@@ -2599,6 +2608,23 @@ class PickCore:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
+
+    def out_over(self, q_over):
+        """Unload's reach out over the table: q_over's arm with the wrist roll it has now, so the
+        turn to q_over's roll is made out there, away from the body. Where that hangs the effector
+        lower than q_over does (the plate is 66 mm off the roll axis), the roll nearest it that
+        doesn't, toward q_over's: never lower over the table than the planned hover."""
+        now, goal = float(self.arm_q()[4]), float(q_over[4])
+        floor = float(self.effector_points(q_over)[:, 2].min()) - 0.005
+        n = max(1, int(abs(goal - now) / math.radians(5.0)))
+        for k in range(n + 1):
+            r = now + (goal - now) * k / n
+            x = np.array([*q_over[:4], r])
+            if float(self.effector_points(x)[:, 2].min()) >= floor and self.clear_of_body(x):
+                log.info("unload: out over the table with the wrist at %+.0f deg, turned to %+.0f there",
+                         math.degrees(r), math.degrees(goal))
+                return x
+        return np.asarray(q_over, float)
 
     def table_points(self, aim):
         """The head on `aim` (arm frame), one depth frame -> (its points in the arm frame, the
