@@ -15,7 +15,8 @@
 #   scripts/run_robot.sh [--robot-id robot_0] [--localize | --resume]
 #                        [--map PATH] [--keep-console] [--slam-role all|robot]
 #                        [--recon-source cloud_map|octomap] [--dynamic-seg off|model] [--seg-policy open|strict]
-#                        [--odometry rtabmap|cuvslam] [--fleet] [--fleet-tasks]
+#                        [--odometry rtabmap|cuvslam] [--camera-fps 15|30] [--fleet] [--fleet-tasks]
+#                        [--sensors camera|color|none] [--mono-map]
 #   scripts/run_robot.sh stop [--keep-console]
 #
 # Map lifecycle is the same three modes as run_demo.sh: default = fresh map,
@@ -36,6 +37,10 @@
 # nodes/gpu_odometry.py here, the tracker in scripts/cuvslam_server.py on the Jetson HOST
 # (scripts/jetson.sh vo start; `jetson.sh console` starts it). Same /odom, TF and services.
 #
+# --camera-fps 30 runs the D435 at 30 fps instead of d435_real.yaml's 15: half the turn
+# between frames for odometry and loop matching, twice the bag. Only with the CPU to spare
+# (nav and the segmenter off): real_map_record.
+#
 # --nav adds Nav2, the explorer and task_manager (configs/nav2_real.yaml,
 # explorer_real.yaml): the operator view's Explore button, click-to-go and the Tasks
 # pane's point-to-point tasks then work as in the sim. Off by default: Nav2 is real CPU
@@ -50,6 +55,14 @@
 # fleet auction and the gateway's board shows what it wins, but nothing drives a won
 # task (it stays claimed until cancelled on the board). With --nav it already runs
 # beside task_manager, which drives the task (2026-11-28, docs/commsim.md "Demo").
+# --sensors none is the support robot's camera-less stack (configs/robots.yaml role:
+# support, 2026-12-03): launch/sortbots_support.launch.py instead of the bringup, so no
+# RealSense, RTAB-Map, map or Nav2; the base driver, its wheel odometry as the pose, and
+# --fleet / --fleet-tasks. --nav, --localize, --resume and --map make no sense there and
+# are refused. --sensors color is the same plus its CSI colour camera (nodes/csi_camera.py,
+# reading the host's `scripts/jetson.sh cam` stream) on /<id>/camera/rgb: a drive view.
+# --mono-map (with --sensors color) maps from that camera: estimated depth (nodes/mono_depth.py,
+# the host's engine server) into RTAB-Map, motion from the wheels; a fresh map every run.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -77,8 +90,8 @@ PIPELINE_PATTERNS=(realsense2_camera_node rtabmap_slam rgbd_odometry gpu_odometr
                    fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py dynamic_segment.py recon_cloud_merge.py \
                    depth_colorizer.py feature_overlay.py obstacle_cloud.py \
                    obstacle_detector.py package_detector.py map_handoff.py rtabmap_sync \
-                   base_driver.py arm_driver.py \
-                   sortbots_bringup.launch.py)
+                   base_driver.py arm_driver.py csi_camera.py mono_depth.py static_tf.py \
+                   sortbots_bringup.launch.py sortbots_support.launch.py)
 KEEP_CONSOLE=false
 
 stop_pipeline() {
@@ -118,7 +131,8 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 
 ROBOT_ID=robot_0; LOCALIZE=false; RESUME=false; MAP_DB=""; SLAM_ROLE=all; NAV=false; FLEET_TASKS=""
-DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap
+DYNAMIC_SEG=off; SEG_POLICY=open; RECON_SOURCE=cloud_map; FLEET=false; ODOMETRY=rtabmap; SENSORS=camera
+MONO_MAP=false; CAMERA_FPS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -136,10 +150,15 @@ while [[ $# -gt 0 ]]; do
                 RECON_SOURCE="$2"; shift 2;;
     --odometry) [[ "$2" =~ ^(rtabmap|cuvslam)$ ]] || { echo "[run_robot] --odometry is rtabmap or cuvslam, not: $2"; exit 2; }
                 ODOMETRY="$2"; shift 2;;
+    --camera-fps) [[ "$2" =~ ^(15|30)$ ]] || { echo "[run_robot] --camera-fps is 15 or 30, not: $2"; exit 2; }
+                CAMERA_FPS="$2"; shift 2;;
     --nav)      NAV=true; shift;;
     --fleet)    FLEET=true; shift;;
     --fleet-tasks) FLEET_TASKS=true; shift;;
-    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --mono-map) MONO_MAP=true; shift;;
+    --sensors) [[ "$2" =~ ^(camera|color|none)$ ]] || { echo "[run_robot] --sensors is camera, color or none, not: $2"; exit 2; }
+                SENSORS="$2"; shift 2;;
+    -h|--help) sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "[run_robot] unknown arg: $1"; exit 2;;
   esac
 done
@@ -158,6 +177,62 @@ if ! [[ -f "$ROS_SETUP" ]]; then
   echo "ERROR: $ROS_SETUP not found — run this inside the robot container"
   echo "       (scripts/jetson.sh console / shell), not on the Jetson host."
   exit 1
+fi
+
+if [[ "$SENSORS" != "camera" ]]; then
+  if [[ "$NAV" == "true" || "$LOCALIZE" == "true" || "$RESUME" == "true" || -n "$MAP_DB" ]]; then
+    echo "ERROR: --sensors $SENSORS has no depth camera, so no map and no Nav2: drop --nav/--localize/--resume/--map."
+    exit 2
+  fi
+  stop_pipeline
+  ROS_ENV="source '$ROS_SETUP'; \
+    export PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin':\"\$PATH\"; \
+    export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=0; \
+    export FASTRTPS_DEFAULT_PROFILES_FILE='$REPO_ROOT/configs/dds/fastdds_large_shm.xml'"
+  FT=false; [[ "$FLEET_TASKS" == "true" ]] && FT=true
+  CAM=false; [[ "$SENSORS" == "color" ]] && CAM=true
+  if [[ "$MONO_MAP" == "true" && "$CAM" != "true" ]]; then
+    echo "ERROR: --mono-map maps from the colour camera: it needs --sensors color."
+    exit 2
+  fi
+  if [[ "$MONO_MAP" == "true" ]] && ! (exec 3<>/dev/tcp/127.0.0.1/7311) 2>/dev/null; then
+    echo "[run_robot] WARNING: --mono-map but no engine server on 127.0.0.1:7311 (the depth model);"
+    echo "            on the HOST: scripts/dynamic_seg_models.sh engines, then scripts/jetson.sh seg start"
+  fi
+  if [[ "$CAM" == "true" ]] && ! (exec 3<>/dev/tcp/127.0.0.1/7330) 2>/dev/null; then
+    echo "[run_robot] WARNING: --sensors color but no camera stream on 127.0.0.1:7330;"
+    echo "            start it on the HOST: scripts/jetson.sh cam start (csi_camera.py keeps retrying)"
+  fi
+  # "launching RTAB-Map" is the phase line webui/session.py's PHASE_PATTERNS knows for
+  # "starting the ROS 2 stack"; kept word for word so the Scenarios tab follows this too.
+  echo "[run_robot] launching RTAB-Map-free support stack for $ROBOT_ID ($( [[ "$CAM" == "true" ]] && echo "colour camera, no depth" || echo "no camera" ))..."
+  setsid bash -c "$ROS_ENV; \
+    exec ros2 launch '$REPO_ROOT/launch/sortbots_support.launch.py' \
+         robot_id:=$ROBOT_ID fleet_radio:=$FLEET fleet_tasks:=$FT camera:=$CAM mapping:=$MONO_MAP" \
+    >"$BRINGUP_LOG" 2>&1 &
+  # The base driver's first status means the stack is up; its board may still be booting
+  # (opening the port resets the ESP32), which the operator view shows from base_status.
+  if bash -c "$ROS_ENV; timeout 30 ros2 topic echo --once /$ROBOT_ID/base_status std_msgs/msg/String" \
+       >/dev/null 2>&1; then
+    echo "[run_robot] base driver publishing on /$ROBOT_ID/base_status."
+  else
+    echo "[run_robot] WARNING: no /$ROBOT_ID/base_status after 30 s — continuing;"
+    echo "            see $BRINGUP_LOG for base_driver's output."
+  fi
+  echo "[run_robot] ROS 2 stack up (see $BRINGUP_LOG)."
+  cat <<EOF
+
+============================================================
+  SortBots robot is UP  ($ROBOT_ID, support: $( [[ "$CAM" == "true" ]] && echo "colour camera, no depth" || echo "no camera" ))
+    * Drive pad      : /$ROBOT_ID/cmd_vel -> the UGV base (no strafe)
+    * Pose           : wheel odometry, heading from the IMU $( [[ "$MONO_MAP" == "true" ]] && echo "+ RTAB-Map loop closures" || echo "(no map: it drifts)" )
+    * Map            : $( [[ "$MONO_MAP" == "true" ]] && echo "RTAB-Map on estimated depth (mono_depth), fresh into ~/.ros/sortbots_$ROBOT_ID.db" || echo "none" )
+    * Fleet          : $( [[ "$FT" == "true" ]] && echo "heartbeat + task auction (nothing drives a won task)" || { [[ "$FLEET" == "true" ]] && echo "heartbeat only" || echo "off"; } )
+  Log  : $BRINGUP_LOG
+  Stop : scripts/run_robot.sh stop
+============================================================
+EOF
+  exit 0
 fi
 
 source "$SCRIPT_DIR/_map_db.sh"
@@ -210,6 +285,10 @@ ROS_ENV="source '$ROS_SETUP'; \
 # auction off under --nav (found merging main, 2026-11-28).
 FLEET_ARG=""
 [[ -n "$FLEET_TASKS" ]] && FLEET_ARG="fleet_tasks:=$FLEET_TASKS"
+# Only when asked: an empty `camera_fps:=` is a malformed launch argument, and ros2 launch
+# refused the whole bringup over it (2026-12-07).
+CAMERA_FPS_ARG=""
+[[ -n "$CAMERA_FPS" ]] && CAMERA_FPS_ARG="camera_fps:=$CAMERA_FPS"
 
 echo "[run_robot] launching RTAB-Map + RealSense D435 for $ROBOT_ID..."
 # use_sim_time:=false — there is no /clock on hardware, and with it true every
@@ -223,7 +302,7 @@ setsid bash -c "$ROS_ENV; \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START slam_role:=$SLAM_ROLE \
        dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE \
-       fleet_radio:=$FLEET odometry:=$ODOMETRY" \
+       fleet_radio:=$FLEET odometry:=$ODOMETRY $CAMERA_FPS_ARG" \
   >"$BRINGUP_LOG" 2>&1 &
 
 # Wait for the camera for real rather than sleeping a fixed time: the D435

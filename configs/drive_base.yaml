@@ -69,6 +69,11 @@ ros:
   # (2026-12-04): blurred keyframes and a starved GPU odometry. 20 deg/s moves a point
   # about 6 px during a ~30 ms indoor exposure at 848 px across 87 deg. Remove for full speed.
   max_turn_dps: 20
+  # Turn ramp (deg/s^2) for the ROS path, in place of alpha_dps2 above: 0 to the 20 deg/s cap
+  # in ~0.3 s instead of ~0.1 s. A Q/E press used to start the turn at once, and the jerk is
+  # the head's worst moment for blur and for visual odometry. Stops ramp the same way (the
+  # e-stop at 3x). 2026-12-07, for the reconstruction recording.
+  alpha_dps2: 60
   # The pad republishes at 10 Hz while held. Rosbridge over Wi-Fi adds jitter on top of
   # that, so the ROS path waits a little longer than the Robot view's 0.3 s before stopping.
   watchdog_s: 0.5

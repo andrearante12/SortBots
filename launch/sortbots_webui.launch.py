@@ -35,9 +35,44 @@ from launch_ros.actions import Node
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _console_robot() -> dict | None:
+    """This real console's robots.yaml entry: the same lookup as webui/session.py
+    console_robot (SORTBOTS_ROBOT_ID, else SORTBOTS_HOST in `hosts:`), kept dependency-free.
+    None off the robot, or for a host no entry names (the worker, as before)."""
+    if os.environ.get("SORTBOTS_PLATFORM") != "real":
+        return None
+    try:
+        import yaml
+        with open(os.path.join(REPO_ROOT, "configs", "robots.yaml")) as f:
+            robots = (yaml.safe_load(f) or {}).get("robots") or []
+    except (OSError, ImportError, ValueError):
+        return None
+    real = [r for r in robots if isinstance(r, dict) and "real" in (r.get("spawn") or {})]
+    want, host = os.environ.get("SORTBOTS_ROBOT_ID"), os.environ.get("SORTBOTS_HOST")
+    return next((r for r in real if want and r.get("id") == want), None) \
+        or next((r for r in real if host and host in (r.get("hosts") or [])), None)
+
+
+def _video_settings() -> tuple[bool, str]:
+    """(serve video, the topic web_video_watchdog probes). A support robot with no camera
+    (no robots.yaml `camera:`) gets none: its watchdog probed a topic nobody published, failed
+    every probe and SIGKILLed web_video_server every ~25 s, and the killed Fast DDS participants
+    piled up until new ROS processes on the robot discovered nothing (2026-12-04). Otherwise the
+    watchdog probes this console's own robot's camera, not always robot_0's."""
+    robot = _console_robot()
+    if robot is None:
+        return True, "/robot_0/camera/rgb"
+    if robot.get("role") == "support" and not robot.get("camera"):
+        return False, ""
+    return True, f"/{robot['id']}/camera/rgb"
+
+
 def generate_launch_description():
     dashboard_port = LaunchConfiguration("dashboard_port")
     serve = LaunchConfiguration("serve")
+    # No camera = no camera tiles to serve, and a camera watchdog that can only ever fail.
+    serve_video, probe_topic = _video_settings()
+    video = "true" if serve_video else "false"
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -79,6 +114,7 @@ def generate_launch_description():
             }],
         ),
         Node(
+            condition=IfCondition(video),
             package="web_video_server",
             executable="web_video_server",
             name="web_video_server",
@@ -99,7 +135,9 @@ def generate_launch_description():
         # which avoids the main trigger, but the watchdog stays as a backstop
         # for anything else (rviz plugins, curl, old tabs) opening streams.
         ExecuteProcess(
-            cmd=["bash", os.path.join(REPO_ROOT, "nodes", "web_video_watchdog.sh")],
+            condition=IfCondition(video),
+            cmd=["bash", os.path.join(REPO_ROOT, "nodes", "web_video_watchdog.sh")]
+                + ([probe_topic] if probe_topic else []),
             output="screen",
         ),
         # Restarts rosbridge when it is up but forwards nothing while the robot pipeline runs

@@ -1008,8 +1008,18 @@ def _need_rosbags():
 
 
 def open_reader(bag: Path):
-    from rosbags.highlevel import AnyReader
+    from rosbags.highlevel import AnyReader, anyreader
     from rosbags.typesys import Stores, get_typestore
+    # realsense2_camera_msgs/Metadata's stored definition has a "\r\n" in it, and rosbags refuses
+    # the whole bag over it ("Could not parse", 2026-12-07's first real reconstruction recording):
+    # its line endings normalised before the parse.
+    if not getattr(anyreader.get_types_from_msg, "_crlf", False):
+        parse = anyreader.get_types_from_msg
+
+        def get_types_from_msg(text, name):
+            return parse(text.replace("\r\n", "\n").replace("\r", "\n"), name)
+        get_types_from_msg._crlf = True
+        anyreader.get_types_from_msg = get_types_from_msg
     return AnyReader([bag], default_typestore=get_typestore(Stores.ROS2_JAZZY))
 
 

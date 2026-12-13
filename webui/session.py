@@ -118,6 +118,77 @@ def detect_platform() -> str:
     return "real" if Path("/etc/nv_tegra_release").exists() else "sim"
 
 
+# ---------------------------------------------------------------------------
+# Which robot this console is. Since there are two real robots (2026-12-03: the worker
+# XLeRobot and the support UGV, each on its own Jetson), a robot's console serves only its
+# own robot and only the scenarios for its role. configs/robots.yaml says which robot a host
+# is (`hosts:`); scripts/jetson.sh passes the host's name in as SORTBOTS_HOST, because the
+# container's own hostname is the container's. SORTBOTS_ROBOT_ID on the host wins.
+# ---------------------------------------------------------------------------
+
+ROLES = ("worker", "support")
+ROBOTS_YAML = REPO_ROOT / "configs" / "robots.yaml"
+
+
+def console_robot(roster_path: Path | None = None, env=None) -> dict:
+    """{"id", "role", "autostart"} for this real console's robot. Falls back to the first
+    robot with a `real` spawn (robot_0, the worker): a Jetson nobody has named keeps doing
+    what the only real robot did before there were two."""
+    env = os.environ if env is None else env
+    try:
+        raw = yaml.safe_load((roster_path or ROBOTS_YAML).read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        raw = {}
+    real = [r for r in raw.get("robots") or []
+            if isinstance(r, dict) and "real" in (r.get("spawn") or {})]
+    want, host = env.get("SORTBOTS_ROBOT_ID"), env.get("SORTBOTS_HOST")
+    pick = next((r for r in real if want and r.get("id") == want), None)
+    if pick is None and host:
+        pick = next((r for r in real if host in (r.get("hosts") or [])), None)
+    if pick is None:
+        pick = real[0] if real else {"id": want or "robot_0"}
+    role = pick.get("role", "worker")
+    return {"id": pick["id"], "role": role if role in ROLES else "worker",
+            "autostart": pick.get("autostart")}
+
+
+# How much of a failed run's log failure_reason reads: the launchers' ERROR lines come at the
+# end, and a stack that got far enough to log megabytes didn't fail on a missing device.
+REASON_TAIL_BYTES = 16384
+REASON_MAX_CHARS = 300
+
+
+def failure_reason(log_path: Path) -> str | None:
+    """A failed run's first `ERROR:` line in the log's tail (failure_reason_text). None when the
+    log has none or can't be read."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - REASON_TAIL_BYTES))
+            return failure_reason_text(f.read().decode("utf-8", "replace"))
+    except OSError:
+        return None
+
+
+def failure_reason_text(text: str) -> str | None:
+    """The first `ERROR:` line in a log's text, with its indented continuation lines joined on
+    (run_robot.sh wraps its messages: "ERROR: no RealSense D435 ... check the cable, and that" /
+    "       the container was started by ..."). The hub uses it on a console's log tail too,
+    for consoles older than the `reason` field."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith("ERROR:"):
+            continue
+        parts = [line[len("ERROR:"):].strip()]
+        for more in lines[i + 1:]:
+            if not more.startswith((" ", "\t")) or not more.strip():
+                break
+            parts.append(more.strip())
+        joined = " ".join(x for x in parts if x)
+        return joined[:REASON_MAX_CHARS] if joined else None
+    return None
+
+
 class ScenarioError(ValueError):
     """A scenario file, or a requested override, is not valid."""
 
@@ -371,10 +442,27 @@ REAL_RUN_FLAGS = {
     # What tracks the camera: rtabmap = rgbd_odometry on the CPU, cuvslam = the Jetson's GPU
     # (nodes/gpu_odometry.py + the host's scripts/cuvslam_server.py, jetson.sh vo start).
     "odometry": _omit_at("rtabmap", _choice("--odometry", {"rtabmap", "cuvslam"})),
+    # The D435's frame rate (configs/sensors/d435_real.yaml is 15, cut for CPU with Nav2 up).
+    # 30 halves the turn between frames for odometry and loop matching, and doubles the bag:
+    # the recording scenario (real_map_record) asks for it with nav and the segmenter off.
+    # YAML reads a bare 30 as an int, the launch form sends "30": both are the same rate.
+    "camera_fps": _omit_at("15", lambda v, b=_choice("--camera-fps", {"15", "30"}): b(str(v))),
     # The fleet auction without --nav (scripts/run_robot.sh --fleet-tasks): the robot
     # bids and the gateway's board shows it win; nothing drives the task. --nav runs
     # fleet_tasks anyway, beside task_manager.
     "fleet_tasks": _switch("--fleet-tasks", when=True),
+    # camera = the D435 stack (RTAB-Map, obstacles, Nav2 if asked); none = the support
+    # robot's depth-less one (launch/sortbots_support.launch.py): base driver, wheel
+    # odometry as the pose, IMU, fleet link; color = that plus its CSI colour camera on
+    # /<id>/camera/rgb (nodes/csi_camera.py, 2026-12-04). run_robot.sh rejects nav/localize
+    # without the D435.
+    "sensors": _omit_at("camera", _choice("--sensors", {"camera", "color", "none"})),
+    # The mesh heartbeat (nodes/fleet_radio.py) without the auction: a robot other robots
+    # can see, for comms tests. --fleet-tasks brings it anyway.
+    "fleet": _switch("--fleet", when=True),
+    # The support robot's monocular mapping prototype (sensors: color only): estimated depth
+    # from its colour camera (nodes/mono_depth.py) into RTAB-Map, motion from the wheels.
+    "mono_map": _switch("--mono-map", when=True),
 }
 
 # dynamic_seg on by default on the robot (2026-11-20): every run, the launch form's included,
@@ -400,8 +488,14 @@ REAL_RUN_FLAGS = {
 # unplugged: real_tasks_cpu is the previous defaults (CPU odometry, no detector) if it doesn't
 # hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
 # is down, so a missing server costs the GPU, not the odometry.
+# dynamic_seg OFF by default again (2026-12-08): live in real_explore it took the load from 5 to
+# 12 and, while driving, masked monitors and walls as "person" with 0 detections (stale tracks
+# kept alive by motion/conflict blobs), deleting static structure from SLAM's depth. Fixed in
+# nodes/seg_tracks.py (class_confirm_s) on andre/reconstruction, not yet checked on a bag. The
+# launch form's People filter turns it on per run.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
-    "slam_role": "all", "nav": True, "dynamic_seg": "model", "odometry": "cuvslam", "fleet_tasks": False}
+    "slam_role": "all", "nav": True, "dynamic_seg": "off", "odometry": "cuvslam", "fleet_tasks": False,
+    "sensors": "camera", "fleet": False, "mono_map": False, "camera_fps": "15"}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
@@ -511,12 +605,33 @@ def _validate(path: Path, raw: dict) -> dict:
     if not isinstance(capture, dict) or not isinstance(capture.get("bag", False), bool):
         raise ScenarioError("capture: must be a mapping with a boolean `bag`")
 
+    # Which real robots may run it (console_robot's role). Every real scenario before the
+    # support robot was the worker's, so that is the default.
+    role = raw.get("role", "worker")
+    if role not in ROLES:
+        raise ScenarioError(f"role: expected one of {list(ROLES)}, got {role!r}")
+    if platform != "real" and "role" in raw:
+        raise ScenarioError("role: only real scenarios have one (it picks the robot)")
+    if platform == "real":
+        depth_less = merged.get("sensors") in ("none", "color")
+        if depth_less and (merged.get("nav") or merged["localize"] or merged["resume"]):
+            raise ScenarioError(f"run: sensors: {merged.get('sensors')} has no depth camera, so no "
+                                "map or Nav2 — nav, localize and resume must be false")
+        if merged.get("mono_map") and merged.get("sensors") != "color":
+            raise ScenarioError("run: mono_map maps from the colour camera: it needs sensors: color")
+        if depth_less != (role == "support"):
+            # Not a rule of nature, just today's robots: the worker has the D435 and the
+            # support robot doesn't. Caught here so a card can't offer what can't run.
+            raise ScenarioError(f"run: sensors: {merged.get('sensors')} doesn't fit role: {role} "
+                                "(the support robot has no depth camera yet; the worker has one)")
+
     return {
         "name": name,
         "title": raw.get("title") or name,
         "description": (raw.get("description") or "").strip(),
         "status": status,
         "platform": platform,
+        "role": role if platform == "real" else None,
         "origin": raw.get("origin") or "file",
         "run": merged,
         "overrides": list(overrides),
@@ -618,14 +733,19 @@ def apply_overrides(scenario: dict, overrides: dict | None) -> dict:
 CONFIG_SIM_KEYS = {"scene", "robots", "map", "mode", "explore", "waypoints",
                    "headless", "chase_cam", "chase_cam_robots", "teleop", "bag", "demo",
                    "render_every", "lite_render", "half_res_cams", "world"}
-CONFIG_REAL_KEYS = {"map", "mode", "waypoints", "bag", "demo"}
+# The robot stack's switches (2026-12-08): the launch form turns each on or off. Same names as the
+# run keys, and the same allowlist (REAL_RUN_FLAGS via build_argv) checks the values. The form
+# shows the switches the robot's own console lists, so a robot with other switches shows others.
+REAL_STACK_KEYS = ("nav", "dynamic_seg", "odometry", "camera_fps", "slam_role", "fleet_tasks")
+REAL_STACK_BOOLS = {"nav", "fleet_tasks"}
+CONFIG_REAL_KEYS = {"map", "mode", "waypoints", "bag", "demo", *REAL_STACK_KEYS}
 CONFIG_KEYS = {"sim": CONFIG_SIM_KEYS, "real": CONFIG_REAL_KEYS}
 CONFIG_DEFAULTS = {
     "scene": "nvidia", "robots": 1, "map": "new", "mode": "extend",
     "explore": True, "waypoints": "map", "headless": True, "chase_cam": False,
     "chase_cam_robots": 1, "teleop": False, "bag": False, "demo": False,
     "render_every": 1, "lite_render": False, "half_res_cams": False, "world": "none",
-}
+} | {k: REAL_RUN_DEFAULTS[k] for k in REAL_STACK_KEYS}
 MODES = ("extend", "readonly")
 
 
@@ -694,6 +814,9 @@ def config_to_run(config: dict, platform: str = "sim") -> dict:
             run["chase_cam_robots"] = int(cfg["chase_cam_robots"])
         run["world"] = None if cfg["world"] in (None, "", "none") else str(cfg["world"])
         _check_world_scene(run)
+    else:
+        for k in REAL_STACK_KEYS:
+            run[k] = _as_bool(cfg[k]) if k in REAL_STACK_BOOLS else str(cfg[k])
     run["waypoints"] = cfg["waypoints"]
     if _as_bool(cfg["demo"]):
         run["demo"] = True  # absent otherwise, like every preset that doesn't use it
@@ -734,6 +857,10 @@ def run_to_config(run: dict, platform: str = "sim", bag: bool = False) -> dict:
         cfg["render_every"] = int(run.get("render_every") or 1)
         cfg["chase_cam_robots"] = int(run.get("chase_cam_robots") or 1)
         cfg["world"] = run.get("world") or "none"
+    else:
+        for k in REAL_STACK_KEYS:
+            v = run.get(k, REAL_RUN_DEFAULTS[k])
+            cfg[k] = bool(v) if k in REAL_STACK_BOOLS else str(v)
     return {"config": cfg}
 
 
@@ -767,6 +894,19 @@ def describe_config(cfg: dict, platform: str = "sim") -> str:
     if full["waypoints"] != default_wp:
         bits.append({"map": "map's waypoints", "keep": "current waypoints",
                      "none": "no waypoints"}[full["waypoints"]])
+    if platform == "real":
+        bits.append("navigation" if _as_bool(full["nav"]) else "no navigation")
+        seg = str(full["dynamic_seg"])
+        if seg != "off":
+            bits.append({"model": "people filter", "query": "table finder"}.get(seg, seg))
+        if str(full["odometry"]) == "rtabmap":
+            bits.append("CPU odometry")
+        if str(full["camera_fps"]) != "15":
+            bits.append(f"camera {full['camera_fps']} fps")
+        if str(full["slam_role"]) == "robot":
+            bits.append("SLAM on the workstation")
+        if _as_bool(full["fleet_tasks"]):
+            bits.append("fleet auction")
     if _as_bool(full["demo"]):
         bits.append("runs the task demo")
     return " · ".join(bits)
@@ -1057,7 +1197,8 @@ def load_map_blocking(name: str, robot_id: str = "robot_0") -> dict:
     return {"loaded": name, "robot_id": rid, "db": str(dst), "waypoints": n}
 
 
-_PIPELINE_PATTERNS = ("spawn_warehouse.py", "sortbots_bringup.launch.py")
+# sortbots_support.launch.py: the support robot's camera-less stack (run_robot.sh --sensors none).
+_PIPELINE_PATTERNS = ("spawn_warehouse.py", "sortbots_bringup.launch.py", "sortbots_support.launch.py")
 
 
 MEM_GUARD_REPORT = Path("/tmp/sortbots_mem_guard.json")
@@ -1224,8 +1365,23 @@ class SessionManager:
                     f"scenario {name!r} is for platform {scenario['platform']!r}; "
                     f"this console runs {self.platform!r}"
                 )
+            if self.platform == "real" and config is None:
+                mine = console_robot()
+                if scenario.get("role", "worker") != mine["role"]:
+                    raise ScenarioError(
+                        f"scenario {name!r} is for a {scenario.get('role', 'worker')} robot; "
+                        f"this console is {mine['id']}, a {mine['role']}")
             if config is None:
                 run = apply_overrides(scenario, overrides)
+            if self.platform == "real" and config is not None and console_robot()["role"] == "support" \
+                    and run.get("sensors", "camera") == "camera":
+                # The launch form builds the worker's camera stack; the support robot has none.
+                raise ScenarioError("the launch form starts the camera stack, and this robot has no "
+                                    "camera: start one of its scenarios instead")
+            if self.platform == "real":
+                # The robot this console runs on, whatever the file or form said: a scenario
+                # written for robot_0 must not start robot_0's topics on robot_1's Jetson.
+                run = {**run, "robot_id": console_robot()["id"]}
             argv = launcher_argv(scenario, run)
             self._apply_waypoint_policy(run)
 
@@ -1480,6 +1636,9 @@ class SessionManager:
                 self._session["error"] = (
                     f"{Path(self._session['argv'][0]).name} exited {code} — see the log above"
                 )
+                # The launcher's own words, for a page with no log open: the hub's robot card
+                # (2026-12-08) said only "exited 1" for a robot whose D435 wasn't plugged in.
+                self._session["reason"] = failure_reason(Path(self._session["log"]))
             self._persist()
 
     def _start_bag(self) -> None:

@@ -147,12 +147,38 @@ GRID_ARGS = (
 #   Grid/RangeMax  5.0 -> 4.0  D435 depth is noisy past ~4 m and Grid/3D ray
 #       tracing cost grows with the swept volume; the filter's own
 #       max_range_m was already 4.5.
+# Loop closures and registration (2026-12-07). SEH 6040 (seh6040_4, 2026-12-04) closed no
+# loop over 20 s apart, and its way back ended 1.6 m, 15 deg off and 1.09 m under the floor;
+# splat/realign.py now recovers such closures offline, and these make the live map's better:
+#   Reg/Force3DoF true  the SLAM node's registrations x, y, yaw only. The robot drives on a
+#       floor, and a closure that tilts or lifts it is the 1.09 m sink above (realign's
+#       `planar`, applied live). The odometry's own Force3DoF stays tied to wheel odometry.
+#   Vis/MaxDepth 4.0  (0 = any) features past 4 m out of a closure's transform: D435 depth
+#       there is centimetres of noise, the same 4 m as Grid/RangeMax.
+#   Vis/MinInliers 20 -> 25  a weak match (a few corners on a poster) stays out of the graph.
+#   Kp/MaxFeatures 500 -> 750  more vocabulary words a keyframe, so a pass back the same way
+#       has more to be recognised by. Costs SLAM CPU; real_map_record leaves it room.
+# Not changed: RGBD/OptimizeMaxError. Its test is against each closure's covariance, and the
+# D435's are optimistic (~5 mm sigma on closures that sat ~10 cm off, docs/real-robot.md), so
+# tightening it would throw out the good closures with the bad. Mem/RawDescriptorsKept must
+# stay true (the default): realign matches those descriptors. Every one of these can be
+# re-run offline, the recording keeps the raw data and the DB.
 REAL_GRID_ARGS = (
     "--RGBD/LinearUpdate 0.05 "
     "--RGBD/AngularUpdate 0.05 "
     "--Rtabmap/DetectionRate 2 "
-    "--Grid/RangeMax 4.0"
+    "--Grid/RangeMax 4.0 "
+    "--Reg/Force3DoF true "
+    "--Vis/MaxDepth 4.0 "
+    "--Vis/MinInliers 25 "
+    "--Kp/MaxFeatures 750"
 )
+# Localizing on a saved map (real robot) the inlier floor goes back to RTAB-Map's 20. A closure
+# there doesn't enter a graph that gets saved, it only re-anchors the robot, and at 25 seh3040's
+# right place was recognised frame after frame (hypothesis 0.13 over the 0.11 threshold) and
+# rejected on 17-18 inliers: the robot drove a task unlocalized and missed B by 0.8 m
+# (2026-12-07). Later flags win in RTAB-Map's CLI parsing, so this follows REAL_GRID_ARGS.
+REAL_LOCALIZE_ARGS = "--Vis/MinInliers 20"
 
 
 def generate_launch_description():
@@ -225,6 +251,10 @@ def generate_launch_description():
     real_extra_args = PythonExpression([
         "'", REAL_GRID_ARGS, "' if '", camera_odometry,
         "'.lower() in ('true', '1') else ''",
+    ])
+    real_localize_args = PythonExpression([
+        "'", REAL_LOCALIZE_ARGS, "' if '", camera_odometry, "'.lower() in ('true', '1') and '",
+        localization, "'.lower() in ('true', '1') else ''",
     ])
     # SLAM's depth: the mover-stripped depth_static, or raw camera/depth when
     # the filter isn't running (single real robot — see sortbots_bringup).
@@ -525,7 +555,7 @@ def generate_launch_description():
                 # deprecated alias (rtabmap.launch.py:47 defaults one to the
                 # other). --delete_db_on_start is a flag *inside* this string,
                 # which is why it can't be its own launch argument upstream.
-                "args":               [rtabmap_args, " ", real_extra_args, " ", delete_db_flag],
+                "args":               [rtabmap_args, " ", real_extra_args, " ", real_localize_args, " ", delete_db_flag],
             }.items(),
         ),
 

@@ -14,7 +14,7 @@ head_cam.HeadCam.matrix; any z-up frame works):
     4. outline   the largest connected patch of plane cells, holes filled, as cells and a
                  rotated rectangle
     5. occupied  cells with points more than clear_m above the plane (what already sits there)
-    6. free      plane cells, not occupied, at least clutter_m from anything occupied and
+    6. free      plane cells (or cells a ray went through to a point under the plane: glare), not occupied, at least clutter_m from anything occupied and
                  edge_m from anything that isn't seen plane (the edge, or the shadow behind a
                  box, which the camera can't vouch for)
 
@@ -220,7 +220,23 @@ def find_surface(depth_m, K, T, near=None, cfg=None, mask=None):
     n_occ = np.zeros(shape, int)
     np.add.at(n_occ, ij(pts[occ, :2]), 1)
     occupied = (n_occ >= c["min_occ_pts"]) & surface
-    plane_seen = top & ~occupied
+    # A ray that ends under the plane went through the space over it: nothing stands where it
+    # crosses the plane, so that cell is clear table though no point lies on it. Glare on a white
+    # table reads 2-23 cm too deep: a 15 cm patch in the middle of the only table in view had no
+    # plane points, the edge margin then took every cell, and Unload found no spot (2026-12-07).
+    # A shadow behind a box has no points at all, and stays unseen.
+    o = np.asarray(T, float)[:3, 3]
+    deep = (above < -c["inlier_m"]) & (above > -c["max_above_m"])
+    h_o = float((o - p0) @ n)
+    if h_o > 0 and deep.any():
+        t = h_o / (h_o - above[deep])             # along camera -> point, where it is at the plane
+        cross = o[:2] + t[:, None] * (pts[deep, :2] - o[:2])
+        n_thru = np.zeros(shape, int)
+        np.add.at(n_thru, ij(cross), 1)
+        thru = (n_thru >= c["min_occ_pts"]) & surface
+    else:
+        thru = np.zeros(shape, bool)
+    plane_seen = (top | thru) & ~occupied
     # the package is radius_m round the magnet point: clutter_m from what's on the table, edge_m
     # from anything not seen as plane (outside the outline, or a shadow the camera can't vouch for)
     r_clutter = (c["radius_m"] + c["clutter_m"]) / cell
@@ -231,7 +247,7 @@ def find_surface(depth_m, K, T, near=None, cfg=None, mask=None):
     z_c = float(p0[2])
     return {"level": True, "z": z_c, "normal": n, "tilt_deg": tilt, "point": p0, "origin": origin, "cell_m": cell,
             "surface": surface, "occupied": occupied, "free": free, "rect": rect,
-            "n_points": int((on & marked).sum())}, None
+            "n_points": int((on & marked).sum()), "seen": plane_seen}, None
 
 
 def cell_xyz(s, i, j):

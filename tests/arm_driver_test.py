@@ -535,3 +535,23 @@ def test_marker_in_base_puts_a_point_ahead_of_a_level_camera_ahead_of_the_robot(
     assert (round(x, 3), round(y, 3), round(z, 3)) == (1.88, 0.0, 1.17)
     x, y, z = ad.marker_in_base([0.5, 0.0, 2.0], T)              # right in the image = -y
     assert y == -0.5
+
+
+def test_the_back_out_undoes_the_commanded_line_ups_not_odometry():
+    # 2026-12-07: the line-ups (turn 54 left, -10/-13 cm, turn 62 right, -5/+12 cm, +4/-12 cm)
+    # moved the base ~25 cm, but odometry said 81 cm and the back-out drove that far.
+    class Base:
+        def move_xy(self, dx, dy, speed):
+            return True
+
+        def turn(self, deg, dps):
+            return True
+    b = ad.MoveLog(Base())
+    b.turn(54, 20); b.move_xy(-0.10, -0.13, 0.05); b.turn(-62, 20); b.move_xy(-0.05, 0.12, 0.05); b.move_xy(0.04, -0.12, 0.05)
+    dx, dy, turn = ad.retreat_move((0.0, 0.0, 0.0), b.pose)
+    assert math.hypot(dx, dy) < 0.3
+    assert turn == pytest.approx(8.0, abs=0.01)
+    # undoing it lands back on the start
+    b.move_xy(dx, dy, 0.08); b.turn(turn, 20)
+    assert b.pose[0] == pytest.approx(0.0, abs=1e-9) and b.pose[1] == pytest.approx(0.0, abs=1e-9)
+    assert math.degrees(b.pose[2]) % 360 == pytest.approx(0.0, abs=1e-6)

@@ -128,6 +128,9 @@ FIND_SURVEY_FRAMES = 6
 # above that marker's centre for the line-up, and the robot drives up at most this many times
 # before saying the top marker won't read.
 LOCATOR_TOP_UP_M, LOCATOR_APPROACHES = 0.03, 2
+# A guessed top out of flat reach: drive up so it is this far from the pan axis (mid ALIGN_RADII_M,
+# where the head looking down reads a top marker) and look again rather than give up.
+LOCATOR_GUESS_R_M = 0.24
 ANY_MARKER = -1   # entries(): every marker in the frame, whatever its id
 # approach_any_marker: a marker that isn't a package's this near the pan axis is the robot's own
 # (one on its body, 16 cm off and 5 cm under the arm, was "driven up to": a 101 deg turn, and
@@ -270,9 +273,31 @@ SELF_CLEAR_REST_M, SELF_CLEAR_PATH_M = 0.04, 0.02   # plate/magnet from the arm'
 # lets go on contact (the arm lagging its goal, as place_hover) or at the floor, the shortest
 # package's height (place_min_pkg_m) over the plane, whichever first.
 SPOT_HOVER_M = 0.04
+# The held box's height known (configs/packages.yaml height_mm): the place comes in this far over
+# it and lowers to this far under it (a ruler reading, and the feel lets go on contact anyway),
+# instead of over the tallest package. Table B, +15 cm in the arm's frame: a 12 cm box's hover
+# was out of reach; the operator set box 10 (~5.5 cm) down there with the magnet at +20 cm,
+# held at the pick's own tilt (guided demo, 2026-12-07).
+KNOWN_HOVER_M = 0.02
+KNOWN_BELOW_M = 0.01
+# ...and a table too high for the flat magnet: these magnet pitches (deg, the pick's convention),
+# least tilt first. The guided place solved only at -24 or more; -33 is as far as it was taken.
+PLACE_TILT_DEGS = (-15.0, -21.0, -27.0, -33.0)
 SPOT_FRAMES = 3                  # depth frames the survey takes the median of (D435 speckle)
 SPOT_LOOK_BELOW_M = 0.08         # no look point given: this far under the table pose's magnet
 SPOT_LOOK_AHEAD_M = (0.30, 0.0, -0.10)   # ...and no table pose either: in front, below the arm
+# The sweep (PickConfig.surface_sweep_deg): with no look point given, the head looks round the arm at
+# these bearings (deg from straight ahead, + left), this far out from the pan axis, ahead first. One
+# look at the taught table pose missed a table right in front of the robot, and at the pose's -71 deg
+# of head pan misread the table it did see by ~13 cm (2026-12-07); the front looks need the least pan.
+# Not to the left: the arm sits on the robot's right side and a look there only finds the basket's rim
+# and floor (the head's pan stops at -0.7 deg that way; 2026-12-07's dumps).
+SPOT_SWEEP_DEG = (0.0, -30.0, -60.0, -90.0)
+SPOT_SWEEP_R_M = 0.25
+# Every survey look's depth frame, head angles and look point, for working out offline why a look
+# found no spot (the newest SPOT_DUMP_KEEP; a 7-look sweep is ~5 MB). Off when the dir can't be made.
+SPOT_DUMP_DIR = REPO / "data" / "surface_looks"
+SPOT_DUMP_KEEP = 42
 
 
 @dataclasses.dataclass
@@ -324,6 +349,8 @@ class PickConfig:
     # "table_q": the taught pose always
     unload_target: str = "free_spot"
     surface_look_m: tuple | None = None   # where the head looks for the table (arm frame); None: see SPOT_LOOK_*
+    # ...or, with none given, look round the arm at these bearings (SPOT_SWEEP_*); empty: the one look
+    surface_sweep_deg: tuple = SPOT_SWEEP_DEG
     surface: dict | None = None           # surface_spot.DEFAULTS overrides (radius_m, edge_m, ...)
     place_max_pkg_m: float = 0.12         # the tallest package: the hover clears it
     place_min_pkg_m: float = 0.03         # the shortest: the magnet never goes nearer the table
@@ -1914,10 +1941,11 @@ class PickCore:
         best = max(runs, key=len)
         return best[int(round((len(best) - 1) * frac))] if best else None
 
-    def align_move_top(self, p):
+    def align_move_top(self, p, guess=False):
         """align_move for a top face: turn (align_turn) so it ends up at align_top_pan_deg (or
         align_face_pan_deg), and drive so it is top_reach out; or straight along its bearing
-        without the turn."""
+        without the turn. guess: p's height is only LOCATOR_TOP_UP_M over a side marker, so
+        a top out of flat reach still drives up to LOCATOR_GUESS_R_M out to read the real top."""
         cfg = self.cfg
         yaw = math.radians(cfg.arm_yaw_deg)
 
@@ -1928,6 +1956,13 @@ class PickCore:
         goal = math.radians(pan) if cfg.align_turn else bearing
         u = np.array([math.cos(goal), math.sin(goal)])
         r = self.top_reach(p[2], u)
+        if r is None and guess:
+            # The height is a guess from a side marker (box 10 on the seh3040 table, 2026-12-07:
+            # "26 cm up is out of reach" and the pick quit without moving or looking again).
+            # Drive up and let the top marker, once it reads, say where the top really is.
+            log.info("align (top face): a top %.0f cm up (a guess over a side marker) is out of flat reach; "
+                     "driving up to %.0f cm out to read the real top", p[2] * 100, LOCATOR_GUESS_R_M * 100)
+            r = LOCATOR_GUESS_R_M
         if r is None:
             self.say(f"the top face {p[2] * 100:.0f} cm up is out of the arm's reach from any distance: raise or "
                      "lower the box", 20.0)
@@ -2136,16 +2171,6 @@ class PickCore:
                 tried += 1
                 if not self.move_to(above[0][1], "MOVING", dps=carry_dps):
                     return False
-                lag = {"at": None, "n": 0}
-
-                def landed(goal_deg):
-                    lag["n"] += 1
-                    if lag["n"] % 5:
-                        return False
-                    d = float(kin.tool_point(self.arm_q(), mm)[2] - kin.tool_point(np.radians(goal_deg), mm)[2])
-                    if lag["at"] is None:
-                        lag["at"] = d
-                    return d - lag["at"] > PLACE_CONTACT_M
                 # a half the depth saw empty: fast down to a few cm over the release, felt the rest
                 dk = st.get("spots_depth") or []
                 dep = dk[k] if k < len(dk) else None
@@ -2162,7 +2187,7 @@ class PickCore:
                         # here, the torque is the press's, and the slow feel below has the last cm.
                         if not self.move_path(fast, "DESCENDING", DESCEND_MPS):
                             return False
-                    if not self.move_path(down[len(fast):], "DESCENDING", PLACE_FEEL_MPS, stop_when=landed):
+                    if not self.move_path(down[len(fast):], "DESCENDING", PLACE_FEEL_MPS, stop_when=self._contact_watch()):
                         return False
                 finally:
                     self.torque_limit(FULL_TORQUE)
@@ -2180,6 +2205,22 @@ class PickCore:
                 _FILLED_SPOTS.add(k)
                 placed_spot = k
                 break
+        elif self.unloading:
+            # Onto the taught table pose: felt, at the press torque, stopping at contact, as the basket
+            # and the free spot are. Driven blind at full torque to the pose it pressed the box into
+            # the table (2026-12-07): the pose was taught at the table, the box under the magnet adds
+            # its height, and a stiff joint drives on through it.
+            if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+                return False
+            self.torque_limit(cfg.press_torque)
+            try:
+                if not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", PLACE_FEEL_MPS,
+                                      stop_when=self._contact_watch()):
+                    return False
+            finally:
+                self.torque_limit(FULL_TORQUE)
+            log.info("place: releasing %.1f cm above the table pose",
+                     float(kin.tool_point(self.arm_q(), mm)[2] - tool[2]) * 100)
         elif not self.move_to(path[0][1], "MOVING", dps=carry_dps) or \
                 not self.move_path(path[1:] + [(0.0, q_pl)], "DESCENDING", DESCEND_MPS):
             return False
@@ -2280,25 +2321,37 @@ class PickCore:
     def _spot_ik(self, p, seeds, roll):
         """The magnet face on p, pointing down at the pick's taught pitch (the package hangs as
         it was picked), roll fixed; None."""
+        pitch = getattr(self, "place_pitch", None)
         return self._ik(self.kin, p, seeds, self.lo, self.hi, self.hc.magnet_m, roll, tilt_tol_deg=3.0,
-                        pitch_deg=self.cfg.pitch_deg)
+                        pitch_deg=self.cfg.pitch_deg if pitch is None else pitch)
+
+    def place_heights(self):
+        """(hover, contact, floor) heights over a table plane for the box held now: its own
+        height when the registry has one, else the tallest/shortest package bounds."""
+        # the box Unload was asked for (place_box), not marker_id: an Unload of "any box" plans
+        # the table before it knows which box it will take out
+        box = getattr(self, "place_box", None)
+        h = None if box is None else head_cam.PACKAGE_HEIGHTS_M.get(int(box))
+        if h is None:
+            cfg = self.cfg
+            return cfg.place_max_pkg_m + SPOT_HOVER_M, cfg.place_max_pkg_m, cfg.place_min_pkg_m
+        return h + KNOWN_HOVER_M, h, max(0.0, h - KNOWN_BELOW_M)
 
     def spot_path(self, spot, roll=None, seeds=None):
         """The way down onto a table spot: [(height over the plane, q)], from the hover (the
         tallest package's clearance) down 1 cm a step to the shortest package's height, or as far
         as solves. None unless it solves at least down to the tallest package's contact (the
         lowest any package needs it to go is then the shortest's; below what solves it lets go)."""
-        cfg = self.cfg
         roll = float(self.arm_q()[4]) if roll is None else float(roll)
-        top = cfg.place_max_pkg_m + SPOT_HOVER_M
+        top, contact, floor = self.place_heights()
         out, seed = [], list(seeds or (self.seeds + [self.arm_q()]))
-        for h in np.arange(top, cfg.place_min_pkg_m - 1e-9, -0.01):
+        for h in np.arange(top, floor - 1e-9, -0.01):
             r = self._spot_ik(np.asarray(spot, float) + [0.0, 0.0, h], seed, roll)
             if r is None:
                 break
             out.append((float(h), r[0]))
             seed = [r[0]]
-        if not out or out[-1][0] > cfg.place_max_pkg_m + 1e-6:
+        if not out or out[-1][0] > contact + 1e-6:
             return None
         return out
 
@@ -2306,13 +2359,12 @@ class PickCore:
         """(r_min, r_max) from the pan axis, along `bearing` (rad, arm frame), where a table at
         height z can be placed on (hover and the tallest package's contact solve): the cheap
         filter survey_surface runs on every free cell before spot_path on a few. None if none."""
-        cfg = self.cfg
         u = np.array([math.cos(bearing), math.sin(bearing)])
+        top, contact, _ = self.place_heights()
         ok = []
         for r in np.arange(0.10, 0.42, 0.02):
             p = np.array([head_cam.PAN_AXIS_X_M + u[0] * r, u[1] * r, z])
-            if all(self._spot_ik(p + [0, 0, h], self.seeds, roll) is not None
-                   for h in (cfg.place_max_pkg_m + SPOT_HOVER_M, cfg.place_max_pkg_m)):
+            if all(self._spot_ik(p + [0, 0, h], self.seeds, roll) is not None for h in (top, contact)):
                 ok.append(float(r))
         return (min(ok) - 0.01, max(ok) + 0.01) if ok else None
 
@@ -2347,16 +2399,81 @@ class PickCore:
         hp = self.head_now()
         return np.nan_to_num(med, nan=0.0), np.asarray(K, float), (hp["head_pan"], hp["head_tilt"])
 
+    def sweep_points(self):
+        """The look points survey_surface tries in turn with none given: SPOT_SWEEP_R_M out from
+        the pan axis at each surface_sweep_deg bearing (the taught table pose's bearing added),
+        at the table pose's look height, the front first. [] when surface_look_m is set or the
+        sweep is off: the one look_point."""
+        if self.cfg.surface_look_m is not None or not self.cfg.surface_sweep_deg:
+            return []
+        base = self.look_point()
+        bears = [math.radians(float(b)) for b in self.cfg.surface_sweep_deg]
+        if self.st["table_q"] is not None:
+            tb = math.atan2(base[1], base[0] - head_cam.PAN_AXIS_X_M)
+            if all(abs(tb - b) > math.radians(15) for b in bears):
+                bears.append(tb)
+        bears.sort(key=abs)
+        return [np.array([head_cam.PAN_AXIS_X_M + SPOT_SWEEP_R_M * math.cos(b), SPOT_SWEEP_R_M * math.sin(b),
+                          base[2]]) for b in bears]
+
     def survey_surface(self, look=None, want=None, cls=None):
         """Look at the table and choose where the package goes: st["spot"] (arm frame, on the
         plane) and st["surface"]. -> "ok", "none" (no table seen there: a caller may fall back to
         the table pose) or "refused" (a table, but level/free/reachable it isn't), the reason said.
-        The arm must be out of the view (at rest). want: the point to come nearest (x, y); cls: a
-        surface class (configs/dynamic_segment.yaml surface_classes) the segmenter is asked for,
-        whose mask picks the plane; none found, the most-agreed plane near `look`, said so."""
+        The arm must be out of the view (at rest). With no `look`, sweep_points one after another
+        until one gives a spot. want: the point to come nearest (x, y); cls: a surface class
+        (configs/dynamic_segment.yaml surface_classes) the segmenter is asked for, whose mask picks
+        the plane; none found, the most-agreed plane near `look`, said so."""
+        pts = self.sweep_points() if look is None else []
+        if not pts:
+            return self._survey_at(self.look_point() if look is None else np.asarray(look, float), want, cls)
+        whys, got, reach = [], "none", False
+        for i, p in enumerate(pts):
+            bear = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M))
+            r = self._survey_at(p, want, cls, fail=lambda text, secs=20.0, b=bear: whys.append((b, text)))
+            if r == "ok":
+                return r
+            if self.abort.is_set():
+                return "refused"
+            log.info("surface: look %d/%d at %+.0f deg: %s (%s)", i + 1, len(pts), bear, r, whys[-1][1] if whys else "")
+            if r == "refused":
+                got = "refused"
+                reach = reach or self.st["survey_reach"]
+        # the refusals say more than "no table here" does; the same reason once
+        seen, why = set(), []
+        for b, text in whys:
+            if text not in seen and (got == "none" or not text.startswith("no table found")):
+                seen.add(text)
+                why.append(f"{text} ({b:+.0f} deg)")
+        self.say(f"looked {len(pts)} ways round the arm, no spot: " + "; ".join(why[:3]), 20.0)
+        self.st["survey_reach"] = reach
+        return got
+
+    def _dump_look(self, depth, K, head, T, look):
+        """One survey look to SPOT_DUMP_DIR (npz); never fails the survey."""
+        if self.cam is None or getattr(self.cam, "dump", True) is False:
+            return
+        try:
+            SPOT_DUMP_DIR.mkdir(parents=True, exist_ok=True)
+            name = time.strftime("%Y%m%dT%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.npz"
+            fr = self.cam.latest() or {}
+            color = fr.get("color")
+            np.savez_compressed(SPOT_DUMP_DIR / name, depth=np.asarray(depth, np.float16), K=K,
+                                color=np.asarray(color if color is not None else [], np.uint8),
+                                head=np.asarray(head, float), T=T, look=np.asarray(look, float),
+                                table_q=np.asarray(self.st["table_q"] if self.st["table_q"] is not None else [], float),
+                                surface=json.dumps(self.cfg.surface or {}))
+            for old in sorted(SPOT_DUMP_DIR.glob("*.npz"))[:-SPOT_DUMP_KEEP]:
+                old.unlink()
+        except Exception as e:   # a full disk or a read-only checkout: the place goes on
+            log.warning("surface: look not saved (%s)", e)
+
+    def _survey_at(self, look, want=None, cls=None, fail=None):
+        """survey_surface's one look, at `look`. fail(text): where a failure's reason goes (say)."""
+        fail = fail or self.say
         st = self.st
         st["spot"] = st["surface"] = None
-        look = self.look_point() if look is None else np.asarray(look, float)
+        st["survey_reach"] = False
         st["flag"] = "SEARCHING"
         if self.head_goal is None:
             self.head_goal = self.head_now()
@@ -2365,10 +2482,11 @@ class PickCore:
         fr = self.depth_frame()
         st["flag"] = "HELD" if st["arm_held"] else "FREE"
         if fr is None:
-            self.say("no depth frame from the head camera to look for the table with", 20.0)
+            fail("no depth frame from the head camera to look for the table with", 20.0)
             return "none"
         depth, K, head = fr
         T = self.hc.matrix(*head)
+        self._dump_look(depth, K, head, T, look)
         m = None
         if cls is not None:
             m, mwhy = (None, "no segmenter") if self.seg is None else self.seg.mask(cls)
@@ -2385,10 +2503,10 @@ class PickCore:
             self.say(f"the segmenter found no {cls} ({mwhy}): using the flattest surface near the spot instead",
                      8.0)
         if s is None:
-            self.say(f"no table found where it was looked for: {why}", 20.0)
+            fail(f"no table found where it was looked for: {why}", 20.0)
             return "none"
         if not s.get("level", True):
-            self.say(f"not placing there: {why}", 20.0)
+            fail(f"not placing there: {why}", 20.0)
             return "refused"
         st["surface"] = s
         roll = float(self.arm_q()[4])
@@ -2396,7 +2514,22 @@ class PickCore:
         ii, jj = np.nonzero(free)
         if len(ii):
             c = np.mean([surface_spot.cell_xyz(s, i, j) for i, j in zip(ii, jj)], 0)
-            band = self.place_band(s["z"], math.atan2(c[1], c[0] - head_cam.PAN_AXIS_X_M), roll)
+            brg = math.atan2(c[1], c[0] - head_cam.PAN_AXIS_X_M)
+            self.place_pitch = None
+            band = self.place_band(s["z"], brg, roll)
+            # Too high to set the box down flat, and its height known: tilted, as the operator did
+            # (place_heights). The planner's flat magnet tops out ~16 cm up in the arm's frame;
+            # the guided place on table B (+15 cm) held it ~27 deg nose-down, magnet at +20 cm.
+            # The box's low edge lands first, the feel lets go on contact, and it settles flat.
+            if band is None and getattr(self, "place_box", None) in head_cam.PACKAGE_HEIGHTS_M:
+                for tilt in PLACE_TILT_DEGS:
+                    self.place_pitch = tilt
+                    band = self.place_band(s["z"], brg, roll)
+                    if band is not None:
+                        self.say(f"the table is high: setting the box down tilted {tilt:+.0f} deg", 8.0)
+                        break
+                else:
+                    self.place_pitch = None
         else:
             band = None
 
@@ -2407,7 +2540,7 @@ class PickCore:
         # where it stops higher (a short box would drop the difference)
         def deep(p):
             path = self.spot_path(p, roll)
-            return path is not None and path[-1][0] <= self.cfg.place_min_pkg_m + 1e-6
+            return path is not None and path[-1][0] <= self.place_heights()[2] + 1e-6
         spot, why = surface_spot.choose_spot(s, deep, want=want, in_band=in_band if len(ii) else None)
         if spot is None and len(ii):
             spot, why = surface_spot.choose_spot(s, lambda p: self.spot_path(p, roll) is not None, want=want,
@@ -2419,11 +2552,13 @@ class PickCore:
                 self.say(f"the arm reaches down only to {low * 100:.0f} cm over this table: a package shorter "
                          f"than that drops the difference", 8.0)
         if spot is None:
+            # out of reach (not cluttered, not sloped): Unload may still use the taught table pose
+            st["survey_reach"] = len(ii) > 0
             if band is None and len(ii):
                 lo = self.place_band(s["z"] + 0.10, 0.0, roll)
                 why = (f"the table is {s['z'] * 100:+.0f} cm in the arm's frame, "
                        + ("too low for the arm to set a package on" if lo is not None else "out of the arm's reach"))
-            self.say(f"not placing: {why}", 20.0)
+            fail(f"not placing: {why}", 20.0)
             return "refused"
         st["spot"] = spot
         log.info("surface: plane %.1f cm (tilt %.1f deg, %d points), %d free cells; spot %s cm, %.0f cm from the "
@@ -2445,7 +2580,7 @@ class PickCore:
             goal = math.atan2(r[1], r[0]) + (0.0 if want == "away" else math.pi)
         else:
             goal = math.radians(float(want))
-        p = np.asarray(spot, float) + [0.0, 0.0, self.cfg.place_max_pkg_m + SPOT_HOVER_M]
+        p = np.asarray(spot, float) + [0.0, 0.0, self.place_heights()[0]]
 
         def heading(roll):
             r = self._spot_ik(p, self.seeds + [self.arm_q()], roll)
@@ -2730,7 +2865,10 @@ class PickCore:
         st = self.st
         by = {}
         for e in seen:
-            if e.get("centre") is not None and int(e["id"]) in head_cam.PACKAGE_LOCATORS:
+            # a side marker in the robot's own basket is a box it already carries, as for the
+            # top markers do_lock reads: never "driven up to" (2026-12-07)
+            if e.get("centre") is not None and int(e["id"]) in head_cam.PACKAGE_LOCATORS \
+                    and (self.unloading or not self.in_basket(e)):
                 by.setdefault(head_cam.PACKAGE_LOCATORS[int(e["id"])], []).append(e)
         if not by:
             return self.locate_any(seen, T)
@@ -2790,7 +2928,7 @@ class PickCore:
                              if st["boxes"].get(i) not in ("placed", "picked"))
                 self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
             side = n is not None and abs(face_elev(n)) <= FACE_SIDE_DEG
-            move = self.align_move(p, n) if side else self.align_move_top(p)
+            move = self.align_move(p, n) if side else self.align_move_top(p, guess=True)
             if move is None:
                 if st["flag"] != "ABORTED":
                     self.say(f"{what}: no package top marker reads from here, a side marker only: check it isn't "
@@ -3067,6 +3205,8 @@ class PickCore:
             return "failed"
         ids = tuple(head_cam.PACKAGE_TARGETS_M) if marker_id is None else (int(marker_id),)
         self.marker_id, self.find_ids = ids[0], (ids if len(ids) > 1 else None)
+        self.place_box = None if marker_id is None else int(marker_id)
+        self.place_pitch = None
         self.place_after = True
         self.abort.clear()
         st["state"], st["plan"], st["visible"] = "lock", None, {}
@@ -3086,9 +3226,16 @@ class PickCore:
                     and not self.go_rest():
                 return "failed"
             got = self.survey_surface(look=look, want=want, cls=cls)
-            if got == "refused" or (got == "none" and (st["table_q"] is None or drop)):
+            # A table seen with free room but too high for the magnet to come down flat onto from
+            # over the tallest package (+7.5 cm in the arm's frame, 2026-12-07: nothing solves from
+            # 10 to 42 cm out) is still the table the taught pose was saved on: that, as with no table.
+            reach = got == "refused" and st.get("survey_reach") and st["table_q"] is not None and not drop
+            if not reach and (got == "refused" or (got == "none" and (st["table_q"] is None or drop))):
                 return "aborted" if self.abort.is_set() else "failed"
-            if got == "none":
+            if reach:
+                self.say("the free part of the table is out of the arm's reach: unloading onto the taught "
+                         "table pose", 8.0)
+            elif got == "none":
                 self.say("no table seen: unloading onto the taught table pose", 8.0)
         self.unloading = True
         try:

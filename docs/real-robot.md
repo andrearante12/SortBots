@@ -231,6 +231,8 @@ is too low.
 ### Drop tasks: a package set down on a pinned table
 
 The map's **Drop** tool: click a table on the map, choose a surface class (`table`), confirm.
+Or in 3D: 3D cloud → **Drop point**, click the table's top in a model of the saved map (see
+"Drop point" under Gaussian splats).
 Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"}}` →
 `nodes/task_manager.py`:
 
@@ -248,6 +250,14 @@ Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"
    segmenter calls `table`. The answer is `/robot_0/pick_result`
    `{"task_id", "result", "note"}`.
 
+**From a waypoint.** In Drop point mode, a waypoint can have a place on a nearby surface
+(**+ Waypoint**, drag for the heading, then click the spot on a surface in the model, within 2 m). Each waypoint shows the robot as it will park (`webui/vendor/xlerobot.bin`, baked from the XLeRobot URDF by `scripts/bake_robot_model.py`). While it is open, a ring round it turns it: drag the ring or its arrow, Shift for 15° steps. **Drop here** in its popover
+saves it and sends the drop with the waypoint's pose as `park`:
+`{"drop": {"x", "y", "cls"}, "park": {"name", "x", "y", "yaw"}}`. Step 1 is then skipped:
+Nav2 drives to that pose, heading included, and no `/map` is needed. The pose travels in the
+task, not by name, so the save's POST cannot race the file read. task_manager refuses a park
+more than 2 m from the drop, the same limit `maps_lib` puts on a place.
+
 The segmenter runs by default on robot runs (`webui/session.py` REAL_RUN_DEFAULTS, its
 TensorRT server on the host: `scripts/jetson.sh seg start`). For the table mask, **re-export
 the detector once** with `scripts/dynamic_seg_models.sh export`, then rebuild the engines
@@ -258,7 +268,6 @@ nine classes and finds no table, so the drop uses depth alone and says so.
 Not done yet: lining the base up at the table when the spot is still out of reach (the existing
 `align_move` limits would apply; new base motion waits for a robot test), and named surfaces
 saved with the map (`maps/<name>/surfaces.json`).
-
 ### Turning the head while mapping
 
 The camera sits on the pan/tilt head, so its pose relative to the body changes when the
@@ -278,6 +287,8 @@ would put the walls it sees in the wrong place.
 
 Untested so far: how much a fast head sweep smears the map. The head's angle lags the
 camera frames by up to one read, so a slow turn is safer than a fast one.
+For a map that has to be good (a splat), keep the head still while the base moves and turn
+it only when stopped: [recording for a reconstruction](recording.md#recording-for-a-reconstruction).
 
 ### SLAM offload
 
@@ -348,6 +359,209 @@ is empty, because there is no `odom_info`.
 - cuVSLAM on the D435: the default, but benched offline only (above). Compare against `real_tasks_cpu`.
 - Mesh radios (see [Fleet comms](commsim.md)).
 
+## The fleet hub: one page for every robot
+
+**http://nucbox.tail0d28f9.ts.net:8081/** shows every real robot in one operator view.
+- **What runs where:** `scripts/hub.sh` runs `serve.py --hub`, as a systemd user service on
+  `nucbox`. Each robot still runs its own stack and console. The robots are
+  `configs/consoles.yaml`'s real entries that name a `robot:`.
+- **How the page connects:** it opens one rosbridge connection per robot (that console's
+  host, port 9090).
+  - A robot's `/<id>/…` topics go to its own connection.
+  - Global topics (`/tf`, `/map_anchors`, `/map`, `/fleet/*`) are subscribed on every
+    connection, and published only on the first.
+  - `/map`: each robot runs its own `map_merge`, so the page draws the selected robot's
+    (else the first robot's).
+- **Cameras:** frames come through the hub's `/api/snapshot`, which asks that robot's own
+  console.
+- **Only what the page asks for crosses the network,** so robot DDS traffic stays on each
+  Jetson (localhost-only discovery is unchanged).
+- **Still on each robot's own console:** scenarios, maps and power off. The hub has no
+  control API and refuses power off.
+- **The browser needs the tailnet,** since it connects to the robots' rosbridges directly.
+
+```bash
+scripts/hub.sh install      # on nucbox: systemd --user service (linger is on there)
+scripts/hub.sh status | logs | stop
+```
+
+**rosbridge never replays a latched `/tf_static` to a page that connects later** (probed
+2026-12-06), whether or not transient-local durability is asked for. A robot whose fixed TF
+links reach the page only that way shows offline on the hub. That's why `map_merge.py` repeats
+its anchors on `/map_anchors`. The support robot's `nodes/static_tf.py` does the same, and
+publishes `/tf_static` once for ROS itself.
+
+## The support robot (Waveshare UGV, `robot_1`)
+
+The second real robot, added 2026-12-03: a Waveshare UGV Rover (6-wheel skid steer) with its
+own Jetson Orin Nano. It is the fleet's **support** robot (`configs/robots.yaml` `role:
+support`): a second real robot for comms tests now, and for multi-robot mapping once it has a
+camera. The XLeRobot above is the **worker**. Each robot runs its own console, and the
+operator view's REAL/SIM menu lists them under Workers and Support (`configs/consoles.yaml`
+`role`).
+
+| | Worker (`robot_0`) | Support (`robot_1`) |
+|---|---|---|
+| Jetson | hostname `jetson-orin` | hostname `orin3`, tailnet `ugv-orin`, user `orin3` |
+| Base | XLeRobot omni, Feetech servos (`drive_base.yaml`) | UGV skid steer, ESP32 driver board (`drive_base_ugv.yaml`) |
+| Sensors | D435 | CSI colour camera (IMX219, CAM0), no depth; the board's IMU (ICM-20948) |
+| Stack | `sortbots_bringup.launch.py` | `sortbots_support.launch.py` (`run_robot.sh --sensors color`) |
+| Boot scenario | `configs/jetson.yaml` (`real_map_fresh`) | `robots.yaml` `autostart: real_support_drive` |
+
+**A second worker, `robot_2` (2026-12-08):** Jetson `worker2` (hostname and tailnet; user
+`orin1`, the name the board had before it joined the fleet), the same build as `robot_0`.
+Docker keeps its images on the NVMe (`/etc/docker/daemon.json` `data-root:
+/ssd/docker-sortbots`), because the SD card has about 8 GB free and the image doesn't fit. The
+rest of `/ssd` belongs to another project. Adding a worker takes a `role: worker`, `hosts:
+[<hostname>]` and `real:` spawn in `configs/robots.yaml`, plus a `robot:` entry in
+`configs/consoles.yaml` for the hub.
+
+**Which robot a Jetson is.** `scripts/jetson.sh console` passes the host's name into the
+container (`SORTBOTS_HOST`), and `webui/session.py` `console_robot()` matches it against
+`robots.yaml` `hosts:`. `SORTBOTS_ROBOT_ID=robot_1` on the host overrides it. An unknown host
+is `robot_0`, the worker, as before there were two. A robot's console lists only itself, only
+offers scenarios with its role, and starts every real run as its own robot id, whatever
+the scenario file says.
+
+**Scenarios:**
+- `real_support_drive` is the boot scenario: the base on `/robot_1/cmd_vel`, wheel odometry
+  as the pose, the IMU on `/robot_1/imu`.
+- `real_support_comms` adds the mesh heartbeat and the task auction. It bids from wheel
+  odometry, and nothing drives a task it wins. Start the relay first:
+  `scripts/jetson.sh bridge start BUNDLE`.
+
+There is no map or Nav2 without a depth camera. The pad drives it, and its strafe is ignored.
+
+**The camera** (`robots.yaml` `camera: csi`) is a Waveshare IMX219 on a CSI ribbon, in CAM0.
+
+- **Enabling it (done once on this Jetson):** the jetson-io overlay `Camera IMX219-A`:
+  `sudo /opt/nvidia/jetson-io/config-by-hardware.py -n 2="Camera IMX219-A"`, then a reboot.
+  That gives `/dev/video0`, and the kernel logs `imx219 9-0010 bound`.
+- **Power it off before (re)seating the ribbon,** with the contacts facing down. A reversed
+  cable stopped the Jetson coming back on the network.
+- **Why it runs on the host:** the camera needs NVIDIA's Argus, which the container
+  doesn't have. `scripts/jetson.sh cam start` captures 1640×1232 and serves 640×480 JPEG
+  at 15 fps on `127.0.0.1:7330`. `jetson.sh console` starts it on the support robot.
+- **The ROS side:** `nodes/csi_camera.py` (`sensors: color`) republishes it as
+  `/robot_1/camera/rgb`, `/rgb/compressed` and `camera_info`, so the operator view's camera
+  tile works unchanged.
+- **Intrinsics are nominal:** colour only, so it's a drive view, not a mapping input.
+- **The video server follows this robot:** the console's `web_video_server` and its
+  watchdog run whenever the robot has a camera, and the watchdog probes this robot's
+  topic, not `robot_0`'s.
+- **A support robot with no camera skips both.** The watchdog probing a topic nobody
+  published SIGKILLed the server every 25 s, and the leaked Fast DDS participants broke
+  discovery (2026-12-04).
+
+**Mapping from one camera (prototype, `real_support_map`).** The UGV has no depth camera.
+It gets a grid from estimated depth instead, so it can map alongside the worker:
+
+```
+CSI camera ─ jetson.sh cam ─► csi_camera.py ─► /robot_1/camera/rgb(/compressed)
+                                                  │
+           dynamic_seg_server.py (host TensorRT) ◄┤ mono_depth.py: Depth Anything V2 Small,
+                                                  │ metric indoor; scaled from the floor;
+                                                  ▼ clipped to 0.3–3 m
+                                       /robot_1/camera/depth ─► RTAB-Map ─► /robot_1/map ─► map_merge ─► /map
+wheels + gyro (ugv_base.py) ─► TF odom → base_link ─────────────────┘
+```
+
+- **Motion comes from the wheels and gyro, never from the estimated depth.** Visual
+  odometry on estimated depth drifts. RTAB-Map uses the depth only for the grid and to
+  check its loop closures.
+- **Scale comes from the floor.** The network's metres have the right shape but an unknown
+  scale per frame. The first test frame put a person about 1.5 m away at 2.8 m. The camera
+  sits at a known height (`configs/mono_depth.yaml` `mount.z`), so the floor's apparent height
+  in the lower rows rescales each frame. A frame whose lower rows aren't floor keeps the last
+  good scale. `/robot_1/mono_depth/status` shows the scale in use, whether the floor was
+  seen, the fps and the latency.
+- **Range is clipped to 3 m,** because the estimate's error grows with distance.
+  `sortbots_support.launch.py` `MONO_GRID_ARGS` matches it on RTAB-Map's side. Expect walls
+  and large furniture, not thin legs or shiny floors.
+
+Setup, once per Jetson:
+1. **Export the model.** `scripts/dynamic_seg_models.sh depth` exports `models/mono_depth.onnx`
+   on any machine with `uv`.
+2. **Build the engine on the robot.** `scripts/dynamic_seg_models.sh engines` builds
+   `mono_depth.engine` there. `jetson.sh console` then starts the engine server for it.
+3. **Measure the camera mount.** Fill in `mount`: height above the floor, forward offset,
+   and downward tilt. The floor scale depends on the height.
+4. **Calibrate.** In `jetson.sh shell`, run `python3 scripts/calibrate_camera.py` with a
+   printed 9×6 inner-corner checkerboard. It writes
+   `configs/calibration/ugv_imx219_640x480.yaml`, which `csi_camera.py` and `mono_depth.py`
+   load. Commit it.
+
+Not yet verified on the robot:
+- the depth fps on the Orin
+- the floor scale on real frames
+- the grid against a tape-measured room
+
+Merging with the worker's grid needs the two robots' grids in one place: the workstation,
+from known start poses (see the commsim and SLAM offload sections).
+
+**The base** (`nodes/ugv_base.py`, picked by `base_driver.py` from the config's `type`):
+
+- **Port:** the driver board is on its own USB port, a CH343 at `/dev/ttyACM0` (by-id in
+  the config). It is *not* the `/dev/ttyTHS0` UART that Waveshare's docs name.
+- **Protocol:** newline JSON at 115200. The driver sends `{"T":13,"X":m/s,"Z":rad/s}` and
+  reads the `T:1001` feedback stream: wheel speeds, wheel distances, IMU and `v`.
+- **The port stays open:** opening it resets the ESP32, even with RTS/DTR held low, so
+  the driver holds it for its whole life. The board boots in about 3 s.
+- **Two deadmen:** the driver's own, and the firmware's (`{"T":136,"cmd":500}`, so a
+  killed driver still stops the motors within 0.5 s).
+- **Heading from the gyro:** skid steer slips in every turn, so the wheels give the
+  distance and the gyro the heading (`yaw_source: imu`). Not yet checked with the robot the
+  right way up: turn it left and see that `base_status` odom.yaw goes up.
+- **No battery state:** `v` read 5.2 V on a charging 3S pack and stayed there while the
+  motors drove, so it isn't the pack voltage. It shows as `board_v` only.
+
+**The ESP32 firmware.** The board runs Waveshare's `ugv_base_ros` v0.93 (commit `c515dda`),
+rebuilt 2026-12-03 with the SparkFun ICM-20948 library's `ICM_20948_USE_DMP` defined.
+
+- **Why the rebuild:** without that define, the firmware's only IMU path (the DMP) isn't
+  compiled in, and every IMU field reads 0 (`Enable DMP failed!` at boot).
+- **Waveshare's own build has the bug:** their prebuilt v0.93 binary has it too. Its app
+  contains no DMP image.
+- **What was flashed:** only `app0` (0x10000). The settings filesystem (wifi, robot type)
+  was kept.
+- **Wifi:** set to AP-only (`UGV` hotspot), so the board no longer spends ~20 s each boot
+  joining a network.
+- **Undo:** the full original flash is on the Jetson at `~/esp32fw/backup_full_4MB.bin`.
+  `esptool write-flash 0` on it restores the board exactly.
+
+To rebuild, use arduino-cli with esp32 core 2.0.11 (the ESP-IDF 4.4.5 the old build used)
+and these libraries, pinned to about May 2024:
+- ArduinoJson 6.21.5
+- Adafruit SSD1306 2.5.10 and GFX 1.11.9
+- INA219_WE 1.3.8
+- ESP32Encoder 0.10.2
+- PID_v2
+- SimpleKalmanFilter
+- SparkFun ICM-20948 1.2.13, with line 29 of `util/ICM_20948_C.h` uncommented
+- the repo's `SCServo` folder
+
+Then flash `app0` only:
+
+```bash
+esptool --port /dev/ttyACM0 --baud 460800 write-flash 0x10000 ROS_Driver.ino.bin
+```
+
+**Its Jetson.** It runs a previous owner's JetPack R36.4.7 image, booting from SD with a 1 TB
+NVMe at `/ssd`, which also holds Docker's `data-root`. The repo is at `/ssd/SortBots`, because
+the SD card is nearly full. Leave the `c3test` account and the `mosaic*` images alone: they
+belong to the previous owner. Setup is the worker's, as above:
+
+1. `scripts/jetson.sh build`.
+2. Tailscale, with `--hostname=ugv-orin`.
+3. A working wifi profile (`1800Oak_WiFi` and `eduroam` are saved).
+4. `sudo scripts/jetson_host_setup.sh eduroam`.
+
+Lost its password? Use the recovery initrd from the laptop:
+1. Put a jumper on FC REC.
+2. Boot it with `l4t_initrd_flash.sh --initrd jetson-orin-nano-devkit-super mmcblk0p1`.
+3. Log in with `ssh root@fc00:1:1::2`.
+4. Mount `mmcblk0p1` and run `chroot ... passwd orin3`.
+
 ## The arm, pick and place, and the Robot view on the Jetson
 
 Everything in `docs/drive.md` and `docs/head_camera.md` runs on the Jetson as it does on the
@@ -406,6 +620,7 @@ scripts/splat.sh serve                 # worker on :8082
 scripts/sim_ctl.sh stop --save-map NAME --splat                     # sim
 scripts/splat.sh build NAME --from http://jetson-orin.<tailnet>:8081 --wait   # real robot's map
 scripts/splat.sh status | log JOB
+scripts/splat.sh clean NAME            # redo only the cleanup of NAME's newest splat (below)
 ```
 
 Or from the GUI: 3D cloud → **Splat**, pick a saved map, **Build**. Progress shows in the
@@ -431,19 +646,219 @@ optimized or odometry, agrees better with the keyframes' own depth. On
 because that map's loop closures were ~10 cm off. A real robot's drifting visual odometry
 should pick the optimized graph. The job log says which one it used.
 
-**The real robot.** Save the map on the Jetson as usual. Open the Jetson's operator view
-from the machine running the worker: `worker_url: http://localhost:8082` then reaches it,
-and **Build** sends the Jetson's address as the source, so the worker pulls the DB over
-the tailnet (`GET /api/maps/<name>/db`, sha256-checked). From any other browser, set
-`?splat_worker=http://<workstation>:8082` or `worker_url`. The worker answers Chrome's
-private-network preflight, which a Jetson-origin page calling `localhost` needs.
+**Two laps, one room** (`splat/realign.py`, `dataset.realign`, on by default). A map
+driven past the same place twice is one map only if a loop closure ties the second pass
+to the first, and RTAB-Map's vocabulary can miss every one. `seh6040_4` (2026-12-04) has
+44 closures, all between keyframes under 20 s apart: its way back rode on visual odometry
+alone and ended 1.6 m and 15 degrees off its way out, and 1.09 m under the floor. The
+splat trained on it holds the room twice, one copy over the other, and Clean (below)
+cannot help: the depth vouches for both copies. Before solving the pose graph the reader
+therefore matches the ORB descriptors the DB keeps for every keyframe (not the vocabulary
+words: the passes share almost none) between keyframes over 30 s apart, registers the
+matched 3D points with RANSAC, adds the registrations as closures, solves, and drops any
+the solution still misses by 15 cm. Two more steps tighten what the features leave: every
+solve holds each keyframe near the first one's height, roll and pitch (the robot drives on
+a floor; `planar`, turn off for a map with a ramp), and keyframes that now overlap have
+their depth images registered directly (point-to-plane ICP; `dense`).
+RTAB-Map's own closures get the same vote first (`prune_rtabmap`): solved with all of
+them, any the graph still misses by 15 cm or 5 deg is dropped, worst first, and the graph
+solved again. If more than half disagree, none is dropped (the graph doesn't fit at all,
+which no vote fixes). The job log's `prune:` line says how many went.
+
+Measured on `seh6040_4` (2026-12-06) on 23 pairs of keyframes that see the same place
+over 30 s apart and were never used as a closure:
+
+| | depth disagreement | points within 5 cm | robot height over the run | worst tilt |
+|---|---|---|---|---|
+| nothing | 97.4 cm | 3% | -1.09 to +0.03 m | 16.4 deg |
+| features | 16.4 cm | 19% | -0.31 to +0.05 m | 7.2 deg |
+| features + planar | 9.2 cm | 27% | -0.02 to +0.02 m | 2.0 deg |
+| features + dense | 6.7 cm | 39% | -0.27 to +0.21 m | 8.8 deg |
+| all three (default) | 7.5 cm | 33% | -0.02 to +0.05 m | 1.8 deg |
+
+39 feature closures and 107 depth closures, 83 s on a laptop CPU. Neighbouring keyframes
+agree to 3 cm and 65% throughout, the floor for this camera, so expect soft edges where
+the passes overlap rather than two rooms. A place seen only from opposite sides gets no
+feature closure (ORB here matches a view, not its reverse). The job log has `realign:`
+lines with the counts and how far apart the map had the passes. A map with no revisit, or
+with no stored
+features, comes out unchanged. Not yet measured: a splat trained on realigned poses.
+
+**The real robot.** Save the map on the Jetson as usual. `worker_url` points at the team's
+worker, the RTX 4070 laptop: `http://workstation.tail0d28f9.ts.net:8082`. So the Jetson's
+operator view reaches it from any browser on the tailnet, and **Build** sends the Jetson's
+address as the source, so the worker pulls the DB over the tailnet
+(`GET /api/maps/<name>/db`, sha256-checked). For a different worker, set
+`?splat_worker=http://<host>:8082` or `worker_url`. The worker answers Chrome's
+private-network preflight. Open the page over plain `http://`: an `https://` page (such
+as the workstation's `tailscale serve` of :8081) can't call the `http://` worker, because
+the browser blocks it as mixed content.
 
 **Measured** (RTX 4070 Laptop, 2026-11-17): `fleet_warehouse_test`, 79 keyframes, 3 s
 extract + 186 s training (15k steps), 1.42 M gaussians, 29.1 dB on the training views,
 45 MB `.splat`. Earlier: the 1,157-keyframe `warehouse`, about 4 min and 42 MB. Jobs wait
 while Isaac holds the GPU. Output goes to `~/.cache/sortbots/splats/`.
 
+**Pose correction** (`train.pose_opt`, on by default). Realignment leaves the two laps a
+few centimetres apart, and a pose graph is never better than that anyway; to the trainer
+it is the same table edge in two places, and it paints both. So the trainer also learns a
+small correction to each keyframe's pose, in the camera's own frame, from step 1,000 on
+(`splat/train.py` `PoseDelta`). On `seh6040_4` the corrections are small (median 0.5 cm
+and 0.27 degrees, none over 0.9 cm) and worth 1.3 dB (26.2 to 27.5); the job log has the
+line. Training at the full 848x480 instead of half was tried the same day and is not the
+lever: +0.2 dB against the full-size frames for 9x the time (26 minutes on the Thor).
+
+**Clean / Raw.** A splat is trained to reproduce the keyframes and nothing else, so where
+no keyframe constrains it (the air in front of a wall, above the shelves, behind
+everything) it is floaters and fog, and zoomed out that is most of the picture. Every
+splat job therefore ends by writing a second file, `model.clean.splat`, beside the
+untouched `model.splat` (`splat/clean.py`): the same gaussians, minus every one that
+fails a rule below. The test for "is this a floater" is the drop model's cubes (next
+section), built from the same keyframes' depth.
+
+| Rule (`configs/splat.yaml` `clean`) | Removes |
+|---|---|
+| centre within `margin_m` (0.12 m) of a drop-model cube, or on the floor (within `floor_keep_m`, 6 cm, of its height and inside the room's outline) | floaters in free space, fog behind walls |
+| between the floor and `ceiling_m` (2.4 m) above it | roof fog, a second floor under the first |
+| opacity `min_opacity` (0.05) or more | haze: nothing alone, fog in bulk |
+| longest axis `max_scale_m` (0.5 m) or less | smears |
+| longest axis under `needle_ratio` (10) x the middle one, when over 10 cm | needle streaks (not flat discs: a wall patch is one) |
+
+The Splat bar shows **Clean / Raw** when the picked splat has a cleaned copy; Clean is the
+default and the info line says how many gaussians it took out. Raw stays because Clean
+also removes real things the depth camera could not measure: glass, black or shiny
+surfaces, anything further than the drop model's `depth_max` (5 m). The job log has the
+count each rule failed. To tune, edit `clean:` and run `scripts/splat.sh clean NAME`
+(seconds, no GPU, no retrain; flags like `--margin-m 0.2` override the file), then
+reload. A splat trained before the drop model existed has no cubes to test against and
+needs a rebuild.
+
+The floor is the one thing Clean also repairs (`floor_fill`). The D435 returns no depth
+on a shiny floor at a grazing angle (seh6040_4: cubes under 78% of the free floor), and
+where no keyframe looked down there is no floor in the splat at all, which from an
+orbiting camera is the first thing that reads as broken. The room's outline is the
+cubes seen from above with gaps of `outline_close_m` closed; every cell of it that no
+floor gaussian covers gets a flat patch at the height and colour of the nearest floor
+that was seen, no further than `fill_reach_m` from it (seh6040_4: ~42,000 patches). The
+plane is measured; the colour is a guess, so a rug or a marking the camera never saw is
+not there. Raw has no patches. Nothing else is filled, and nothing is sharpened.
+
+Clean also records which side of each gaussian the cameras saw (`sided`: a flat one's
+normal, a blob's mean viewing direction), and the viewer does not draw one from behind. The robot looks at a wall, a cabinet or a chair
+back only from where it drove; from the other side those gaussians are leftover smear,
+which is all an orbit round the outside of the room used to show. Hidden, you see into
+the room from outside, like a doll's house. Nothing is invented: a back nobody saw is
+empty, not painted. It needs the job's cameras (`keyframe_poses.json`, written when
+`train.pose_opt` is on); a gaussian seen from both sides or from all round, or by no
+camera within `side_range_m`, is always drawn. The cost is inside the room: a chair the
+robot passed on one side only is not there from the other. Raw has no sides.
+
+**Refine (optional): NVIDIA Fixer.** Clean takes out what should not be there; it
+cannot move a gaussian that is in the wrong place, and off the recorded path that is
+what streaks and smear are. `scripts/splat.sh build NAME --refine` (or `refine.enabled`
+in `configs/splat.yaml`) adds a stage between training and Clean (`splat/refine.py`):
+render 160 views a step off the path (a keyframe moved up to 40 cm sideways, turned up
+to 25 degrees, tilted down up to 20), have [Fixer](https://github.com/nv-tlabs/Fixer)
+repaint them, keep the 70% it changed least, and train 5,000 more steps on the real
+keyframes plus those views at half weight.
+
+| | seh6040_4, 2026-12-06 |
+|---|---|
+| Fixer on a view that is mostly right | floaters and streaks gone, edges straightened |
+| Fixer on a view that is garbage | invention (shelving became grey mush): why the most-changed 30% are dropped |
+| After training them in | fewer streaks, smoother walls off the path; clutter seen from one side stays clutter |
+| A second round | little more |
+| Cost | 0.5 to 0.7 dB on the real keyframes (27.6 to 27.0 with pose correction): part of the picture is now painted, not seen |
+
+Fixer does not fit beside training on the workstation's 8 GB card, so it runs on another
+machine, by default the Jetson Thor over Tailscale SSH (`scripts/fixer.sh`,
+`SORTBOTS_FIXER_HOST`). Set it up once from the workstation with `scripts/fixer.sh
+install` (~10 GB in `~/sortbots-fixer` on that host; `scripts/fixer.sh status` checks
+it). It is not NVIDIA's container, which needs an NGC login: it reuses an image the
+Thor already has and keeps Fixer's dependencies in that one directory. Weights are
+under the NVIDIA Open Model License. If the host is off or the step fails, the job
+still finishes with the splat as trained, and the job log says so. The drop model is
+built before any of this and never sees a painted pixel.
+
 ```bash
-/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, dataset, convert, worker (no GPU)
+/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine (no GPU)
 node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
+node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
 ```
+
+### Masking what moves: chairs, people, carts
+
+A splat is trained as if the room stood still, so a chair that was pushed in between two
+passes is painted in both places. With `scripts/splat.sh build NAME --mask` (one job) or
+`mask.enabled: true` in `configs/splat.yaml` (every job) the
+worker first runs the robot's detector and SAM (`nodes/dynamic_segment.py`, YOLO-World +
+NanoSAM, no training of our own) over every keyframe and writes a mask beside it
+(`splat/movers.py`). After that:
+
+- the trainer and refine take no colour and no depth loss on a masked pixel;
+- the drop model drops the masked depth, so a chair seat is not offered as a drop point,
+  and Clean, which keeps a gaussian only near a cube, removes what is left of the chair.
+
+Every class in `mask.classes` is masked on sight, moving or not (person, forklift, pallet
+jack, robot, cart, trolley, chair). Boxes, pallets and bins are left in: they are the stock.
+This is separate from the robot's own masking (`docs/mapping-movers.md`), which strips
+depth from what RTAB-Map maps and still maps chairs.
+
+It needs, on the workstation: `models/yolo_world.onnx` exported with `chair` in its
+vocabulary (`scripts/dynamic_seg_models.sh export`), NanoSAM's two ONNX files (`sam`), and
+`onnxruntime` + `opencv-python-headless` in the splat env (in `requirements-splat.txt`
+since 2026-12-07; an older env needs `scripts/install_splat.sh` again). If any is missing
+the job log says so and the build goes on unmasked.
+
+Checked 2026-12-07 on 50 keyframes of seh6040_4, detector and SAM only: 40 had something
+masked, 14% of all pixels, chairs at 0.3 to 0.88. Far chairs and ones in a different
+colour were missed in some frames. **Not yet run: a full build with masks on**, so off by
+default. `python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
+
+### Drop point: a clean 3D model to click a drop on
+
+3D cloud → **Drop point** (`webui/operator_droppoint.js`). The splat is for looking at, not
+for pointing into: wherever the head camera never looked it is fog, so zoomed out you see
+mostly floaters, and a gaussian has no surface for a click to land on. Drop point shows a
+model the same worker builds from the same keyframes (`splat/dropmodel.py`), with every
+source of that fog removed:
+
+| Filter | Removes |
+|---|---|
+| depth 0.3 to 5 m | the noisiest D435 depth (not 3 m: a level head camera first sees the floor ~3.1 m out) |
+| second-difference edge test | "flying pixels" strung between a near and a far surface |
+| seen from 3+ keyframes (4 cm cubes) | one frame's noise; a real surface is in every frame that looks at it |
+| seen from 6+ keyframes above the floor (`min_views_above`) | an object's halo: the same chair where a second lap put it, a few cm over. The floor keeps 3: it is seen from far off by few, and thinning it leaves holes where a waypoint goes. Clean still uses the wider set (`drop.wide.bin`) |
+| floor to 2.4 m above it | the roof, and anything under the floor |
+| clusters under 40 cubes | floaters the rest let through |
+
+The camera is held to the model (the orbit point stays over its floor plan, it stays above
+the floor, it zooms out no further than the whole map), so there is nothing noisy to zoom
+out to. The flat tops a package can sit on (0.3 to 1.6 m up, 0.12 m² or more, standing on
+legs or sides) are highlighted. They are found one 6 cm height band at a time, so a bench
+with monitors and boxes on it is still one top (the free part of it); two tops over the
+same spot within 30 cm of height count as one, the bigger; a top must survive losing
+12 cm off every edge; and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). A top's `z` is the height most keyframes measured it at, not the top of its cube layer (that floated the highlight 2 to 4 cm over the table the splat draws). Select the robot, click a top, confirm: the same drop task as
+the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
+task_manager uses `x, y, cls`. A click off every top does nothing.
+
+When the map also has a splat, the bar offers **Splat / Voxels**. Splat (the default, except
+on a browser without GPU WebGL) draws the map's cleaned splat as the picture and the tops
+and waypoints over it; the cubes are still there, unseen, hiding what is behind a wall, and
+the tops built from them are still the only thing a click hits. Voxels shows the cubes
+themselves: the model a drop is checked against. Both are built from the same cameras: a
+splat job rebuilds its drop model from the ones training corrected, and a drop job borrows
+the cameras of the map's newest splat (`drop.splat_poses`; `drop.json` says whose in
+`poses`). A model built before the map had a splat is from the dataset's own cameras and
+can sit a few cm off it: press Build again.
+
+The model comes from a `kind: "drop"` job: **Build** in the Drop point bar, or
+`curl -X POST -d '{"map": "NAME", "kind": "drop"}' http://<workstation>:8082/api/jobs`. No
+GPU, no Isaac wait. A splat job builds one too (`configs/splat.yaml` `drop.with_splat`).
+`?recon=drop` opens straight into this mode.
+
+**Measured** (RTX 4070 Laptop, 2026-12-03): `warehouse`, 1,160 keyframes: 17 s for the model
+(65 s for the job with extraction), 476 k voxels (4.8 MB), 93 surfaces at the shelf levels
+(0.20, 0.64, 0.96, 1.08 m ...). `fleet_warehouse_test`: 1.3 s, 71 k voxels, 11 surfaces. The
+`support` rule exists because `warehouse` (two sessions) holds its floor twice, the second
+copy 0.16 m up: an 8.9 m² "surface" standing on nothing. Not yet run on a real robot's map.

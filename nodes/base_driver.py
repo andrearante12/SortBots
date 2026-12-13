@@ -51,12 +51,19 @@ Safety, in the order it bites:
 - An STS3215 keeps its last speed if this process is SIGKILLed mid-drive. SIGINT/SIGTERM
   release the wheels, and run_robot.sh stop runs `--stop` after its pkill -9 sweep. The
   base's power switch is the e-stop for everything software can't reach.
+
+Which base: configs/robots.yaml's `base_config` for --robot-id (default configs/drive_base.yaml,
+the worker's omni base). A config with `type: waveshare_ugv` (the support robot, 2026-12-03)
+runs nodes/ugv_base.py's UgvDrive instead of Drive: same topics, same status keys, plus the
+board's IMU on /<id>/imu. --robot-id defaults to $SORTBOTS_ROBOT_ID, which scripts/jetson.sh
+sets in the robot's container, so run_robot.sh stop's bare `--stop` stops this robot's base.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import signal
 import sys
 import time
@@ -109,6 +116,10 @@ def ros_settings(cfg: dict) -> dict:
     # blurred frames cost odometry, the map's keyframes and a splat trained on them.
     if s.get("max_turn_dps"):
         s["max_w"] = min(s["max_w"], math.radians(float(s["max_turn_dps"])))
+    # The turn's ramp, ros: over the top level's: a turn that starts at full rate jerks the
+    # camera, and visual odometry loses the frames of the jerk (cuVSLAM's starved frames on
+    # 2026-12-04 were in the turns). The Robot view keeps the top level's, cfg alpha_dps2.
+    s["alpha_dps2"] = float(s.get("alpha_dps2") or cfg.get("alpha_dps2", 180))
     s["speed_level"] = lvl
     return s
 
@@ -221,7 +232,7 @@ class Drive:
         # The e-stop brakes harder than the drive ramp, but still ramps: a step to 0 on this
         # tall base is the tip-over the ramp exists for.
         a = float(self.cfg.get("estop_decel_mps2" if self.estop else "accel_mps2", 3.0 if self.estop else 1.0)) * dt
-        al = math.radians(float(self.cfg.get("alpha_dps2", 180)) * (3.0 if self.estop else 1.0)) * dt
+        al = math.radians(self.ros["alpha_dps2"] * (3.0 if self.estop else 1.0)) * dt
         self.vel = (ramp(self.vel[0], tgt[0], a), ramp(self.vel[1], tgt[1], a), ramp(self.vel[2], tgt[2], al))
         raw = body_to_wheel_raw(*self.vel, self.cfg)
         if raw != self.raw or now - self.sent_at >= RESEND_S:
@@ -303,6 +314,8 @@ class Drive:
                 "board": self.board, "missing": self.missing, "estop": self.estop,
                 "max_mps": self.ros["max_xy"], "max_dps": round(math.degrees(self.ros["max_w"])),
                 "speed_level": self.ros["speed_level"], "wheels_raw": self.raw,
+                "speed_levels": [[float(l["xy_mps"]), float(l["theta_dps"])] for l in self.cfg["speed_levels"]],
+
                 "odom": {"x": round(self.odom.x, 3), "y": round(self.odom.y, 3),
                          "yaw": round(self.odom.yaw, 3),
                          "vel": [round(v, 3) for v in self.odom.vel],
@@ -332,6 +345,40 @@ def stop_once(cfg: dict) -> int:
     return 0
 
 
+def is_ugv(cfg: dict) -> bool:
+    import ugv_base
+    return cfg.get("type") == ugv_base.TYPE
+
+
+def make_drive(cfg: dict):
+    if is_ugv(cfg):
+        import ugv_base
+        return ugv_base.UgvDrive(cfg)
+    return Drive(cfg)
+
+
+def config_for_robot(robot_id: str, robots_yaml: Path = REPO / "configs" / "robots.yaml") -> Path:
+    """The robot's base config: robots.yaml's `base_config` (a repo-relative path), else the
+    worker's configs/drive_base.yaml, which is what every robot used before there were two."""
+    import yaml
+    try:
+        roster = yaml.safe_load(robots_yaml.read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        roster = {}
+    for r in roster.get("robots") or []:
+        if isinstance(r, dict) and r.get("id") == robot_id and r.get("base_config"):
+            return REPO / str(r["base_config"])
+    return REPO / "configs" / "drive_base.yaml"
+
+
+def read_config(path: Path) -> dict:
+    """drive_bridge.load_config for the omni base (it checks the wheel ids); the UGV's file
+    has no servo ids to check."""
+    import yaml
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    return raw if is_ugv(raw) else load_config(path)
+
+
 def run_node(robot_id: str, cfg: dict, odom_tf: bool = False):
     import rclpy
     from geometry_msgs.msg import TransformStamped, Twist
@@ -342,7 +389,7 @@ def run_node(robot_id: str, cfg: dict, odom_tf: bool = False):
 
     rclpy.init()
     node = rclpy.create_node(f"base_driver_{robot_id}")
-    drive = Drive(cfg)
+    drive = make_drive(cfg)
     log = node.get_logger()
     steady = Clock(clock_type=ClockType.STEADY_TIME)
 
@@ -441,6 +488,32 @@ def run_node(robot_id: str, cfg: dict, odom_tf: bool = False):
 
     # Steady clock, not the node clock: this loop is the deadman, it must not stretch with
     # use_sim_time (CLAUDE.md, "A ROS timer follows use_sim_time").
+    # The UGV board's IMU (Waveshare's firmware: the ICM-20948's DMP, quaternion without the
+    # magnetometer, accel in g, gyro in rad/s). In base_link: the board's mounting relative to
+    # the body isn't measured yet, so this is the board's axes as they are.
+    imu_pub = None
+    if is_ugv(cfg):
+        from sensor_msgs.msg import Imu
+        imu_pub = node.create_publisher(Imu, f"/{robot_id}/imu", 10)
+
+    def on_imu():
+        fb = drive._fresh_feedback(time.monotonic())
+        if fb is None or not drive.odom.gyro_live:
+            return
+        m = Imu()
+        m.header.stamp, m.header.frame_id = node.get_clock().now().to_msg(), base_frame
+        q = [float(fb.get(k, 0.0) or 0.0) for k in ("q0", "q1", "q2", "q3")]
+        m.orientation.w, m.orientation.x, m.orientation.y, m.orientation.z = q
+        m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z = (
+            float(fb.get(k, 0.0) or 0.0) for k in ("gx", "gy", "gz"))
+        g = 9.80665
+        m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = (
+            float(fb.get(k, 0.0) or 0.0) * g for k in ("ax", "ay", "az"))
+        imu_pub.publish(m)
+
+    if imu_pub is not None:
+        node.create_timer(1.0 / ODOM_HZ, on_imu, clock=steady)
+
     node.create_timer(1.0 / CONTROL_HZ, on_tick, clock=steady)
     node.create_timer(1.0 / STATUS_HZ, on_status, clock=steady)
     # Published even while the board is released: rgbd_odometry needs the guess TF for
@@ -467,14 +540,18 @@ def run_node(robot_id: str, cfg: dict, odom_tf: bool = False):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--robot-id", default="robot_0")
-    p.add_argument("--config", type=Path, default=REPO / "configs" / "drive_base.yaml")
+    p.add_argument("--robot-id", default=os.environ.get("SORTBOTS_ROBOT_ID") or "robot_0")
+    p.add_argument("--config", type=Path, default=None,
+                   help="default: configs/robots.yaml's base_config for --robot-id")
     p.add_argument("--stop", action="store_true", help="zero the wheels and exit (no ROS)")
     p.add_argument("--odom-tf", action="store_true",
                    help="also broadcast <id>/wheel_odom -> <id>/base_link (rgbd_odometry's guess)")
     args = p.parse_args(argv)
-    cfg = load_config(args.config)
+    cfg = read_config(args.config or config_for_robot(args.robot_id))
     if args.stop:
+        if is_ugv(cfg):
+            import ugv_base
+            return ugv_base.stop_once(cfg)
         return stop_once(cfg)
     run_node(args.robot_id, cfg, odom_tf=args.odom_tf)
     return 0

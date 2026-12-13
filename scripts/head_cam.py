@@ -286,6 +286,9 @@ DEFAULT_PACKAGE_LOCATORS = {0: 10, 7: 4, 5: 4}
 # reads them at call time) sees a reload.
 PACKAGE_TARGETS_M = dict(DEFAULT_PACKAGE_TARGETS_M)
 PACKAGE_LOCATORS = dict(DEFAULT_PACKAGE_LOCATORS)
+# {top marker id: height m} for boxes with a height_mm: the table place plans from it
+DEFAULT_PACKAGE_HEIGHTS_M = {10: 0.055}
+PACKAGE_HEIGHTS_M = dict(DEFAULT_PACKAGE_HEIGHTS_M)
 _registry = {"key": None, "problem": None}
 
 
@@ -313,15 +316,18 @@ def refresh_packages(path=None, force=False):
             key = (str(p), None, None)
     if key == _registry["key"] and not force:
         return _registry["problem"]
-    targets, locs = DEFAULT_PACKAGE_TARGETS_M, DEFAULT_PACKAGE_LOCATORS
+    targets, locs, heights = DEFAULT_PACKAGE_TARGETS_M, DEFAULT_PACKAGE_LOCATORS, DEFAULT_PACKAGE_HEIGHTS_M
     if box_registry is not None:
         boxes, problem = box_registry.load(p)
         if problem is None:
             targets, locs = box_registry.targets_m(boxes), box_registry.locators(boxes)
+            heights = box_registry.heights_m(boxes)
     PACKAGE_TARGETS_M.clear()
     PACKAGE_TARGETS_M.update(targets)
     PACKAGE_LOCATORS.clear()
     PACKAGE_LOCATORS.update(locs)
+    PACKAGE_HEIGHTS_M.clear()
+    PACKAGE_HEIGHTS_M.update(heights)
     if problem and problem != _registry["problem"]:
         print(f"head_cam: {problem}", file=sys.stderr)
     _registry.update(key=key, problem=problem)

@@ -3,6 +3,7 @@
 #   right_mm, above_mm: the midpoint of the marker's TOP black edge is this far right of and
 #     above the magnet disc's centre, in the marker's axes as printed (negative = left / below)
 #   locators: markers on the box's other faces; seen alone they only say where the box is
+#   height_mm (optional): top face to bottom; the table place plans from it (else the tallest box)
 # A running pick re-reads this at the start of each pick (scripts/head_cam.py refresh_packages).
 # If it does not validate, the pick falls back to scripts/box_registry.py DEFAULT_BOXES.
 
@@ -11,6 +12,7 @@ boxes:
     label: "white"
     right_mm: 35.68
     above_mm: 47.93
+    height_mm: 55
     locators: [0]
   - id: 4
     label: "brown"

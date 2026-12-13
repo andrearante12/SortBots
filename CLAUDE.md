@@ -38,6 +38,12 @@ platform:=real`. Runbook: `docs/real-robot.md`.
   view's **Robot** view, `serve.py --drive` on the machine the robot is plugged
   into (`docs/drive.md`). The arm's own tools (`scripts/arm.sh`, `handeye pick`)
   run in the `lerobot` env; one process owns a servo board or the D435 at a time.
+- A second real robot, the **support** UGV (`robot_1`, its own Jetson `orin3`/`ugv-orin`, a
+  CSI colour camera but no depth): `robots.yaml` `role`/`hosts` decide which robot a Jetson's
+  console is, and `run_robot.sh --sensors color` is its depth-less stack (the camera is
+  captured on the host, `jetson.sh cam`, and published by `nodes/csi_camera.py`). Its base is
+  the Waveshare ESP32 board (`nodes/ugv_base.py`). Runbook: `docs/real-robot.md`, "The
+  support robot".
 - The arm's calibration is in the repo (`configs/calibration/`), not only in
   `~/.cache`: `scripts/calibration.sh install` on a new machine, `save` and commit
   after recalibrating. On the Jetson the Robot view runs on the host (miniforge's
@@ -69,7 +75,7 @@ This is **not a colcon workspace** — there is no `src/`, no `package.xml`, no
 | `hardware/` | the real magnet end effector's CAD (`magnet_effector/`, CadQuery in its own `hardware/.venv`, never the sim/ROS/lerobot envs); `params.py` is the source of truth for the TCP offset `simtest/magnet.py` uses |
 | pick and place | `nodes/{package_detector,package_vision,box_geometry,magnet_pick,pick_planner,arm_kin}.py`: camera → plate pose → dock → IK, numpy only (no torch in the stack). The `pick_*` tests, `--perception oracle`, the envelope numbers and what is not yet verified live: `docs/manipulation.md` |
 | `maps/` | saved map library — named, committed snapshots of explored maps |
-| `splat/` | optional Gaussian-splat reconstruction of saved maps; runs on the WORKSTATION in its own env (conda `splat`, or a uv venv where there is no conda; `scripts/install_splat.sh`), never on the Jetson; no ROS needed (`splat/rtabmap_db.py`). Shown in the operator view's 3D cloud → Splat (`scripts/splat.sh`, `docs/real-robot.md`) |
+| `splat/` | optional Gaussian-splat reconstruction of saved maps; runs on the WORKSTATION in its own env (conda `splat`, or a uv venv where there is no conda; `scripts/install_splat.sh`), never on the Jetson; no ROS needed (`splat/rtabmap_db.py`). Shown in the operator view's 3D cloud → Splat (`scripts/splat.sh`, `docs/real-robot.md`). The same worker builds the clean voxel model + flat surfaces behind 3D cloud → Drop point (`splat/dropmodel.py`, a `kind: "drop"` job, no GPU) |
 | `commsim/` | fleet comms simulation (mesh, Zenoh, task auction), system python3 only; `core/protocol.py` is the allocator `nodes/fleet_tasks.py` runs, `viz/demo.py` the model behind the operator's Comms overlay (`docs/commsim.md`) |
 | `fleetsim/` | headless many-robot sim, system python3 only: each robot plans on its OWN map, shares map patches and runs the real `FleetTasks` auction over an ideal or radio network; scored by simtest's metrics; replayed in the operator view's Tests tab (`fleetsim/replay.py`, `webui/operator_replay.js`) (`docs/fleetsim.md`) |
 | `docs/` | the project docs, one page per topic; `README.md` indexes them |
@@ -85,7 +91,10 @@ New UI is a view, panel or popover inside it, built on its CSS tokens, its
 light/dark theme and `webui/tests/operator_test.mjs`. Never a new standalone HTML
 page, a second HTTP server, or another port. A backend feature exposes `/api/...`
 routes on serve.py or ROS topics over rosbridge, and the operator view renders
-it. The old per-robot dashboard (`index.html` + `app.js`) was deleted 2026-10-23;
+it. The fleet hub (`serve.py --hub` on nucbox, `scripts/hub.sh`, `webui/hub.py`) serves the same
+page for every real robot at http://nucbox.tail0d28f9.ts.net:8081/: one rosbridge per robot,
+routed by topic prefix in `operator.js` (`docs/real-robot.md`, "The fleet hub"). The old
+per-robot dashboard (`index.html` + `app.js`) was deleted 2026-10-23;
 don't bring a second page back. A tool that shipped its own page gets folded into the operator view, not kept
 beside it: commsim's live demo became the Comms overlay (2026-10-23).
 
