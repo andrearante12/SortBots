@@ -1885,6 +1885,16 @@ class PickCore:
 
     # ---- squaring the base up to a side face (not handeye's) ---------------------------------
     def lock_and_plan(self):
+        """_lock_and_plan, its looks after each line-up move held to the box it locked first: they
+        took any box, and after an 88 deg turn toward box 10 it saw box 6 and lined up to that
+        instead, 57 cm off (2026-12-12)."""
+        ids = self.find_ids
+        try:
+            return self._lock_and_plan()
+        finally:
+            self.find_ids = ids
+
+    def _lock_and_plan(self):
         """lock_with_step_aside, then do_plan. With align_base, a side face the arm can't take
         from here (turned away, too near or too far, or more than ALIGN_OK_YAW_DEG off square)
         has the base moved under it and is looked at again, up to ALIGN_MAX_MOVES times."""
@@ -1897,6 +1907,8 @@ class PickCore:
             st["seen_p"] = st["seen_n"] = None
             planned = self.lock_with_step_aside() and self.do_plan()
             p, n = st["seen_p"], st["seen_n"]
+            if p is not None:
+                self.find_ids = None   # this box (marker_id) from here on
             if not cfg.align_base or p is None or self.abort.is_set():
                 return planned
             # The base moved but the box didn't, relative to it: it is up against something (three
