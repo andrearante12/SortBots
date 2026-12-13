@@ -1380,7 +1380,7 @@ class PickCore:
                 return False
         return self.move_to(rest, label, dps=min(dps, LONG_EE_REST_DPS))
 
-    def turn_up_high(self, roll, dps):
+    def turn_up_high(self, roll, dps, tilt=True):
         """The carry's wrist turn to `roll` (the place pose's), with the off-axis effector: the box
         raised up to CARRY_TURN_UP_M first and the turn made up there, out from the body, checked
         a step at a time like move_to_rest's. Via rest, the wrist went -87 (the side pick) up to
@@ -1404,7 +1404,7 @@ class PickCore:
             x[3] = float(np.clip(x[3] + math.radians(d), self.lo[3], self.hi[3]))
             tilts.append((float(self.kin.tool_point(x, mm)[2]), x))
         z_t, q_t = max(tilts, key=lambda t: t[0])
-        if z_t > z0 + 0.005 and not clips(q_t):
+        if tilt and z_t > z0 + 0.005 and not clips(q_t):
             if not self.move_to(q_t, "MOVING", dps=min(dps, LONG_EE_ROLL_DPS)):
                 return False
         else:
@@ -2247,9 +2247,17 @@ class PickCore:
                 log.info("place: the side-held box can't come straight back here: slow swing to rest instead")
             elif not self.move_path(back, "MOVING", LIFT_MPS / 2):
                 return False
+        # Unloading onto the table pose (table_back_cm): the base back first, then the arm up and the
+        # wrist turned out there, then in. Turned first, by the basket, the turn knocked the box
+        # off the magnet (2026-12-12, the operator's order).
+        if self.unloading and self.base is not None and cfg.table_back_cm:
+            table_back = cfg.table_back_cm / 100.0
+            log.info("unload: base back %.0f cm, arm up, wrist turned, then in to the table pose", table_back * 100)
+            if not self.drive_base(-table_back):
+                return False
         if self.long_ee():
             # Not via rest: up, the wrist turned to the place's roll out there, then straight over
-            if not self.turn_up_high(float(q_pl[4]), carry_dps):
+            if not self.turn_up_high(float(q_pl[4]), carry_dps, tilt=not table_back):
                 return False
         elif st["rest_q"] is not None and not self.move_to_rest(carry_dps):
             return False
@@ -2372,11 +2380,6 @@ class PickCore:
             # table_back_cm: the box brought up over the pose's height with the base backed off,
             # then driven in to it; up and out the same way after. Swung straight to the pose the
             # box caught the table's edge on the way (2026-12-12).
-            table_back = cfg.table_back_cm / 100.0 if self.base is not None else 0.0
-            if table_back:
-                log.info("unload: base back %.0f cm, the box up over the table pose, then in", table_back * 100)
-                if not self.drive_base(-table_back):
-                    return False
             if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
                 return False
             if table_back and not self.drive_base(table_back):
@@ -2403,11 +2406,9 @@ class PickCore:
             cargo_add(self.marker_id, placed_spot)
         self.say("placed: back to rest", 8.0)
         if table_back:
+            # up off it, the base where it is: the robot stays by the table (asked for 2026-12-12)
             self.move_to(path[0][1], "MOVING", dps=PICK_DPS)
-            self.drive_base(-table_back)
         self.go_rest()
-        if table_back:
-            self.drive_base(table_back)
         if not self.unloading and placed_spot is not None and self.cam is not None:
             # The head looks into the basket and confirms the box is there (asked for 2026-12-12)
             seen = self.look_in_basket(q_pl)
