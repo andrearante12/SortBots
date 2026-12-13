@@ -2958,11 +2958,20 @@ class PickCore:
         centre = tool[:2] + fwd * TABLE_BOX_AHEAD_M
         sh = cfg.table_spot_shift_cm / 100.0
         back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
-        if self.cam is None or not self.move_head(*self.aim_head_at(np.array([*centre, tool[2] - 0.05]))):
+        aim = self.aim_head_at(np.array([*centre, tool[2] - 0.05]))
+        if self.cam is None or not self.move_head(*aim):
             return 0.0
         try:
-            self.clock.sleep(0.5)   # the frames from mid-turn carry the old head angle
+            # a frame whose head angle is the aim's: 0.5 s after the head swung over from the basket
+            # one still carried the basket's, every spot "unseen" (2026-12-12)
+            self.clock.sleep(0.5)
             fr = self.cam.latest()
+            t_end = self.clock.monotonic() + 3.0
+            while (fr is None or fr.get("head_deg") is None
+                   or max(abs(fr["head_deg"][0] - aim[0]), abs(fr["head_deg"][1] - aim[1])) > 3.0) \
+                    and self.clock.monotonic() < t_end:
+                self.clock.sleep(0.2)
+                fr = self.cam.latest()
         finally:
             self.move_head(*back)
         if fr is None or fr.get("depth") is None or fr.get("head_deg") is None:
