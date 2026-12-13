@@ -156,6 +156,7 @@ pick:
   # 15 low). The -175 offset alone missed a box in spot 1.
   top_aims: [[16.7, 5.2, -32.0, -13.0, -8.0, 12.0], [15.7, 20.2, -175.0, 16.0, 12.0, 15.0]]
   table_back_cm: 10.0   # unload: up over the table pose 10 cm back, then driven in; the box hit the table edge (2026-12-12)
+  table_spot_shift_cm: 15.0   # Unload: the head picks a free table spot here or this far either side, the base strafes there (2026-12-12)
   # Unload sets the package down on a free spot of the table the head camera finds
   # (scripts/surface_spot.py), no markers at the table; the taught table pose only if no table is
   # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
