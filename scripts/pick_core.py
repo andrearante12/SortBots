@@ -2270,7 +2270,8 @@ class PickCore:
                 return False
         if self.long_ee():
             # Not via rest: up, the wrist turned to the place's roll out there, then straight over
-            if not self.turn_up_high(float(q_pl[4]), carry_dps, tilt=not table_back,
+            if not self.turn_up_high(float(q_pl[4]), carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
+                                    
                                      up_m=0.0 if table_back else CARRY_TURN_UP_M):
                 return False
         elif st["rest_q"] is not None and not self.move_to_rest(carry_dps):
