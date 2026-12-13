@@ -118,6 +118,9 @@ function pureChecks() {
         mod.sourceFor('http://ws.example:8082', loc('http://jetson.example:8081/op')) === 'http://jetson.example:8081');
   check('operator_droppoint.js exposes createPanel, parseModel, surfaceGeometry',
         mod && typeof mod.createPanel === 'function' && typeof mod.parseModel === 'function' && typeof mod.surfaceGeometry === 'function');
+  const ds = [{ map: 'b', job: 'b-2' }, { map: 'a', job: 'a-2' }, { map: 'b', job: 'b-1' }, { map: 'sim', job: 'sim-1' }];
+  check('the list is one entry a map, its newest model', mod.offered(ds, null).map((d) => d.job).join() === 'b-2,a-2,sim-1');
+  check('a console with a short list offers only those maps, in its order', mod.offered(ds, ['a', 'b', 'none']).map((d) => d.job).join() === 'a-2,b-2');
   const ab = MODEL.bin.buffer.slice(MODEL.bin.byteOffset, MODEL.bin.byteOffset + MODEL.bin.byteLength);
   const m = mod.parseModel(MODEL.meta, ab);
   check('parseModel: one voxel per 10 bytes', m.count === MODEL.meta.count, m.count);
@@ -341,6 +344,11 @@ async function browserChecks() {
   check('?recon=drop opens the 3D cloud tab in Reconstruction mode', s.view === '3d' && s.mode === 'drop' && s.active, JSON.stringify({ view: s.view, mode: s.mode }));
   check('Reconstruction shows its controls and hint', s.ctl && s.hint);
   check('the 3D view has two modes, Point cloud and Reconstruction, and nothing of the splat\'s', s.modes === 'Point cloud|Reconstruction' && s.splatBits === 0, `${s.modes} ${s.splatBits}`);
+  const star = async () => page.eval(`(() => { const b = document.getElementById('drop3d-startup'); return b.getAttribute('aria-pressed') + '|' + localStorage.getItem('sortbots.dropStartup'); })()`);
+  await page.eval(`document.getElementById('drop3d-startup').click()`);
+  check('the star makes the map in view the one this browser opens on', (await star()) === `true|${MAP}`, await star());
+  await page.eval(`document.getElementById('drop3d-startup').click()`);
+  check('a second press clears it', (await star()) === 'false|null', await star());
   check('the model is listed and loaded from the worker', s.picks.length === 2 && worker.dropRequests.some((p) => p.endsWith('.bin')), worker.dropRequests.join(','));
   check('it opens the map last looked at, not the newest model of another map',
         worker.dropRequests.every((p) => p.startsWith(`/drops/${MAP}/`)), worker.dropRequests.join(','));
@@ -525,7 +533,7 @@ async function browserChecks() {
         worker.posts[0].kind === 'drop' && worker.posts[0].map === MAP && worker.posts[0].source === 'local', JSON.stringify(worker.posts[0]));
   await waitFor(() => worker.dropRequests.length >= reqsBefore + 2, { what: 'auto-load of the new model', tries: 60 });
   s = await page.eval(STATE);
-  check('a finished drop job is picked and loaded automatically', s.picks.length === 3 && worker.dropRequests.at(-1).includes('20261010T000000Z'), worker.dropRequests.slice(-2).join(','));
+  check('a finished drop job is picked and loaded automatically', s.picks.length === 2 && worker.dropRequests.at(-1).includes('20261010T000000Z'), worker.dropRequests.slice(-2).join(','));
 
   // G. Back to the point cloud: limits back, polls stop, the cloud subscribed again.
   await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);

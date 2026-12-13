@@ -815,6 +815,15 @@ The model comes from a `kind: "drop"` job: **Build** in the Reconstruction bar, 
 GPU, no Isaac wait. A splat job builds one too (`configs/splat.yaml` `drop.with_splat`).
 `?recon=drop` opens straight into this mode.
 
+**Which map.** The list in the bar is one entry a map: its newest model. A rebuild replaces
+the entry, so to compare two cube sizes look before and after. On a real console it holds
+only the maps named in `configs/splat.yaml` `reconstruction.real.maps` (seh3040, seh5040,
+seh6040_4: not the sim warehouses or the earlier takes of a room), and Build offers the
+same ones. The view opens on `?drop_map=NAME`, else the map starred in this browser (the ☆
+beside the list: press it on the map you want at startup, again to clear), else the map
+last looked at, else `reconstruction.real.default`. A run started on a saved map still
+switches the view to that map once.
+
 **Voxel** in the bar is the cube size of the next Build, 2 to 8 cm (4 by default; a job's
 `voxel_m`, over `drop.voxel_m`). Smaller cubes make a table edge a finer staircase, not a
 straight line, at about four times the cubes for half the size; under the depth camera's

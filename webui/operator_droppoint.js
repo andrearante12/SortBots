@@ -163,18 +163,31 @@
   // The worker's base URL: ?splat_worker=, else configs/splat.yaml's worker_url via serve.py
   // (it is the splat worker, splat/worker.py, that builds drop models). Only a found URL is
   // kept: with none configured, the next call asks again.
-  let workerFound = null;
+  // offer: which maps this console's Reconstruction lists and which it opens on
+  // (configs/splat.yaml `reconstruction`, for this console's platform); maps null = all.
+  let workerFound = null, offer = { maps: null, def: null }, offerAsked = false;
   async function resolveWorker() {
-    if (workerFound) return workerFound;
+    if (workerFound && offerAsked) return workerFound;
     let url = new URLSearchParams(location.search).get("splat_worker");
-    if (!url) {
-      try {
-        const res = await fetch("/api/splat/config");
-        if (res.ok) url = (await res.json()).worker_url;
-      } catch (e) { /* older serve.py: no endpoint */ }
-    }
+    try {
+      const res = await fetch("/api/splat/config");
+      if (res.ok) {
+        const c = await res.json();
+        if (!url) url = c.worker_url;
+        offer = { maps: Array.isArray(c.maps) ? c.maps : null, def: c.default_map || null };
+        offerAsked = true;
+      }
+    } catch (e) { /* older serve.py: no endpoint */ }
     workerFound = url ? String(url).replace(/\/+$/, "") : null;
     return workerFound;
+  }
+  // One entry a map, its newest model (the worker lists newest first), and on a console
+  // with a short list only those maps, in the list's order. Pure, for the tests.
+  function offered(drops, maps) {
+    const first = new Map();
+    for (const d of drops) if (!first.has(d.map)) first.set(d.map, d);
+    if (!maps) return [...first.values()];
+    return maps.filter((m) => first.has(m)).map((m) => first.get(m));
   }
 
   function createPanel(ctx, ui, hooks) {
@@ -262,7 +275,11 @@
       let drops;
       try { ({ drops } = await (await wfetch("/api/drops")).json()); } catch (e) { setReachable(false, e); return false; }
       setReachable(true);
-      const keep = ui.pick.value;
+      // Every build of every map the worker ever made was one flat list here: 28 entries on
+      // the real console, sim warehouses among them (2026-12-12).
+      drops = offered(drops, offer.maps);
+      // By map, not by model: a rebuild replaces the map's entry, and the view stays on the map.
+      const keep = (ui.pick.selectedOptions[0] && ui.pick.selectedOptions[0].dataset.map) || null;
       ui.pick.textContent = "";
       for (const d of drops) {
         const o = document.createElement("option");
@@ -280,16 +297,21 @@
       } else if (follow && [...ui.pick.options].some((o) => o.dataset.map === live)) {
         ui.pick.value = [...ui.pick.options].find((o) => o.dataset.map === live).value; // newest first
         remember();
-      } else if (keep && [...ui.pick.options].some((o) => o.value === keep)) ui.pick.value = keep;
-      else {
-        // First load: the newest model OF THE MAP last looked at, not the newest of any map
-        // (a rebuild of another map took over the view, 2026-12-03). ?drop_map= wins.
-        const want = new URLSearchParams(location.search).get("drop_map") || remembered();
-        const opt = want && [...ui.pick.options].find((o) => o.dataset.map === want);
+      } else if (keep && [...ui.pick.options].some((o) => o.dataset.map === keep)) {
+        ui.pick.value = [...ui.pick.options].find((o) => o.dataset.map === keep).value;
+      } else {
+        // First load: ?drop_map=, else the map starred in this browser, else the map last
+        // looked at, else this console's default: never just the newest model of any map
+        // (a rebuild of another map took over the view, 2026-12-03).
+        const byMap = (m) => m && [...ui.pick.options].find((o) => o.dataset.map === m);
+        const opt = byMap(new URLSearchParams(location.search).get("drop_map")) || byMap(startupMap())
+          || byMap(remembered()) || byMap(offer.def);
         if (opt) ui.pick.value = opt.value;
       }
+      syncStartup();
       let maps = [];
       try { maps = ((await (await fetch("/api/maps")).json()).maps || []).filter((m) => m.db_state === "complete"); } catch (e) { /* no library */ }
+      if (offer.maps) maps = offer.maps.map((n) => maps.find((m) => m.name === n)).filter(Boolean);
       const keepMap = ui.mapSel.value;
       ui.mapSel.textContent = "";
       for (const m of maps) {
@@ -317,6 +339,29 @@
       }
       return true;
     }
+
+    // The star: the map this browser opens on, whatever was looked at last. Pressed while
+    // the map in view is that one; a press on another map moves it, a second press clears it.
+    const STARTUP_KEY = "sortbots.dropStartup";
+    function startupMap() { try { return localStorage.getItem(STARTUP_KEY); } catch (e) { return null; } }
+    function syncStartup() {
+      if (!ui.startup) return;
+      const o = ui.pick.selectedOptions[0], map = o && o.dataset.map;
+      const on = !!map && startupMap() === map;
+      ui.startup.disabled = !map;
+      ui.startup.setAttribute("aria-pressed", String(on));
+      ui.startup.textContent = on ? "★" : "☆";
+      ui.startup.title = on ? `${map} opens when the page starts in this browser. Click to clear`
+        : "Open this map when the page starts (kept in this browser)";
+    }
+    if (ui.startup) ui.startup.addEventListener("click", () => {
+      const o = ui.pick.selectedOptions[0], map = o && o.dataset.map;
+      if (!map) return;
+      try {
+        if (startupMap() === map) localStorage.removeItem(STARTUP_KEY); else localStorage.setItem(STARTUP_KEY, map);
+      } catch (e) { /* private mode */ }
+      syncStartup();
+    });
 
     // The map of the model in view, kept across reloads.
     function remembered() { try { return localStorage.getItem("sortbots.dropMap"); } catch (e) { return null; } }
@@ -954,7 +999,7 @@
       if (finished) {
         await refreshLists();
         const opt = [...ui.pick.options].find((o) => o.value === finished.drop_url);
-        if (opt) { ui.pick.value = opt.value; remember(); loadPicked(); }
+        if (opt) { ui.pick.value = opt.value; remember(); syncStartup(); loadPicked(); }
       }
     }
     async function build() {
@@ -979,7 +1024,7 @@
         ui.build.disabled = !reachable;
       }
     }
-    ui.pick.addEventListener("change", () => { remember(); loadPicked(); });
+    ui.pick.addEventListener("change", () => { remember(); syncStartup(); loadPicked(); });
     ui.build.addEventListener("click", build);
     if (ui.noChairs) {
       try { ui.noChairs.checked = localStorage.getItem(NO_CHAIRS_KEY) === "1"; } catch (e) { /* private mode */ }
@@ -1045,5 +1090,5 @@
     };
   }
 
-  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, sourceFor, resolveWorker, BIN_STRIDE };
+  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, sourceFor, resolveWorker, offered, BIN_STRIDE };
 })();

@@ -526,6 +526,8 @@
   #drop3d-ctl { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   #drop3d-ctl .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
   #drop3d-nochairs-l { display: inline-flex; align-items: center; gap: 4px; font-size: .8rem; color: var(--muted); white-space: nowrap; }
+  #drop3d-startup { padding: 2px 7px; }
+  #drop3d-startup[aria-pressed="true"] { color: var(--accent, #f5a524); }
   #drop3d-voxel-l { display: inline-flex; align-items: center; gap: 4px; font-size: .8rem; color: var(--muted); white-space: nowrap; }
   #drop3d-voxel { width: 80px; }
   #drop3d-voxel-v { min-width: 3.6em; font-variant-numeric: tabular-nums; }
@@ -1261,7 +1263,8 @@
         <button type="button" data-m="drop" title="A clean model of a saved map: click a table or shelf top to set a drop point for the selected robot">Reconstruction</button>
       </div>
       <span id="drop3d-ctl" hidden>
-        <select id="drop3d-pick" aria-label="Reconstruction to show" title="Finished reconstructions on the worker, newest first"></select>
+        <select id="drop3d-pick" aria-label="Map to show" title="The map to show: the newest reconstruction of each"></select>
+        <button type="button" class="btn small" id="drop3d-startup" aria-pressed="false" title="Open this map when the page starts (kept in this browser)">☆</button>
         <span class="sep" aria-hidden="true"></span>
         <select id="drop3d-map" aria-label="Saved map to build from" title="Saved map (maps/ on this console's machine) to build a reconstruction from"></select>
         <label id="drop3d-nochairs-l" title="Offer only tops 0.6 m or more over the floor: chair seats (about 0.45 m) are left out, lab benches and tables (0.75 m and up) stay. Applies to the next Build"><input type="checkbox" id="drop3d-nochairs">No chairs</label>

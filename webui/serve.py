@@ -833,13 +833,21 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 pass   # worker cancelled mid-download; nothing to clean up here
 
     def _serve_splat_config(self):
-        # Only the worker URL: everything else in splat.yaml is the
+        # The worker URL, and which maps the Reconstruction offers on THIS console's
+        # platform (splat.yaml `reconstruction`): everything else in splat.yaml is the
         # workstation's business. A missing file just means "no worker known".
-        url = None
+        url, maps, default = None, None, None
         if SPLAT_CONFIG.exists():
             with open(SPLAT_CONFIG) as f:
-                url = (yaml.safe_load(f) or {}).get("worker_url")
-        self._serve_json({"worker_url": url, "platform": PLATFORM})
+                cfg = yaml.safe_load(f) or {}
+            url = cfg.get("worker_url")
+            mine = (cfg.get("reconstruction") or {}).get(PLATFORM) or {}
+            if isinstance(mine.get("maps"), list):
+                maps = [str(m) for m in mine["maps"]]
+            if isinstance(mine.get("default"), str):
+                default = mine["default"]
+        self._serve_json({"worker_url": url, "platform": PLATFORM,
+                          "maps": maps, "default_map": default})
 
     # -- session endpoints -------------------------------------------------
 

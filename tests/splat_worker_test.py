@@ -277,6 +277,8 @@ def test_serve_map_db_endpoint(env, robot_dashboard):
     assert json.loads(_get(base + "/api/maps")[1])["platform"] == "real"
     cfg = json.loads(_get(base + "/api/splat/config")[1])
     assert cfg["platform"] == "real" and cfg["worker_url"].startswith("http")
+    # The Reconstruction's short list, for this console's platform only.
+    assert cfg["maps"] == ["seh3040", "seh5040", "seh6040_4"] and cfg["default_map"] == "seh5040"
 
 
 def test_remote_job_pulls_the_db_from_the_robot(env, robot_dashboard):
