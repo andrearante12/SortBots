@@ -10,7 +10,7 @@ One job = one saved map (maps/<name>/), through these phases:
                                                                      (any phase) -> failed | cancelled
 
 A job's `kind` is "splat" (the default: all of the above) or "drop", which stops after
-`modeling`: no GPU, about a minute, for the operator view's Drop point mode.
+`modeling`: no GPU, about a minute, for the operator view's Reconstruction mode.
 
   fetching    source "local": the workstation's own maps/<name>/*.db, read in
               place. Otherwise source is a dashboard URL (the Jetson's
@@ -93,11 +93,11 @@ JOB_RX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}-\d{8}T\d{6}Z$")
 TERMINAL = ("done", "failed", "cancelled")
 KINDS = ("splat", "drop")
 # A job's own floor for drop tops (m), over configs/splat.yaml drop.min_height. The operator's
-# Drop point "No chairs" sends 0.6 (2026-12-08, for seh5040): chair seats sit 0.43-0.55 m up and
+# Reconstruction "No chairs" sends 0.6 (2026-12-08, for seh5040): chair seats sit 0.43-0.55 m up and
 # pass the 0.30 default, lab benches are 0.75-0.9 m. Height is enough for that room, and unlike
 # the mover masks (mask) it doesn't eat the bench edge behind every chair.
 MIN_HEIGHT_RANGE = (0.1, 1.5)
-# A job's own cube size (m), over drop.voxel_m: the Drop point view's Voxel slider. Under 2 cm
+# A job's own cube size (m), over drop.voxel_m: the Reconstruction view's Voxel slider. Under 2 cm
 # the D435's depth noise at 3-5 m is bigger than a cube (speckle, holes, 8x the cubes for half
 # the size); over 8 cm a table edge is a guess.
 VOXEL_RANGE = (0.02, 0.08)
@@ -747,7 +747,7 @@ class Worker:
         # -- modeling again, from the cameras training settled on -----------
         # The first drop model seeded nothing the trainer used, and the trainer has since
         # moved the cameras (train.pose_opt): rebuilt from those, the cubes sit where the
-        # splat is, which is what both Clean and the Drop point view compare them on.
+        # splat is, which is what both Clean and the Reconstruction view compare them on.
         if splat_poses and (job.dir / "drop.json").is_file() and not job.cancel_requested:
             poses = dropmodel.load_poses(job.dir / "keyframe_poses.json", t["frames"])
             if poses:

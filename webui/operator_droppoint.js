@@ -1,4 +1,5 @@
-// Drop point mode of the 3D view (operator_cloud.js): a clean model of a SAVED map that the
+// Reconstruction mode of the 3D view (operator_cloud.js; "Drop point" until 2026-12-12, and
+// still `drop` in ids, job kinds and ?recon=drop): a clean model of a SAVED map that the
 // operator orbits around and clicks to say where a robot sets its package down.
 //
 // The splat is no good for this (2026-12-03): wherever the head camera never looked it is fog,
@@ -13,12 +14,9 @@
 // under the floor, and it can't zoom out further than the whole map. Nothing outside the
 // model exists in this view, so there is nothing noisy to zoom out to.
 //
-// What it LOOKS like is the splat (2026-12-07): 4 cm cubes read as a blocky sketch with holes
-// next to the splat of the same map, and since splat/clean.py the splat no longer has the fog.
-// So when the map has a splat, it is drawn behind (hooks.backdrop, operator_cloud.js) and the
-// cubes are drawn to the depth buffer only: they still hide a surface behind a wall, and the
-// surfaces, which come from the cubes, are still the only thing a click hits. "Voxels" in the
-// bar shows the cubes themselves, which is the model the robot's drop is checked against.
+// What it LOOKS like is the cubes themselves, the model a drop is checked against. From
+// 2026-12-07 the map's Gaussian splat was drawn behind them as the picture; that went with
+// the Splat mode on 2026-12-12 (operator_cloud.js): one model to look at, not two.
 //
 // A confirmed click becomes the same task as the 2D map's Drop tool (task_manager's drop
 // task, {drop: {x, y, cls}}), plus the surface's height and id for the operator's record.
@@ -147,12 +145,38 @@
     varying vec3 vColor;
     void main() { gl_FragColor = vec4(vColor, 1.0); }`;
 
-  // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, look, mapSel, build,
+  // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, mapSel, build,
   // status, msg, pop, popAt, popCls, popWho, popGo, popCancel, hint, wpAdd, wpop, wpTitle,
-  // wpName, wpHead, wpPlace, wpClear, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t), backdrop: {has(map), show(map), hide(), slow} | null,
-  // workerUrl() -> Promise<string|null>, sourceFor(base), ops} where ops is the operator view's
+  // wpName, wpHead, wpPlace, wpClear, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t), ops} where ops is the operator view's
   // {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop, park?), waypoints(),
   // nextWaypointName(), saveWaypoint(wp, prevName)}.
+  // "local" when the worker runs on the host that serves this page (sim: the workstation
+  // does both), else this page's origin, which the worker pulls the map's pose graph from
+  // (real: the Jetson's serve.py, GET /api/maps/<name>/db). Pure, for the tests.
+  function sourceFor(worker, loc) {
+    const loopback = (h) => h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+    const wh = new URL(worker).hostname;
+    const ph = loc.hostname;
+    return wh === ph || (loopback(wh) && loopback(ph)) ? "local" : loc.origin;
+  }
+
+  // The worker's base URL: ?splat_worker=, else configs/splat.yaml's worker_url via serve.py
+  // (it is the splat worker, splat/worker.py, that builds drop models). Only a found URL is
+  // kept: with none configured, the next call asks again.
+  let workerFound = null;
+  async function resolveWorker() {
+    if (workerFound) return workerFound;
+    let url = new URLSearchParams(location.search).get("splat_worker");
+    if (!url) {
+      try {
+        const res = await fetch("/api/splat/config");
+        if (res.ok) url = (await res.json()).worker_url;
+      } catch (e) { /* older serve.py: no endpoint */ }
+    }
+    workerFound = url ? String(url).replace(/\/+$/, "") : null;
+    return workerFound;
+  }
+
   function createPanel(ctx, ui, hooks) {
     const { THREE, scene, camera, controls, canvas } = ctx;
     const root = new THREE.Group();
@@ -161,12 +185,6 @@
     let model = null, loadedUrl = null, points = null, timer = null, active = false;
     let reachable = null, hover = null, picked = null, press = null, savedLimits = null;
     const surfMeshes = [];
-    let modelMap = null, lookSeq = 0, splatBehind = false;
-    let wantSplat = !(hooks.backdrop && hooks.backdrop.slow);
-    try {
-      const l = localStorage.getItem("sortbots.dropLook");
-      if (l === "splat" || l === "voxels") wantSplat = l === "splat";
-    } catch (e) { /* the default */ }
     const seen = new Map(); // job id -> state, to notice "done"
     const ray = new THREE.Raycaster();
     const pin = makePin();
@@ -205,7 +223,7 @@
     const message = (text) => { ui.msg.textContent = text || ""; ui.msg.hidden = !text; };
 
     async function wfetch(path, opts) {
-      const base = await hooks.workerUrl();
+      const base = await resolveWorker();
       if (!base) throw new Error("no splat worker configured (configs/splat.yaml worker_url)");
       const res = await fetch(base + path, opts);
       if (!res.ok) {
@@ -289,13 +307,13 @@
       ui.build.disabled = !maps.length;
       if (follow && !drops.some((d) => d.map === live)) {
         const note = maps.some((m) => m.name === live)
-          ? `No drop model of ${live} yet, the map this run uses. Press Build (about a minute).`
+          ? `No reconstruction of ${live} yet, the map this run uses. Press Build (about a minute).`
           : `This run uses ${live}, which isn't in this machine's saved maps, so no model can be built here.`;
-        if (!model) message(note); else status(`${live}: no drop model yet`, note);
+        if (!model) message(note); else status(`${live}: no reconstruction yet`, note);
       } else if (!model) {
         message(drops.length ? "" : maps.length
-          ? "No drop model yet. Pick a saved map and press Build (about a minute)."
-          : "No drop model yet, and no saved map to build one from. Save a map first.");
+          ? "No reconstruction yet. Pick a saved map and press Build (about a minute)."
+          : "No reconstruction yet, and no saved map to build one from. Save a map first.");
       }
       return true;
     }
@@ -310,7 +328,7 @@
     async function loadPicked() {
       const rel = ui.pick.value;
       if (!rel) return;
-      const base = await hooks.workerUrl();
+      const base = await resolveWorker();
       const url = base + rel;
       if (url === loadedUrl) return;
       loadedUrl = url;
@@ -318,9 +336,7 @@
       try {
         const meta = await (await fetch(url)).json();
         const buf = await (await fetch(url.replace(/\.json$/, ".bin"))).arrayBuffer();
-        modelMap = (ui.pick.selectedOptions[0] && ui.pick.selectedOptions[0].dataset.map) || null;
         show3d(parseModel(meta, buf));
-        syncLook();
         status("");
         message(model.meta.surfaces.length ? "" : "This map has no flat surfaces between "
           + `${model.meta.params.min_height} and ${model.meta.params.max_height} m to drop on.`);
@@ -353,41 +369,11 @@
         mesh.renderOrder = 1;
         root.add(mesh); surfMeshes.push(mesh);
       }
-      hooks.setInfo(`drop model · ${plural(m.count, "voxel")} · ${plural(m.meta.surfaces.length, "surface")}`);
+      hooks.setInfo(`reconstruction · ${plural(m.count, "voxel")} · ${plural(m.meta.surfaces.length, "surface")}`);
       applyLimits(); frame(); scaleUniform();
       drawWaypoints();
       hooks.requestRender();
     }
-
-    // Splat behind, or the cubes themselves. The cubes show until the splat is in (a few
-    // seconds of download), so the view is never empty.
-    function applyLook(on) {
-      splatBehind = on;
-      if (points) points.material.colorWrite = !on;
-      // A little fainter over the splat: the real table top should show through its highlight.
-      for (const m of surfMeshes) m.material.opacity = on ? 0.42 : 0.55;
-      hooks.requestRender();
-    }
-    async function syncLook() {
-      const bd = hooks.backdrop, seq = ++lookSeq;
-      const has = !!(bd && model && modelMap && await bd.has(modelMap));
-      if (seq !== lookSeq) return;
-      if (ui.look) {
-        ui.look.hidden = !has;
-        for (const b of ui.look.querySelectorAll("button")) b.classList.toggle("active", (b.dataset.l === "splat") === wantSplat);
-      }
-      if (!has || !wantSplat || !active) { if (bd) bd.hide(); applyLook(false); return; }
-      const ok = await bd.show(modelMap);
-      if (seq !== lookSeq) return;
-      applyLook(ok && active);
-    }
-    if (ui.look) ui.look.addEventListener("click", (e) => {
-      const b = e.target.closest("button[data-l]");
-      if (!b || (b.dataset.l === "splat") === wantSplat) return;
-      wantSplat = b.dataset.l === "splat";
-      try { localStorage.setItem("sortbots.dropLook", wantSplat ? "splat" : "voxels"); } catch (err) { /* this page only */ }
-      syncLook();
-    });
 
     function clearModel() {
       closePop(); closeWpPop();
@@ -978,10 +964,10 @@
       const cm = voxelCm(ui);
       ui.build.disabled = true;
       try {
-        const base = await hooks.workerUrl();
+        const base = await resolveWorker();
         const job = await (await wfetch("/api/jobs", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ map, source: hooks.sourceFor(base), kind: "drop",
+          body: JSON.stringify({ map, source: sourceFor(base, location), kind: "drop",
             ...(noChairs ? { min_height: NO_CHAIRS_MIN_HEIGHT } : {}),
             ...(cm != null ? { voxel_m: cm / 100 } : {}) }),
         })).json();
@@ -1019,8 +1005,8 @@
       loadRobot();
       if (hooks.ops && hooks.ops.waypoints) setWaypoints(hooks.ops.waypoints());
       setTool("drop");
-      if (model) { syncLook(); applyLimits(); frame(); hooks.setInfo(`drop model · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
-      else hooks.setInfo("drop model");
+      if (model) { applyLimits(); frame(); hooks.setInfo(`reconstruction · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
+      else hooks.setInfo("reconstruction");
       if (!timer) {
         refreshLists().then((ok) => { if (ok && active) loadPicked(); });
         poll();
@@ -1034,9 +1020,6 @@
       root.visible = false;
       ui.ctl.hidden = true; ui.hint.hidden = true;
       closePop(); closeWpPop(); setHover(null);
-      lookSeq++;
-      if (hooks.backdrop) hooks.backdrop.hide();
-      applyLook(false);
       wpDrag = null; rotDrag = false; controls.enabled = true;
       restoreLimits();
       if (timer) { clearInterval(timer); timer = null; }
@@ -1047,7 +1030,6 @@
       show, hide, resize: scaleUniform, setWaypoints,
       get waypointObjects() { return wpGroup.children; },
       get tool() { return tool; },
-      get splatBehind() { return splatBehind; },
       get model() { return model; },
       get surfaces() { return surfMeshes; },
       get picked() { return picked; },
@@ -1063,5 +1045,5 @@
     };
   }
 
-  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, BIN_STRIDE };
+  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, sourceFor, resolveWorker, BIN_STRIDE };
 })();

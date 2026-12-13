@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A clean, clickable model of a saved map: the operator view's Drop point mode.
+"""A clean, clickable model of a saved map: the operator view's Reconstruction mode.
 
     python3 splat/dropmodel.py DATASET_DIR OUT_DIR      # a keyframe set from splat/dataset.py
 
@@ -353,7 +353,7 @@ def load_poses(path: Path, frames: list[dict]) -> list | None:
     transforms.json order) when they are corrections of THESE frames; else None.
 
     The splat is trained from the corrected cameras and the cubes used to be built from
-    the dataset's, so in the Drop point view the highlighted top sat a few centimetres off
+    the dataset's, so in the Reconstruction view the highlighted top sat a few centimetres off
     the table the splat draws (2026-12-07). Built from the same cameras, they agree.
     """
     try:

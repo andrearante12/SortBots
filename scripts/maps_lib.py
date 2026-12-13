@@ -665,7 +665,7 @@ def validate_waypoints(raw) -> list[dict]:
 
 
 # A waypoint's optional `place`: the spot on a nearby surface where the arm sets a package
-# down from that pose (the operator view's 3D Drop point mode, operator_droppoint.js). The
+# down from that pose (the operator view's 3D Reconstruction mode, operator_droppoint.js). The
 # pose is where the base stands; place is {x, y, z} on the surface (map frame) plus the
 # surface class to look for there. Only "nearby": the arm reaches well under a metre, and a
 # place across the room is a click on the wrong shelf.

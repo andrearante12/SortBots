@@ -246,8 +246,8 @@ is too low.
 ### Drop tasks: a package set down on a pinned table
 
 The map's **Drop** tool: click a table on the map, choose a surface class (`table`), confirm.
-Or in 3D: 3D cloud → **Drop point**, click the table's top in a model of the saved map (see
-"Drop point" under Gaussian splats).
+Or in 3D: 3D cloud → **Reconstruction**, click the table's top in a model of the saved map (see
+"Reconstruction" under Gaussian splats).
 Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"}}` →
 `nodes/task_manager.py`:
 
@@ -265,7 +265,7 @@ Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"
    segmenter calls `table`. The answer is `/robot_0/pick_result`
    `{"task_id", "result", "note"}`.
 
-**From a waypoint.** In Drop point mode, a waypoint can have a place on a nearby surface
+**From a waypoint.** In Reconstruction mode, a waypoint can have a place on a nearby surface
 (**+ Waypoint**, drag for the heading, then click the spot on a surface in the model, within 2 m). Each waypoint shows the robot as it will park (`webui/vendor/xlerobot.bin`, baked from the XLeRobot URDF by `scripts/bake_robot_model.py`). While it is open, a ring round it turns it: drag the ring or its arrow, Shift for 15° steps. **Drop here** in its popover
 saves it and sends the drop with the waypoint's pose as `park`:
 `{"drop": {"x", "y", "cls"}, "park": {"name", "x", "y", "yaw"}}`. Step 1 is then skipped:
@@ -477,8 +477,14 @@ after a reboot stop it again before starting the Robot view.
 
 ## Gaussian splats
 
-The operator view's **3D cloud** view has a **Splat** mode (`webui/operator_splat.js`): a
-photoreal Gaussian splat of a saved map, next to the live point cloud. It is trained after
+**The operator view no longer shows splats (2026-12-12).** Its 3D cloud view has two modes:
+the live **Point cloud** and the **Reconstruction**, a voxel model of a saved map to set
+drop points on (below; it was called Drop point). The Splat mode, its Clean / Raw and Hide
+chairs buttons and the splat backdrop behind the voxels were taken out, with
+`webui/operator_splat.js` and its test. What follows about viewing a splat in the page is
+history; the worker side is unchanged and still runs.
+
+A splat is a photoreal Gaussian splat of a saved map. It is trained after
 the run, **on a workstation GPU only, never the Jetson**, by the splat worker
 (`splat/worker.py`, :8082). The pipeline: the map's RTAB-Map DB becomes keyframes + poses
 (`splat/extract.py`), gsplat trains, and the result is anchored into the fleet `map` frame.
@@ -492,9 +498,7 @@ scripts/splat.sh status | log JOB
 scripts/splat.sh clean NAME            # redo only the cleanup of NAME's newest splat (below)
 ```
 
-Or from the GUI: 3D cloud → **Splat**, pick a saved map, **Build**. Progress shows in the
-bar and the splat loads when it's done. `?recon=splat` opens straight into that mode.
-The "waiting for the robots" card is hidden in splat mode: a saved map needs no robot online.
+There is no build button for a splat in the page any more: use `scripts/splat.sh build`.
 
 **The env.** `requirements-splat.txt` is the one package list (Python 3.10, torch 2.4.1+cu124,
 gsplat 1.5.3: the newest pair gsplat ships prebuilt CUDA wheels for, so no `nvcc` is
@@ -700,8 +704,7 @@ it otherwise, which is why the usual way in is `build --fill`).
 
 ```bash
 /usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine, fill (no GPU)
-node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
-node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
+node webui/tests/droppoint_test.mjs                 # Reconstruction mode in headless Chrome
 ```
 
 ### Masking what moves: chairs, people, carts
@@ -752,7 +755,7 @@ and why it is still off by default:
 
 Masking takes chairs out for good. `scripts/splat.sh build NAME --hide` (one job) or
 `hide.enabled: true` (every job) trains the splat with the chairs in, and labels which
-gaussians are one (`splat/hide.py`). The Splat view then shows a **Hide chairs** button
+gaussians are one (`splat/hide.py`). The Splat view (removed from the page 2026-12-12) then showed a **Hide chairs** button
 beside Clean / Raw: pressed, every chair is left out of the picture; pressed again, they
 are back. Nothing is downloaded or rebuilt either way, and the choice is kept across
 splats and reloads.
@@ -772,13 +775,14 @@ walls stay. What is left: a hole or a dark smudge in the floor where a chair sto
 camera saw under it), a few yellow specks, and rougher desk edges behind them.
 
 It needs the same models and packages as masking. If they are missing the job log says
-so and the splat has no button. The Drop point backdrop always shows the whole room.
+so and the splat has no button.
 
-### Drop point: a clean 3D model to click a drop on
+### Reconstruction: a clean 3D model to click a drop on
 
-3D cloud → **Drop point** (`webui/operator_droppoint.js`). The splat is for looking at, not
+3D cloud → **Reconstruction** (`webui/operator_droppoint.js`; "Drop point" until 2026-12-12,
+and still `drop` in job kinds, file names and `?recon=drop`). The splat is for looking at, not
 for pointing into: wherever the head camera never looked it is fog, so zoomed out you see
-mostly floaters, and a gaussian has no surface for a click to land on. Drop point shows a
+mostly floaters, and a gaussian has no surface for a click to land on. Reconstruction shows a
 model the same worker builds from the same keyframes (`splat/dropmodel.py`), with every
 source of that fog removed:
 
@@ -801,17 +805,12 @@ same spot within 30 cm of height count as one, the bigger; a top must survive lo
 the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
 task_manager uses `x, y, cls`. A click off every top does nothing.
 
-When the map also has a splat, the bar offers **Splat / Voxels**. Splat (the default, except
-on a browser without GPU WebGL) draws the map's cleaned splat as the picture and the tops
-and waypoints over it; the cubes are still there, unseen, hiding what is behind a wall, and
-the tops built from them are still the only thing a click hits. Voxels shows the cubes
-themselves: the model a drop is checked against. Both are built from the same cameras: a
-splat job rebuilds its drop model from the ones training corrected, and a drop job borrows
-the cameras of the map's newest splat (`drop.splat_poses`; `drop.json` says whose in
-`poses`). A model built before the map had a splat is from the dataset's own cameras and
-can sit a few cm off it: press Build again.
+The view draws the cubes themselves: the model a drop is checked against. (Until
+2026-12-12 the map's splat could be drawn behind them as the picture.) A splat job still
+rebuilds its model from the cameras training corrected, and a drop job borrows the cameras
+of the map's newest splat (`drop.splat_poses`; `drop.json` says whose in `poses`).
 
-The model comes from a `kind: "drop"` job: **Build** in the Drop point bar, or
+The model comes from a `kind: "drop"` job: **Build** in the Reconstruction bar, or
 `curl -X POST -d '{"map": "NAME", "kind": "drop"}' http://<workstation>:8082/api/jobs`. No
 GPU, no Isaac wait. A splat job builds one too (`configs/splat.yaml` `drop.with_splat`).
 `?recon=drop` opens straight into this mode.

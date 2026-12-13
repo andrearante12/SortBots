@@ -73,7 +73,7 @@ drives there, then the arm finds a free spot on the table and places it (nodes/a
     arm_driver   --[[/<robot>/pick_result: {"task_id", "result"}]]--> task_manager
 
 A drop task can also say where to park: `{"drop": {...}, "park": {"name", "x", "y", "yaw"}}`,
-a waypoint with a place on a nearby surface (the 3D view's Drop point mode,
+a waypoint with a place on a nearby surface (the 3D view's Reconstruction mode,
 maps_lib.validate_waypoints `place`). Then Nav2 drives to that pose as the operator set it,
 heading included, and drop_approach is not asked: the operator already chose the side of the
 table to work from. The pose comes in the dispatch, not by name, so a waypoint saved a moment
