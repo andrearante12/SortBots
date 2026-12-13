@@ -279,6 +279,13 @@ PLACE_DEPTH_R_M = 0.035
 # plate; taken with over TABLE_TAKEN_FRAC of its points TABLE_UP_M over the table (the 20th
 # percentile height round the spots), off the table with under TABLE_ON_FRAC at the table's height.
 TABLE_BOX_AHEAD_M, TABLE_SPOT_R_M, TABLE_UP_M = 0.05, 0.04, 0.03
+# table_align (not handeye's): before an Unload onto the taught table pose the base turns square to
+# the table's near edge and drives so the edge is table_edge_cm ahead of the arm's base: the pose
+# was taught from there. The edge: per TABLE_EDGE_BIN_M of sideways, the nearest point at the
+# table's height (within TABLE_LEVEL_M), a line fitted; within TABLE_ALIGN_TOL_M and
+# TABLE_ALIGN_TOL_DEG it stops, at most TABLE_ALIGN_TRIES looks, TABLE_ALIGN_MAX_M a move.
+TABLE_EDGE_BIN_M, TABLE_LEVEL_M, TABLE_EDGE_HALF_M = 0.02, 0.015, 0.25
+TABLE_ALIGN_TOL_M, TABLE_ALIGN_TOL_DEG, TABLE_ALIGN_TRIES, TABLE_ALIGN_MAX_M = 0.015, 3.0, 3, 0.50
 TABLE_TAKEN_FRAC, TABLE_ON_FRAC = 0.3, 0.5
 PLACE_DEPTH_BELOW_M = 0.01
 PLACE_DEPTH_FRAC = 0.4
@@ -386,6 +393,8 @@ class PickConfig:
     radial_mm: float = 1.0
     top_left_mm: float = 0.0   # not handeye's: a top face's target this far left (seen from the arm)...
     top_up_mm: float = 0.0     # ...and this far higher (a box in the basket, arm_end_v9: 2026-12-12)
+    table_align: bool = False          # table_align before an Unload onto the taught table pose
+    table_edge_cm: float = 31.0        # ...the table's near edge this far ahead of the arm's base
     table_spot_shift_cm: float = 0.0   # table_free_shift's spots either side; 0: the taught pose only
     table_back_cm: float = 0.0   # not handeye's: unload onto the table pose from this far back (base), then in
     # not handeye's: [x_cm, y_cm, roll_deg, radial_mm, left_mm, up_mm] rows, each measured by touch
@@ -2642,6 +2651,82 @@ class PickCore:
             st["flag"] = "HELD"
         return True
 
+    def table_points(self, aim):
+        """The head on `aim` (arm frame), one depth frame -> (its points in the arm frame, the
+        table's height: the commonest 1 cm from 15 cm under the table pose's magnet to 5 cm over),
+        or None (no camera, no depth, under 100 points there). The head goes back."""
+        st, kin, mm = self.st, self.kin, self.hc.magnet_m
+        tz = float(kin.tool_point(st["table_q"], mm)[2])
+        back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
+        if self.cam is None or not self.move_head(*self.aim_head_at(np.asarray(aim, float))):
+            return None
+        try:
+            self.clock.sleep(0.5)   # the frames from mid-turn carry the old head angle
+            fr = self.cam.latest()
+        finally:
+            self.move_head(*back)
+        if fr is None or fr.get("depth") is None or fr.get("head_deg") is None:
+            return None
+        d, K = np.asarray(fr["depth"], float), np.asarray(fr["K"], float)
+        vs, us = np.mgrid[0:d.shape[0]:4, 0:d.shape[1]:4]
+        z = d[vs, us]
+        ok = (z > 0.1) & (z < 2.0)
+        u, v, z = us[ok], vs[ok], z[ok]
+        T = self.hc.matrix(*fr["head_deg"])
+        P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
+        band = P[(P[:, 2] > tz - 0.15) & (P[:, 2] < tz + 0.05) & (P[:, 0] > 0.10)]
+        if len(band) < 100:
+            log.info("table: %d points at table height in view", len(band))
+            return None
+        cnt, edges = np.histogram(band[:, 2], bins=np.arange(tz - 0.15, tz + 0.05 + 1e-9, 0.01))
+        k = int(np.argmax(cnt))
+        return P, float(np.median(band[(band[:, 2] >= edges[k] - 0.01) & (band[:, 2] < edges[k + 1] + 0.01), 2]))
+
+    def table_align(self):
+        """Square up to the table and bring its near edge table_edge_cm ahead of the arm's base,
+        as when the table pose was taught (asked for 2026-12-12: unloads went wrong with the robot
+        off the table). The arm at rest, magnet off. -> False only when the base stopped (aborted);
+        an edge it can't see leaves the robot where it is, said."""
+        cfg, st = self.cfg, self.st
+        want = cfg.table_edge_cm / 100.0
+        for k in range(TABLE_ALIGN_TRIES):
+            got = self.table_points([want + 0.08, 0.0, float(self.kin.tool_point(st["table_q"], self.hc.magnet_m)[2]) - 0.05])
+            if got is None:
+                self.say("table align: can't see the table: unloading from here", 8.0)
+                return True
+            P, level = got
+            on = P[(np.abs(P[:, 2] - level) < TABLE_LEVEL_M) & (np.abs(P[:, 1]) < TABLE_EDGE_HALF_M) & (P[:, 0] > 0.10)]
+            ys, xs = [], []
+            for y0 in np.arange(-TABLE_EDGE_HALF_M, TABLE_EDGE_HALF_M, TABLE_EDGE_BIN_M):
+                b = on[(on[:, 1] >= y0) & (on[:, 1] < y0 + TABLE_EDGE_BIN_M), 0]
+                if len(b) >= 5:
+                    ys.append(y0 + TABLE_EDGE_BIN_M / 2)
+                    xs.append(float(np.percentile(b, 3)))
+            if len(ys) < 6:
+                self.say(f"table align: the table's edge isn't in view ({len(ys)} strips): unloading from here", 8.0)
+                return True
+            ys, xs = np.array(ys), np.array(xs)
+            fit = np.polyfit(ys, xs, 1)
+            for _ in range(2):   # drop strips off the line (a box, a leg): refit
+                keep = np.abs(np.polyval(fit, ys) - xs) < 0.02
+                if keep.sum() >= 6:
+                    fit = np.polyfit(ys[keep], xs[keep], 1)
+            slope, x0 = float(fit[0]), float(fit[1])
+            turn = math.degrees(math.atan(slope))   # the edge receding to the left: turn left
+            dx = x0 * math.cos(math.atan(slope)) - want
+            log.info("table align: table %.1f cm up, edge %.1f cm ahead at %+.1f deg (%d strips); want %.0f cm: "
+                     "turn %+.1f deg, %+.1f cm forward", level * 100, x0 * 100, turn, len(ys), want * 100, turn, dx * 100)
+            if abs(dx) <= TABLE_ALIGN_TOL_M and abs(turn) <= TABLE_ALIGN_TOL_DEG:
+                self.say(f"table align: lined up, edge {x0 * 100:.0f} cm ahead, square", 8.0)
+                return True
+            if abs(dx) > TABLE_ALIGN_MAX_M:
+                self.say(f"table align: the table's edge reads {x0 * 100:.0f} cm ahead, too far to trust: "
+                         "unloading from here", 8.0)
+                return True
+            if not self.drive_xy(dx, 0.0, turn if abs(turn) > TABLE_ALIGN_TOL_DEG else 0.0):
+                return False
+        return True
+
     def table_free_shift(self):
         """Before an Unload onto the taught table pose: the head on where its box would land, depth
         read at "here" and table_spot_shift_cm left and right of it. -> the first free one's
@@ -3861,13 +3946,16 @@ class PickCore:
         # the table first, the arm at rest and nothing held: a refusal leaves the box in the body
         drop = look is not None
         st["table_dy"] = 0.0
-        if (not drop and cfg.unload_target == "table_q" and cfg.table_spot_shift_cm and st["table_q"] is not None
+        if (not drop and cfg.unload_target == "table_q" and (cfg.table_spot_shift_cm or cfg.table_align)
+                and st["table_q"] is not None
                 and getattr(self.base, "move_xy", None) is not None):
             if not st["arm_held"]:
                 self.hold(True)
             if st["rest_q"] is not None and np.max(np.abs(self.arm_q() - st["rest_q"])) > math.radians(3) \
                     and not self.go_rest():
                 return "failed"
+            if cfg.table_align and not self.table_align():
+                return "aborted" if self.abort.is_set() else "failed"
             dy = self.table_free_shift()
             if dy is None:
                 self.say(f"NOT unloading: the table is taken here and {cfg.table_spot_shift_cm:.0f} cm either side: "
