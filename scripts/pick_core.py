@@ -318,7 +318,7 @@ UNLOAD_REPLAY_MPS = 0.06
 # TABLE_ALIGN_TOL_DEG it stops, at most TABLE_ALIGN_TRIES looks, TABLE_ALIGN_MAX_M a move.
 TABLE_EDGE_BIN_M, TABLE_LEVEL_M, TABLE_EDGE_HALF_M = 0.02, 0.015, 0.25
 TABLE_ALIGN_TOL_M, TABLE_ALIGN_TOL_DEG, TABLE_ALIGN_TRIES, TABLE_ALIGN_MAX_M = 0.015, 3.0, 3, 0.50
-TABLE_TAKEN_FRAC, TABLE_ON_FRAC = 0.3, 0.5
+TABLE_TAKEN_FRAC, TABLE_ON_FRAC = 0.15, 0.5   # 0.3 read a box placed there 27% up: free (2026-12-12)
 # ...each spot against the table right round it, the 20th percentile height of a TABLE_RING_M ring
 # (a neighbouring box in it is above that): one height for the whole view read the near spot "off
 # the table", the table seeming to slope 6-13 cm across the head's view (2026-12-12)
@@ -4192,6 +4192,11 @@ class PickCore:
                 log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
                 if not self.drive_xy(0.0, dy):
                     return "aborted" if self.abort.is_set() else "failed"
+        if not drop and st["place_q"] is not None and self.cam is not None:
+            # the head into the basket first, wherever it was left: an earlier run's head on the
+            # table (track_box) looked for box 10 there, unseen from all three looks (2026-12-12)
+            pb = self.kin.tool_point(st["place_q"], self.hc.magnet_m)
+            self.move_head(*self.aim_head_at(np.array([pb[0], pb[1], pb[2] - 0.05])))
         if cfg.unload_target == "free_spot" or drop:
             if not st["arm_held"]:
                 self.hold(True)
