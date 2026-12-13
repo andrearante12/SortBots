@@ -2268,9 +2268,28 @@ class PickCore:
                 st["flag"] = "ABORTED"
                 self.say("ABORTED: base stopped", 1e9)
                 return False
+        # ...and over the table the wrist rolled to hold the box as high as it goes (the plate is
+        # 66 mm off the roll axis), turned to the pose's own roll only once there (asked for
+        # 2026-12-12): table_hi is that roll at the pose over the table, or None
+        roll_to = float(q_pl[4])
+        table_hi = None
+        if table_back and path and self.long_ee():
+            best = None
+            for r in np.radians(np.arange(math.degrees(self.lo[4]), math.degrees(self.hi[4]) + 1e-6, 5.0)):
+                x = np.array([*path[0][1][:4], r])
+                if not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M:
+                    continue
+                z = float(self.effector_points(x)[:, 2].min())
+                if best is None or z > best[0]:
+                    best = (z, r)
+            if best is not None and abs(best[1] - roll_to) > math.radians(5.0):
+                table_hi = best[1]
+                roll_to = table_hi
+                log.info("unload: wrist at %+.0f deg on the way in (plate %.0f cm up), %+.0f at the table",
+                         math.degrees(table_hi), best[0] * 100, math.degrees(float(q_pl[4])))
         if self.long_ee():
             # Not via rest: up, the wrist turned to the place's roll out there, then straight over
-            if not self.turn_up_high(float(q_pl[4]), carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
+            if not self.turn_up_high(roll_to, carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
                                     
                                      up_m=0.0 if table_back else CARRY_TURN_UP_M):
                 return False
@@ -2395,9 +2414,12 @@ class PickCore:
             # table_back_cm: the box brought up over the pose's height with the base backed off,
             # then driven in to it; up and out the same way after. Swung straight to the pose the
             # box caught the table's edge on the way (2026-12-12).
-            if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+            q_in = path[0][1] if table_hi is None else np.array([*path[0][1][:4], table_hi])
+            if not self.move_to(q_in, "MOVING", dps=carry_dps):
                 return False
             if table_back and not self.drive_base(table_back):
+                return False
+            if table_hi is not None and not self.move_to(path[0][1], "MOVING", dps=LONG_EE_ROLL_DPS):
                 return False
             self.torque_limit(cfg.press_torque)
             try:
