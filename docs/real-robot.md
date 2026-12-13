@@ -697,6 +697,14 @@ where no depth ever was still goes. The trained model is kept as `model.prefill.
 `.splat` in the job; copying both back over `model.ply` / `model.splat` and running
 `scripts/splat.sh clean NAME` undoes the fill.
 
+**The worker on the Jetson Thor (2026-12-12).** The team's worker runs on the Thor, not the
+workstation, GPU stages included. Its system python builds the voxel models; training,
+refine, fill and the masks run in the container Fixer and GEN3C already use there
+(`SORTBOTS_SPLAT_GPU_PYTHON=scripts/splat_gpu.sh`, which says what has to be where: the
+checkout and `SORTBOTS_SPLAT_DIR` both under `~/sortbots-fixer`, the mask models in the
+checkout's `models/`). Inside that container GEN3C is run in place
+(`SORTBOTS_FIXER_HOST=local`), with no SSH and no copy.
+
 GEN3C runs where Fixer does (`SORTBOTS_FIXER_HOST`, same directory and container). Set
 it up once from the workstation with `scripts/gen3c.sh install` (~31 GB there, no login;
 `scripts/gen3c.sh status` checks it). It needs ~47 GB of memory for a clip, one clip at
