@@ -20,6 +20,7 @@ No ROS imports at module level: the tests drive these with fakes.
 """
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -175,7 +176,35 @@ class CmdVelBase:
         return self.move_xy(dist_m, 0.0, speed_mps)
 
     def move_xy(self, dx_m, dy_m, speed_mps):
-        """dx forward, dy left (metres) in one straight line at speed_mps."""
+        """dx forward, dy left (metres) in one straight line at speed_mps, logged (_logged)."""
+        return self._logged(f"move {dx_m * 100:+.1f} cm forward {dy_m * 100:+.1f} cm left",
+                            lambda: self._move_xy(dx_m, dy_m, speed_mps))
+
+    def turn(self, deg, dps):
+        """Turn in place, deg counter-clockwise, at dps, logged (_logged)."""
+        return self._logged(f"turn {deg:+.1f} deg", lambda: self._turn(deg, dps))
+
+    def _logged(self, asked, run):
+        """run() with one log line after: what was asked, what the odometry says it did (in the
+        frame it started in), odometry- or clock-driven, how it ended. The base driver only
+        sees cmd_vel, and two boxes went on the floor with no record of where the wheels took
+        the robot (2026-12-12)."""
+        o0, t0 = self._odom_now(), self.clock.monotonic()
+        ok = run()
+        o1 = self._odom_now()
+        if o0 is not None and o1 is not None:
+            gx, gy = o1[0] - o0[0], o1[1] - o0[1]
+            c, s_ = math.cos(o0[2]), math.sin(o0[2])
+            did = (f"odometry: {(c * gx + s_ * gy) * 100:+.1f} cm forward {(-s_ * gx + c * gy) * 100:+.1f} cm left, "
+                   f"turned {math.degrees((o1[2] - o0[2] + math.pi) % (2 * math.pi) - math.pi):+.1f} deg")
+        else:
+            did = "odometry " + ("lost by the end" if o0 is not None else "stale: driven on the clock")
+        _log.info("base: %s asked; %s; %s in %.1f s", asked, did,
+                  "done" if ok else "stopped" + (" (abort)" if self.abort.is_set() else " (no wheels / cap)"),
+                  self.clock.monotonic() - t0)
+        return ok
+
+    def _move_xy(self, dx_m, dy_m, speed_mps):
         speed, dist = abs(float(speed_mps)), math.hypot(dx_m, dy_m)
         if speed <= 0 or dist == 0:
             return True
@@ -183,8 +212,7 @@ class CmdVelBase:
             return self._drive_to(dx_m, dy_m, 0.0, speed, 0.0, dist / speed)
         return self._drive(dx_m / dist * speed, dy_m / dist * speed, 0.0, dist / speed)
 
-    def turn(self, deg, dps):
-        """Turn in place, deg counter-clockwise, at dps."""
+    def _turn(self, deg, dps):
         rate = abs(float(dps))
         if rate <= 0 or deg == 0:
             return True
@@ -278,6 +306,9 @@ class CmdVelBase:
             for _ in range(3):
                 self.publish(0.0, 0.0, 0.0)
         return ok
+
+
+_log = logging.getLogger("pick_core.base")   # under pick_core's logger: arm_driver forwards it
 
 
 # camera_link <- the optical frame: arm_driver.LINK_FROM_OPTICAL (the same numbers; this module
