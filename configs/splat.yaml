@@ -142,6 +142,7 @@ drop:
   min_area: 0.12       # m^2 (~35 x 35 cm): a package and room to miss by
   solid_m: 0.12        # a top must survive losing this off every edge: a strip holds no package
   regrow_m: 0.24       # ...then it takes back the flat cells this close to what survived (0: off)
+  surface_m: 0.04      # tops are found on cubes at least this big, however small the model's are
   stack_m: 0.30        # two tops over the same spot closer than this in height are one
   max_surfaces: 40     # the biggest; a cluttered room has a hundred small flat things
 

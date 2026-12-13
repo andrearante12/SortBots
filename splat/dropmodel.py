@@ -67,6 +67,7 @@ DEFAULTS = {
     "clear_m": 0.20,        # nothing this far above a top cube (a package has to fit)
     "flat_tol": 0.06,       # m: a sheet thicker than this is not one flat top
     "min_area": 0.12,       # m^2 (~35 x 35 cm): a package and room to miss by
+    "surface_m": 0.04,      # tops are looked for on cubes at least this big (find_surfaces)
     "solid_m": 0.12,        # a top must survive losing this much off every edge (strips don't)
     # ...and what survived then takes back the flat cells within this of it. solid_m decides
     # WHETHER there is a top; it must not also decide its outline. A bench with a keyboard
@@ -206,6 +207,43 @@ def find_floor(iz: np.ndarray) -> int:
 
 def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print,
                   zs: np.ndarray | None = None, views: np.ndarray | None = None) -> list[dict]:
+    """Flat tops (_find_surfaces), looked for on cubes of surface_m or more whatever size
+    the model's own cubes are. A whole number of model cubes makes one surface cube, so a
+    top's cells come back as model cells and nothing lands half in one.
+
+    Finer cubes each catch fewer depth points and fewer keyframes, so a table top built at
+    3 cm is a sheet full of holes and the bands cut it into strips: the same three maps
+    marked 6.1, 6.0 and 7.0 m2 of top at 3 cm against 10 to 15 at 4 cm (seh6040_4, seh3040,
+    seh5040, 2026-12-12). Found on 6 cm cubes made of those 3 cm ones: 11.0, 10.7, 9.6."""
+    f = int(math.ceil(c.get("surface_m", 0.0) / voxel - 1e-6))
+    if f <= 1 or not len(ijk):
+        return _find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=views)
+    big, inv = np.unique(ijk // f, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    bz = bv = None
+    if zs is not None:
+        # A surface cube's height is that of the model cubes in its highest filled layer:
+        # the ones under them are the inside of the thing, not its top.
+        w = np.ones(len(ijk), np.float64) if views is None else np.asarray(views, np.float64)
+        kmax = np.full(len(big), -(1 << 30))
+        np.maximum.at(kmax, inv, ijk[:, 2])
+        on_top = (ijk[:, 2] == kmax[inv]) & (w > 0)
+        sw = np.bincount(inv[on_top], w[on_top], len(big))
+        sz = np.bincount(inv[on_top], (w * zs)[on_top], len(big))
+        bz = np.where(sw > 0, sz / np.maximum(sw, 1e-9), np.nan).astype(np.float32)
+        bv = np.zeros(len(big), np.float32)
+        np.maximum.at(bv, inv, w.astype(np.float32))
+    out = _find_surfaces(big, voxel * f, int(round((floor_iz + 1) / f)) - 1, c, log, zs=bz, views=bv)
+    di, dj = [a.ravel() for a in np.meshgrid(np.arange(f), np.arange(f), indexing="ij")]
+    for s in out:
+        cells = np.asarray(s["cells"], int)
+        s["cells"] = np.stack([(cells[:, :1] * f + di).ravel(), (cells[:, 1:] * f + dj).ravel()], 1).tolist()
+        s["height"] = round(s["z"] - (floor_iz + 1.0) * voxel, 4)
+    return out
+
+
+def _find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print,
+                   zs: np.ndarray | None = None, views: np.ndarray | None = None) -> list[dict]:
     """Flat horizontal tops over the floor (see the module docstring).
 
     zs, views: the mean height of the depth points in each cube and how many keyframes saw

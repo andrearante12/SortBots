@@ -343,3 +343,21 @@ def test_a_masked_object_is_not_in_the_model(tmp_path):
     assert s["surfaces"] == []
     rec = np.fromfile(tmp_path / "out" / "drop.bin", dtype=D.BIN_DTYPE)
     assert len(rec) > 100                                   # the floor
+
+
+def test_a_top_built_of_small_cubes_is_found_on_bigger_ones():
+    # 2026-12-12: the three seh maps rebuilt at 3 cm marked about half the top they had at
+    # 4 cm. Small cubes leave a table a sheet full of holes, and the bands cut it to strips
+    floor = slab(-20, 100, -20, 80, 0)
+    top = slab(0, 60, 0, 40, 40)                                   # 1.2 x 0.8 m of 2 cm cubes
+    top = top[(top[:, 0] % 4 == 1) | (top[:, 0] % 4 == 2)]             # ...in 4 cm stripes 4 cm apart
+    cubes = np.concatenate([floor, top] + [legs(x, y, 40) for x in (0, 59) for y in (0, 39)])
+    zs = (cubes[:, 2] + 0.5) * 0.02
+    fine = D.find_surfaces(cubes, 0.02, 0, {**D.DEFAULTS, "surface_m": 0.0}, log=lambda m: None, zs=zs)
+    out = D.find_surfaces(cubes, 0.02, 0, {**D.DEFAULTS}, log=lambda m: None, zs=zs)
+    assert sum(s["area_m2"] for s in fine) < 0.5
+    assert len(out) == 1 and 0.8 <= out[0]["area_m2"] <= 0.97, [(s["height"], s["area_m2"]) for s in out]
+    assert abs(out[0]["height"] - 0.79) <= 0.011                   # the top's own cubes, not the 4 cm layer
+    cells = np.asarray(out[0]["cells"])
+    assert len(cells) * 0.02 * 0.02 == pytest.approx(out[0]["area_m2"], abs=1e-3)
+    assert cells.min() >= 0 and cells[:, 0].max() < 60 and cells[:, 1].max() < 40
