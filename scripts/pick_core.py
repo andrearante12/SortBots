@@ -319,6 +319,10 @@ UNLOAD_REPLAY_MPS = 0.06
 TABLE_EDGE_BIN_M, TABLE_LEVEL_M, TABLE_EDGE_HALF_M = 0.02, 0.015, 0.25
 TABLE_ALIGN_TOL_M, TABLE_ALIGN_TOL_DEG, TABLE_ALIGN_TRIES, TABLE_ALIGN_MAX_M = 0.015, 3.0, 3, 0.50
 TABLE_TAKEN_FRAC, TABLE_ON_FRAC = 0.3, 0.5
+# ...each spot against the table right round it, the 20th percentile height of a TABLE_RING_M ring
+# (a neighbouring box in it is above that): one height for the whole view read the near spot "off
+# the table", the table seeming to slope 6-13 cm across the head's view (2026-12-12)
+TABLE_RING_M = (0.08, 0.14)
 PLACE_DEPTH_BELOW_M = 0.01
 PLACE_DEPTH_FRAC = 0.4
 # ...or the top of what stands there (90th percentile) this far up from the place pose's magnet or
@@ -2965,8 +2969,8 @@ class PickCore:
         u, v, z = us[ok], vs[ok], z[ok]
         T = self.hc.matrix(*fr["head_deg"])
         P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
-        win = P[(np.abs(P[:, 0] - centre[0]) < 0.15) & (np.abs(P[:, 1] - centre[1]) < sh + 0.10)
-                & (P[:, 2] > tool[2] - 0.15) & (P[:, 2] < tool[2] + 0.05)]
+        win = P[(np.abs(P[:, 0] - centre[0]) < 0.16) & (np.abs(P[:, 1] - centre[1]) < sh + TABLE_RING_M[1] + 0.02)
+                & (P[:, 2] > tool[2] - 0.25) & (P[:, 2] < tool[2] + 0.05)]
         if len(win) < 100:
             log.info("table spots: %d table points in view: the taught pose", len(win))
             return 0.0
@@ -2981,13 +2985,15 @@ class PickCore:
             f"{(edges[i] + 0.005) * 100:.0f}:{c}" for i, c in enumerate(cnt) if c))
         words, free = [], None
         for dy, name in ((0.0, "here"), (sh, "left"), (-sh, "right")):
-            h = win[np.linalg.norm(win[:, :2] - (centre + [0.0, dy]), axis=1) < TABLE_SPOT_R_M, 2] - table
-            if len(h) < 30:
-                words.append(f"{name} unseen")
+            dd = np.linalg.norm(win[:, :2] - (centre + [0.0, dy]), axis=1)
+            h, ring = win[dd < TABLE_SPOT_R_M, 2], win[(dd > TABLE_RING_M[0]) & (dd < TABLE_RING_M[1]), 2]
+            if len(h) < 30 or len(ring) < 30:
+                words.append(f"{name} unseen ({len(h)}, {len(ring)} points)")
                 continue
-            up, on = float(np.mean(h > TABLE_UP_M)), float(np.mean(np.abs(h) < 0.02))
-            state = "taken" if up > TABLE_TAKEN_FRAC else "off the table" if on < TABLE_ON_FRAC else "free"
-            words.append(f"{name} {state} ({up:.0%} up)")
+            ref = float(np.percentile(ring, 20))
+            up = float(np.mean(h - ref > TABLE_UP_M))
+            state = "taken" if up > TABLE_TAKEN_FRAC else "free"
+            words.append(f"{name} {state} ({up:.0%} up, table {ref * 100:.1f} cm)")
             if state == "free" and free is None:
                 free = dy
         log.info("table spots: table %.1f cm up; %s", table * 100, ", ".join(words))
@@ -4169,7 +4175,13 @@ class PickCore:
                 self.say(f"NOT unloading: the table is taken here and {cfg.table_spot_shift_cm:.0f} cm either side: "
                          "move the robot along the table, or clear it", 20.0)
                 return "failed"
-            st["table_dy"] = dy
+            st["table_dy"] = 0.0
+            if dy:
+                # there now, the arm at rest and nothing held (asked for 2026-12-12: camera picks
+                # the spot, then the base shifts sideways)
+                log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
+                if not self.drive_xy(0.0, dy):
+                    return "aborted" if self.abort.is_set() else "failed"
         if cfg.unload_target == "free_spot" or drop:
             if not st["arm_held"]:
                 self.hold(True)
