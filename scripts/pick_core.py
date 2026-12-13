@@ -302,7 +302,8 @@ SIDE_RETRACT_M, SIDE_CARRY_DPS = 0.08, 15.0
 # wrist in place first to a rest roll chosen clear of the basket, the head mast and the arm's own
 # links (safe_rest), checks the whole move, and goes no faster than these.
 LONG_EE_REST_DPS, LONG_EE_ROLL_DPS = 25.0, 30.0
-CARRY_TURN_UP_M = 0.10   # turn_up_high: the box this far up (as far as solves) before the wrist turns
+CARRY_TURN_UP_M = 0.10   # turn_up_high: the box this far up (as far as solves) before the wrist turns...
+CARRY_TILT_DEG = 20.0    # ...or first just the wrist tilted this far up, the turn made there if it clears
 SELF_CLEAR_REST_M, SELF_CLEAR_PATH_M = 0.04, 0.02   # plate/magnet from the arm's own links
 # Not handeye's: the free-spot place (PickConfig.unload_target "free_spot"). There are no markers
 # at a drop station and no box heights known (contact only, asked for 2026-11-28): the magnet
@@ -1426,11 +1427,27 @@ class PickCore:
         q = self.arm_q()
         if abs(float(q[4]) - roll) <= math.radians(2.0):
             return True
-        z0 = float(self.kin.tool_point(q, self.hc.magnet_m)[2])
-        self.raise_to(z0 + CARRY_TURN_UP_M, quiet=True)
+        def clips(q_):
+            return any(not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M
+                       for x in (np.array([*q_[:4], v]) for v in np.linspace(q_[4], roll, 13)))
+        # The wrist tilted up first, whichever way lifts the box off the table, and the turn made
+        # there; raised only if that clips. The 10 cm raise before every turn wasn't needed
+        # (asked for 2026-12-12).
+        mm = self.hc.magnet_m
+        z0 = float(self.kin.tool_point(q, mm)[2])
+        tilts = []
+        for d in (CARRY_TILT_DEG, -CARRY_TILT_DEG):
+            x = q.copy()
+            x[3] = float(np.clip(x[3] + math.radians(d), self.lo[3], self.hi[3]))
+            tilts.append((float(self.kin.tool_point(x, mm)[2]), x))
+        z_t, q_t = max(tilts, key=lambda t: t[0])
+        if z_t > z0 + 0.005 and not clips(q_t):
+            if not self.move_to(q_t, "MOVING", dps=min(dps, LONG_EE_ROLL_DPS)):
+                return False
+        else:
+            self.raise_to(z0 + CARRY_TURN_UP_M, quiet=True)
         q = self.arm_q()
-        sweep = [np.array([*q[:4], v]) for v in np.linspace(q[4], roll, 13)]
-        if any(not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M for x in sweep):
+        if clips(q):
             self.say("NOT carrying: turning the wrist to the place's angle here would put the magnet plate into "
                      "the robot. Holding the package: drive it over the basket by hand, then Release", 1e9)
             return False
@@ -2238,6 +2255,7 @@ class PickCore:
                 break
         backed = False
         if base_back and self.base is not None and cfg.base_back_cm:
+            log.info("place: base backing off %.0f cm before the carry", cfg.base_back_cm)
             if not self.drive_base(-cfg.base_back_cm / 100.0):
                 return False
             backed = True
@@ -2304,6 +2322,14 @@ class PickCore:
             if order != list(range(len(spots))):
                 log.info("place: spot(s) %s filled earlier: trying %s first",
                          ", ".join(str(i + 1) for i in sorted(_FILLED_SPOTS)), order[0] + 1)
+            # A spot the head saw taken is never placed on: it was only tried last, and with the
+            # free one out of reach box 10 was stacked on box 6 (2026-12-12)
+            if seen:
+                order = [i for i in order if i not in seen]
+                if not order:
+                    self.say("NOT placing: the basket look sees every half taken. Holding the package: drive it "
+                             "somewhere free by hand and Release", 1e9)
+                    return False
             tried = 0
             for n_, k in enumerate(order):
                 off = spots[k]
@@ -2320,6 +2346,11 @@ class PickCore:
                              off[0] * 100, off[1] * 100)
                     if not last or tried:
                         continue
+                    if seen:
+                        self.say(f"NOT placing: the basket look sees spot(s) {', '.join(str(i + 1) for i in sorted(seen))} "
+                                 f"taken, and spot {k + 1} can't be come at over the rim from here. Holding the "
+                                 "package: drive it over the free half by hand and Release", 1e9)
+                        return False
                     log.info("place: no room to come in above the place pose: releasing at %.0f cm, blind",
                              h_rel * 100)
                     if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
@@ -2963,7 +2994,10 @@ class PickCore:
         solves down to h_rel over `spot` with the place pose's tilt, highest first; None."""
         kin, mm = self.kin, self.hc.magnet_m
         for h in PLACE_ABOVE_CANDS_M:
-            pts, seed = [], [q_seed]
+            # the first height from the usual seeds too, not only the pose over the place pose: spot
+            # 2 is 21 cm from there, and seeded from it alone never solved though it is in reach
+            # (arm_end_v9; box 10 was stacked on box 6 in spot 1 instead, 2026-12-12)
+            pts, seed = [], [q_seed] + list(self.seeds)
             for hh in np.arange(h_rel, h + 1e-9, 0.01):
                 r = self._ik(kin, spot + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]), tilt_tol_deg=3.0, axis=axis)
                 if r is None:
