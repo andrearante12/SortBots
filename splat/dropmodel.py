@@ -472,7 +472,14 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     frames = [f for f in every if f.get("depth_file_path")]
     if not frames:
         raise DropModelError("the keyframe set has no depth")
-    tally = _Tally()
+    # Tops are found on cubes of surface_m whatever size the model's are, from a second
+    # tally of the same depth points. Small cubes each catch few points from few keyframes,
+    # so min_views thins a table top out before any surface step sees it: seh5040 at 1.5 cm
+    # kept 3 tops of the 12 it has at 3 cm (2026-12-12). Joining the small cubes back into
+    # big ones (find_surfaces) only helps with what survived that.
+    sv = float(c.get("surface_m", 0.0))
+    sv = sv if sv > voxel + 1e-9 else None
+    tally, stally = _Tally(), (_Tally() if sv else None)
     n_masked = 0
     for n, f in enumerate(frames):
         if should_stop and should_stop():
@@ -490,40 +497,28 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
             rgb = None
         pts, col = frame_points(d, rgb, f, c)
         # The points' height rides along with their colour: a fourth column, averaged the same way.
-        tally.add_frame(_pack(np.floor(pts / voxel)), np.column_stack([col.astype(np.float64), pts[:, 2]]))
+        cols = np.column_stack([col.astype(np.float64), pts[:, 2]])
+        tally.add_frame(_pack(np.floor(pts / voxel)), cols)
+        if stally is not None:
+            stally.add_frame(_pack(np.floor(pts / sv)), cols)
         if n and n % 200 == 0:
             log(f"  {n}/{len(frames)} keyframes")
-    tally.reduce()
     if n_masked:
         log(f"  movers masked out of {n_masked} keyframes")
-    total = len(tally.keys)
-    keep = tally.views >= int(c["min_views"])
-    ijk = _unpack(tally.keys[keep])
-    views = tally.views[keep]
-    rgb = np.column_stack([tally.rgb[keep], views])   # colour, mean z, views: filtered together below
-    log(f"  {total} cubes seen, {int(keep.sum())} seen from {c['min_views']}+ keyframes")
-    floor_iz = find_floor(ijk[:, 2])
-    # Stricter above the floor. The floor is seen at a grazing angle from far off, by few
-    # keyframes each, and thinning it leaves holes where a waypoint goes; an object is
-    # seen from close by many, and the cubes only a few saw are its halo: the same chair
-    # where a second lap put it, a few centimetres over (seh6040_4, 2026-12-06).
-    # The looser set is still written, as drop.wide.bin: splat/clean.py keeps a gaussian
-    # that is near a cube, and for that a halo cube is evidence of a surface, not noise.
-    wide_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
-    wide = ijk[(ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= wide_iz)]
-    wide, _ = _drop_small_clusters(wide, np.zeros((len(wide), 3)), int(c["min_cluster"]),
-                                   int(c["max_grid_cells"]), lambda m: None)
-    solid = (ijk[:, 2] <= floor_iz + 1) | (views >= int(c["min_views_above"]))
-    ijk, rgb = ijk[solid], rgb[solid]
-    log(f"  {int(solid.sum())} left with {c['min_views_above']}+ keyframes above the floor")
-    top_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
-    band = (ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= top_iz)
-    ijk, rgb = ijk[band], rgb[band]
+    ijk, rgb, floor_iz, wide = _solid_cubes(tally, voxel, c, log)
     floor_z = (floor_iz + 1.0) * voxel
-    log(f"  floor at z = {floor_z:.2f} m; {len(ijk)} cubes between it and {c['ceiling_m']} m above")
-    ijk, rgb = _drop_small_clusters(ijk, rgb, int(c["min_cluster"]), int(c["max_grid_cells"]), log)
     rgb, zs, seen = rgb[:, :3], rgb[:, 3], rgb[:, 4]
-    surfaces = find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=seen)
+    if stally is None:
+        surfaces = find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=seen)
+    else:
+        quiet = lambda m: None
+        sijk, srgb, sfloor, _ = _solid_cubes(stally, sv, c, quiet, wide=False)
+        surfaces = find_surfaces(sijk, sv, sfloor, c, log, zs=srgb[:, 3], views=srgb[:, 4])
+        for s in surfaces:
+            # ...handed back in the model's own cells: every one whose centre is in a
+            # surface cube. Height is over the MODEL's floor, the one the page draws.
+            s["cells"] = _fine_cells(np.asarray(s["cells"], int), sv, voxel)
+            s["height"] = round(s["z"] - floor_z, 4)
     log(f"  {len(surfaces)} flat tops between {c['min_height']} and {c['max_height']} m"
         + (": " + ", ".join(f"{s['height']:.2f} m / {s['area_m2']:.2f} m2" for s in surfaces[:6]) if surfaces else ""))
     if len(ijk) and (np.abs(ijk).max() >= 32767):
@@ -562,6 +557,56 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     tmp.write_text(json.dumps(summary, separators=(",", ":")))
     os.replace(tmp, out_dir / "drop.json")
     return summary
+
+
+def _fine_cells(cells: np.ndarray, big: float, small: float) -> list:
+    """The cells of a grid of `small` metres whose centres lie in the given cells of a
+    grid of `big` metres. [[i, j], ...]."""
+    out = []
+    for axis in (0, 1):
+        lo = np.ceil(cells[:, axis] * big / small - 0.5 - 1e-9).astype(int)
+        hi = np.ceil((cells[:, axis] + 1) * big / small - 0.5 - 1e-9).astype(int)   # exclusive
+        out.append((lo, hi))
+    (ilo, ihi), (jlo, jhi) = out
+    res = []
+    for a, b, c0, d in zip(ilo, ihi, jlo, jhi):
+        ii, jj = np.meshgrid(np.arange(a, b), np.arange(c0, d), indexing="ij")
+        res.append(np.stack([ii.ravel(), jj.ravel()], 1))
+    return np.concatenate(res).tolist() if res else []
+
+
+def _solid_cubes(tally, voxel: float, c: dict, log, wide: bool = True):
+    """A tally of depth points -> the cubes that are the room: (ijk, [r, g, b, mean z, views]
+    per cube, the floor's layer, the looser set for splat/clean.py or None)."""
+    tally.reduce()
+    total = len(tally.keys)
+    keep = tally.views >= int(c["min_views"])
+    ijk = _unpack(tally.keys[keep])
+    views = tally.views[keep]
+    rgb = np.column_stack([tally.rgb[keep], views])   # colour, mean z, views: filtered together below
+    log(f"  {total} cubes seen, {int(keep.sum())} seen from {c['min_views']}+ keyframes")
+    floor_iz = find_floor(ijk[:, 2])
+    # Stricter above the floor. The floor is seen at a grazing angle from far off, by few
+    # keyframes each, and thinning it leaves holes where a waypoint goes; an object is
+    # seen from close by many, and the cubes only a few saw are its halo: the same chair
+    # where a second lap put it, a few centimetres over (seh6040_4, 2026-12-06).
+    # The looser set is still written, as drop.wide.bin: splat/clean.py keeps a gaussian
+    # that is near a cube, and for that a halo cube is evidence of a surface, not noise.
+    wide_set = None
+    if wide:
+        wide_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
+        wide_set = ijk[(ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= wide_iz)]
+        wide_set, _ = _drop_small_clusters(wide_set, np.zeros((len(wide_set), 3)), int(c["min_cluster"]),
+                                           int(c["max_grid_cells"]), lambda m: None)
+    solid = (ijk[:, 2] <= floor_iz + 1) | (views >= int(c["min_views_above"]))
+    ijk, rgb = ijk[solid], rgb[solid]
+    log(f"  {int(solid.sum())} left with {c['min_views_above']}+ keyframes above the floor")
+    top_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
+    band = (ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= top_iz)
+    ijk, rgb = ijk[band], rgb[band]
+    log(f"  floor at z = {(floor_iz + 1.0) * voxel:.2f} m; {len(ijk)} cubes between it and {c['ceiling_m']} m above")
+    ijk, rgb = _drop_small_clusters(ijk, rgb, int(c["min_cluster"]), int(c["max_grid_cells"]), log)
+    return ijk, rgb, floor_iz, wide_set
 
 
 def _drop_small_clusters(ijk, rgb, min_cluster: int, max_cells: int, log):

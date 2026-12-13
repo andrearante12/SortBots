@@ -391,3 +391,21 @@ def test_what_stands_on_a_table_is_not_part_of_its_top():
     cells = {tuple(ij) for s in out for ij in s["cells"]}
     assert (25, 10) in cells and (5, 5) in cells
     assert not any((i, j) in cells for i in range(12, 18) for j in range(7, 13))
+
+
+def test_a_finer_model_keeps_the_table_it_has_at_4_cm(tmp_path):
+    # seh5040 at 1.5 cm (2026-12-12): 3 tops left of 12. A small cube is seen by too few
+    # keyframes to pass min_views, so the table was thinned out before the surface step
+    ds = make_dataset(tmp_path)
+    s = D.build(ds, tmp_path / "out", {**CFG, "voxel_m": 0.015}, log=lambda m: None)
+    assert s["voxel"] == 0.015
+    tables = [x for x in s["surfaces"] if abs(x["z"] - 0.72) <= 0.05]
+    assert len(tables) == 1, [(x["z"], x["area_m2"]) for x in s["surfaces"]]
+    t = tables[0]
+    assert 0.6 <= t["area_m2"] <= 1.3, t["area_m2"]
+    # ...in the model's own 1.5 cm cells: as many as cover that area, over the table
+    cells = np.array(t["cells"])
+    assert len(cells) * 0.015 ** 2 == pytest.approx(t["area_m2"], rel=0.08)
+    cx, cy = (cells[:, 0].mean() + 0.5) * 0.015, (cells[:, 1].mean() + 0.5) * 0.015
+    assert abs(cx - 0.9) < 0.1 and abs(cy) < 0.1
+    assert len({tuple(c) for c in cells.tolist()}) == len(cells)
