@@ -375,6 +375,7 @@ class PickConfig:
     radial_mm: float = 1.0
     top_left_mm: float = 0.0   # not handeye's: a top face's target this far left (seen from the arm)...
     top_up_mm: float = 0.0     # ...and this far higher (a box in the basket, arm_end_v9: 2026-12-12)
+    table_back_cm: float = 0.0   # not handeye's: unload onto the table pose from this far back (base), then in
     top_roll_deg: float | None = None   # not handeye's: a top face only at this wrist roll (the offsets' own)
     head: tuple = PICK_HEAD
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
@@ -2274,6 +2275,7 @@ class PickCore:
                 path = pts
                 break
         backed = False
+        table_back = 0.0
         if base_back and self.base is not None and cfg.base_back_cm:
             log.info("place: base backing off %.0f cm before the carry", cfg.base_back_cm)
             if not self.drive_base(-cfg.base_back_cm / 100.0):
@@ -2418,7 +2420,17 @@ class PickCore:
             # and the free spot are. Driven blind at full torque to the pose it pressed the box into
             # the table (2026-12-07): the pose was taught at the table, the box under the magnet adds
             # its height, and a stiff joint drives on through it.
+            # table_back_cm: the box brought up over the pose's height with the base backed off,
+            # then driven in to it; up and out the same way after. Swung straight to the pose the
+            # box caught the table's edge on the way (2026-12-12).
+            table_back = cfg.table_back_cm / 100.0 if self.base is not None else 0.0
+            if table_back:
+                log.info("unload: base back %.0f cm, the box up over the table pose, then in", table_back * 100)
+                if not self.drive_base(-table_back):
+                    return False
             if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+                return False
+            if table_back and not self.drive_base(table_back):
                 return False
             self.torque_limit(cfg.press_torque)
             try:
@@ -2441,7 +2453,12 @@ class PickCore:
         if not self.unloading:   # in the basket now (an unload's box leaves it in unload())
             cargo_add(self.marker_id, placed_spot)
         self.say("placed: back to rest", 8.0)
+        if table_back:
+            self.move_to(path[0][1], "MOVING", dps=PICK_DPS)
+            self.drive_base(-table_back)
         self.go_rest()
+        if table_back:
+            self.drive_base(table_back)
         if not self.unloading and placed_spot is not None and self.cam is not None:
             # The head looks into the basket and confirms the box is there (asked for 2026-12-12)
             seen = self.look_in_basket(q_pl)

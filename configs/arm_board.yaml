@@ -89,7 +89,7 @@ pick:
   # Top-face magnet pitch, the same way: the code's -4.7 is the old calibration's flush; the six
   # top touches with the new effector read +0.75 (-1..+1.4).
   pitch_deg: 1.0
-  press_mm: 8.0   # top face: 15 (the default) pushed too far into a box in the basket with arm_end_v9 (2026-12-12)
+  press_mm: 12.0   # top face: 15 (the default) pushed too far into a box in the basket with arm_end_v9, 8 a little short (2026-12-12)
   # A side face's target this much deeper along its normal (radial_mm's twin). Turned to face a box
   # 31 cm out (2026-11-28) the arm pressed to 8 mm past where the camera put the face, by its
   # encoders, and still came up a little short of the box: +10. Still short at +10: +20. Back to 0
@@ -149,6 +149,7 @@ pick:
   top_left_mm: 12.0
   top_up_mm: 15.0
   top_roll_deg: -175.0
+  table_back_cm: 10.0   # unload: up over the table pose 10 cm back, then driven in; the box hit the table edge (2026-12-12)
   # Unload sets the package down on a free spot of the table the head camera finds
   # (scripts/surface_spot.py), no markers at the table; the taught table pose only if no table is
   # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
