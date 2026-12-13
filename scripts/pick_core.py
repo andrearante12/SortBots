@@ -2405,7 +2405,7 @@ class PickCore:
         # 2026-12-12): table_hi is that roll at the pose over the table, or None
         roll_to = float(q_pl[4])
         table_hi = None
-        if table_back and path and self.long_ee():
+        if self.unloading and path and self.long_ee():   # with or without the back-off (dropped 2026-12-12)
             best = None
             for r in np.radians(np.arange(math.degrees(self.lo[4]), math.degrees(self.hi[4]) + 1e-6, 5.0)):
                 x = np.array([*path[0][1][:4], r])
