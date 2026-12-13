@@ -27,6 +27,11 @@ reconstruction:
   real:
     maps: [seh3040, seh5040, seh6040_4]
     default: seh5040
+    # drop: keys laid over the `drop:` block below for this platform's maps. Only the
+    # benches are drop points in the lab: tops within 8 cm of the room's table height
+    # (splat/dropmodel.py tables_only). Sim keeps every top: its shelves are at all heights.
+    drop:
+      table_band_m: 0.08
 
 worker:
   port: 8082

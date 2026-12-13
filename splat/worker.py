@@ -657,6 +657,9 @@ class Worker:
 
         # -- modeling ----------------------------------------------------
         drop_cfg = dict(self.cfg.get("drop") or {})
+        # What only this platform's maps want (configs/splat.yaml reconstruction.<platform>.drop):
+        # a real lab's drop points are its benches, a sim warehouse's are shelves at every height.
+        drop_cfg.update(((self.cfg.get("reconstruction") or {}).get(platform) or {}).get("drop") or {})
         if job.min_height is not None:
             drop_cfg["min_height"] = job.min_height
             log(f"  tops only from {job.min_height:.2f} m up (this job's min_height)")

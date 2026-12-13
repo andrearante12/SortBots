@@ -67,6 +67,7 @@ DEFAULTS = {
     "clear_m": 0.20,        # nothing this far above a top cube (a package has to fit)
     "flat_tol": 0.06,       # m: a sheet thicker than this is not one flat top
     "min_area": 0.12,       # m^2 (~35 x 35 cm): a package and room to miss by
+    "table_band_m": 0.0,    # > 0: only tops this close to the room's table height (tables_only); 0: all
     "surface_m": 0.04,      # tops are looked for on cubes at least this big (find_surfaces)
     "solid_m": 0.12,        # a top must survive losing this much off every edge (strips don't)
     # ...and what survived then takes back the flat cells within this of it. solid_m decides
@@ -218,7 +219,7 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
     seh5040, 2026-12-12). Found on 6 cm cubes made of those 3 cm ones: 11.0, 10.7, 9.6."""
     f = int(math.ceil(c.get("surface_m", 0.0) / voxel - 1e-6))
     if f <= 1 or not len(ijk):
-        return _find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=views)
+        return tables_only(_find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=views), c, log)
     big, inv = np.unique(ijk // f, axis=0, return_inverse=True)
     inv = inv.ravel()
     bz = bv = None
@@ -240,7 +241,31 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
         cells = np.asarray(s["cells"], int)
         s["cells"] = np.stack([(cells[:, :1] * f + di).ravel(), (cells[:, 1:] * f + dj).ravel()], 1).tolist()
         s["height"] = round(s["z"] - (floor_iz + 1.0) * voxel, 4)
-    return out
+    return tables_only(out, c, log)
+
+
+def tables_only(surfaces: list, c: dict, log=print) -> list:
+    """The tops at the room's table height, when table_band_m says so (0: all of them).
+
+    A lab's benches are all one height, and most of the flat top in the room is theirs: the
+    height with the most top area within table_band_m of it is the tables', and a top
+    further than that from it is something else. In the three seh maps every bench is at
+    0.81 to 0.93 m, and what else was offered was a cardboard box, a cabinet, a wall ledge,
+    monitor and shelf tops at 0.98 to 1.45 m and low boxes at 0.23 m (2026-12-12: "only
+    the tables should be detected")."""
+    band = float(c.get("table_band_m", 0.0))
+    if band <= 0 or not surfaces:
+        return surfaces
+    h = np.array([s["height"] for s in surfaces])
+    a = np.array([s["area_m2"] for s in surfaces])
+    table = h[int(np.argmax([a[np.abs(h - x) <= band].sum() for x in h]))]
+    near = np.abs(h - table) <= band
+    table = float(np.average(h[near], weights=a[near]))        # the benches' own height, not one bench's
+    keep = [s for s in surfaces if abs(s["height"] - table) <= band]
+    log(f"  tables at {table:.2f} m: {len(keep)} of {len(surfaces)} tops within {band:.2f} m of it kept")
+    for i, s in enumerate(keep):
+        s["id"] = i
+    return keep
 
 
 def _find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print,

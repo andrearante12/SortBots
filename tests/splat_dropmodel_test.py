@@ -409,3 +409,19 @@ def test_a_finer_model_keeps_the_table_it_has_at_4_cm(tmp_path):
     cx, cy = (cells[:, 0].mean() + 0.5) * 0.015, (cells[:, 1].mean() + 0.5) * 0.015
     assert abs(cx - 0.9) < 0.1 and abs(cy) < 0.1
     assert len({tuple(c) for c in cells.tolist()}) == len(cells)
+
+
+def test_only_the_tops_at_table_height_when_asked():
+    # 2026-12-12: a cardboard box, a cabinet and a wall ledge were offered beside the benches
+    floor = slab(-10, 120, -10, 60, 0)
+    parts = [floor]
+    for x0, k in ((0, 21), (40, 22), (80, 21)):                    # three benches, one a layer off
+        parts += [slab(x0, x0 + 25, 0, 20, k)] + [legs(x, y, k) for x in (x0, x0 + 24) for y in (0, 19)]
+    parts += [slab(0, 12, 30, 42, 30)] + [legs(x, y, 30) for x in (0, 11) for y in (30, 41)]     # a cabinet, 1.2 m
+    parts += [slab(40, 52, 30, 42, 10)] + [legs(x, y, 10) for x in (40, 51) for y in (30, 41)]   # a low box
+    cubes = np.concatenate(parts)
+    every = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
+    assert len(every) == 5
+    out = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS, "table_band_m": 0.08}, log=lambda m: None)
+    assert len(out) == 3 and all(0.8 <= s["height"] <= 0.9 for s in out), [(s["height"], s["area_m2"]) for s in out]
+    assert [s["id"] for s in out] == [0, 1, 2]
