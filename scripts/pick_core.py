@@ -382,6 +382,12 @@ SPOT_HOVER_M = 0.04
 # CLOSE_MAX_M a move and CLOSE_TRIES looks; with no look point it looks out to the arm's side.
 CLOSE_EDGE_R_M, CLOSE_TOL_M, CLOSE_MAX_M, CLOSE_TRIES, CLOSE_MPS = 0.14, 0.04, 0.40, 3, 0.06
 CLOSE_LOOK_BEARING_DEG, CLOSE_LOOK_R_M, CLOSE_LOOK_Z_M = -90.0, 0.45, 0.10
+# ...and when the segmenter sees no table where the caller said one is (a drop at a map pin: the
+# pin and its height come from the saved map's surface), the flattest top round the pin within
+# CLOSE_PIN_DZ_M of the pin's height stands in for the mask. seh5040 2026-12-14: the segmenter
+# said "no table detected" of a plainly visible white bench, the base never moved, and from 0.76 m
+# out the glossy top's depth came apart into strips with no 16 cm clear spot anywhere.
+CLOSE_PIN_DZ_M = 0.12
 # The held box's height known (configs/packages.yaml height_mm): the place comes in this far over
 # it and lowers to this far under it (a ruler reading, and the feel lets go on contact anyway),
 # instead of over the tallest package. Table B, +15 cm in the arm's frame: a 12 cm box's hover
@@ -3317,6 +3323,7 @@ class PickCore:
             b = math.radians(CLOSE_LOOK_BEARING_DEG)
             look = np.array([head_cam.PAN_AXIS_X_M + CLOSE_LOOK_R_M * math.cos(b),
                              CLOSE_LOOK_R_M * math.sin(b), CLOSE_LOOK_Z_M])
+        pinned = look is not None      # the caller knows where the table is: its height too
         look = np.asarray(look, float)
         moved = False
         for k in range(CLOSE_TRIES):
@@ -3330,12 +3337,24 @@ class PickCore:
             depth, K, head = fr
             T = self.hc.matrix(*head)
             m, why = self.seg.mask(cls)
+            sf = None
             if m is None or np.asarray(m).shape != depth.shape or not np.any(m):
                 log.info("close-in: no %s from the segmenter (%s)", cls, why if m is None else "empty mask")
-                return "closed" if moved else "unseen"
-            sf, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface, mask=m)
-            if sf is None or not sf.get("level", True):
-                log.info("close-in: the %s mask holds no level top (%s)", cls, why)
+            else:
+                sf, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface, mask=m)
+                if sf is None or not sf.get("level", True):
+                    log.info("close-in: the %s mask holds no level top (%s)", cls, why)
+                    sf = None
+            if sf is None and pinned:
+                flat, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface)
+                if flat is not None and flat.get("level", True) and abs(float(flat["z"]) - float(look[2])) <= CLOSE_PIN_DZ_M:
+                    log.info("close-in: the flattest top by the pin instead (%+.0f cm, the pin %+.0f cm)",
+                             flat["z"] * 100, look[2] * 100)
+                    sf = flat
+                else:
+                    log.info("close-in: no level top by the pin either (%s)", why if flat is None else
+                             f"top {flat['z'] * 100:+.0f} cm, the pin {look[2] * 100:+.0f} cm")
+            if sf is None:
                 return "closed" if moved else "unseen"
             ii, jj = np.nonzero(sf["surface"])
             if not len(ii):
