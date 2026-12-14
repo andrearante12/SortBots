@@ -427,3 +427,31 @@ def test_unreachable_worlds_really_are_below_the_envelope(name):
     from simtest import magnet
     for pkg, centre, _, base in _docks(world.load(name)):
         assert magnet.to_base(base, centre)[2] < magnet.TCP_Z_RANGE_BASE[0]
+
+
+# --- gives_way: an actor that waits for a robot in front of it --------------
+
+def _gw_actor(**extra):
+    return world.validate({"name": "w", "title": "w", "actors": [
+        {"id": "p", "preset": "person",
+         "path": {"waypoints": [[0, 0], [10, 0]], "speed_mps": 1.0, "mode": "once"}, **extra}]},
+        stem="w")["actors"][0]
+
+
+def test_gives_way_defaults_off_and_must_be_a_boolean():
+    assert _gw_actor()["gives_way"] is False
+    assert _gw_actor(gives_way=True)["gives_way"] is True
+    with pytest.raises(world.WorldError):
+        _gw_actor(gives_way="yes")
+
+
+def test_blocked_by_only_counts_robots_in_the_strip_ahead():
+    a = _gw_actor(gives_way=True)
+    pose = world.pose_at(a["path"], 2.0)          # at (2, 0), walking +x
+    assert world.blocked_by(a, pose, [{"x": 3.0, "y": 0.0}])
+    assert world.blocked_by(a, pose, [{"x": 3.0, "y": 0.5}])
+    assert not world.blocked_by(a, pose, [])
+    assert not world.blocked_by(a, pose, [{"x": 6.0, "y": 0.0}])     # too far ahead
+    assert not world.blocked_by(a, pose, [{"x": 3.0, "y": 1.2}])     # off to the side
+    assert not world.blocked_by(a, pose, [{"x": 1.0, "y": 0.0}])     # behind
+    assert not world.blocked_by(a, pose, [{"x": 2.0, "y": 0.6}])     # abreast

@@ -18,7 +18,7 @@ description: Two robots on crossing routes, with a person about, have to get pas
 
 scenario: moving_obstacles_mapped
 overrides:
-  world: person_crossing
+  world: person_about
   robots: 2
   # Two full stacks on full-resolution cameras stall on the test machine: the
   # filtered depth cloud reached the collision monitor too rarely for its 1 s

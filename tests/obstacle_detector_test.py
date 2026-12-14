@@ -456,3 +456,59 @@ def test_coast_s_shortens_the_coast():
     assert len(tr.coasted(t + 0.2)) == 1
     tr.update([], t + 0.5)
     assert tr.coasted(t + 0.5) == []
+
+
+# --- yield_speed: stop short of a crossing mover's lane ---------------------
+
+def test_yield_caps_speed_for_a_mover_about_to_cross_ahead():
+    # A walker 1.5 m ahead and 2.5 m to the right, heading left across the path.
+    cap = od.yield_speed([(1.5, -2.5, 0.0, 1.1, 0.25)])
+    assert cap is not None and cap < 0.5
+    # The lane's near edge is at x = 1.5 - (0.25 + 0.32 + 0.25); the cap is the
+    # speed the robot can stop from before the standoff.
+    room = 1.5 - 0.82 - 0.15
+    assert cap == pytest.approx(math.sqrt(2 * 0.2 * room), abs=1e-6)
+    # Farther back there is room to stop from cruise: no cap yet.
+    assert od.yield_speed([(2.5, -2.5, 0.0, 1.1, 0.25)]) is None
+
+
+def test_yield_cap_tightens_to_a_creep_at_the_lane_edge():
+    far = od.yield_speed([(1.5, -2.0, 0.0, 1.1, 0.25)])
+    near = od.yield_speed([(1.2, -2.0, 0.0, 1.1, 0.25)])
+    at_edge = od.yield_speed([(0.9, -2.0, 0.0, 1.1, 0.25)])
+    assert far > near > at_edge
+    assert at_edge == pytest.approx(od.DEFAULTS["yield_creep_mps"])
+
+
+def test_yield_ignores_movers_that_are_no_crossing_threat():
+    assert od.yield_speed([]) is None
+    # Walking away: already past the robot's path.
+    assert od.yield_speed([(2.0, 1.5, 0.0, 1.1, 0.25)]) is None
+    # Too far along its line to be here inside the horizon.
+    assert od.yield_speed([(2.0, -8.0, 0.0, 1.1, 0.25)]) is None
+    # A lane beyond the lookahead.
+    assert od.yield_speed([(6.0, -2.0, 0.0, 1.1, 0.25)]) is None
+    # Head-on and being followed: not a crossing.
+    assert od.yield_speed([(3.0, 0.1, -1.1, 0.0, 0.25)]) is None
+    assert od.yield_speed([(3.0, 0.1, 1.1, 0.2, 0.25)]) is None
+    # Not moving.
+    assert od.yield_speed([(2.0, -2.5, 0.0, 0.1, 0.25)]) is None
+
+
+def test_yield_does_not_stop_a_robot_that_is_already_in_the_lane():
+    # The lane spans x in (-0.32, 1.32): stopping now would park on the line.
+    assert od.yield_speed([(0.5, -2.0, 0.0, 1.1, 0.25)]) is None
+
+
+def test_yield_lets_the_robot_through_when_it_clears_well_before_the_mover():
+    # Slow mover a long way down its line: the robot is out the far side first.
+    assert od.yield_speed([(0.9, -3.4, 0.0, 0.3, 0.25)], {"yield_horizon_s": 12.0}) is None
+    # The same mover close by is a threat.
+    assert od.yield_speed([(0.9, -1.5, 0.0, 0.3, 0.25)], {"yield_horizon_s": 12.0}) is not None
+
+
+def test_yield_lane_width_is_capped_for_a_long_vehicle():
+    # A forklift cluster 3 m long: the lane uses yield_max_radius_m, not 1.5 m.
+    cap = od.yield_speed([(2.0, -3.0, 0.0, 2.0, 1.5)])
+    room = 2.0 - (0.9 + 0.32 + 0.25) - 0.15
+    assert cap == pytest.approx(math.sqrt(2 * 0.2 * room), abs=1e-6)

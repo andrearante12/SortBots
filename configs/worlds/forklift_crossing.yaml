@@ -17,6 +17,11 @@ actors:
   - id: forklift_0
     label: forklift
     preset: forklift
+    # A driver looks before pulling away: it waits for a robot in the strip
+    # ahead of it. Without this the forklift restarted from its 2 s stop 3 m
+    # from the route and covered that in 1.5 s, into a robot already crossing
+    # (2026-12-12, and the same on the commit before track sharing).
+    gives_way: true
     path:
       waypoints: [[-13.5, 5.0], [-6.0, 5.0]]
       speed_mps: 2.0      # a careful indoor forklift; 2.5-3 is common

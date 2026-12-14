@@ -77,6 +77,7 @@ actors:
   - id: person_0
     label: person
     preset: person
+    gives_way: true     # waits for a robot in front of it (simtest/world.py)
     path:
       waypoints: [[-12.5, 6.8], [-6.0, 6.8]]
       speed_mps: 1.1
@@ -85,6 +86,7 @@ actors:
   - id: worker_0
     label: worker
     preset: worker
+    gives_way: true     # waits for a robot in front of it (simtest/world.py)
     path:
       # A loop around the crates, clockwise from the north-west corner.
       waypoints: [[-11.8, 4.5], [-8.0, 4.5], [-8.0, 2.2], [-11.8, 2.2]]
@@ -94,6 +96,7 @@ actors:
   - id: forklift_0
     label: forklift
     preset: forklift
+    gives_way: true     # waits for a robot in front of it (simtest/world.py)
     path:
       # A lane along the west wall, anticlockwise: south on x = -14.3, back
       # north on x = -13.0. Its 2.6 m body swings through the corners.

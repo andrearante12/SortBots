@@ -110,3 +110,24 @@ pred_cloud_step_s: 0.1
 pred_cloud_cell_m: 0.1
 pred_cloud_z_m: 0.5          # inside the costmap's obstacle height band
 pred_cloud_min_radius_m: 0.25
+
+# Yield to crossing movers (obstacle_detector.yield_speed). When the robot's
+# straight path enters the lane a moving track will sweep in the next
+# yield_horizon_s, and the robot cannot be out the far side yield_gap_s before
+# the mover arrives, <ns>/speed_limit caps Nav2 so it stops yield_standoff_m
+# short of the lane instead of on the mover's line (mixed_route, 2026-12-12).
+# Released (0.0 = no limit) once the mover has passed or left the horizon.
+yield_enabled: true
+yield_horizon_s: 4.0
+yield_lookahead_m: 3.5       # lanes farther ahead than this are not acted on yet
+yield_min_cross_deg: 35.0    # a mover within this of the robot's heading isn't crossing
+yield_robot_radius_m: 0.32   # the footprint's corner reach
+yield_max_radius_m: 0.9      # lane half-width cap: a forklift's cluster is 3 m LONG
+yield_margin_m: 0.25
+yield_standoff_m: 0.15
+yield_gap_s: 1.0
+yield_accel_s: 0.5
+yield_cruise_mps: 0.5        # MPPI vx_max
+yield_decel_mps2: 0.2        # gentle on purpose: MPPI lags the cap by a few cycles
+yield_creep_mps: 0.02        # the "stop": Nav2 reads 0.0 as no limit
+yield_hold_s: 1.0            # keep the cap this long after the track drops out

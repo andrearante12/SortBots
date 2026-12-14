@@ -1581,6 +1581,12 @@ class _WorldRuntime:
         self.spawn = spawn_positions
         self.running = bool(w and w["autostart"])
         self.wt = 0.0                 # world clock, seconds
+        # An actor with `gives_way` runs on its own copy of the world clock,
+        # which stands still while a robot is in its way (simtest/world.py
+        # blocked_by): that is what makes it wait and then carry on along the
+        # same path. `blocked` is refreshed from the true poses in tick().
+        self.held: dict[str, float] = {}      # actor id -> seconds spent waiting
+        self.blocked: set[str] = set()
         self.last_sim = None
         self.pending: list[str] = []
         self.magnet_rt = None   # scripts/_magnet_runtime.MagnetRuntime, set by main() when there are packages
@@ -1865,6 +1871,8 @@ class _WorldRuntime:
     def _apply(self, cmd: str) -> None:
         if cmd in ("reset", "restart"):
             self.wt = 0.0
+            self.held.clear()
+            self.blocked.clear()
             self.running = cmd == "restart"
         elif cmd == "start":
             self.running = True
@@ -1872,12 +1880,25 @@ class _WorldRuntime:
             self.running = False
         emit(f"  world clock: {cmd} -> wt={self.wt:.2f} running={self.running}")
 
+    def _actor_pose(self, actor: dict) -> dict:
+        """Where the actor is now: its path at the world clock, less the time
+        it has spent waiting for a robot; standing still while it waits."""
+        from simtest import world as wl
+
+        p = wl.pose_at(actor["path"], self.wt - self.held.get(actor["id"], 0.0))
+        if actor["id"] in self.blocked:
+            p = {**p, "vx": 0.0, "vy": 0.0, "moving": False}
+        return p
+
     def step(self, sim_t: float, robots: dict | None = None) -> None:
         """Every physics step: advance the clock, move the actors, steer the Sim view."""
         if self.view_on:
             self._steer_view(robots)
         if self.running and self.last_sim is not None:
-            self.wt += max(0.0, sim_t - self.last_sim)
+            dt = max(0.0, sim_t - self.last_sim)
+            self.wt += dt
+            for aid in self.blocked:
+                self.held[aid] = self.held.get(aid, 0.0) + dt
         self.last_sim = sim_t
         if self.magnet_rt is not None and robots:
             self.magnet_rt.step(robots)
@@ -1891,7 +1912,7 @@ class _WorldRuntime:
         walk_dt = max(0.0, self.wt - self.walk_wt)
         self.walk_wt = self.wt
         for actor in self.world["actors"]:
-            p = wl.pose_at(actor["path"], self.wt)
+            p = self._actor_pose(actor)
             t_op, r_op = self.actor_ops[actor["id"]]
             t_op.Set(Gf.Vec3d(p["x"], p["y"], 0.0))
             r_op.Set(Gf.Vec3f(0.0, 0.0, math.degrees(p["yaw"])))
@@ -1941,7 +1962,13 @@ class _WorldRuntime:
             from simtest import world as wl
 
             for actor in self.world["actors"]:
-                p = wl.pose_at(actor["path"], self.wt)
+                if actor["gives_way"]:
+                    free = wl.pose_at(actor["path"], self.wt - self.held.get(actor["id"], 0.0))
+                    if wl.blocked_by(actor, free, out["robots"].values()):
+                        self.blocked.add(actor["id"])
+                    else:
+                        self.blocked.discard(actor["id"])
+                p = self._actor_pose(actor)
                 out["actors"][actor["id"]] = {k: (round(v, 4) if isinstance(v, float) else v)
                                               for k, v in p.items()}
             if self.world["packages"]:

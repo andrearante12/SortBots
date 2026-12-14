@@ -97,6 +97,21 @@ DEFAULTS = {
     "pred_cloud_cell_m": 0.1,
     "pred_cloud_z_m": 0.5,
     "pred_cloud_min_radius_m": 0.25,
+    # yield_speed(): stop short of a crossing mover's lane.
+    "yield_enabled": True,
+    "yield_horizon_s": 4.0,
+    "yield_lookahead_m": 3.5,
+    "yield_min_cross_deg": 35.0,
+    "yield_robot_radius_m": 0.32,
+    "yield_max_radius_m": 0.9,
+    "yield_margin_m": 0.25,
+    "yield_standoff_m": 0.15,
+    "yield_gap_s": 1.0,
+    "yield_accel_s": 0.5,
+    "yield_cruise_mps": 0.5,
+    "yield_decel_mps2": 0.2,
+    "yield_creep_mps": 0.02,
+    "yield_hold_s": 1.0,
 }
 
 
@@ -609,6 +624,65 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
                     dtype=np.float32)
 
 
+def yield_speed(movers: list[tuple], cfg: dict | None = None) -> float | None:
+    """The speed cap (m/s) that stops the robot short of a crossing mover's
+    lane, or None when nothing calls for one.
+
+    `movers` are (px, py, vx, vy, radius) in base_link: the robot at the
+    origin, driving along +x. Each mover's lane is its line of travel over the
+    next yield_horizon_s, as wide as the mover plus the robot plus
+    yield_margin_m. If the robot's straight path enters a lane the mover has
+    not left yet, and the robot could not be out the far side yield_gap_s
+    before the mover gets there, the cap is the speed it can still stop from
+    before the lane's near edge.
+
+    Why this and not only the costmap ribbon: the ribbon bends the plan, but
+    MPPI brakes late and the robot came to rest ON the mover's line, where a
+    walker that does not yield then meets it (mixed_route, 2026-12-12: 1.26 m
+    of braking onto the line on 2026-11-06). Stopping short leaves the lane
+    free and the robot somewhere to be.
+
+    A robot already inside a lane is not capped: stopping there is the
+    failure above, so it is left to drive out. A mover travelling along the
+    robot's own heading (head-on, or being followed) is not a crossing and is
+    left to the costmap and the collision monitor.
+    """
+    c = {**DEFAULTS, **(cfg or {})}
+    v_max, look = float(c["yield_cruise_mps"]), float(c["yield_lookahead_m"])
+    best = None
+    for px, py, vx, vy, radius in movers:
+        sp = math.hypot(vx, vy)
+        if sp < c["moving_speed_mps"]:
+            continue
+        ux, uy = vx / sp, vy / sp
+        if abs(ux) > math.cos(math.radians(c["yield_min_cross_deg"])):
+            continue
+        # A long vehicle's cluster radius is its half LENGTH; its lane is not
+        # that wide.
+        w = min(radius, c["yield_max_radius_m"]) + c["yield_robot_radius_m"] + c["yield_margin_m"]
+        # Signed lateral offset of a point (x, 0) from the mover's line is
+        # k - uy * x; the robot's path is inside the lane where |.| < w.
+        k = uy * px - ux * py
+        x_in, x_out = sorted(((k - w) / uy, (k + w) / uy))
+        if x_out <= 0.0 or x_in > look:
+            continue
+        if x_in <= 0.0:
+            continue        # already in the lane: drive out, don't stop in it
+        # Where the mover is along its own line, relative to the crossing.
+        s_c = ((x_in + x_out) / 2.0 - px) * ux + (0.0 - py) * uy
+        if s_c < -w or s_c > sp * c["yield_horizon_s"] + w:
+            continue        # it has passed, or won't be here inside the horizon
+        t_arrive = max(0.0, (s_c - w) / sp)
+        t_clear = x_out / v_max + c["yield_accel_s"]
+        if t_clear + c["yield_gap_s"] < t_arrive:
+            continue        # the robot is through well before the mover arrives
+        room = max(0.0, x_in - c["yield_standoff_m"])
+        cap = max(float(c["yield_creep_mps"]), math.sqrt(2.0 * c["yield_decel_mps2"] * room))
+        if cap < v_max and (best is None or cap < best):
+            best = cap
+    return best
+
+
 def build_payload(obstacles: list[dict], *, stamp: float, frame: str,
                   floor_z: float, width: int, height: int,
                   world_frame: str | None, coasted: list[dict] | None = None) -> dict:
@@ -651,6 +725,10 @@ def main(argv=None):
     from std_msgs.msg import String
     from tf2_ros import Buffer, TransformListener
     from visualization_msgs.msg import Marker, MarkerArray
+    try:
+        from nav2_msgs.msg import SpeedLimit
+    except ImportError:         # a stack without Nav2 has nothing to cap
+        SpeedLimit = None
 
     robot_id = args.robot_id
     base_frame = f"{robot_id}/base_link"
@@ -692,6 +770,14 @@ def main(argv=None):
                 PointCloud2, f"/{robot_id}/predicted_obstacles", qos) if cfg["predict_cloud"] else None
             self.viz_pub = self.create_publisher(
                 MarkerArray, f"/{robot_id}/obstacles_viz", 1)
+            # Nav2's controller_server reads <ns>/speed_limit (nav2_msgs/SpeedLimit)
+            # and MPPI scales its velocity limits by it. 0.0 means "no limit" to
+            # Nav2, which is how the cap is released; a full stop is therefore
+            # yield_creep_mps, never 0.
+            self.limit_pub = self.create_publisher(
+                SpeedLimit, f"/{robot_id}/speed_limit", 1) if cfg["yield_enabled"] and SpeedLimit else None
+            self._yield_cap = None      # the cap in force, m/s
+            self._yield_seen = 0.0      # stamp of the last frame that asked for one
             self._warned: set[str] = set()
             self.get_logger().info(
                 f"obstacle detector: camera/depth -> obstacle_tracks, obstacle_points, "
@@ -785,6 +871,38 @@ def main(argv=None):
                     ahead = np.zeros((0, 3), dtype=np.float32)
                 self.pred_pub.publish(self._cloud(msg.header.stamp, ahead))
             self.viz_pub.publish(self._markers(msg.header.stamp, obstacles))
+            if self.limit_pub is not None:
+                self._yield(msg.header.stamp, stamp_s, states + coasted, Ro, to)
+
+        def _yield(self, stamp, stamp_s, tracks, Ro, to):
+            movers = []
+            for st in tracks:
+                if not st.get("moving") or st["hits"] < cfg["track_min_hits"]:
+                    continue
+                # world (odom) -> base_link, as for the predicted cloud.
+                pb = (np.array([*st["pos_w"], 0.0], np.float32) - to) @ Ro
+                vb = np.array([*st["vel"], 0.0], np.float32) @ Ro
+                r = max(self._extent.get(st["track_id"], 0.0) / 2.0,
+                        float(cfg["pred_cloud_min_radius_m"]))
+                movers.append((float(pb[0]), float(pb[1]), float(vb[0]), float(vb[1]), r))
+            cap = yield_speed(movers, cfg)
+            if cap is not None:
+                self._yield_seen = stamp_s
+            elif self._yield_cap is not None and stamp_s - self._yield_seen < cfg["yield_hold_s"]:
+                # A track that drops out for a frame (the mover at the image
+                # edge) must not release the robot into the lane.
+                cap = self._yield_cap
+            if cap is None and self._yield_cap is None:
+                return
+            out = SpeedLimit()
+            out.header.stamp = stamp
+            out.percentage = False
+            out.speed_limit = float(cap) if cap is not None else 0.0
+            self.limit_pub.publish(out)
+            if (cap is None) != (self._yield_cap is None):
+                self.get_logger().info(
+                    f"yield: {'cap %.2f m/s' % cap if cap is not None else 'released'}")
+            self._yield_cap = cap
 
         def _cloud(self, stamp, pts):
             out = PointCloud2()
