@@ -37,15 +37,23 @@ const SCREENSHOT_DIR = args.includes('--screenshot')
 const ROSLIB_STUB = `
 window.__topics = {}; window.__published = []; window.__ops = []; window.__services = [];
 window.__emit = (name, msg) => (window.__topics[name] || []).forEach((cb) => cb(msg));
+// The fleet hub: which rosbridge each connection, subscription and publish went to.
+window.__rosUrls = []; window.__subsVia = []; window.__topicsVia = {};
+window.__emitVia = (url, name, msg) => (window.__topicsVia[url + '|' + name] || []).forEach((cb) => cb(msg));
+try { const h = sessionStorage.getItem('__hubTest'); if (h) window.__sortbotsHub = JSON.parse(h); } catch (e) { /* no storage */ }
 window.__noAutoOpen = true; // the card checks below open and close them by hand
 window.ROSLIB = {
-  Ros: function () { this.on = () => {}; this.connect = () => {}; this.close = () => {};
-                     this.callOnConnection = (op) => window.__ops.push(op); },
+  Ros: function (o) { this.url = o && o.url; window.__rosUrls.push(this.url);
+                      (window.__rosByUrl = window.__rosByUrl || {})[this.url] = this; this.__h = {};
+                      this.on = (ev, cb) => { this.__h[ev] = cb; }; this.connect = () => {}; this.close = () => {};
+                      this.callOnConnection = (op) => window.__ops.push({ ...op, via: this.url }); },
   Topic: function (o) { this.name = o.name;
     let mine = null;
-    this.subscribe = (cb) => { mine = cb; (window.__topics[o.name] = window.__topics[o.name] || []).push(cb); };
+    const via = o.ros && o.ros.url;
+    this.subscribe = (cb) => { mine = cb; (window.__topics[o.name] = window.__topics[o.name] || []).push(cb);
+      window.__subsVia.push(via + '|' + o.name); (window.__topicsVia[via + '|' + o.name] = window.__topicsVia[via + '|' + o.name] || []).push(cb); };
     this.unsubscribe = () => { if (mine && window.__topics[o.name]) window.__topics[o.name] = window.__topics[o.name].filter((x) => x !== mine); }; this.advertise = () => {};
-    this.publish = (m) => window.__published.push({ topic: o.name, msg: m }); },
+    this.publish = (m) => window.__published.push({ topic: o.name, msg: m, via }); },
   Message: function (d) { Object.assign(this, d); },
   Service: function (o) { this.callService = (req) => window.__services.push({ name: o.name, req }); },
   ServiceRequest: function (d) { Object.assign(this, d); },
@@ -1493,6 +1501,12 @@ async function main() {
   await sleep(300);
   check('drive: and nothing more is sent once stopped', (await twists()).length === n);
   check('drive: the pad never opens or closes the card', await page.eval(`window.__operator.open.has(${JSON.stringify(r1)})`));
+  // A robot's own speed levels (base_status speed_levels, 2026-12-06): its pad's buttons name them.
+  await page.eval(`window.__emit('/${r1}/base_status', { data: JSON.stringify({ state: 'idle', speed_levels: [[0.2, 45], [0.5, 90], [0.8, 120]] }) })`);
+  await sleep(150);
+  check('drive: the L3 button names the robot\'s own top speed from base_status', await page.eval(
+    `document.querySelector('#fleet .robot[data-id="${r1}"] .drive [data-drive-level="2"]').title.includes('0.8 m/s')`),
+    await page.eval(`document.querySelector('#fleet .robot[data-id="${r1}"] .drive [data-drive-level="2"]').title`));
   await page.eval(`window.__published.length = 0`);
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w' })); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))`);
   await sleep(150);
@@ -1587,6 +1601,18 @@ async function main() {
         await page.eval(`(window.__powerPosts || []).length === 1 && /fan stops/.test(document.getElementById('power-msg').textContent) && document.getElementById('power-off').disabled`));
   await page.eval(`document.body.click()`); await sleep(100);
   check('platform: a click elsewhere closes the menu', !(await visible('#platform-pop')));
+  // Two real robots: Workers, then Support, then the sims, whatever order the file lists them in.
+  await page.eval(`window.__fakeConsoles = { platform: 'real', consoles: [
+    { name: 'Workstation', url: 'http://workstation.example:8081/', platform: 'sim' },
+    { name: 'UGV', url: 'http://ugv.example:8081/', platform: 'real', role: 'support' },
+    { name: 'Jetson', url: location.origin + '/', platform: 'real', role: 'worker' }] }; window.__operator.loadConsoles()`);
+  await sleep(200);
+  check('platform: real consoles grouped Workers / Support, then Simulation', await page.eval(`(() => {
+    const items = [...document.querySelectorAll('#platform-list > li')].map((li) =>
+      li.classList.contains('group') ? '#' + li.textContent : li.querySelector('.name').textContent.replace(' (this page)', ''));
+    const ugv = document.querySelector('#platform-list a.console[href="http://ugv.example:8081/"]');
+    return items.join('|') === '#Workers|Jetson|#Support|UGV|#Simulation|Workstation' && ugv && ugv.dataset.role === 'support';
+  })()`));
   await page.eval(`window.__fakeConsoles = null; window.__operator.loadConsoles()`); await sleep(200);
 
   // -- the real base's status: say why the pad doesn't move it --------------------------------------
@@ -2334,6 +2360,49 @@ async function main() {
   await page.eval(`window.__emit('/map', ${JSON.stringify(grid(60, 40, 0.5, -10, -10))})`);
   await click('#empty-go'); await sleep(700); await shot('dark-session-panel');
   await emulate('no-override');
+
+  // -- the fleet hub: one page, one rosbridge per robot (serve.py --hub, webui/hub.py) ------------
+  console.log('\n--- fleet hub ---');
+  const W0 = 'ws://worker.test:9090', U1 = 'ws://ugv.test:9090';
+  await page.eval(`sessionStorage.setItem('__hubTest', JSON.stringify({ robots: [
+    { id: 'robot_0', role: 'worker', name: 'Jetson', console: 'http://worker.test:8081', rosbridge: '${W0}' },
+    { id: 'robot_1', role: 'support', name: 'UGV', console: 'http://ugv.test:8081', rosbridge: '${U1}' }] }))`);
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${PORT}/operator.html` }); await sleep(1500);
+  check('hub: one rosbridge per robot, none to the page\'s own host',
+        await page.eval(`JSON.stringify(window.__rosUrls) === JSON.stringify(['${W0}', '${U1}'])`), await page.eval(`JSON.stringify(window.__rosUrls)`));
+  check('hub: each robot\'s topics go to its own rosbridge only', await page.eval(`(() => {
+    const s = new Set(window.__subsVia);
+    return s.has('${U1}|/robot_1/base_status') && !s.has('${W0}|/robot_1/base_status')
+        && s.has('${W0}|/robot_0/base_status') && !s.has('${U1}|/robot_0/base_status');
+  })()`));
+  check('hub: global topics come in from every robot', await page.eval(`(() => {
+    const s = new Set(window.__subsVia);
+    return ['/tf', '/tf_static', '/map_anchors', '/map'].every((t) => s.has('${W0}|' + t) && s.has('${U1}|' + t));
+  })()`));
+  await page.eval(`window.__emitVia('${U1}', '/map', ${JSON.stringify(grid(20, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: another robot\'s /map is not drawn over the first robot\'s', await page.eval(`!window.__operator.lastMap`));
+  await page.eval(`window.__emitVia('${W0}', '/map', ${JSON.stringify(grid(30, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: with nothing selected, the first robot\'s /map is drawn', await page.eval(`(window.__operator.lastMap || {}).info?.width === 30`));
+  await page.eval(`window.__operator.select('robot_1')`); await sleep(100);
+  await page.eval(`window.__emitVia('${U1}', '/map', ${JSON.stringify(grid(20, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: selecting a robot draws its /map', await page.eval(`(window.__operator.lastMap || {}).info?.width === 20`));
+  await page.eval(`window.__published.length = 0; window.__operator.select(null)`);
+  // Connected, no robot stack (2026-12-08): worker2's rosbridge answered while its run had failed
+  // for want of a D435. Its card is greyed with its console's reason, not "Offline".
+  await page.eval(`window.__fakeSession = { state: 'failed', phase: 'failed', phase_label: 'failed', session_id: 's1', scenario: 'real_map_fresh',
+    error: 'run_robot.sh exited 1 — see the log above', reason: 'no RealSense D435 (8086:0b07) on USB' }`);
+  await page.eval(`window.__rosByUrl['${W0}'].__h.connection()`);
+  await sleep(5600);   // the hub polls each robot's console every 5 s
+  const card0 = `document.querySelector('#fleet .robot[data-id="robot_0"]')`;
+  check('hub: a connected robot with no stack is greyed, not offline', await page.eval(`(() => { const c = ${card0};
+    return !!c && c.classList.contains('standby') && !c.classList.contains('offline') && c.querySelector('.tag').textContent === 'connected'; })()`),
+        await page.eval(`(${card0} || {}).className`));
+  check('hub: its card says why, from its console', await page.eval(`((${card0} || document).querySelector('.standby-note') || {}).textContent === 'no RealSense D435 (8086:0b07) on USB'`),
+        await page.eval(`((${card0} || document).querySelector('.standby-note') || {}).textContent`));
+  await page.eval(`window.__rosByUrl['${W0}'].__h.close()`); await sleep(100);
+  check('hub: its link dropping makes it offline again', await page.eval(`(${card0} || { classList: { contains: () => false } }).classList.contains('offline')`));
+  await page.eval(`window.__fakeSession = null`);
+  await page.eval(`sessionStorage.removeItem('__hubTest')`);
 
   check('no uncaught page errors', pageErrors.length === 0, pageErrors.join('; '));
   page.close();

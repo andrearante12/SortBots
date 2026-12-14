@@ -38,6 +38,12 @@ platform:=real`. Runbook: `docs/real-robot.md`.
   view's **Robot** view, `serve.py --drive` on the machine the robot is plugged
   into (`docs/drive.md`). The arm's own tools (`scripts/arm.sh`, `handeye pick`)
   run in the `lerobot` env; one process owns a servo board or the D435 at a time.
+- A second real robot, the **support** UGV (`robot_1`, its own Jetson `orin3`/`ugv-orin`, a
+  CSI colour camera but no depth): `robots.yaml` `role`/`hosts` decide which robot a Jetson's
+  console is, and `run_robot.sh --sensors color` is its depth-less stack (the camera is
+  captured on the host, `jetson.sh cam`, and published by `nodes/csi_camera.py`). Its base is
+  the Waveshare ESP32 board (`nodes/ugv_base.py`). Runbook: `docs/real-robot.md`, "The
+  support robot".
 - The arm's calibration is in the repo (`configs/calibration/`), not only in
   `~/.cache`: `scripts/calibration.sh install` on a new machine, `save` and commit
   after recalibrating. On the Jetson the Robot view runs on the host (miniforge's
@@ -85,7 +91,10 @@ New UI is a view, panel or popover inside it, built on its CSS tokens, its
 light/dark theme and `webui/tests/operator_test.mjs`. Never a new standalone HTML
 page, a second HTTP server, or another port. A backend feature exposes `/api/...`
 routes on serve.py or ROS topics over rosbridge, and the operator view renders
-it. The old per-robot dashboard (`index.html` + `app.js`) was deleted 2026-10-23;
+it. The fleet hub (`serve.py --hub` on nucbox, `scripts/hub.sh`, `webui/hub.py`) serves the same
+page for every real robot at http://nucbox.tail0d28f9.ts.net:8081/: one rosbridge per robot,
+routed by topic prefix in `operator.js` (`docs/real-robot.md`, "The fleet hub"). The old
+per-robot dashboard (`index.html` + `app.js`) was deleted 2026-10-23;
 don't bring a second page back. A tool that shipped its own page gets folded into the operator view, not kept
 beside it: commsim's live demo became the Comms overlay (2026-10-23).
 

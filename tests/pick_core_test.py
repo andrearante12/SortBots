@@ -1633,6 +1633,28 @@ def test_marker_detector_recovers_the_target():
         assert np.degrees(np.arccos(np.clip(np.dot(m["normal"], R[:, 2]), -1, 1))) < 2.0
 
 
+def test_a_small_marker_seen_steeply_still_faces_the_camera():
+    # Box 6's side marker, small and turned well away (2026-12-08): PnP's face direction came
+    # out more than 90 deg wrong, align_z took the depth normal's sign from it, and the lock read
+    # the face as turned 135 deg away and refused. Both renders flipped (129 and 121 deg) before
+    # head_cam.align_z_facing.
+    K = np.array([[910.0, 0, 640.0], [0, 910.0, 360.0], [0, 0, 1]])
+    for dist, tilt_deg in ((0.7, 55.0), (0.9, 62.0)):
+        t = math.radians(tilt_deg)
+        Ry = np.array([[math.cos(t), 0, math.sin(t)], [0, 1, 0], [-math.sin(t), 0, math.cos(t)]])
+        R = Ry @ np.array([[1.0, 0, 0], [0, -1, 0], [0, 0, -1]])
+        c = np.array([0.05, 0.03, dist])
+        color, depth = _render(K, R, c)
+        det = pc.MarkerDetector(0.02)
+        det.want = {10}
+        ms, _, _ = det.markers(color, depth, K)
+        assert 10 in ms and ms[10]["normal"] is not None, f"{dist} m / {tilt_deg} deg: not read"
+        n = np.array(ms[10]["normal"])
+        view = np.degrees(np.arccos(np.clip(n @ (-c / np.linalg.norm(c)), -1, 1)))
+        assert view < pc.FACE_VIEW_MAX_DEG, f"{dist} m / {tilt_deg} deg: face reads {view:.0f} deg from the camera"
+        assert np.degrees(np.arccos(np.clip(n @ R[:, 2], -1, 1))) < 8.0
+
+
 def test_box_4s_layout_puts_its_target_where_it_was_measured():
     # 2026-11-28: box 4's marker top-edge midpoint is 30.95 mm right of, 44.04 mm above the circle
     K = np.array([[910.0, 0, 640.0], [0, 910.0, 360.0], [0, 0, 1]])
@@ -1899,7 +1921,7 @@ def test_unload_sets_the_box_down_on_a_free_spot_and_lets_go_on_contact():
     assert any(v == core.cfg.press_torque for *_, v in torques) and torques[-1][2] == pc.FULL_TORQUE
 
 
-def test_unload_with_nothing_under_it_lets_go_at_the_shortest_package():
+def test_unload_with_nothing_under_it_lets_go_at_the_box_height():
     core, bus, reports, released = _unload_onto_table(pkg_h=0.0)
     assert core.unload(10) == "placed", reports[-4:]
     # nothing to feel: it lets go at the lowest the arm reaches over the spot, which is the floor
@@ -1959,8 +1981,9 @@ if __name__ == "__main__":  # no pytest: run every test_* and report
 
 def test_the_survey_looks_round_the_arm_and_takes_a_table_in_front():
     # a table ahead of the arm and a little to its left, the taught table pose round to the right: one look at the
-    # table pose never saw it (2026-12-07); the sweep looks ahead first
-    core, bus, mag, reports = _spot_core(table=(0.12, 0.45, 0.0, 0.40))
+    # table pose never saw it (2026-12-07; at y 0.0 the refit head calibration's look caught the
+    # table's near-right corner and the survey refused instead, 2026-12-12 — hence y from 0.06)
+    core, bus, mag, reports = _spot_core(table=(0.12, 0.45, 0.06, 0.40))
     core.st["table_q"] = np.radians([94.2418, 54.5934, 21.9341, 19.1648, 2.5055])   # 2026-11-21's
     assert core.look_point()[1] < -0.15                                          # round to the right
     pts = core.sweep_points()

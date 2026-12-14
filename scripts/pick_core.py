@@ -37,6 +37,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import pathlib
 import math
 import threading
 import time
@@ -81,6 +82,16 @@ SEARCH_TILT_STEPS = (0, -15, 15)
 SEARCH_DPS, SEARCH_SETTLE_S = 60.0, 0.3
 CLEAR_M = 0.08
 PICK_DPS = 30.0
+# The strain stop (not handeye's): in every full-torque move a joint falling this much further
+# behind its goal than it was at the move's start, two reads in a row (STRAIN_EVERY ticks apart,
+# each a bus read), is held where it is and the move ends. A joint swing through the table's
+# edge overloaded the shoulder lift until its servo cut out (2026-12-12). Moves at the press
+# torque and contact-watched ones lag on purpose and aren't checked.
+STRAIN_LAG_DEG, STRAIN_EVERY = 12.0, 5
+# track_box (not handeye's; for filming): while a box is held, each arm move turns the head onto
+# where the model puts the magnet, every TRACK_EVERY ticks, at most TRACK_STEP_DEG an update, by a
+# search TRACK_SPAN_DEG round its aim now (aim_head_at's full grid took ~100 ms: too slow at 50 Hz)
+TRACK_EVERY, TRACK_STEP_DEG, TRACK_SPAN_DEG = 5, 4.0, 8.0
 # go_rest always runs empty (it refuses with the magnet on): nothing to swing off the magnet, so
 # faster than a carry; at PICK_DPS the trip back from the basket was ~6 s of every box (2026-11-29)
 REST_DPS = 45.0
@@ -99,6 +110,10 @@ MAX_RES = 4095          # scripts/head.py MAX_RES (STS3215 ticks per turn)
 ALIGN_RADII_M = tuple(round(0.14 + 0.02 * k, 2) for k in range(11))   # 14..34 cm from the pan axis
 ALIGN_OK_YAW_DEG = 5.0      # square enough to stop moving (SIDE_MAX_YAW_DEG is what it refuses)
 ALIGN_MAX_MOVES = 3
+# The wrist roll the last plan took per face kind ("side", "top"): tried alone first by do_plan and
+# side_reach. A side face took -87 every time, and searching all 8 rolls cost 6-9 s a plan plus
+# 13 s a line-up on the Jetson (2026-12-12). Emptied when the module reloads.
+_LAST_ROLL = {}
 # Limits on a line-up move. Taken out on 2026-11-28 and put back the same day: a face misread as
 # turned 125 deg away planned a 108 deg turn and 78 cm straight back, and the robot backed its
 # neck into a table the camera can't see. Backing up is the blind direction, so it gets its own
@@ -269,8 +284,53 @@ PLACE_TAKEN_R_M = 0.08   # place_look: a marker this near a spot's centre means 
 # place pose's magnet less PLACE_DEPTH_BELOW_M is a box (the place pose holds a box's side face
 # at about its middle, so the floor is half a box below it and a box's top well above).
 PLACE_DEPTH_R_M = 0.035
+# table_free_shift (not handeye's): an Unload onto the taught table pose takes the first free one
+# of "here", table_spot_shift_cm left, and right, the base strafed there with the box held up. A
+# spot is read from depth this far round where the box would land, TABLE_BOX_AHEAD_M past the
+# plate; taken with over TABLE_TAKEN_FRAC of its points TABLE_UP_M over the table (the 20th
+# percentile height round the spots), off the table with under TABLE_ON_FRAC at the table's height.
+TABLE_BOX_AHEAD_M, TABLE_SPOT_R_M, TABLE_UP_M = 0.05, 0.04, 0.03
+# The unload's carry rolled the wrist to hold the box highest over the table, turned at the basket:
+# off since the arm reaches out over the table first and turns there (out_over, 2026-12-12)
+UNLOAD_HIGH_ROLL = False
+# ...and high first: up at the basket to UNLOAD_OVER_M over the hover above the table pose, out over
+# the table at that height, the wrist turned there, then straight down. One joint swing from the
+# basket to just over the pose cut through the table's edge (2026-12-12, servo 2 cut out).
+UNLOAD_OVER_M = 0.12
+# ...or the operator's own unload, replayed (configs/unload_motion.json, recorded 2026-12-12): its
+# lift relative to where the pick ended, its climb, wrist turn and reach out over the table as
+# recorded, at UNLOAD_REPLAY_MPS of magnet travel; then straight down onto the table pose, which
+# was set under the recording's end. The strain stop guards every move of it.
+UNLOAD_MOTION_FILE = "configs/unload_motion.json"
+# unload_carry (asked for 2026-12-12; a joint move from the basket to over the table caught the
+# table's corner): up UNLOAD_UP_M, the wrist tilted UNLOAD_TILT_DEG up, raised to UNLOAD_HIGH_DEG
+# (the operator's own pose 26 cm up, 20 cm out: straight up from the basket is out of reach),
+# the wrist turned to the table pose's roll there, then a straight line across at the hover's
+# height (never under it) to over the table pose, and down.
+UNLOAD_UP_M, UNLOAD_TILT_DEG = 0.03, 15.0
+UNLOAD_HIGH_DEG = (-22.0, -63.0, 26.0, 29.0)
+UNLOAD_ACROSS_MIN = 0.8   # under this share of the line solved: refused, held where it is
+UNLOAD_REPLAY_MPS = 0.06
+# table_align (not handeye's): before an Unload onto the taught table pose the base turns square to
+# the table's near edge and drives so the edge is table_edge_cm ahead of the arm's base: the pose
+# was taught from there. The edge: per TABLE_EDGE_BIN_M of sideways, the nearest point at the
+# table's height (within TABLE_LEVEL_M), a line fitted; within TABLE_ALIGN_TOL_M and
+# TABLE_ALIGN_TOL_DEG it stops, at most TABLE_ALIGN_TRIES looks, TABLE_ALIGN_MAX_M a move.
+TABLE_EDGE_BIN_M, TABLE_LEVEL_M, TABLE_EDGE_HALF_M = 0.02, 0.015, 0.25
+TABLE_ALIGN_TOL_M, TABLE_ALIGN_TOL_DEG, TABLE_ALIGN_TRIES, TABLE_ALIGN_MAX_M = 0.015, 3.0, 3, 0.50
+TABLE_TAKEN_FRAC, TABLE_ON_FRAC = 0.15, 0.5   # 0.3 read a box placed there 27% up: free (2026-12-12)
+# ...each spot against the table right round it, the 20th percentile height of a TABLE_RING_M ring
+# (a neighbouring box in it is above that): one height for the whole view read the near spot "off
+# the table", the table seeming to slope 6-13 cm across the head's view (2026-12-12)
+TABLE_RING_M = (0.08, 0.14)
 PLACE_DEPTH_BELOW_M = 0.01
 PLACE_DEPTH_FRAC = 0.4
+# ...or the top of what stands there (90th percentile) this far up from the place pose's magnet or
+# higher: a box lying flat (~5 cm) never reached the share's line 1 cm under the magnet, which the
+# upright side-held box hangs ~8 cm over the floor from, and read empty; box 10 went on top of
+# box 6 twice. The bare floor reads -7.9 to -8.6 cm, boxes -3.7 to +1.8 (2026-12-12). Relative to
+# the place pose: re-taught at another height, this moves with it.
+PLACE_DEPTH_TOP_M = -0.06
 # Only points a box could be: higher than this over the place pose's magnet is the robot itself
 # (its arm or mast in the look: "spot 1 87% up, top +22.7 cm" on an empty half, 2026-11-29).
 PLACE_DEPTH_ABOVE_M = 0.12
@@ -302,6 +362,8 @@ SIDE_RETRACT_M, SIDE_CARRY_DPS = 0.08, 15.0
 # wrist in place first to a rest roll chosen clear of the basket, the head mast and the arm's own
 # links (safe_rest), checks the whole move, and goes no faster than these.
 LONG_EE_REST_DPS, LONG_EE_ROLL_DPS = 25.0, 30.0
+CARRY_TURN_UP_M = 0.10   # turn_up_high: the box this far up (as far as solves) before the wrist turns...
+CARRY_TILT_DEG = 20.0    # ...or first just the wrist tilted this far up, the turn made there if it clears
 SELF_CLEAR_REST_M, SELF_CLEAR_PATH_M = 0.04, 0.02   # plate/magnet from the arm's own links
 # Not handeye's: the free-spot place (PickConfig.unload_target "free_spot"). There are no markers
 # at a drop station and no box heights known (contact only, asked for 2026-11-28): the magnet
@@ -359,10 +421,21 @@ class PickConfig:
     pull_in_cm: float = PULL_IN_CM
     pull_in_off_flat_deg: float = PULL_IN_OFF_FLAT_DEG
     wrist_torque: int = WRIST_COMPLY_TORQUE
+    track_box: bool = False   # not handeye's: the head follows a held box through each arm move (filming)
     pitch_deg: float = PICK_PITCH_DEG
     side_pitch_deg: float | None = None   # None: the mean of the taught side flat poses, else 0
     side_press_mm: float = SIDE_PRESS_MM
     radial_mm: float = 1.0
+    top_left_mm: float = 0.0   # not handeye's: a top face's target this far left (seen from the arm)...
+    top_up_mm: float = 0.0     # ...and this far higher (a box in the basket, arm_end_v9: 2026-12-12)
+    table_align: bool = False          # table_align before an Unload onto the taught table pose
+    table_edge_cm: float = 31.0        # ...the table's near edge this far ahead of the arm's base
+    table_spot_shift_cm: float = 0.0   # table_free_shift's spots either side; 0: the taught pose only
+    table_back_cm: float = 0.0   # not handeye's: unload onto the table pose from this far back (base), then in
+    # not handeye's: [x_cm, y_cm, roll_deg, radial_mm, left_mm, up_mm] rows, each measured by touch
+    # samples about that point at that roll; a top face takes the nearest row's roll and aim
+    top_aims: list | None = None
+    top_roll_deg: float | None = None   # not handeye's: a top face only at this wrist roll (the offsets' own)
     head: tuple = PICK_HEAD
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
@@ -387,6 +460,10 @@ class PickConfig:
     arm_yaw_deg: float = 0.0
     align_turn: bool = False            # turn the base too: the face in front of the arm
     align_face_pan_deg: float = 0.0     # where "in front" is: the bearing from the pan axis
+    # a side face out of reach front-on (the bumper against the table): lined up again with it at
+    # this bearing instead, the robot side-on to the table. None: never. -102 is where the
+    # operator posed the arm on a box 33 cm in (2026-12-12)
+    align_side_pan_deg: float | None = None
     align_top_pan_deg: float | None = None   # a top face's bearing instead (None: align_face_pan_deg)
     arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
     align_max_move_m: float = 0.60      # a longer line-up move is refused: drive nearer by hand
@@ -484,6 +561,10 @@ def load_robot(calib_dir=CALIBRATION_DIR, arm_id="sortbots_arm", head_id="sortbo
         raise RuntimeError("no arm joint offsets saved: run `handeye solve` first")
     hc = head_cam.HeadCam.load(head_dir / f"{head_id}_camera.json")
     lo, hi = arm_limits(json.loads((arm_dir / f"{arm_id}.json").read_text()))
+    # the end effector's own stop narrows the wrist roll (so101_kin.load_roll_range)
+    rr = so101_kin.load_roll_range(arm_dir / "sortbots_tool.json")
+    if rr is not None:
+        lo[4], hi[4] = max(lo[4], math.radians(rr[0])), min(hi[4], math.radians(rr[1]))
     head_lim = head_limits(json.loads((head_dir / f"{head_id}.json").read_text()))
 
     def jload(name, default):
@@ -580,7 +661,7 @@ class MarkerDetector:
                     n = self.face_normal_ransac(depth, min(u, ut) - r_px, max(u, ut) + r_px,
                                                 min(v, vt) - r_px, max(v, vt) + r_px, K)
                 if n is not None:
-                    R = head_cam.align_z(R, n)
+                    R = head_cam.align_z_facing(R, n, centre)
                 m["normal"] = [float(x) for x in R[:, 2]]
                 m["centre"], m["R"] = [float(x) for x in centre], R.tolist()
                 m["target_pt"] = [float(x) for x in np.asarray(centre) + R @ tim]
@@ -860,19 +941,80 @@ class PickCore:
         self.say("ABORTED: holding where it is", 1e9)
         return False
 
+    def _strain_watch(self):
+        """A move's strain stop (STRAIN_LAG_DEG): called each tick with the goal just written
+        (joint -> deg), -> (joint, degrees behind) once a joint is held back, else None. Off while
+        the torque is lowered (torque_limit)."""
+        w = {"n": 0, "base": None, "hits": 0}
+
+        def check(goal):
+            w["n"] += 1
+            if w["n"] % STRAIN_EVERY or getattr(self, "_soft", False):
+                return None
+            pos = self.io.read()
+            lag = {j: abs(float(goal[j]) - float(pos[j])) for j in ARM}
+            if w["base"] is None:
+                w["base"] = lag
+                return None
+            over = [(j, lag[j] - w["base"][j]) for j in ARM if lag[j] - w["base"][j] > STRAIN_LAG_DEG]
+            w["hits"] = w["hits"] + 1 if over else 0
+            return max(over, key=lambda t: t[1]) if w["hits"] >= 2 else None
+        return check
+
+    def _strained(self, hit):
+        """The strain stop's end of a move: held where it is, said, False."""
+        self.freeze()
+        self.st["flag"] = "ABORTED"
+        self.say(f"STOPPED: the {hit[0].replace('_', ' ')} joint is {hit[1]:.0f} deg behind where it was sent: "
+                 "it's against something. Holding where it is", 1e9)
+        return False
+
+    def _track(self, goal_deg, tick):
+        """track_box: the head a step onto the magnet at goal_deg (joint -> deg), while holding."""
+        if not self.cfg.track_box or self.st.get("state") != "holding" or tick % TRACK_EVERY:
+            return
+        hc, hg = self.hc, self.head_goal or self.head_now()
+        p = self.kin.tool_point(np.radians([goal_deg[j] for j in ARM]), self.hc.magnet_m)
+
+        def miss(pan, tilt):
+            T = hc.matrix(pan, tilt)
+            d = p - T[:3, 3]
+            return 1.0 - float(T[:3, 2] @ d) / float(np.linalg.norm(d))
+        (plo, phi), (tlo, thi) = self.head_lim["head_pan"], self.head_lim["head_tilt"]
+        best = (miss(hg["head_pan"], hg["head_tilt"]), hg["head_pan"], hg["head_tilt"])
+        for step, span in ((1.0, TRACK_SPAN_DEG), (0.25, 1.0)):
+            c_p, c_t = best[1], best[2]
+            for pan in np.arange(max(plo, c_p - span), min(phi, c_p + span) + 1e-9, step):
+                for tilt in np.arange(max(tlo, c_t - span), min(thi, c_t + span) + 1e-9, step):
+                    e = miss(pan, tilt)
+                    if e < best[0]:
+                        best = (e, float(pan), float(tilt))
+        goal = {"head_pan": hg["head_pan"] + float(np.clip(best[1] - hg["head_pan"], -TRACK_STEP_DEG, TRACK_STEP_DEG)),
+                "head_tilt": hg["head_tilt"] + float(np.clip(best[2] - hg["head_tilt"], -TRACK_STEP_DEG, TRACK_STEP_DEG))}
+        self.io.write(goal)
+        self.head_goal = goal
+
     def move_to(self, q_goal, label, dps=PICK_DPS):
-        """cmd_pick.move_to: joint-interpolated, smoothstep, 50 Hz; abort holds. True if arrived."""
+        """cmd_pick.move_to: joint-interpolated, smoothstep, 50 Hz; abort holds. True if arrived.
+        Not handeye's: a joint held back stops it (_strain_watch), False."""
+        strain = self._strain_watch()
         start = dict(zip(ARM, np.degrees(self.arm_q())))
         goal = dict(zip(ARM, np.degrees(q_goal)))
         dur = max(0.5, max(abs(goal[j] - start[j]) for j in ARM) / dps)
         self.st["flag"] = label
-        t0 = self.clock.monotonic()
+        t0, tick = self.clock.monotonic(), 0
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
             s_ = s_ * s_ * (3 - 2 * s_)
-            self.io.write({j: start[j] + (goal[j] - start[j]) * s_ for j in ARM})
+            cmd = {j: start[j] + (goal[j] - start[j]) * s_ for j in ARM}
+            self.io.write(cmd)
+            tick += 1
+            self._track(cmd, tick)
             if self.abort.is_set():
                 return self._aborted()
+            hit = strain(cmd)
+            if hit:
+                return self._strained(hit)
             self.mag.rearm_if_due()
             self.publish()
             if s_ >= 1.0:
@@ -894,7 +1036,8 @@ class PickCore:
         cum = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
         dur = max(0.5, cum[-1] / mps)
         self.st["flag"] = label
-        t0 = self.clock.monotonic()
+        strain = self._strain_watch() if stop_when is None else (lambda g: None)
+        t0, tick = self.clock.monotonic(), 0
         while True:
             s_ = min(1.0, (self.clock.monotonic() - t0) / dur)
             d = s_ * s_ * (3 - 2 * s_) * cum[-1]
@@ -902,11 +1045,16 @@ class PickCore:
             f = 0.0 if cum[i + 1] <= cum[i] else (d - cum[i]) / (cum[i + 1] - cum[i])
             goal = qs[i] + (qs[i + 1] - qs[i]) * f
             self.io.write(dict(zip(ARM, goal)))
+            tick += 1
+            self._track(dict(zip(ARM, goal)), tick)
             if self.abort.is_set():
                 return self._aborted()
             if stop_when is not None and stop_when(goal):
                 self.freeze()
                 return True
+            hit = strain(dict(zip(ARM, goal)))
+            if hit:
+                return self._strained(hit)
             self.mag.rearm_if_due()
             self.publish()
             if s_ >= 1.0:
@@ -916,6 +1064,7 @@ class PickCore:
 
     def torque_limit(self, val):
         """cmd_pick.torque_limit"""
+        self._soft = val < FULL_TORQUE   # the strain stop is off while it's lowered
         for j in PRESS_JOINTS:
             self.io.set_torque_limit(j, val)
 
@@ -1147,7 +1296,22 @@ class PickCore:
             top = st["face"] == "top"
             st["high_m"], st["hover_m"] = (HIGH_M, HOVER_M) if top else (SIDE_HIGH_M, SIDE_HOVER_M)
             if top:
-                st["locked"] = aim_corrected(raw, cfg.radial_mm / 1000.0)
+                st["top_roll"] = None
+                aims = cfg.top_aims or []
+                if aims:
+                    row = min(aims, key=lambda a: math.hypot(raw[0] - a[0] / 100.0, raw[1] - a[1] / 100.0))
+                    st["top_roll"] = math.radians(row[2])
+                    rad = head_cam.arm_radial(raw)
+                    st["locked"] = aim_corrected(raw, row[3] / 1000.0) + np.array(
+                        [-rad[1] * row[4] / 1000.0, rad[0] * row[4] / 1000.0, row[5] / 1000.0])
+                    log.info("top aim: the row at (%.0f, %.0f) cm, roll %+.0f, %+.0f out %+.0f left %+.0f up mm",
+                             *row)
+                else:
+                    st["locked"] = aim_corrected(raw, cfg.radial_mm / 1000.0)
+                if not aims and (cfg.top_left_mm or cfg.top_up_mm):
+                    rad = head_cam.arm_radial(raw)
+                    st["locked"] = st["locked"] + np.array([-rad[1] * cfg.top_left_mm / 1000.0,
+                                                            rad[0] * cfg.top_left_mm / 1000.0, cfg.top_up_mm / 1000.0])
             else:
                 # "up the face": world up with the normal's part taken out (a side face is within
                 # FACE_SIDE_DEG of vertical, so this is never near zero)
@@ -1264,6 +1428,19 @@ class PickCore:
         if len(rolls) == 1:
             return self._plan_at(rolls[0], q_now)
         t0 = time.monotonic()
+        last = _LAST_ROLL.get(st.get("face"))
+        if last is not None and any(abs(last - r) < math.radians(1.0) for r in rolls):
+            msgs = []
+            if self._plan_at(last, q_now, quiet=msgs):
+                qs = [st["plan"]["high"]] + [q for _, q in st["plan"]["steps"]]
+                if all(self.clear_of_body(q) for q in qs):
+                    if st.get("face") == "side":
+                        st["side_roll"] = last
+                    log.info("roll search: the last pick's roll %+.0f deg plans, %.1f s", math.degrees(last),
+                             time.monotonic() - t0)
+                    msg = msgs[-1] if msgs else "PLAN ok"
+                    self.say(msg.replace("PLAN ok (", f"PLAN ok (roll {math.degrees(last):+.0f} deg, ", 1), 1e9)
+                    return True
         pre = []
         for r in rolls:
             qc = self.contact_quick(r, q_now)
@@ -1301,6 +1478,9 @@ class PickCore:
                 self.say(msgs[-1], 20.0)
             return ok
         st.update(best[2])
+        _LAST_ROLL[st.get("face")] = best[1]
+        if st.get("face") == "side":
+            st["side_roll"] = best[1]   # side_reach's roll for this face
         msg = best[3][-1] if best[3] else "PLAN ok"
         self.say(msg.replace("PLAN ok (", f"PLAN ok (roll {math.degrees(best[1]):+.0f} deg, ", 1), 1e9)
         return True
@@ -1363,7 +1543,7 @@ class PickCore:
                  math.degrees(float(rest_q[4])), best[2] * 1000)
         return best[1]
 
-    def move_to_rest(self, dps, label="MOVING"):
+    def move_to_rest(self, dps, label="MOVING", toward=None):
         """A move to st["rest_q"]. With the off-axis effector: the wrist turned in place to the
         rest roll first, then the fold, both checked a step at a time against the basket, the
         head mast and the arm's own links (none of it moves if any step clips), at no more than
@@ -1380,19 +1560,105 @@ class PickCore:
             need = float(self.kin.tool_point(q, self.hc.magnet_m)[2]) + (b[2] + self.cfg.basket_rim_m + 0.02 - low)
             if low < b[2] + self.cfg.basket_rim_m + 0.02 and self.raise_to(need, quiet=True):
                 q = self.arm_q()
+        rest0 = rest
+        rest, name = self.rest_from(q, rest0, float(q[4]) if toward is None else toward)
+        # ...and where no roll turns clear from here, the same higher up (a place leaves the
+        # wrist at -174, and the turn to +30 passed the plate 5 mm from the arm, 2026-12-12)
+        z0 = float(self.kin.tool_point(q, self.hc.magnet_m)[2])
+        for up in (0.04, 0.08, 0.12) if name else ():
+            self.raise_to(z0 + up, quiet=True)
+            q = self.arm_q()
+            rest, name = self.rest_from(q, rest0, float(q[4]) if toward is None else toward)
+            if not name:
+                break
+        # ...and failing that, back up to where the carry turned the wrist (turn_up_high), the way
+        # it came: there the plate clears the arm by 9 cm all the way round (2026-12-12)
+        qh = self.st.get("carry_high_q")
+        if name and qh is not None:
+            back = np.array([*qh[:4], q[4]])
+            if self.move_to(back, label, dps=min(dps, LONG_EE_REST_DPS)):
+                q = self.arm_q()
+                rest, name = self.rest_from(q, rest0, float(q[4]) if toward is None else toward)
+        if name:
+            self.say(f"NOT moving to rest: {name} would put the magnet plate into the basket, the head "
+                     "mast or the arm itself. Drive the arm up and out by hand, then Rest", 20.0)
+            return False
         q_roll = np.array([*q[:4], rest[4]])
-        sweep = [np.array([*q[:4], r]) for r in np.linspace(q[4], rest[4], 13)]
-        fold = [q_roll + (rest - q_roll) * f for f in np.linspace(0.0, 1.0, 21)]
-        for name, steps in (("turning the wrist", sweep), ("folding to rest", fold)):
-            for x in steps:
-                if not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M:
-                    self.say(f"NOT moving to rest: {name} would put the magnet plate into the basket, the head "
-                             "mast or the arm itself. Drive the arm up and out by hand, then Rest", 20.0)
-                    return False
         if abs(float(q[4] - rest[4])) > math.radians(2.0):
             if not self.move_to(q_roll, label, dps=LONG_EE_ROLL_DPS):
                 return False
         return self.move_to(rest, label, dps=min(dps, LONG_EE_REST_DPS))
+
+    def turn_up_high(self, roll, dps, tilt=True, up_m=CARRY_TURN_UP_M):
+        """The carry's wrist turn to `roll` (the place pose's), with the off-axis effector: the box
+        raised up to CARRY_TURN_UP_M first and the turn made up there, out from the body, checked
+        a step at a time like move_to_rest's. Via rest, the wrist went -87 (the side pick) up to
+        +30 and back past -87 to the place's -174 (the plastic stop leaves only that way round),
+        and the box on the magnet swung into the body and was knocked off (2026-12-12). False
+        (holding) if it would clip."""
+        q = self.arm_q()
+        if abs(float(q[4]) - roll) <= math.radians(2.0):
+            return True
+        def clips(q_):
+            return any(not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M
+                       for x in (np.array([*q_[:4], v]) for v in np.linspace(q_[4], roll, 13)))
+        # The wrist tilted up first, whichever way lifts the box off the table, and the turn made
+        # there; raised only if that clips. The 10 cm raise before every turn wasn't needed
+        # (asked for 2026-12-12).
+        mm = self.hc.magnet_m
+        z0 = float(self.kin.tool_point(q, mm)[2])
+        tilts = []
+        for d in (CARRY_TILT_DEG, -CARRY_TILT_DEG):
+            x = q.copy()
+            x[3] = float(np.clip(x[3] + math.radians(d), self.lo[3], self.hi[3]))
+            tilts.append((float(self.kin.tool_point(x, mm)[2]), x))
+        z_t, q_t = max(tilts, key=lambda t: t[0])
+        if tilt and z_t > z0 + 0.005 and not clips(q_t):
+            if not self.move_to(q_t, "MOVING", dps=min(dps, LONG_EE_ROLL_DPS)):
+                return False
+        else:
+            if up_m > 0.0:
+                self.raise_to(z0 + up_m, quiet=True)
+        q = self.arm_q()
+        if clips(q):
+            self.say("NOT carrying: turning the wrist to the place's angle here would put the magnet plate into "
+                     "the robot. Holding the package: drive it over the basket by hand, then Release", 1e9)
+            return False
+        self.st["carry_high_q"] = q.copy()
+        log.info("carry: wrist turned %+.0f -> %+.0f deg %.0f cm up", math.degrees(float(q[4])), math.degrees(roll),
+                 float(self.kin.tool_point(q, self.hc.magnet_m)[2]) * 100)
+        return self.move_to(np.array([*q[:4], roll]), "MOVING", dps=min(dps, LONG_EE_ROLL_DPS))
+
+    def rest_from(self, q, rest, prefer):
+        """The rest pose to fold to from q: of the wrist rolls clear at rest (safe_rest's tests),
+        the nearest to `prefer` whose turn in place and fold both stay clear. -> (pose, None), or
+        (the taught one, what clips). The roll can't go round: the plastic stop (roll_range_deg)
+        leaves one way between any two. A fixed rest roll (+30 for arm_end_v9) made every carry
+        turn -87 (the side pick) up to +30 and back past -87 to the place (-174), and the box on
+        the side-held magnet swung into the body and was knocked off; from the place pose, the
+        turn to +30 passed the plate 5 mm from the arm and Rest was refused (2026-12-12)."""
+        step = math.radians(15.0)
+        rolls = [k * step for k in range(int(math.ceil(self.lo[4] / step)), int(math.floor(self.hi[4] / step)) + 1)]
+        rolls.append(float(rest[4]))
+        why = None
+        for r in sorted(rolls, key=lambda r: (abs(r - prefer), r != float(rest[4]))):
+            x = np.array(rest, float)
+            x[4] = r
+            if not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_REST_M:
+                continue
+            q_roll = np.array([*q[:4], r])
+            sweep = [np.array([*q[:4], v]) for v in np.linspace(q[4], r, 13)]
+            fold = [q_roll + (x - q_roll) * f for f in np.linspace(0.0, 1.0, 21)]
+            bad = next((n for n, steps in (("turning the wrist", sweep), ("folding to rest", fold))
+                        if any(not self.clear_of_body(y) or self.self_clearance(y) < SELF_CLEAR_PATH_M for y in steps)),
+                       None)
+            if bad is None:
+                if abs(r - float(rest[4])) > 1e-6:
+                    log.info("rest: wrist roll %+.0f deg from here (%+.0f the fixed one)", math.degrees(r),
+                             math.degrees(float(rest[4])))
+                return x, None
+            why = why or bad
+        return rest, why or "turning the wrist"
 
     def pose_stale(self, q):
         """A taught place or table pose (joint angles) from before the off-axis effector: driven
@@ -1407,9 +1673,31 @@ class PickCore:
         sits off the roll axis; else every roll_step_deg multiple inside the joint limits."""
         if not self.cfg.roll_search or getattr(self.kin, "tool_r", 0.0) < 1e-3:
             return [roll_now]
+        # top_roll_deg: the one roll the top_* offsets were measured at. Basket touches at -175
+        # agreed within 2-4 mm; at -3 to -39 they spread 10-17 mm, and a correction from one of
+        # those missed a box picked at +63 (2026-12-12)
+        if self.st.get("face") == "top" and self.st.get("top_roll") is not None:
+            if self.lo[4] <= self.st["top_roll"] <= self.hi[4]:
+                return [self.st["top_roll"]]
+        if self.st.get("face") == "top" and self.cfg.top_roll_deg is not None:
+            r = math.radians(self.cfg.top_roll_deg)
+            if self.lo[4] <= r <= self.hi[4]:
+                return [r]
+        # On the plate's own directions, not the joint's: "plate straight down" (and every step
+        # from it) is always tried. arm_end_v9 sits 84 deg round from v8 on the horn; on a
+        # joint-angle grid its plate-down roll (-87) fell between -90 and -60, and a side face at
+        # the edge of reach (30 cm out, 24 cm up) that only plate-down reaches solved at no roll
+        # (2026-12-12).
         step = math.radians(self.cfg.roll_step_deg)
+        phase = self.plate_roll(-180.0) % step
         lo, hi = float(self.lo[4]), float(self.hi[4])
-        return [k * step for k in range(int(math.ceil(lo / step)), int(math.floor(hi / step)) + 1)]
+        return [k * step + phase for k in range(int(math.ceil((lo - phase) / step)), int(math.floor((hi - phase) / step)) + 1)]
+
+    def plate_roll(self, dir_deg):
+        """The wrist roll (radians, wrapped to +-pi) that points the off-axis plate `dir_deg` round
+        the roll axis in the flange frame (-180: straight down at the rest of the arm's zero)."""
+        r = math.radians(dir_deg) - float(getattr(self.kin, "tool_a", 0.0))
+        return (r + math.pi) % (2 * math.pi) - math.pi
 
     def contact_quick(self, roll, q_now):
         """Joint angles with the magnet flat on the locked face at this roll, the quick search;
@@ -1419,7 +1707,18 @@ class PickCore:
             r = self.face_ik(self.along(0.0), self.seeds + [q_now], roll, pitch=cfg.pitch_deg, tol=2.0, quick=True)
         else:
             r = self.face_ik(self.along(0.0), self.seeds + [q_now], roll, quick=True)
+            # ...and the shortest press past it (do_approach's last fallback): box 6 at the edge of
+            # reach planned on contact alone, hovered, and the press was refused there; the base
+            # never moved in (2026-12-12)
+            if r is not None and self.face_ik(self.along(-self.min_press_m()), self.seeds + [r[0]], roll,
+                                              quick=True) is None:
+                r = None
         return None if r is None else r[0]
+
+    def min_press_m(self):
+        """The shortest press do_approach settles for past a side face: a third of the press."""
+        cfg = self.cfg
+        return max(cfg.side_press_mm, cfg.side_feel_mm) / 3 / 1000.0
 
     def effector_points(self, q):
         """Base_link points along the effector at q: the horn, the plate's root, its middle, its
@@ -1786,16 +2085,30 @@ class PickCore:
 
     # ---- squaring the base up to a side face (not handeye's) ---------------------------------
     def lock_and_plan(self):
+        """_lock_and_plan, its looks after each line-up move held to the box it locked first: they
+        took any box, and after an 88 deg turn toward box 10 it saw box 6 and lined up to that
+        instead, 57 cm off (2026-12-12)."""
+        ids = self.find_ids
+        try:
+            return self._lock_and_plan()
+        finally:
+            self.find_ids = ids
+
+    def _lock_and_plan(self):
         """lock_with_step_aside, then do_plan. With align_base, a side face the arm can't take
         from here (turned away, too near or too far, or more than ALIGN_OK_YAW_DEG off square)
         has the base moved under it and is looked at again, up to ALIGN_MAX_MOVES times."""
         st, cfg = self.st, self.cfg
         before = None   # where the box was before the last move
         moves, allowed, recoveries = 0, ALIGN_MAX_MOVES, 0
+        st["side_roll"] = None   # a new box: no roll known yet for side_reach
+        st["sideways"] = False   # front-on first (go_sideways)
         while True:
             st["seen_p"] = st["seen_n"] = None
             planned = self.lock_with_step_aside() and self.do_plan()
             p, n = st["seen_p"], st["seen_n"]
+            if p is not None:
+                self.find_ids = None   # this box (marker_id) from here on
             if not cfg.align_base or p is None or self.abort.is_set():
                 return planned
             # The base moved but the box didn't, relative to it: it is up against something (three
@@ -1807,7 +2120,7 @@ class PickCore:
                     return True
                 # Back straight off and line up again (asked for 2026-11-28: a base wedged against
                 # the table came free that way): ALIGN_RECOVERIES times, ALIGN_MAX_MOVES more each.
-                if recoveries < ALIGN_RECOVERIES and getattr(self.base, "move_xy", None) is not None:
+                if recoveries < self.recoveries_front() and getattr(self.base, "move_xy", None) is not None:
                     recoveries += 1
                     allowed = moves + ALIGN_MAX_MOVES
                     self.say(f"the base looks blocked: backing up {ALIGN_RECOVER_BACK_M * 100:.0f} cm and lining up "
@@ -1815,6 +2128,11 @@ class PickCore:
                     if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
                         return False
                     before = None
+                    continue
+                if face_elev(n) < 90.0 - FACE_TOP_DEG and self.go_sideways():
+                    if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                        return False
+                    before, allowed = None, moves + ALIGN_MAX_MOVES
                     continue
                 self.say("the base didn't move the box any nearer (blocked?) and it isn't pickable from here: "
                          "move the robot or the box", 20.0)
@@ -1839,24 +2157,70 @@ class PickCore:
                 continue
             if abs(face_elev(n)) > FACE_SIDE_DEG:
                 return planned
-            if planned and abs(side_yaw(p, n)) <= ALIGN_OK_YAW_DEG and (
-                    not cfg.align_turn or abs(self.face_bearing_off(p)) <= ALIGN_OK_PAN_DEG):
+            # A plan is picked from here, square or not (the plan approaches square to the arm):
+            # moving on to square it under ALIGN_OK_YAW_DEG drove the base into the table, ~30 s a
+            # move, and the third look then read 13 deg off and gave up (2026-12-12)
+            if planned:
                 return True
             if moves >= allowed:
-                if not planned:
-                    self.say(f"the side face still isn't pickable after {moves} base moves: line the "
-                             "robot up by hand", 20.0)
+                # back straight off and line up again first (the base against the table edge
+                # kept the box out of reach, 2026-12-12), ALIGN_RECOVERIES times
+                if recoveries < self.recoveries_front() and getattr(self.base, "move_xy", None) is not None:
+                    recoveries += 1
+                    allowed = moves + ALIGN_MAX_MOVES
+                    self.say(f"still not pickable after {moves} base moves: backing up "
+                             f"{ALIGN_RECOVER_BACK_M * 100:.0f} cm and lining up again", 1e9)
+                    if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                        return False
+                    before = None
+                    continue
+                if self.go_sideways():
+                    if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                        return False
+                    before, allowed = None, moves + ALIGN_MAX_MOVES
+                    continue
+                self.say(f"the side face still isn't pickable after {moves} base moves: line the "
+                         "robot up by hand", 20.0)
                 return planned
             move = self.align_move(p, n)
+            if move is None and not planned and self.go_sideways():
+                # out of reach from any distance front-on, or too long a move: side-on instead
+                if not self.drive_xy(-ALIGN_RECOVER_BACK_M, 0.0) or not self.find_marker():
+                    return False
+                before, allowed = None, moves + ALIGN_MAX_MOVES
+                continue
             if move is None:
                 return planned   # said why; a plan within SIDE_MAX_YAW_DEG still goes ahead
             if not self.drive_xy(*move) or not self.find_marker():
                 return False
             before, moves = p, moves + 1
 
+    def align_pan(self):
+        """The side face's bearing the line-up aims for: align_face_pan_deg, or align_side_pan_deg
+        once go_sideways switched to it."""
+        return self.cfg.align_side_pan_deg if self.st.get("sideways") else self.cfg.align_face_pan_deg
+
+    def recoveries_front(self):
+        """Straight back-offs before go_sideways: one front-on (a wedged base came free that way,
+        box 10, 2026-12-12), then side-on; ALIGN_RECOVERIES with no side-on to try."""
+        if self.cfg.align_side_pan_deg is None or self.st.get("sideways"):
+            return ALIGN_RECOVERIES
+        return 1
+
+    def go_sideways(self):
+        """Out of reach front-on: back straight off (room to turn by the table) and aim the line-up
+        at align_side_pan_deg. False when off, done already, or with no base: the caller gives up."""
+        st, cfg = self.st, self.cfg
+        if cfg.align_side_pan_deg is None or st.get("sideways") or getattr(self.base, "move_xy", None) is None:
+            return False
+        st["sideways"] = True
+        self.say(f"not reachable front-on: backing up {ALIGN_RECOVER_BACK_M * 100:.0f} cm and lining up side-on "
+                 f"(the box at {cfg.align_side_pan_deg:+.0f} deg of the arm)", 1e9)
+        return True
+
     def face_bearing_off(self, p):
         """Degrees from align_face_pan_deg round to the face centre's bearing from the pan axis."""
-        b = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) - self.cfg.align_face_pan_deg
+        b = math.degrees(math.atan2(p[1], p[0] - head_cam.PAN_AXIS_X_M)) - self.align_pan()
         return (b + 180.0) % 360.0 - 180.0
 
     def side_reach(self, p, n, frac=0.5, toward=None):
@@ -1877,33 +2241,47 @@ class PickCore:
         # before the base moved (2026-12-11); a side face's reach is about the magnet's height,
         # which the quarter turns span.
         now = float(self.arm_q()[4])
-        rolls = [now] + [r for r in (0.0, math.pi / 2, -math.pi / 2, math.pi, -math.pi)
+        # the plate's quarter turns (plate_roll), as roll_candidates lines its grid up
+        rolls = [now] + [r for r in (self.plate_roll(d) for d in (-180.0, -90.0, 0.0, 90.0))
                          if self.lo[4] <= r <= self.hi[4] and abs(r - now) > math.radians(20)]
+        # the roll the plan search just found for this face, alone: 5 rolls at each of 11 radii
+        # took 13 s on the Jetson per line-up, nearly all at radii no roll reaches (2026-12-12)
+        known = st.get("side_roll") if st.get("side_roll") is not None else _LAST_ROLL.get("side")
+        # the known roll alone first (see _LAST_ROLL); every roll only if it reaches nowhere
+        tries = ([[known]] if known is not None else []) + [rolls]
         keep = {k: st[k] for k in ("face", "axis", "locked")}
-        runs, run = [], []
         try:
+          for rolls in tries:
+            runs, run = [], []
             for r in ALIGN_RADII_M:
                 st["face"], st["axis"] = "side", axis
-                st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r, float(p[2])])
+                # at the height the plan aims (side_up_mm up the face from what the camera saw):
+                # at the edge of reach those 12 mm put a line-up at 30 cm that the plan then
+                # couldn't reach, the magnet flush on a face 25 cm up (2026-12-12)
+                st["locked"] = np.array([head_cam.PAN_AXIS_X_M - nh[0] * r, -nh[1] * r,
+                                         float(p[2]) + self.cfg.side_up_mm / 1000.0])
                 if any(all(self.face_ik(self.along(d), self.seeds, roll, tol=2.0, quick=True) is not None
-                           for d in (0.0, SIDE_HOVER_M, SIDE_HIGH_M))   # contact first: it fails most
+                           for d in (-self.min_press_m(), 0.0, SIDE_HOVER_M, SIDE_HIGH_M))   # press first: it fails most
                        for roll in rolls):
                     run.append(r)
                 elif run:
                     runs.append(run)
                     run = []
+            runs.append(run)
+            best = max(runs, key=len)
+            if best:
+                return best[int(round((len(best) - 1) * frac))]
         finally:
             st.update(keep)
-        runs.append(run)
-        best = max(runs, key=len)
-        return best[int(round((len(best) - 1) * frac))] if best else None
+        return None
 
     def align_move(self, p, n):
         """The base move (forward, left, metres in base_link) that puts the shoulder_pan axis on
         the face's normal at side_reach, or None with the reason said (a move under
         ALIGN_MIN_STEP_M is None quietly: already there)."""
         cfg = self.cfg
-        u = np.array([math.cos(math.radians(cfg.align_face_pan_deg)), math.sin(math.radians(cfg.align_face_pan_deg))])
+        pan = self.align_pan()
+        u = np.array([math.cos(math.radians(pan)), math.sin(math.radians(pan))])
         r = (self.side_reach(p, n, ALIGN_TURN_REACH, toward=u) if cfg.align_turn else self.side_reach(p, n))
         if r is None:
             self.say(f"the side face {p[2] * 100:.0f} cm up is out of the arm's flat reach from any distance: "
@@ -2133,7 +2511,9 @@ class PickCore:
                 path = pts
                 break
         backed = False
+        table_back = 0.0
         if base_back and self.base is not None and cfg.base_back_cm:
+            log.info("place: base backing off %.0f cm before the carry", cfg.base_back_cm)
             if not self.drive_base(-cfg.base_back_cm / 100.0):
                 return False
             backed = True
@@ -2154,7 +2534,59 @@ class PickCore:
                 log.info("place: the side-held box can't come straight back here: slow swing to rest instead")
             elif not self.move_path(back, "MOVING", LIFT_MPS / 2):
                 return False
-        if st["rest_q"] is not None and not self.move_to_rest(carry_dps):
+        # Unloading onto the table pose (table_back_cm): the base back first, then the arm up and the
+        # wrist turned out there, then in. Turned first, by the basket, the turn knocked the box
+        # off the magnet (2026-12-12, the operator's order).
+        if self.unloading and self.base is not None and cfg.table_back_cm:
+            table_back = cfg.table_back_cm / 100.0
+            log.info("unload: base back %.0f cm while the arm goes up, wrist turned, then in to the table pose",
+                     table_back * 100)
+            # both at once (asked for 2026-12-12): the base on its own thread, the arm here
+            import threading
+            res = {}
+            th = threading.Thread(target=lambda: res.update(ok=bool(self.base.move(-table_back, BASE_SPEED_MPS))),
+                                  daemon=True)
+            th.start()
+            if self.long_ee():
+                self.raise_to(float(self.kin.tool_point(self.arm_q(), mm)[2]) + CARRY_TURN_UP_M, quiet=True)
+            th.join()
+            if not res.get("ok"):
+                st["flag"] = "ABORTED"
+                self.say("ABORTED: base stopped", 1e9)
+                return False
+        # ...and over the table the wrist rolled to hold the box as high as it goes (the plate is
+        # 66 mm off the roll axis), turned to the pose's own roll only once there (asked for
+        # 2026-12-12): table_hi is that roll at the pose over the table, or None
+        roll_to = float(q_pl[4])
+        table_hi = None
+        if UNLOAD_HIGH_ROLL and self.unloading and path and self.long_ee():
+            best = None
+            for r in np.radians(np.arange(math.degrees(self.lo[4]), math.degrees(self.hi[4]) + 1e-6, 5.0)):
+                x = np.array([*path[0][1][:4], r])
+                if not self.clear_of_body(x) or self.self_clearance(x) < SELF_CLEAR_PATH_M:
+                    continue
+                z = float(self.effector_points(x)[:, 2].min())
+                if best is None or z > best[0]:
+                    best = (z, r)
+            if best is not None and abs(best[1] - roll_to) > math.radians(5.0):
+                table_hi = best[1]
+                roll_to = table_hi
+                log.info("unload: wrist at %+.0f deg on the way in (plate %.0f cm up), %+.0f at the table",
+                         math.degrees(table_hi), best[0] * 100, math.degrees(float(q_pl[4])))
+        if self.long_ee():
+            # Not via rest: up, the wrist turned to the place's roll out there, then straight over.
+            # An Unload only tilts up here, its roll kept: the arm reaches out over the table first
+            # and turns there, away from the body (asked for 2026-12-12; turned by the basket, the
+            # box went round close to the robot)
+            if self.unloading:
+                roll_to = float(self.arm_q()[4])
+            if self.unloading:
+                pass   # unload_carry (or the replay) lifts, tilts and turns
+            elif not self.turn_up_high(roll_to, carry_dps, tilt=True,   # tilted up first, then turned (the operator, 2026-12-12)
+                                    
+                                     up_m=0.0 if table_back else CARRY_TURN_UP_M):
+                return False
+        elif st["rest_q"] is not None and not self.move_to_rest(carry_dps):
             return False
         if not path:
             # the angle can't be kept: the highest pose straight above with it free, then a short
@@ -2196,6 +2628,14 @@ class PickCore:
             if order != list(range(len(spots))):
                 log.info("place: spot(s) %s filled earlier: trying %s first",
                          ", ".join(str(i + 1) for i in sorted(_FILLED_SPOTS)), order[0] + 1)
+            # A spot the head saw taken is never placed on: it was only tried last, and with the
+            # free one out of reach box 10 was stacked on box 6 (2026-12-12)
+            if seen:
+                order = [i for i in order if i not in seen]
+                if not order:
+                    self.say("NOT placing: the basket look sees every half taken. Holding the package: drive it "
+                             "somewhere free by hand and Release", 1e9)
+                    return False
             tried = 0
             for n_, k in enumerate(order):
                 off = spots[k]
@@ -2212,6 +2652,11 @@ class PickCore:
                              off[0] * 100, off[1] * 100)
                     if not last or tried:
                         continue
+                    if seen:
+                        self.say(f"NOT placing: the basket look sees spot(s) {', '.join(str(i + 1) for i in sorted(seen))} "
+                                 f"taken, and spot {k + 1} can't be come at over the rim from here. Holding the "
+                                 "package: drive it over the free half by hand and Release", 1e9)
+                        return False
                     log.info("place: no room to come in above the place pose: releasing at %.0f cm, blind",
                              h_rel * 100)
                     if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
@@ -2224,7 +2669,7 @@ class PickCore:
                 dk = st.get("spots_depth") or []
                 dep = dk[k] if k < len(dk) else None
                 empty = (dep is not None and dep[0] is not None and dep[0] < PLACE_DEPTH_EMPTY_FRAC
-                         and dep[1] < -PLACE_DEPTH_BELOW_M)
+                         and dep[1] < min(-PLACE_DEPTH_BELOW_M, PLACE_DEPTH_TOP_M))
                 down = above[1:]
                 fast = [pt for pt in down if pt[0] >= h_rel + PLACE_FAST_ABOVE_M] if empty else []
                 self.torque_limit(cfg.press_torque)
@@ -2259,7 +2704,19 @@ class PickCore:
             # and the free spot are. Driven blind at full torque to the pose it pressed the box into
             # the table (2026-12-07): the pose was taught at the table, the box under the magnet adds
             # its height, and a stiff joint drives on through it.
-            if not self.move_to(path[0][1], "MOVING", dps=carry_dps):
+            # table_back_cm: the box brought up over the pose's height with the base backed off,
+            # then driven in to it; up and out the same way after. Swung straight to the pose the
+            # box caught the table's edge on the way (2026-12-12).
+            motion = self.unload_motion()
+            if motion is not None:
+                if not self.replay_unload(motion):
+                    return False
+            elif not self.unload_carry(q_pl, path, tool, axis, lo_f, hi_f):
+                return False
+            if table_back and not self.drive_base(table_back):
+                return False
+            if np.max(np.abs(self.arm_q() - path[0][1])) > math.radians(2.0) and \
+                    not self.move_to(path[0][1], "MOVING", dps=LONG_EE_ROLL_DPS):
                 return False
             self.torque_limit(cfg.press_torque)
             try:
@@ -2282,11 +2739,307 @@ class PickCore:
         if not self.unloading:   # in the basket now (an unload's box leaves it in unload())
             cargo_add(self.marker_id, placed_spot)
         self.say("placed: back to rest", 8.0)
+        if table_back:
+            # up off it, the base where it is: the robot stays by the table (asked for 2026-12-12)
+            self.move_to(path[0][1], "MOVING", dps=PICK_DPS)
         self.go_rest()
+        if self.unloading and getattr(self, "_table_spot", None) is not None:
+            self._table_used = getattr(self, "_table_used", []) + [self._table_spot]
+            self._table_spot = None
+        if self.unloading and getattr(self, "_head_pre", None) is not None:
+            self.move_head(*self._head_pre)
+            self._head_pre = None
+        if not self.unloading and placed_spot is not None and self.cam is not None:
+            # The head looks into the basket and confirms the box is there (asked for 2026-12-12)
+            seen = self.look_in_basket(q_pl)
+            if seen is None:
+                self.say(f"placed in spot {placed_spot + 1}; the head couldn't look to confirm it", 8.0)
+            elif placed_spot in seen:
+                self.say(f"placed: confirmed in spot {placed_spot + 1} of the basket", 8.0)
+            else:
+                self.say(f"placed, but the basket look doesn't see a box in spot {placed_spot + 1}: check it", 1e9)
         if backed:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
+
+    def unload_motion(self):
+        """UNLOAD_MOTION_FILE's recorded unload ({"lift_rel_deg": [...], "carry_deg": [...]}), or
+        None (no file, unreadable: the up/out carry)."""
+        import json as _json
+        f = pathlib.Path(__file__).resolve().parents[1] / UNLOAD_MOTION_FILE
+        try:
+            m = _json.loads(f.read_text())
+            return m if m.get("carry_deg") else None
+        except (OSError, ValueError):
+            return None
+
+    def replay_unload(self, m):
+        """The recorded unload from where the pick ended: its lift as offsets from here, then its
+        carry as recorded, each one continuous move. True if it got to the end."""
+        q0 = np.degrees(self.arm_q())
+        rel = [np.clip(np.radians(q0 + np.asarray(d, float)), self.lo, self.hi) for d in m.get("lift_rel_deg", [])]
+        ab = [np.radians(np.asarray(q, float)) for q in m["carry_deg"]]
+        log.info("unload: the recorded motion, %d lift and %d carry frames", len(rel), len(ab))
+        if rel and not self.move_path([(0.0, q) for q in rel], "LIFTING", UNLOAD_REPLAY_MPS):
+            return False
+        return self.move_path([(0.0, q) for q in ab], "MOVING", UNLOAD_REPLAY_MPS)
+
+    def _line(self, q0, p1, a1, roll, tols):
+        """Straight-line poses from q0's magnet to p1, 1 cm apart, the plate's axis swung from
+        q0's to a1 (None: kept), the roll fixed, each at the first tilt tolerance that solves,
+        seeded from the last. -> (poses, the share of the line solved)."""
+        kin, mm = self.kin, self.hc.magnet_m
+        lo_f, hi_f = self.lo - math.radians(2.5), self.hi + math.radians(2.5)
+        p0, a0 = kin.tool_point(q0, mm), kin.flange(q0)[:3, 2]
+        n = max(2, int(np.linalg.norm(p1 - p0) * 100))
+        out, seed = [], [q0]
+        for k in range(1, n + 1):
+            f = k / n
+            ax = kin.flange(seed[0])[:3, 2] if a1 is None else (
+                a0 if math.acos(float(np.clip(a0 @ a1, -1, 1))) < 1e-6 else
+                (math.sin((1 - f) * math.acos(float(np.clip(a0 @ a1, -1, 1)))) * a0 +
+                 math.sin(f * math.acos(float(np.clip(a0 @ a1, -1, 1)))) * a1) /
+                math.sin(math.acos(float(np.clip(a0 @ a1, -1, 1)))))
+            r = None
+            for tol in tols:
+                r = self._ik(kin, p0 + (p1 - p0) * f, seed + list(self.seeds), lo_f, hi_f, mm, roll,
+                             tilt_tol_deg=tol, axis=ax)
+                if r is not None:
+                    break
+            if r is None:
+                return out, (k - 1) / n
+            out.append(r[0])
+            seed = [r[0]]
+        return out, 1.0
+
+    def unload_carry(self, q_pl, path, tool, axis, lo_f, hi_f):
+        """The unload's carry from the basket to over the table pose (UNLOAD_UP_M ...): up, tilted,
+        raised, turned, straight across, at path[0] (the hover over the pose). True if there."""
+        kin, mm = self.kin, self.hc.magnet_m
+        roll, z_c = float(q_pl[4]), float(kin.tool_point(path[0][1], mm)[2])
+        # the head on the basket again after the place: track_box leaves it on the table, and the
+        # next box of an Unload all was looked for there, unseen (2026-12-12)
+        self._head_pre = (self.head_goal["head_pan"], self.head_goal["head_tilt"]) if self.head_goal else None
+        q = self.arm_q()
+        up, _ = self._line(q, kin.tool_point(q, mm) + [0, 0, UNLOAD_UP_M], None, float(q[4]), (4.0, 15.0))
+        if up and not self.move_path([(0.0, x) for x in up], "LIFTING", LIFT_MPS):
+            return False
+        q, best = self.arm_q(), None
+        for sg in (1.0, -1.0):
+            x = q.copy()
+            x[3] += sg * math.radians(UNLOAD_TILT_DEG)
+            if self.lo[3] <= x[3] <= self.hi[3] and (best is None or kin.tool_point(x, mm)[2] > best[0]):
+                best = (float(kin.tool_point(x, mm)[2]), x)
+        if best is not None and not self.move_to(best[1], "LIFTING", dps=20.0):
+            return False
+        h = np.radians([*UNLOAD_HIGH_DEG, 0.0])
+        h[4] = self.arm_q()[4]
+        if not self.move_to(h, "LIFTING", dps=PICK_DPS):
+            return False
+        hr = h.copy()
+        hr[4] = roll
+        if abs(float(h[4] - roll)) > math.radians(2.0) and not self.move_to(hr, "MOVING", dps=LONG_EE_ROLL_DPS):
+            return False
+        across, f = self._line(self.arm_q(), np.array([tool[0], tool[1], z_c]), axis, roll, (4.0, 8.0, 15.0))
+        log.info("unload: up %.0f cm, wrist tilted %.0f deg, raised to %.0f cm, turned to %+.0f deg, across %.0f%% "
+                 "of the way at %.0f cm", UNLOAD_UP_M * 100, UNLOAD_TILT_DEG,
+                 kin.tool_point(hr, mm)[2] * 100, math.degrees(roll), f * 100, z_c * 100)
+        if f < UNLOAD_ACROSS_MIN:
+            self.say(f"NOT placing: no straight way across to the table from up here ({f:.0%} solved): holding "
+                     "the box where it is", 1e9)
+            return False
+        if across and not self.move_path([(0.0, x) for x in across], "MOVING", DESCEND_MPS):
+            return False
+        return self.move_to(path[0][1], "MOVING", dps=20.0)
+
+    def out_over(self, q_over):
+        """Unload's reach out over the table: q_over's arm with the wrist roll it has now, so the
+        turn to q_over's roll is made out there, away from the body. Where that hangs the effector
+        lower than q_over does (the plate is 66 mm off the roll axis), the roll nearest it that
+        doesn't, toward q_over's: never lower over the table than the planned hover."""
+        now, goal = float(self.arm_q()[4]), float(q_over[4])
+        floor = float(self.effector_points(q_over)[:, 2].min()) - 0.005
+        n = max(1, int(abs(goal - now) / math.radians(5.0)))
+        for k in range(n + 1):
+            r = now + (goal - now) * k / n
+            x = np.array([*q_over[:4], r])
+            if float(self.effector_points(x)[:, 2].min()) >= floor and self.clear_of_body(x):
+                log.info("unload: out over the table with the wrist at %+.0f deg, turned to %+.0f there",
+                         math.degrees(r), math.degrees(goal))
+                return x
+        return np.asarray(q_over, float)
+
+    def table_points(self, aim):
+        """The head on `aim` (arm frame), one depth frame -> (its points in the arm frame, the
+        table's height: the commonest 1 cm from 15 cm under the table pose's magnet to 5 cm over),
+        or None (no camera, no depth, under 100 points there). The head goes back."""
+        st, kin, mm = self.st, self.kin, self.hc.magnet_m
+        tz = float(kin.tool_point(st["table_q"], mm)[2])
+        back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
+        if self.cam is None or not self.move_head(*self.aim_head_at(np.asarray(aim, float))):
+            return None
+        try:
+            self.clock.sleep(0.5)   # the frames from mid-turn carry the old head angle
+            fr = self.cam.latest()
+        finally:
+            self.move_head(*back)
+        if fr is None or fr.get("depth") is None or fr.get("head_deg") is None:
+            return None
+        d, K = np.asarray(fr["depth"], float), np.asarray(fr["K"], float)
+        vs, us = np.mgrid[0:d.shape[0]:4, 0:d.shape[1]:4]
+        z = d[vs, us]
+        ok = (z > 0.1) & (z < 2.0)
+        u, v, z = us[ok], vs[ok], z[ok]
+        T = self.hc.matrix(*fr["head_deg"])
+        P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
+        band = P[(P[:, 2] > tz - 0.15) & (P[:, 2] < tz + 0.05) & (P[:, 0] > 0.10)]
+        if len(band) < 100:
+            log.info("table: %d points at table height in view", len(band))
+            return None
+        cnt, edges = np.histogram(band[:, 2], bins=np.arange(tz - 0.15, tz + 0.05 + 1e-9, 0.01))
+        k = int(np.argmax(cnt))
+        return P, float(np.median(band[(band[:, 2] >= edges[k] - 0.01) & (band[:, 2] < edges[k + 1] + 0.01), 2]))
+
+    def table_align(self):
+        """Square up to the table and bring its near edge table_edge_cm ahead of the arm's base,
+        as when the table pose was taught (asked for 2026-12-12: unloads went wrong with the robot
+        off the table). The arm at rest, magnet off. -> False only when the base stopped (aborted);
+        an edge it can't see leaves the robot where it is, said."""
+        cfg, st = self.cfg, self.st
+        want = cfg.table_edge_cm / 100.0
+        for k in range(TABLE_ALIGN_TRIES):
+            got = self.table_points([want + 0.08, 0.0, float(self.kin.tool_point(st["table_q"], self.hc.magnet_m)[2]) - 0.05])
+            if got is None:
+                self.say("table align: can't see the table: unloading from here", 8.0)
+                return True
+            P, level = got
+            on = P[(np.abs(P[:, 2] - level) < TABLE_LEVEL_M) & (np.abs(P[:, 1]) < TABLE_EDGE_HALF_M) & (P[:, 0] > 0.10)]
+            ys, xs = [], []
+            for y0 in np.arange(-TABLE_EDGE_HALF_M, TABLE_EDGE_HALF_M, TABLE_EDGE_BIN_M):
+                b = on[(on[:, 1] >= y0) & (on[:, 1] < y0 + TABLE_EDGE_BIN_M), 0]
+                if len(b) >= 5:
+                    ys.append(y0 + TABLE_EDGE_BIN_M / 2)
+                    xs.append(float(np.percentile(b, 3)))
+            if len(ys) < 6:
+                self.say(f"table align: the table's edge isn't in view ({len(ys)} strips): unloading from here", 8.0)
+                return True
+            ys, xs = np.array(ys), np.array(xs)
+            fit = np.polyfit(ys, xs, 1)
+            for _ in range(2):   # drop strips off the line (a box, a leg): refit
+                keep = np.abs(np.polyval(fit, ys) - xs) < 0.02
+                if keep.sum() >= 6:
+                    fit = np.polyfit(ys[keep], xs[keep], 1)
+            slope, x0 = float(fit[0]), float(fit[1])
+            turn = math.degrees(math.atan(slope))   # the edge receding to the left: turn left
+            dx = x0 * math.cos(math.atan(slope)) - want
+            log.info("table align: table %.1f cm up, edge %.1f cm ahead at %+.1f deg (%d strips); want %.0f cm: "
+                     "turn %+.1f deg, %+.1f cm forward", level * 100, x0 * 100, turn, len(ys), want * 100, turn, dx * 100)
+            if abs(dx) <= TABLE_ALIGN_TOL_M and abs(turn) <= TABLE_ALIGN_TOL_DEG:
+                self.say(f"table align: lined up, edge {x0 * 100:.0f} cm ahead, square", 8.0)
+                return True
+            if abs(dx) > TABLE_ALIGN_MAX_M:
+                self.say(f"table align: the table's edge reads {x0 * 100:.0f} cm ahead, too far to trust: "
+                         "unloading from here", 8.0)
+                return True
+            if not self.drive_xy(dx, 0.0, turn if abs(turn) > TABLE_ALIGN_TOL_DEG else 0.0):
+                return False
+        return True
+
+    def table_free_shift(self):
+        """Before an Unload onto the taught table pose: the head on where its box would land, depth
+        read at "here" and table_spot_shift_cm left and right of it. -> the first free one's
+        sideways shift (m, + left: the base strafes that far), None when none is, 0.0 when it
+        can't tell (no camera, no depth, too few table points): the taught pose, as before."""
+        st, cfg, kin, mm = self.st, self.cfg, self.kin, self.hc.magnet_m
+        q = st["table_q"]
+        tool = kin.tool_point(q, mm)
+        ax = kin.flange(q)[:3, 2]
+        fwd = -ax[:2] / max(1e-6, float(np.linalg.norm(ax[:2])))   # the plate faces the box
+        centre = tool[:2] + fwd * TABLE_BOX_AHEAD_M
+        sh = cfg.table_spot_shift_cm / 100.0
+        back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
+        aim = self.aim_head_at(np.array([*centre, tool[2] - 0.05]))
+        if self.cam is None or not self.move_head(*aim):
+            return 0.0
+        try:
+            # a frame whose head angle is the aim's: 0.5 s after the head swung over from the basket
+            # one still carried the basket's, every spot "unseen" (2026-12-12)
+            # A frame's head_deg is the head's LAST READING (RosCamera): read it here, or a frame of
+            # the table carried the basket's angle and every spot read "unseen" (2026-12-12)
+            self.clock.sleep(0.5)
+            self.head_now()
+            fr = self.cam.latest()
+            t_end = self.clock.monotonic() + 3.0
+            while (fr is None or fr.get("head_deg") is None
+                   or max(abs(fr["head_deg"][0] - aim[0]), abs(fr["head_deg"][1] - aim[1])) > 3.0) \
+                    and self.clock.monotonic() < t_end:
+                self.clock.sleep(0.2)
+                self.head_now()
+                fr = self.cam.latest()
+        finally:
+            self.move_head(*back)
+        # The spots this Unload all has filled (offsets from where it started, cleared after 10 min
+        # idle): a blind look takes the next of here / left / right from them instead. The second
+        # look of a two-box run saw only 90 points at 6 cm, every spot "unseen", twice (2026-12-12)
+        now = self.clock.monotonic()
+        if now - getattr(self, "_table_t", -1e9) > 600.0:
+            self._table_used, self._table_off = [], 0.0
+        self._table_t = now
+
+        def by_memory(why):
+            for o in (0.0, sh, -sh):
+                if all(abs(o - u) > 0.03 for u in self._table_used):
+                    log.info("table spots: %s: by this run's own placements %s the next is %+.0f cm",
+                             why, [round(u * 100) for u in self._table_used], o * 100)
+                    return o - self._table_off
+            return None
+        if fr is None or fr.get("depth") is None or fr.get("head_deg") is None:
+            return by_memory("no depth frame")
+        d, K = np.asarray(fr["depth"], float), np.asarray(fr["K"], float)
+        vs, us = np.mgrid[0:d.shape[0]:4, 0:d.shape[1]:4]
+        z = d[vs, us]
+        ok = (z > 0.1) & (z < 1.5)
+        u, v, z = us[ok], vs[ok], z[ok]
+        T = self.hc.matrix(*fr["head_deg"])
+        P = (T[:3, :3] @ np.vstack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])).T + T[:3, 3]
+        win = P[(np.abs(P[:, 0] - centre[0]) < 0.16) & (np.abs(P[:, 1] - centre[1]) < sh + TABLE_RING_M[1] + 0.02)
+                & (P[:, 2] > tool[2] - 0.25) & (P[:, 2] < tool[2] + 0.05)]
+        log.info("table spots: frame head %s (aimed %.0f/%.0f), %d points, heights %s cm, %d in the window",
+                 [round(float(x)) for x in fr["head_deg"]], aim[0], aim[1], len(P),
+                 np.round(np.percentile(P[:, 2], [5, 50, 95]) * 100, 1) if len(P) else [], len(win))
+        if len(win) < 100:
+            return by_memory(f"{len(win)} table points in view")
+        # the table: the commonest 1 cm of height in that window (its biggest flat surface). The
+        # 20th percentile of a deeper window read 9.3 cm with the table ~18 up, the floor or the
+        # robot's front in it, and every spot "taken" (2026-12-12)
+        # the table under the box tops: a box placed last time is a flat top at about tool[2], and
+        # read as the table it let every spot through (table 20.3 cm, the real one 12.4, 2026-12-12)
+        cnt, edges = np.histogram(win[:, 2], bins=np.arange(tool[2] - 0.15, tool[2] - 0.04 + 1e-9, 0.01))
+        k = int(np.argmax(cnt))
+        near = win[(win[:, 2] >= edges[k] - 0.01) & (win[:, 2] < edges[k + 1] + 0.01), 2]
+        table = float(np.median(near))
+        log.info("table spots: heights (cm, points): %s", ", ".join(
+            f"{(edges[i] + 0.005) * 100:.0f}:{c}" for i, c in enumerate(cnt) if c))
+        words, free = [], None
+        for dy, name in ((0.0, "here"), (sh, "left"), (-sh, "right")):
+            dd = np.linalg.norm(win[:, :2] - (centre + [0.0, dy]), axis=1)
+            h, ring = win[dd < TABLE_SPOT_R_M, 2], win[(dd > TABLE_RING_M[0]) & (dd < TABLE_RING_M[1]), 2]
+            if len(h) < 30 or len(ring) < 30:
+                words.append(f"{name} unseen ({len(h)}, {len(ring)} points)")
+                continue
+            # never under the view's commonest height: the ring dips off the table's edge (7.8 cm
+            # against a 12.2 cm table read every spot taken, 2026-12-12)
+            ref = max(float(np.percentile(ring, 20)), table)
+            up = float(np.mean(h - ref > TABLE_UP_M))
+            state = "taken" if up > TABLE_TAKEN_FRAC else "free"
+            words.append(f"{name} {state} ({up:.0%} up, table {ref * 100:.1f} cm)")
+            if state == "free" and free is None:
+                free = dy   # what the camera sees is from where the robot is now
+        log.info("table spots: table %.1f cm up; %s", table * 100, ", ".join(words))
+        if free is None and all(w.split(" ")[1] == "unseen" for w in words):
+            return by_memory("every spot unseen")
+        return free
 
     def look_in_basket(self, q_pl):
         """Not handeye's (place_look): with the package lifted, the arm is out over the pick, clear
@@ -2317,7 +3070,7 @@ class PickCore:
         deep = self.basket_depth(fr, tool)
         self.st["spots_depth"] = deep
         for k, (frac, top) in enumerate(deep or ()):
-            if frac is not None and frac > PLACE_DEPTH_FRAC:
+            if (frac is not None and frac > PLACE_DEPTH_FRAC) or (top is not None and top > PLACE_DEPTH_TOP_M):
                 taken.add(k)
         log.info("place: looked in the basket: %d marker sightings; depth %s; spot(s) %s taken", len(pts),
                  "none" if deep is None else ", ".join(
@@ -2846,7 +3599,10 @@ class PickCore:
         solves down to h_rel over `spot` with the place pose's tilt, highest first; None."""
         kin, mm = self.kin, self.hc.magnet_m
         for h in PLACE_ABOVE_CANDS_M:
-            pts, seed = [], [q_seed]
+            # the first height from the usual seeds too, not only the pose over the place pose: spot
+            # 2 is 21 cm from there, and seeded from it alone never solved though it is in reach
+            # (arm_end_v9; box 10 was stacked on box 6 in spot 1 instead, 2026-12-12)
+            pts, seed = [], [q_seed] + list(self.seeds)
             for hh in np.arange(h_rel, h + 1e-9, 0.01):
                 r = self._ik(kin, spot + [0, 0, hh], seed, lo_f, hi_f, mm, float(q_pl[4]), tilt_tol_deg=3.0, axis=axis)
                 if r is None:
@@ -3244,8 +4000,16 @@ class PickCore:
             queued = tuple(i for i in left if st["boxes"].get(i) == "next")
             if not queued:
                 queued = self.quick_look(left)
-                if not queued:
+            if not queued:
+                # a full head sweep for the rest: one in view at the start meant no sweep then, and
+                # the other box, never seen, ended the run after one (twice, 2026-12-12)
+                st["state"], st["plan"], st["visible"] = "lock", None, {}
+                self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
+                self.head_goal = self.head_now()
+                if not self.find_marker(search=True) or self.abort.is_set():
+                    log.info("pick: placed %s; no other box found in a sweep", ", ".join(map(str, done)))
                     break
+                queued = (self.marker_id,)
             self.say(f"placed marker {done[-1]}; next: marker {', '.join(map(str, queued))}", 8.0)
             self.find_ids, self.marker_id = (queued if len(queued) > 1 else None), queued[0]
             st["state"], st["plan"], st["visible"] = "lock", None, {}
@@ -3440,6 +4204,46 @@ class PickCore:
             _FILLED_SPOTS.clear()
         # the table first, the arm at rest and nothing held: a refusal leaves the box in the body
         drop = look is not None
+        st["table_dy"] = 0.0
+        if getattr(self, "_need_box", False) and not drop:
+            # a later box of an Unload all with no cargo list: one in the basket first, or the
+            # table look strafed 30 cm for a box that wasn't there (2026-12-12)
+            self._need_box = False
+            if st["place_q"] is not None and self.cam is not None:
+                pb = self.kin.tool_point(st["place_q"], self.hc.magnet_m)
+                self.move_head(*self.aim_head_at(np.array([pb[0], pb[1], pb[2] - 0.05])))
+            if not self.find_marker(search=False):
+                log.info("unload: no more boxes in the basket")
+                return "failed"
+        if (not drop and cfg.unload_target == "table_q" and (cfg.table_spot_shift_cm or cfg.table_align)
+                and st["table_q"] is not None
+                and getattr(self.base, "move_xy", None) is not None):
+            if not st["arm_held"]:
+                self.hold(True)
+            if st["rest_q"] is not None and np.max(np.abs(self.arm_q() - st["rest_q"])) > math.radians(3) \
+                    and not self.go_rest():
+                return "failed"
+            if cfg.table_align and not self.table_align():
+                return "aborted" if self.abort.is_set() else "failed"
+            dy = self.table_free_shift()
+            if dy is None:
+                self.say(f"NOT unloading: the table is taken here and {cfg.table_spot_shift_cm:.0f} cm either side: "
+                         "move the robot along the table, or clear it", 20.0)
+                return "failed"
+            st["table_dy"] = 0.0
+            if dy:
+                # there now, the arm at rest and nothing held (asked for 2026-12-12: camera picks
+                # the spot, then the base shifts sideways)
+                log.info("unload: base %+.0f cm left to the free table spot", dy * 100)
+                if not self.drive_xy(0.0, dy):
+                    return "aborted" if self.abort.is_set() else "failed"
+                self._table_off = getattr(self, "_table_off", 0.0) + dy
+            self._table_spot = getattr(self, "_table_off", 0.0)
+        if not drop and st["place_q"] is not None and self.cam is not None:
+            # the head into the basket first, wherever it was left: an earlier run's head on the
+            # table (track_box) looked for box 10 there, unseen from all three looks (2026-12-12)
+            pb = self.kin.tool_point(st["place_q"], self.hc.magnet_m)
+            self.move_head(*self.aim_head_at(np.array([pb[0], pb[1], pb[2] - 0.05])))
         if cfg.unload_target == "free_spot" or drop:
             if not st["arm_held"]:
                 self.hold(True)
@@ -3485,7 +4289,9 @@ class PickCore:
         todo = [e["id"] for e in reversed(_CARGO)][:most]
         out = []
         for mid in (todo or [None] * most):
+            self._need_box = bool(out) and mid is None
             r = self.unload(mid)
+            self._need_box = False
             if r != "placed":
                 if r == "failed" and out and not todo:   # nothing more to find in the body
                     break

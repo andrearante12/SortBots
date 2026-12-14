@@ -84,6 +84,12 @@ class LocTracker:
         table it should unload onto (2026-12-07)."""
         return self.saw_localizing and self.matched_at is None
 
+    def waits_for_match(self) -> bool:
+        """A localize run that hasn't matched the saved map yet: task_manager starts no task.
+        One started anyway drove to where the robot THOUGHT B was, 0.8 m and 51 deg off the
+        table it should unload onto (2026-12-07)."""
+        return self.saw_localizing and self.matched_at is None
+
     def status(self, now: float) -> dict:
         if self.info_at is None or now - self.info_at > INFO_TTL_S:
             return {"state": "no_slam"}

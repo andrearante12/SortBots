@@ -431,6 +431,209 @@ its own TF listener and DDS participant, where one composed container would do.
 - cuVSLAM on the D435: the default, but benched offline only (above). Compare against Odometry → CPU in the launch form.
 - Mesh radios (see [Fleet comms](commsim.md)).
 
+## The fleet hub: one page for every robot
+
+**http://nucbox.tail0d28f9.ts.net:8081/** shows every real robot in one operator view.
+- **What runs where:** `scripts/hub.sh` runs `serve.py --hub`, as a systemd user service on
+  `nucbox`. Each robot still runs its own stack and console. The robots are
+  `configs/consoles.yaml`'s real entries that name a `robot:`.
+- **How the page connects:** it opens one rosbridge connection per robot (that console's
+  host, port 9090).
+  - A robot's `/<id>/…` topics go to its own connection.
+  - Global topics (`/tf`, `/map_anchors`, `/map`, `/fleet/*`) are subscribed on every
+    connection, and published only on the first.
+  - `/map`: each robot runs its own `map_merge`, so the page draws the selected robot's
+    (else the first robot's).
+- **Cameras:** frames come through the hub's `/api/snapshot`, which asks that robot's own
+  console.
+- **Only what the page asks for crosses the network,** so robot DDS traffic stays on each
+  Jetson (localhost-only discovery is unchanged).
+- **Still on each robot's own console:** scenarios, maps and power off. The hub has no
+  control API and refuses power off.
+- **The browser needs the tailnet,** since it connects to the robots' rosbridges directly.
+
+```bash
+scripts/hub.sh install      # on nucbox: systemd --user service (linger is on there)
+scripts/hub.sh status | logs | stop
+```
+
+**rosbridge never replays a latched `/tf_static` to a page that connects later** (probed
+2026-12-06), whether or not transient-local durability is asked for. A robot whose fixed TF
+links reach the page only that way shows offline on the hub. That's why `map_merge.py` repeats
+its anchors on `/map_anchors`. The support robot's `nodes/static_tf.py` does the same, and
+publishes `/tf_static` once for ROS itself.
+
+## The support robot (Waveshare UGV, `robot_1`)
+
+The second real robot, added 2026-12-03: a Waveshare UGV Rover (6-wheel skid steer) with its
+own Jetson Orin Nano. It is the fleet's **support** robot (`configs/robots.yaml` `role:
+support`): a second real robot for comms tests now, and for multi-robot mapping once it has a
+camera. The XLeRobot above is the **worker**. Each robot runs its own console, and the
+operator view's REAL/SIM menu lists them under Workers and Support (`configs/consoles.yaml`
+`role`).
+
+| | Worker (`robot_0`) | Support (`robot_1`) |
+|---|---|---|
+| Jetson | hostname `jetson-orin` | hostname `orin3`, tailnet `ugv-orin`, user `orin3` |
+| Base | XLeRobot omni, Feetech servos (`drive_base.yaml`) | UGV skid steer, ESP32 driver board (`drive_base_ugv.yaml`) |
+| Sensors | D435 | CSI colour camera (IMX219, CAM0), no depth; the board's IMU (ICM-20948) |
+| Stack | `sortbots_bringup.launch.py` | `sortbots_support.launch.py` (`run_robot.sh --sensors color`) |
+| Boot scenario | `configs/jetson.yaml` (`real_map_fresh`) | `robots.yaml` `autostart: real_support_drive` |
+
+**A second worker, `robot_2` (2026-12-08):** Jetson `worker2` (hostname and tailnet; user
+`orin1`, the name the board had before it joined the fleet), the same build as `robot_0`.
+Docker keeps its images on the NVMe (`/etc/docker/daemon.json` `data-root:
+/ssd/docker-sortbots`), because the SD card has about 8 GB free and the image doesn't fit. The
+rest of `/ssd` belongs to another project. Adding a worker takes a `role: worker`, `hosts:
+[<hostname>]` and `real:` spawn in `configs/robots.yaml`, plus a `robot:` entry in
+`configs/consoles.yaml` for the hub.
+
+**Which robot a Jetson is.** `scripts/jetson.sh console` passes the host's name into the
+container (`SORTBOTS_HOST`), and `webui/session.py` `console_robot()` matches it against
+`robots.yaml` `hosts:`. `SORTBOTS_ROBOT_ID=robot_1` on the host overrides it. An unknown host
+is `robot_0`, the worker, as before there were two. A robot's console lists only itself, only
+offers scenarios with its role, and starts every real run as its own robot id, whatever
+the scenario file says.
+
+**Scenarios:**
+- `real_support_drive` is the boot scenario: the base on `/robot_1/cmd_vel`, wheel odometry
+  as the pose, the IMU on `/robot_1/imu`.
+- `real_support_comms` adds the mesh heartbeat and the task auction. It bids from wheel
+  odometry, and nothing drives a task it wins. Start the relay first:
+  `scripts/jetson.sh bridge start BUNDLE`.
+
+There is no map or Nav2 without a depth camera. The pad drives it, and its strafe is ignored.
+
+**The camera** (`robots.yaml` `camera: csi`) is a Waveshare IMX219 on a CSI ribbon, in CAM0.
+
+- **Enabling it (done once on this Jetson):** the jetson-io overlay `Camera IMX219-A`:
+  `sudo /opt/nvidia/jetson-io/config-by-hardware.py -n 2="Camera IMX219-A"`, then a reboot.
+  That gives `/dev/video0`, and the kernel logs `imx219 9-0010 bound`.
+- **Power it off before (re)seating the ribbon,** with the contacts facing down. A reversed
+  cable stopped the Jetson coming back on the network.
+- **Why it runs on the host:** the camera needs NVIDIA's Argus, which the container
+  doesn't have. `scripts/jetson.sh cam start` captures 1640×1232 and serves 640×480 JPEG
+  at 15 fps on `127.0.0.1:7330`. `jetson.sh console` starts it on the support robot.
+- **The ROS side:** `nodes/csi_camera.py` (`sensors: color`) republishes it as
+  `/robot_1/camera/rgb`, `/rgb/compressed` and `camera_info`, so the operator view's camera
+  tile works unchanged.
+- **Intrinsics are nominal:** colour only, so it's a drive view, not a mapping input.
+- **The video server follows this robot:** the console's `web_video_server` and its
+  watchdog run whenever the robot has a camera, and the watchdog probes this robot's
+  topic, not `robot_0`'s.
+- **A support robot with no camera skips both.** The watchdog probing a topic nobody
+  published SIGKILLed the server every 25 s, and the leaked Fast DDS participants broke
+  discovery (2026-12-04).
+
+**Mapping from one camera (prototype, `real_support_map`).** The UGV has no depth camera.
+It gets a grid from estimated depth instead, so it can map alongside the worker:
+
+```
+CSI camera ─ jetson.sh cam ─► csi_camera.py ─► /robot_1/camera/rgb(/compressed)
+                                                  │
+           dynamic_seg_server.py (host TensorRT) ◄┤ mono_depth.py: Depth Anything V2 Small,
+                                                  │ metric indoor; scaled from the floor;
+                                                  ▼ clipped to 0.3–3 m
+                                       /robot_1/camera/depth ─► RTAB-Map ─► /robot_1/map ─► map_merge ─► /map
+wheels + gyro (ugv_base.py) ─► TF odom → base_link ─────────────────┘
+```
+
+- **Motion comes from the wheels and gyro, never from the estimated depth.** Visual
+  odometry on estimated depth drifts. RTAB-Map uses the depth only for the grid and to
+  check its loop closures.
+- **Scale comes from the floor.** The network's metres have the right shape but an unknown
+  scale per frame. The first test frame put a person about 1.5 m away at 2.8 m. The camera
+  sits at a known height (`configs/mono_depth.yaml` `mount.z`), so the floor's apparent height
+  in the lower rows rescales each frame. A frame whose lower rows aren't floor keeps the last
+  good scale. `/robot_1/mono_depth/status` shows the scale in use, whether the floor was
+  seen, the fps and the latency.
+- **Range is clipped to 3 m,** because the estimate's error grows with distance.
+  `sortbots_support.launch.py` `MONO_GRID_ARGS` matches it on RTAB-Map's side. Expect walls
+  and large furniture, not thin legs or shiny floors.
+
+Setup, once per Jetson:
+1. **Export the model.** `scripts/dynamic_seg_models.sh depth` exports `models/mono_depth.onnx`
+   on any machine with `uv`.
+2. **Build the engine on the robot.** `scripts/dynamic_seg_models.sh engines` builds
+   `mono_depth.engine` there. `jetson.sh console` then starts the engine server for it.
+3. **Measure the camera mount.** Fill in `mount`: height above the floor, forward offset,
+   and downward tilt. The floor scale depends on the height.
+4. **Calibrate.** In `jetson.sh shell`, run `python3 scripts/calibrate_camera.py` with a
+   printed 9×6 inner-corner checkerboard. It writes
+   `configs/calibration/ugv_imx219_640x480.yaml`, which `csi_camera.py` and `mono_depth.py`
+   load. Commit it.
+
+Not yet verified on the robot:
+- the depth fps on the Orin
+- the floor scale on real frames
+- the grid against a tape-measured room
+
+Merging with the worker's grid needs the two robots' grids in one place: the workstation,
+from known start poses (see the commsim and SLAM offload sections).
+
+**The base** (`nodes/ugv_base.py`, picked by `base_driver.py` from the config's `type`):
+
+- **Port:** the driver board is on its own USB port, a CH343 at `/dev/ttyACM0` (by-id in
+  the config). It is *not* the `/dev/ttyTHS0` UART that Waveshare's docs name.
+- **Protocol:** newline JSON at 115200. The driver sends `{"T":13,"X":m/s,"Z":rad/s}` and
+  reads the `T:1001` feedback stream: wheel speeds, wheel distances, IMU and `v`.
+- **The port stays open:** opening it resets the ESP32, even with RTS/DTR held low, so
+  the driver holds it for its whole life. The board boots in about 3 s.
+- **Two deadmen:** the driver's own, and the firmware's (`{"T":136,"cmd":500}`, so a
+  killed driver still stops the motors within 0.5 s).
+- **Heading from the gyro:** skid steer slips in every turn, so the wheels give the
+  distance and the gyro the heading (`yaw_source: imu`). Not yet checked with the robot the
+  right way up: turn it left and see that `base_status` odom.yaw goes up.
+- **No battery state:** `v` read 5.2 V on a charging 3S pack and stayed there while the
+  motors drove, so it isn't the pack voltage. It shows as `board_v` only.
+
+**The ESP32 firmware.** The board runs Waveshare's `ugv_base_ros` v0.93 (commit `c515dda`),
+rebuilt 2026-12-03 with the SparkFun ICM-20948 library's `ICM_20948_USE_DMP` defined.
+
+- **Why the rebuild:** without that define, the firmware's only IMU path (the DMP) isn't
+  compiled in, and every IMU field reads 0 (`Enable DMP failed!` at boot).
+- **Waveshare's own build has the bug:** their prebuilt v0.93 binary has it too. Its app
+  contains no DMP image.
+- **What was flashed:** only `app0` (0x10000). The settings filesystem (wifi, robot type)
+  was kept.
+- **Wifi:** set to AP-only (`UGV` hotspot), so the board no longer spends ~20 s each boot
+  joining a network.
+- **Undo:** the full original flash is on the Jetson at `~/esp32fw/backup_full_4MB.bin`.
+  `esptool write-flash 0` on it restores the board exactly.
+
+To rebuild, use arduino-cli with esp32 core 2.0.11 (the ESP-IDF 4.4.5 the old build used)
+and these libraries, pinned to about May 2024:
+- ArduinoJson 6.21.5
+- Adafruit SSD1306 2.5.10 and GFX 1.11.9
+- INA219_WE 1.3.8
+- ESP32Encoder 0.10.2
+- PID_v2
+- SimpleKalmanFilter
+- SparkFun ICM-20948 1.2.13, with line 29 of `util/ICM_20948_C.h` uncommented
+- the repo's `SCServo` folder
+
+Then flash `app0` only:
+
+```bash
+esptool --port /dev/ttyACM0 --baud 460800 write-flash 0x10000 ROS_Driver.ino.bin
+```
+
+**Its Jetson.** It runs a previous owner's JetPack R36.4.7 image, booting from SD with a 1 TB
+NVMe at `/ssd`, which also holds Docker's `data-root`. The repo is at `/ssd/SortBots`, because
+the SD card is nearly full. Leave the `c3test` account and the `mosaic*` images alone: they
+belong to the previous owner. Setup is the worker's, as above:
+
+1. `scripts/jetson.sh build`.
+2. Tailscale, with `--hostname=ugv-orin`.
+3. A working wifi profile (`1800Oak_WiFi` and `eduroam` are saved).
+4. `sudo scripts/jetson_host_setup.sh eduroam`.
+
+Lost its password? Use the recovery initrd from the laptop:
+1. Put a jumper on FC REC.
+2. Boot it with `l4t_initrd_flash.sh --initrd jetson-orin-nano-devkit-super mmcblk0p1`.
+3. Log in with `ssh root@fc00:1:1::2`.
+4. Mount `mmcblk0p1` and run `chroot ... passwd orin3`.
+
 ## The arm, pick and place, and the Robot view on the Jetson
 
 Everything in `docs/drive.md` and `docs/head_camera.md` runs on the Jetson as it does on the

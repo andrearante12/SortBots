@@ -1,0 +1,26 @@
+# Offline, scripts/calibrate_camera.py --video on a 2-min recorded clip: hand-held 8x8 wooden
+# chessboard (41.08 mm squares) covering 20-75% of the height, 16-82% of the width. RMS
+# stays ~1.4 px with the worst views dropped or with rational/fisheye models: corner noise
+# of a hand-held board at 640x480, not the lens model. fx ~294 = ~95 deg wide, low distortion.
+# Good enough for the mono-depth prototype; a flat printed board in good light would do better.
+# scripts/calibrate_camera.py, 2026-12-06: 80 views, RMS 1.382 px
+image_width: 640
+image_height: 480
+camera_name: ugv_imx219
+camera_matrix:
+  rows: 3
+  cols: 3
+  data: [294.427941, 0.000000, 312.887362, 0.000000, 292.363681, 239.129589, 0.000000, 0.000000, 1.000000]
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data: [-0.051720, 0.073614, 0.002446, -0.001126, -0.039066]
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data: [1.000000, 0.000000, 0.000000, 0.000000, 1.000000, 0.000000, 0.000000, 0.000000, 1.000000]
+projection_matrix:
+  rows: 3
+  cols: 4
+  data: [294.427941, 0.000000, 312.887362, 0.000000, 0.000000, 292.363681, 239.129589, 0.000000, 0.000000, 0.000000, 1.000000, 0.000000]

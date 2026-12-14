@@ -136,17 +136,53 @@
 
   // -- rosbridge --------------------------------------------------------------
 
-  const ros = new ROSLIB.Ros({ url: ROSBRIDGE_URL });
-  ros.on("connection", () => { $("#link-down").hidden = true; outage.ros(true); });
-  ros.on("close", () => {
-    $("#link-down").hidden = false;
-    outage.ros(false);
-    setTimeout(() => ros.connect(ROSBRIDGE_URL), 2000);
-  });
-  ros.on("error", (e) => { $("#link-down").hidden = false; console.error("rosbridge error", e); });
-
-  const topic = (name, messageType, extra) =>
-    new ROSLIB.Topic({ ros, name, messageType, reconnect_on_close: true, ...extra });
+  // The fleet hub (serve.py --hub, webui/hub.py, 2026-12-06) sets window.__sortbotsHub before
+  // this script: one page for every real robot, each robot keeping its own stack and its own
+  // rosbridge. The page opens one connection per robot. A robot's /<id>/... topics go to that
+  // robot's connection; a global topic (/tf, /map_anchors, /map, /fleet/*) is subscribed on
+  // every connection, since each robot publishes its own frames, and published on the first
+  // only, so a request isn't sent once per robot. Off the hub: one connection, as before.
+  const HUB = window.__sortbotsHub && Array.isArray(window.__sortbotsHub.robots) && window.__sortbotsHub.robots.length
+    ? window.__sortbotsHub : null;
+  const ROBOT_TOPIC = /^\/(robot_[A-Za-z0-9_]+)\//;
+  const connUp = new Map();
+  function linkChanged() {
+    const any = [...connUp.values()].some(Boolean);   // the hub: down only when every robot is
+    $("#link-down").hidden = any;
+    outage.ros(any);
+    if (HUB) renderFleet();   // a robot's card turns "connected" or "offline" with its own link
+  }
+  function openRos(url, key) {
+    const r = new ROSLIB.Ros({ url });
+    r.on("connection", () => { connUp.set(key, true); linkChanged(); });
+    r.on("close", () => {
+      connUp.set(key, false);
+      linkChanged();
+      setTimeout(() => r.connect(url), 2000);
+    });
+    r.on("error", (e) => { if (!HUB) $("#link-down").hidden = false; console.error(`rosbridge error (${key})`, e); });
+    return r;
+  }
+  const conns = new Map(); // robot id -> its rosbridge (hub only)
+  if (HUB) for (const r of HUB.robots) conns.set(r.id, openRos(r.rosbridge, r.id));
+  const ros = HUB ? conns.values().next().value : openRos(ROSBRIDGE_URL, "local");
+  const rosFor = (name) => { const m = HUB && ROBOT_TOPIC.exec(name || ""); return (m && conns.get(m[1])) || ros; };
+  function fanTopic(name, messageType, extra) {
+    const parts = [...conns].map(([id, r]) => ({ id, t: new ROSLIB.Topic({ ros: r, name, messageType, reconnect_on_close: true, ...extra }) }));
+    return {
+      name,
+      subscribe(cb) { for (const p of parts) p.t.subscribe((msg) => cb(msg, p.id)); },
+      unsubscribe() { for (const p of parts) p.t.unsubscribe(); },
+      advertise() { if (parts[0]) parts[0].t.advertise(); },
+      publish(m) { if (parts[0]) parts[0].t.publish(m); },
+    };
+  }
+  const topic = (name, messageType, extra) => (HUB && !ROBOT_TOPIC.test(name)
+    ? fanTopic(name, messageType, extra)
+    : new ROSLIB.Topic({ ros: rosFor(name), name, messageType, reconnect_on_close: true, ...extra }));
+  // The hub gets a /map from every robot (each runs its own map_merge): it draws the selected
+  // robot's, else the first robot's, rather than flick between them.
+  const mapFromHere = (from) => !HUB || !from || from === (selected && conns.has(selected) ? selected : conns.keys().next().value);
   const publishers = new Map();
   function publish(name, messageType, msg) {
     if (!publishers.has(name)) publishers.set(name, topic(name, messageType));
@@ -243,7 +279,7 @@
   systemDark.addEventListener("change", applyTheme); // only matters while nothing is pinned
 
   let lastMap = null;
-  topic("/map", "nav_msgs/OccupancyGrid").subscribe((msg) => { lastMap = msg; handleMap(msg); });
+  topic("/map", "nav_msgs/OccupancyGrid").subscribe((msg, from) => { if (!mapFromHere(from)) return; lastMap = msg; handleMap(msg); });
   function handleMap(msg) {
     const { width: w, height: h, resolution: res, origin } = msg.info;
     if (!w || !h) return;
@@ -957,6 +993,38 @@
 
   const online = (r) => !!r.pose && performance.now() - r.linkAt < ONLINE_TTL_MS;
 
+  // Connected but not running (2026-12-08): worker2's node was up (rosbridge, console) while its
+  // stack had failed for want of a D435, and the card read "Offline · Waiting for the robot",
+  // the same as a robot that's switched off. A robot whose rosbridge answers is "connected":
+  // its card stays greyed, with what its console says about the stack in a warning box.
+  const linked = (r) => connUp.get(HUB ? r.id : "local") === true;
+  const consoleOf = new Map(); // hub: robot id -> {session} | {down: true}, from its console
+  const CONSOLE_POLL_MS = 5000;
+  async function pollConsoles() {
+    await Promise.all(HUB.robots.map(async (hr) => {
+      try {
+        const res = await fetch(`/api/session?robot=${encodeURIComponent(hr.id)}`, { cache: "no-store" });
+        consoleOf.set(hr.id, res.ok ? { session: await res.json() } : { down: true });
+      } catch (e) { consoleOf.set(hr.id, { down: true }); }
+    }));
+    renderFleet();
+    setTimeout(pollConsoles, CONSOLE_POLL_MS);
+  }
+  // [headline, warning box] for a connected robot with no pose. Off the hub there is one robot
+  // and the header's own /api/session poll is its console.
+  function standbyOf(r) {
+    const c = HUB ? consoleOf.get(r.id) : (session ? { session } : null);
+    if (!c) return ["Connected", "Checking its console…"];
+    if (c.down) return ["Console not answering", "Its rosbridge is up but its console doesn't answer, so the hub can't start or read its runs."];
+    const s = c.session, name = s.scenario ? ` (${s.scenario})` : "";
+    if (s.state === "failed" || s.state === "exited")
+      return [`Robot stack ${s.state === "failed" ? "failed" : "stopped"}${name}`, s.reason || s.error || "The run ended; its log is in the Session panel."];
+    if (s.state === "starting") return [`Robot stack starting${name}`, `${s.phase_label || "Starting"}. It comes online once SLAM publishes a pose.`];
+    if (s.state === "running") return ["Waiting for a pose", `The stack${name} is up but hasn't published a pose yet: SLAM may still be starting, or it's lost.`];
+    if (s.state === "stopping") return ["Robot stack stopping", "Shutting its run down."];
+    return ["No robot stack running", "The robot is connected. Start a run for it from the Session panel."];
+  }
+
   function addRobot(id) {
     if (robots.has(id)) return;
     const r = {
@@ -1062,7 +1130,12 @@
       let b;
       try { b = JSON.parse(msg.data); } catch (e) { return; }
       const was = r.base && r.base.state, wasBoard = r.base && r.base.board;
+      const levelsWere = JSON.stringify(r.base && r.base.speed_levels);
       r.base = b; r.baseAt = performance.now();
+      if (JSON.stringify(b.speed_levels) !== levelsWere) {   // this robot's own L1-L3 arrived
+        const pad = cams.get(id) && cams.get(id).el.querySelector(".drive");
+        if (pad && pad.showLevel) pad.showLevel();
+      }
       if ((b.state === "busy" || b.state === "error") && b.state !== was) toast(`${nameOf(id)}: base ${b.state}. ${b.message || ""}`);
       noteBoard(id, "wheel board", wasBoard, b);
     });
@@ -1124,7 +1197,10 @@
   }
 
   function statusOf(r) {
-    if (!online(r)) return { tag: "offline", detail: r.pose ? "Not responding" : "Waiting for the robot" };
+    if (!online(r)) {
+      if (linked(r)) return { tag: "connected", detail: standbyOf(r)[0] };
+      return { tag: "offline", detail: r.pose ? "Not responding" : "Waiting for the robot" };
+    }
     // The fleet's verdict, not ours: its TF is fine but its radio has gone quiet, so
     // the other robots treat it as gone (its tasks lease out to them).
     const fr = fleetOf(r);
@@ -1387,6 +1463,7 @@
     const st = statusOf(r), s = r.task;
     const waiting = r.queueDepth ? ` · ${r.queueDepth} waiting` : "";
     if (st.tag === "offline") return { cls: "off", title: "Offline", sub: st.detail };
+    if (st.tag === "connected") return { cls: "off", title: "Connected", sub: st.detail };
     if (st.tag === "silent") return { cls: "failed", title: "Silent", sub: st.detail };
     if (st.tag === "on a task") {
       const t = s.task ? { id: s.task_id, ...s.task } : tasks.find((x) => x.id === s.task_id) || { id: s.task_id };
@@ -1522,7 +1599,7 @@
       for (const dd of el.querySelectorAll("dd[data-f]")) if (dd.textContent !== f[dd.dataset.f]) dd.textContent = f[dd.dataset.f];
     }
     const rows = list.map((r) => ({ r, st: statusOf(r), isOpen: open.has(r.id), tile: tileOf(r) }));
-    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), explorerUp(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st)])]);
+    const sig = JSON.stringify([fleetUp(), rows.map((x) => [x.r.id, x.st, x.isOpen, x.r.id === selected, online(x.r), explorerUp(x.r), x.tile, x.r.queueDepth, battOf(x.r) == null ? null : Math.round(battOf(x.r)), cargoText(x.r.pick), flagsOf(x.r, x.st), x.st.tag === "connected" ? standbyOf(x.r)[1] : null])]);
     if (sig === lastFleetSig) return;
     lastFleetSig = sig;
     const onlineN = list.filter(online).length;
@@ -1530,9 +1607,10 @@
     $("#fleet").innerHTML = list.length ? rows.map(({ r, st, isOpen, tile }) => {
       const f = isOpen ? factsOf(r) : null, busy = st.tag === "on a task" || r.queueDepth > 0;
       return `
-      <div class="robot ${isOpen ? "sel" : ""} ${r.id === selected ? "active" : ""} ${online(r) ? "" : "offline"}" data-id="${esc(r.id)}" style="--c:${r.color}">
+      <div class="robot ${isOpen ? "sel" : ""} ${r.id === selected ? "active" : ""} ${online(r) ? "" : st.tag === "connected" ? "standby" : "offline"}" data-id="${esc(r.id)}" style="--c:${r.color}">
         <div class="l1" tabindex="0" role="button" aria-expanded="${isOpen}"><span class="sw"></span><span class="name">${esc(nameOf(r.id))}</span>${r.id === selected && open.size > 1 ? `<span class="ctl" title="Map clicks and waypoint sends go to this robot">controls</span>` : ""}${battOf(r) == null ? "" : `<span class="batt ${battOf(r) < LOW_BATTERY_PCT ? "low" : ""}" title="Battery${battOf(r) < LOW_BATTERY_PCT ? ": below the reserve, so it won't bid for new tasks" : ""}">${battOf(r).toFixed(0)}%</span>`}<span class="tag pill ${tile.cls}">${esc(st.tag)}</span></div>
         <div class="l2">${st.tag === "on a task" ? tile.title + (tile.sub ? ` · ${tile.sub}` : "") : esc(st.detail) + (r.queueDepth ? ` · ${r.queueDepth} waiting` : "")}</div>
+        ${st.tag === "connected" ? `<div class="standby-note" role="status">${esc(standbyOf(r)[1])}</div>` : ""}
         ${(() => { const fl = flagsOf(r, st); return fl.length ? `<div class="flags">${fl.map((f) => `<span class="flag ${f.tone}"${f.tip ? ` title="${esc(f.tip)}"` : ""}>${esc(f.text)}</span>`).join("")}</div>` : ""; })()}
         ${cargoText(r.pick) ? `<div class="l3" title="What it carries: the magnet's box, and the basket's (remembered across restarts)">${esc(cargoText(r.pick))}</div>` : ""}
         ${isOpen ? `<div class="more">
@@ -1588,7 +1666,7 @@
           <button type="button" data-jog="wf" data-dir="1" title="Wrist up (hold, or the Z key)">wrist &#8593;</button><button type="button" data-jog="wf" data-dir="-1" title="Wrist down (hold, or the X key)">wrist &#8595;</button>
           <button type="button" data-jog="roll" data-dir="1" title="Wrist roll one way (hold, or the , key). The magnet sits off the roll axis, so it swings round the axis as it turns">roll &#8634;</button><button type="button" data-jog="roll" data-dir="-1" title="Wrist roll the other way (hold, or the . key)">roll &#8635;</button>
           <div class="lv" role="group" aria-label="Arm speed" title="Arm speed (keys 1-4); Space stops the arm"><button type="button" data-lv="0">L1</button><button type="button" data-lv="1">L2</button><button type="button" data-lv="2">L3</button><button type="button" data-lv="3">L4</button></div>
-          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><span class="unl"><button type="button" data-arm-act="unload" aria-haspopup="menu" title="Take packages out of the body onto a free spot of the table the camera sees beside the robot, or the taught table pose if it sees none (the base stays put: drive up to the table first). Pick all, or one box">Unload&#9662;</button><div class="umenu menu" role="menu" hidden></div></span><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="boxes" title="The boxes Pick knows: each one's marker id and where its marker sits from the magnet disc (configs/packages.yaml). Add, edit or delete one">Boxes&#8230;</button><button type="button" data-arm-act="pick_hold" title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" title="Save where the arm is now as the place pose the next Pick uses">Save place</button><div class="hesec"><small>Calibration samples</small><div class="herow"><button type="button" data-arm-act="sample_look" title="Hand-eye sample, step 1: the camera finds the package marker's circle">Look</button><button type="button" data-arm-act="sample_touch" disabled title="Hand-eye sample, step 2: the arm's pose with the magnet on the circle">Touch</button></div><p class="hehint">Look: arm clear of the marker, base, box and head still. Touch: magnet flat and centred on the disc, nothing else moved. Moving the base in between spoils the sample.</p><p class="heout" hidden></p></div></div></details></div>
+          <button type="button" data-arm-act="magnet" title="Magnet on / off">Magnet</button><button type="button" data-arm-act="pick" title="One-button pick and place">Pick</button><button type="button" data-arm-act="cancel" title="Stop the running pick, place, unload or rest: the arm holds where it is and the magnet stays as it is (holding a box, it keeps holding it)">Stop</button><span class="unl"><button type="button" data-arm-act="unload" aria-haspopup="menu" title="Take packages out of the body onto a free spot of the table the camera sees beside the robot, or the taught table pose if it sees none (the base stays put: drive up to the table first). Pick all, or one box">Unload&#9662;</button><div class="umenu menu" role="menu" hidden></div></span><div class="restrow"><button type="button" data-arm-act="rest" title="Back to the rest pose. With the magnet on it lets go first: whatever it holds drops where the hand is">Rest</button><details class="armmore"><summary title="Teach the place and table poses" aria-label="More arm actions">&#8943;</summary><div class="menu"><button type="button" data-arm-act="save_table" title="Save where the arm is now as the table pose Unload puts packages on (Unload with none saved picks and holds: drive it over the table, then this)">Save table</button><button type="button" data-arm-act="boxes" title="The boxes Pick knows: each one's marker id and where its marker sits from the magnet disc (configs/packages.yaml). Add, edit or delete one">Boxes&#8230;</button><button type="button" data-arm-act="pick_hold" title="Pick, then hand the arm back to the pad with the package held (no place): drive it to the new place spot">Pick &amp; hold</button><button type="button" data-arm-act="save_place" title="Save where the arm is now as the place pose the next Pick uses">Save place</button><div class="hesec"><small>Calibration samples</small><div class="herow"><button type="button" data-arm-act="sample_look" title="Hand-eye sample, step 1: the camera finds the package marker's circle">Look</button><button type="button" data-arm-act="sample_touch" disabled title="Hand-eye sample, step 2: the arm's pose with the magnet on the circle">Touch</button></div><p class="hehint">Look: arm clear of the marker, base, box and head still. Touch: magnet flat and centred on the disc, nothing else moved. Moving the base in between spoils the sample.</p><p class="heout" hidden></p></div></div></details></div>
         </div>
       </div>`;
     const perc = document.createElement("div");
@@ -1727,12 +1805,20 @@
   // speed_levels and the Robot view's gamepad. base_driver clamps to the top one whatever is sent.
   // Each page starts at L1, so a stray touch after a reload never starts fast. The sim keeps
   // DRIVE_LINEAR_MPS (its base's URDF limit): the levels are a real-robot thing.
+  // Each robot's own levels win when its base reports them (base_status speed_levels,
+  // 2026-12-06): the UGV support robot is faster than XLeRobot, and its L3 must mean its L3.
   // The turn rates here are asks: base_driver caps every turn at drive_base.yaml's
   // ros.max_turn_dps (20 deg/s, the head camera blurs faster), so the L buttons' titles say 20.
   const DRIVE_LEVELS = [[0.1, 30], [0.2, 60], [0.3, 90]];
+  function levelsOf(id) {
+    const r = robots.get(id), l = r && r.base && r.base.speed_levels;
+    const ok = Array.isArray(l) && l.length >= 3 && l.slice(0, 3).every((p) => Array.isArray(p) && p.length === 2
+      && p.every((v) => Number.isFinite(v) && v > 0 && v < 5 * 180));
+    return ok ? l.slice(0, 3) : DRIVE_LEVELS;
+  }
   function driveScale(id) {
     if (platform !== "real") return [1, 1];
-    const [mps, dps] = DRIVE_LEVELS[driveOf(id).level || 0];
+    const [mps, dps] = levelsOf(id)[driveOf(id).level || 0];
     return [mps / DRIVE_LINEAR_MPS, (dps * Math.PI / 180) / DRIVE_ANGULAR_RADPS];
   }
   function drivePublish(id) {
@@ -1786,6 +1872,8 @@
     const showLevel = () => levels.forEach((b) => {
       b.hidden = platform !== "real";
       b.classList.toggle("sel", Number(b.dataset.driveLevel) === (driveOf(id).level || 0));
+      const [mps, dps] = levelsOf(id)[Number(b.dataset.driveLevel)] || [];
+      if (mps) b.title = `Speed L${Number(b.dataset.driveLevel) + 1}: ${mps} m/s, ${dps} deg/s`;
     });
     for (const b of levels) b.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -1913,6 +2001,14 @@
       if (!r || !r.pick) return toast(`${nameOf(id)}: pick and place isn't running on this robot yet`);
       publishString(`/${id}/pick_request`, JSON.stringify({ cmd: "auto" }));
       toast(`${nameOf(id)}: pick and place started`);
+    });
+    // Stop (asked for 2026-12-12): the node's abort, the same as a pad touch mid-pick
+    pad.querySelector('[data-arm-act="cancel"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      const r = robots.get(id);
+      if (!r || !r.pick) return toast(`${nameOf(id)}: the arm's pick node isn't running`);
+      publishString(`/${id}/pick_request`, JSON.stringify({ cmd: "abort" }));
+      toast(`${nameOf(id)}: pick stopped, the arm holds where it is`);
     });
     // The ⋯ menu holds the teaching buttons: shut once one is used or the pointer goes elsewhere.
     const more = pad.querySelector(".armmore");
@@ -2397,7 +2493,7 @@
     }
     const goalId = `sortbots_op_${Date.now()}_${navSeq++}`;
     const action = `/${id}/navigate_to_pose`;
-    ros.callOnConnection({ op: "send_action_goal", id: goalId, action, action_type: "nav2_msgs/action/NavigateToPose", args: { pose: mapPose(x, y, yaw) } });
+    rosFor(action).callOnConnection({ op: "send_action_goal", id: goalId, action, action_type: "nav2_msgs/action/NavigateToPose", args: { pose: mapPose(x, y, yaw) } });
     r.nav = { id: goalId, action, label, state: "accepted", done: false, afterStamp: r.seenStamp.navigate_to_pose ?? -1, at: performance.now() };
     toast(`${nameOf(id)} is on its way to ${label}`);
     lastFleetSig = ""; renderFleet();
@@ -2407,7 +2503,7 @@
   // "cancel all" request), so a task_manager goal stops too, not just ours.
   function cancelGoals(id) {
     for (const action of ["navigate_to_pose", "follow_waypoints"]) {
-      new ROSLIB.Service({ ros, name: `/${id}/${action}/_action/cancel_goal`, serviceType: "action_msgs/srv/CancelGoal" })
+      new ROSLIB.Service({ ros: rosFor(`/${id}/`), name: `/${id}/${action}/_action/cancel_goal`, serviceType: "action_msgs/srv/CancelGoal" })
         .callService(new ROSLIB.ServiceRequest({ goal_info: { goal_id: { uuid: new Array(16).fill(0) }, stamp: { sec: 0, nanosec: 0 } } }), () => {}, () => {});
     }
     publish(`/${id}/cmd_vel`, "geometry_msgs/Twist", { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
@@ -2605,7 +2701,21 @@
     const here = location.host;
     const list = $("#platform-list");
     list.replaceChildren();
-    for (const c of consoles) {
+    // Grouped since there are two real robots (2026-12-03): Workers (map, navigate, pick) and
+    // Support (configs/robots.yaml role), then the sims. A real console with no role is a worker.
+    const section = (c) => c.platform === "sim" ? "sim" : (c.role === "support" ? "support" : "worker");
+    const GROUPS = [["worker", "Workers"], ["support", "Support"], ["sim", "Simulation"]];
+    const ordered = GROUPS.flatMap(([key]) => consoles.filter((c) => section(c) === key));
+    let lastGroup = null;
+    for (const c of ordered) {
+      if (section(c) !== lastGroup) {
+        lastGroup = section(c);
+        const head = document.createElement("li");
+        head.className = "group";
+        head.dataset.group = lastGroup;
+        head.textContent = GROUPS.find(([key]) => key === lastGroup)[1];
+        list.appendChild(head);
+      }
       const li = document.createElement("li");
       let cur = false;
       try { cur = new URL(c.url, location.href).host === here; } catch (e) { /* bad url: listed, not marked */ }
@@ -2613,6 +2723,7 @@
       if (!cur) a.href = c.url;
       a.className = "console" + (cur ? " here" : "");
       a.dataset.platform = c.platform;
+      if (c.platform === "real") a.dataset.role = section(c);
       a.innerHTML = `<b></b><span class="name"></span><span class="url"></span>`;
       a.querySelector("b").textContent = c.platform === "real" ? "REAL" : "SIM";
       a.querySelector(".name").textContent = c.name + (cur ? " (this page)" : "");
@@ -3166,8 +3277,10 @@ const FROM_BASKET = "__basket__";
   // byte-identical to a hand-added one once queued (same topic, same optimistic
   // row). `spec` is {goto}, {pickup, dropoff} or {drop: {x, y, cls}}; `who` is a robot id.
   // Each waypoint goes out as its pose, not only its name: task_manager reads names from the
-  // robot's own data/nav_waypoints.json, and a page served by the fleet hub saves its waypoints on
-  // the hub, so the robot rejected them as "unknown waypoint 'B' (known: none)" (2026-12-07).
+  // robot's own data/nav_waypoints.json, and a page served by the fleet hub used to save its
+  // waypoints on the hub, so the robot rejected them as "unknown waypoint 'B' (known: none)"
+  // (2026-12-07). The hub now passes waypoints through to the robot's console (webui/hub.py);
+  // the pose still goes out, so a task never depends on the two files agreeing.
   const legOf = (name) => {
     const w = waypoints.find((x) => x.name === name);
     return w ? { name: w.name, x: w.x, y: w.y, yaw: w.yaw || 0, ...(w.heading ? { heading: w.heading } : {}),
@@ -4204,6 +4317,7 @@ const FROM_BASKET = "__basket__";
   // -- boot ----------------------------------------------------------------------------------------------------------------------
   applyTheme(); resize(); setTool("select"); renderTasks(); renderWaypoints();
   refreshRoster(); loadWaypoints(); loadGateway(); loadSurfaceClasses(); pollSession(); loadVersion(); loadConsoles();
+  if (HUB) pollConsoles();
   // "sim" waits for loadWaypoints to learn the platform (it's sim-only), see there.
   // ?recon=drop is a link to the Reconstruction (docs/real-robot.md; ?recon=splat, the mode
   // removed 2026-12-12, still lands there), so it
@@ -4232,5 +4346,5 @@ const FROM_BASKET = "__basket__";
   setInterval(refreshRoster, 15000);
 
   // Test hook: the offline test (tests/operator_test.mjs) drives state through here.
-  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, get surfaceClasses() { return surfaceClasses; }, get dropAt() { return dropAt; }, get tool() { return tool; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion, loadConsoles };
+  window.__operator = { robots, tfTree, lookupPose, onTf, addRobot, statusOf, noteStatus, get tasks() { return tasks; }, get waypoints() { return waypoints; }, select, open, get selected() { return selected; }, cams, loadWaypoints, loadGateway, get gateway() { return gateway; }, get surfaceClasses() { return surfaceClasses; }, get dropAt() { return dropAt; }, get tool() { return tool; }, view, toPx, toWorld, onBoard, get board() { return board; }, obstaclesInMap, onObstacles, get drag() { return drag; }, get platform() { return platform; }, setPane, setView, get stageView() { return stageView; }, simCam, loadVersion, loadConsoles, get lastMap() { return lastMap; }, get hub() { return HUB; } };
 })();

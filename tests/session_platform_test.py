@@ -37,7 +37,9 @@ def test_real_scenario_uses_run_robot_and_only_its_flags(tmp_path):
     # nav + tasks on, odometry on the GPU; the people filter is off by default (session.py,
     # 2026-11-30 and the launch form 2026-12-08), so no --dynamic-seg
     assert argv[1:] == ["--robot-id", "robot_0", "--resume", "--slam-role", "all",
-                        "--nav", "--odometry", "cuvslam", "--keep-console"]
+                        "--nav", "--odometry", "cuvslam",
+                        "--keep-console"]   # nav + tasks on, odometry on the GPU; dynamic_seg off
+                                            # by default since 33ac7c1 (stale tracks masked walls)
     # Defaults come from the real table: no sim keys leak into `run`.
     assert set(s["run"]) == set(sm.REAL_RUN_FLAGS)
 
