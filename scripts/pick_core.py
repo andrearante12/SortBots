@@ -814,6 +814,7 @@ class PickCore:
         # not handeye's: several packages to look for at once (auto_pick/unload with no id); the
         # search finds any of them and picks one (find_marker), st["visible"] what it saw
         self.find_ids = None
+        self.find_seen = True   # find_marker: False when its search saw nothing (it still returns True)
         # cmd_pick 1456-1460: the touches are IK seeds; side faces get their own fold of the arm
         self.seeds = [np.radians(s["arm_deg"]) for s in poses.samples]
         self.side_seeds = [np.radians([0, l_, e_, w_, 0]) for l_ in (-40, 0, 30, 60) for e_ in (-60, 0, 40, 80)
@@ -3513,6 +3514,7 @@ class PickCore:
         st, lim, hg = self.st, self.head_lim, self.head_goal
         p0, t0_ = hg["head_pan"], hg["head_tilt"]
         st["approach"] = None
+        self.find_seen = True
         want = self.find_ids or (self.marker_id,)
         locs = tuple(i for i, b in head_cam.PACKAGE_LOCATORS.items() if b in want)
         anym = (ANY_MARKER,) if self.cfg.approach_any_marker and not self.unloading else ()
@@ -3554,6 +3556,7 @@ class PickCore:
                     break
             if not seen:
                 self.say(f"{self._what()} not found by the head search: trying with the arm stepped aside", 1e9)
+                self.find_seen = False
                 ok = self.move_head(p0, t0_)
                 st["flag"] = "HELD" if ok else "ABORTED"
                 return ok
@@ -3790,8 +3793,12 @@ class PickCore:
                 st["state"], st["plan"], st["visible"] = "lock", None, {}
                 self.find_ids, self.marker_id = (left if len(left) > 1 else None), left[0]
                 self.head_goal = self.head_now()
-                if not self.find_marker(search=True) or self.abort.is_set():
+                # True with nothing seen is find_marker leaving it to the lock's step-aside: here it
+                # sent the pick after a box that wasn't there and a good place ended "failed"
+                if not self.find_marker(search=True) or not self.find_seen or self.abort.is_set():
                     log.info("pick: placed %s; no other box found in a sweep", ", ".join(map(str, done)))
+                    # the box placed last, not the one swept for: the result names it
+                    self.find_ids, self.marker_id = None, done[-1]
                     break
                 queued = (self.marker_id,)
             self.say(f"placed marker {done[-1]}; next: marker {', '.join(map(str, queued))}", 8.0)
