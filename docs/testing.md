@@ -145,8 +145,9 @@ Two changes:
 
 Results, one run each unless noted: `crossing_yield` forklift PASS (min gap 0.22 m);
 `peer_crossing` PASS (robots 1.58 m apart, no contact with the person); `mixed_route`
-PASS 1 of 3 (the other two: 1 contact each, the robot brushing the waiting forklift's
-fork tips, which its depth camera does not see); `step_out_stop` PASS 2 of 2 with
+PASS 1 of 3 (the other two had 1 contact each; the one traced was the robot brushing
+the waiting forklift's fork tips, which its depth camera does not see, before the
+gives-way strip was widened; the one after it is not traced yet); `step_out_stop` PASS 2 of 2 with
 `detection` `moving_only` (the dynamic cloud drops a person once they stand).
 
 `crossing_yield` person, which keeps a fixed path, failed 4 of 4 that day (it passed
