@@ -131,6 +131,33 @@ contacts), `mixed_route` FAIL (4 contacts) and `peer_crossing` FAIL (robots clea
 other by 1.35 m or more, 1–3 contacts with the person). Forklift and `mixed_route` fail
 the same way on the commit before track sharing.
 
+**After the contact fixes (2026-12-14).** Most of those contacts were a scripted mover
+walking into a robot that had stopped, or into the side of one that could not see it.
+Two changes:
+
+- `gives_way: true` on a world's actor (`simtest/world.py`): it stops while a robot is in
+  the strip of floor ahead of it. On for `warehouse_mixed`, `forklift_crossing` and
+  `person_about` (the world `peer_crossing` now uses). A robot that drives into an
+  actor's side or back, or into a waiting one, still counts.
+- `yield_*` in `configs/obstacle_detector.yaml`: the detector caps Nav2's speed
+  (`<ns>/speed_limit`) so the robot stops short of a crossing mover's lane instead of on
+  its line.
+
+Results, one run each unless noted: `crossing_yield` forklift PASS (min gap 0.22 m);
+`peer_crossing` PASS (robots 1.58 m apart, no contact with the person); `mixed_route`
+PASS 1 of 3 (the other two: 1 contact each, the robot brushing the waiting forklift's
+fork tips, which its depth camera does not see); `step_out_stop` PASS 2 of 2 with
+`detection` `moving_only` (the dynamic cloud drops a person once they stand).
+
+`crossing_yield` person, which keeps a fixed path, failed 4 of 4 that day (it passed
+once on 2026-12-12 with a 0.15 m gap). A walker at 1.2 m/s on a collision course with a
+robot at 0.47 m/s holds a bearing of about 69 degrees off the robot's heading, outside
+the camera's 43.5 degrees a side, until roughly 1.5 s before contact, so the yield cap
+never fires. That needs a scanning head, a wider sensor or a peer's shared track.
+
+A clip can ride behind the robot: `clip_view: {chase: [back, up, ahead]}` in a test, or
+`--set 'clip_view={chase: [2.6, 1.7, 3.0]}'` for one run.
+
 **The gallery.** The Tests tab has a Gallery view: every test's clip side by side,
 recorded ones first, and a placeholder for a test with none. Record a clip with
 `scripts/simtest.py run NAME --clip` (kept only if the run passes) or `--preview`.
