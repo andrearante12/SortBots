@@ -48,6 +48,18 @@ def load_tool(path=TOOL_FILE):
         return 0.0, 0.0
 
 
+def load_roll_range(path=TOOL_FILE):
+    """(lo, hi) degrees the wrist roll may use with this end effector, or None (the servo's
+    calibrated range). Not the calibration's range_min/max: re-recording that moves the roll's
+    zero (lerobot centres its degrees on the range's middle) and with it the fitted tool angle
+    and every taught roll. arm_end_v9 (2026-12-12) has a plastic stop inside the servo's range."""
+    try:
+        lo, hi = json.loads(Path(path).read_text())["roll_range_deg"]
+        return float(lo), float(hi)
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
 def load_offsets(path=OFFSETS_FILE):
     """Joint offsets (radians, ARM order) to ADD to robot angles to get URDF angles; zeros if
     no file."""

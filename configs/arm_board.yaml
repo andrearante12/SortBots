@@ -57,7 +57,7 @@ pick:
   # Back the base this far off the table between the pick and the place (cmd_vel through
   # base_driver), forward again after. 0: picks and places never drive the wheels (2026-11-20,
   # asked for after trying 10 cm; also 0 from 2026-11-16 while the base board wasn't fitted).
-  base_back_cm: 0
+  base_back_cm: 5   # back off after the pick, before the carry: the side-held box hit the table edge (2026-12-12)
   # A side face (box on end) the arm can't take flat from here, turned away or too near or far:
   # strafe the base onto the face's normal at a reach the arm takes flat, look again, up to 3
   # moves, however long (pick_core ALIGN_*). The wheels move only with the arm at rest.
@@ -70,6 +70,7 @@ pick:
   # followed by a fresh look, so a few cm off here only costs another move.
   align_turn: true
   align_face_pan_deg: 0.0
+  align_side_pan_deg: -102.0   # side-on to the table when front-on can't reach (the operator's pose on a box 33 cm in, 2026-12-12)
   # A top face is lined up beside the arm instead, alongside the robot: in front, the base had
   # to drive its nose into the chair the box sat on, came up short, and the magnet landed 6 deg
   # off flat and the descent failed; with the box at -76 deg of pan, 22 cm out, the same box
@@ -89,6 +90,8 @@ pick:
   # Top-face magnet pitch, the same way: the code's -4.7 is the old calibration's flush; the six
   # top touches with the new effector read +0.75 (-1..+1.4).
   pitch_deg: 1.0
+  press_mm: 16.0   # top face: 15 (the default) pushed too far into a box in the basket with arm_end_v9; 8, then 12, a little short (2026-12-12)
+  lift_tilt_deg: 0.0   # the top lift's 15 deg wrist tilt peeled arm_end_v9's off-axis magnet off the box (2026-12-12)
   # A side face's target this much deeper along its normal (radial_mm's twin). Turned to face a box
   # 31 cm out (2026-11-28) the arm pressed to 8 mm past where the camera put the face, by its
   # encoders, and still came up a little short of the box: +10. Still short at +10: +20. Back to 0
@@ -108,7 +111,8 @@ pick:
   # side-face touches and the uxcell's 38.1 mm on 2026-11-28 (side samples 67 -> 13 mm median): 0.
   # Then +12: with the press joints soft the arm sags, and two picks after the refit seated 1.0 and
   # 1.1 cm under the disc centre, too low for a good grip (2026-11-28).
-  side_up_mm: 12.0
+  side_up_mm: -3.0   # 12, then 7, then 2 grazed the plate's top edge on arm_end_v9: 15 mm lower in all (2026-12-12)
+  track_box: true   # the head follows a held box through the carry, for filming (2026-12-12); false to turn off
   # Release at the hover above the place pose (the highest of 6/4/2 cm the arm reaches there)
   # instead of descending onto it: asked for 2026-11-28. Unload still sets the box on the table.
   place_hover: true
@@ -125,7 +129,7 @@ pick:
   # near the middle, and two boxes are carried again): the right half first, then the left.
   # The startup basket check reads both. Both 2 cm further left (asked for 2026-12-12, the place
   # pose re-taught for the off-axis effector).
-  place_spots_cm: [[0.0, -1.0], [0.8, 20.5]]
+  place_spots_cm: [[1.9, -0.5], [2.8, 16.2]]   # 2 cm further from the arm than taught: the side-held box clipped the arm going down (2026-12-12)
   # Let go this high over the basket floor's place pose (cm): the hover's 6 cm dropped the boxes
   # too far (asked for lower, 2026-11-29).
   place_release_cm: 2.0
@@ -140,7 +144,22 @@ pick:
   # Aim correction along the line from the arm's base through the target, + = away from the
   # robot. handeye's +1 mm landed ~2 mm short on the first ROS picks (2026-11-16): +3. Still
   # ~1 mm short on the high-box picks (2026-11-20): +4, and a +4 pick still failed short: +7.
-  radial_mm: 7.0
+  # arm_end_v9, a top face in the basket (the unload): 5 touch samples there (2026-12-12) put the
+  # real magnet ~14 mm under the model; sideways the error turns with the wrist roll. The two at
+  # roll -175 agreed within 2-4 mm (16 mm nearer the arm, 12 right, 15 lower than the model), so a
+  # top face is taken only at that roll and aimed to cancel that. Was radial 7.
+  radial_mm: 16.0
+  top_left_mm: 12.0
+  top_up_mm: 15.0
+  top_roll_deg: -175.0
+  # ...superseded by top_aims, one row per basket half (touch samples 2026-12-12): spot 1 at roll -32
+  # (samples 73, 78, 79: real magnet 13 out, 8 left, 12 low), spot 2 at -175 (74, 75: 16 in, 12 right,
+  # 15 low). The -175 offset alone missed a box in spot 1.
+  top_aims: [[16.7, 5.2, -32.0, -13.0, -8.0, 12.0], [15.7, 20.2, -175.0, 16.0, 12.0, 15.0]]
+  table_back_cm: 0.0   # no back-off: the box crosses high (plate ~29 cm up) and every base move risked the taught pose; 10 put boxes on the floor with the align (2026-12-12)
+  table_spot_shift_cm: 15.0   # Unload: the head picks a free spot here or this far either side, the base strafes there first (2026-12-12)
+  table_align: false   # Unload: square up to the table and bring its edge table_edge_cm ahead first (2026-12-12)
+  table_edge_cm: 31.0   # a guess: the taught pose has the box's near face 35 cm ahead of the arm's base
   # Unload sets the package down on a free spot of the table the head camera finds
   # (scripts/surface_spot.py), no markers at the table; the taught table pose only if no table is
   # seen where it looks (chosen over the taught pose, 2026-11-28). No box heights are known: it
@@ -150,7 +169,7 @@ pick:
   # at pan -71 deg, tilt 56 deg (the 2026-11-21 table pose is 94 deg round to the side) the
   # survey put the table at +8 cm in the arm's frame where the taught pose's magnet says ~-5 cm,
   # and refused it as out of reach. table_q is the fallback if that holds up.
-  unload_target: free_spot
+  unload_target: table_q   # the taught table pose, upright side orientation only for now (2026-12-12)
   place_max_pkg_m: 0.12
   place_min_pkg_m: 0.03
   # surface_spot.DEFAULTS overrides; radius_m is the held package's footprint round the magnet

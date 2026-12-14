@@ -552,6 +552,11 @@ class Arm:
         lim = head_limits(self.cal, margin)
         self.lo = [math.radians(lim[j][0]) for j in ARM_JOINTS]
         self.hi = [math.radians(lim[j][1]) for j in ARM_JOINTS]
+        # the end effector's own stop narrows the roll's jog too (so101_kin.load_roll_range)
+        import so101_kin
+        rr = so101_kin.load_roll_range()
+        if rr is not None:
+            self.lo[4], self.hi[4] = max(self.lo[4], math.radians(rr[0])), min(self.hi[4], math.radians(rr[1]))
         if kin is None:
             from so101_kin import SO101Kin
             kin = SO101Kin()
@@ -1189,6 +1194,16 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         import importlib
         mods = [sys.modules[n] for n in RELOAD if n in sys.modules]
         mt = {m.__name__: os.stat(m.__file__).st_mtime for m in mods}
+        # ...and the calibration it loads (tool, joint offsets, camera, taught poses): a refit
+        # or a re-taught pose also only reached the pick after a restart (2026-12-12).
+        cal = REPO / "configs" / "calibration" / "robots"
+        mt["calibration"] = max((f.stat().st_mtime for f in cal.glob("*/*.json")), default=0.0)
+        if loaded_mtime and mt.get("calibration") != loaded_mtime.get("calibration") and \
+                all(mt[n] == loaded_mtime.get(n) for n in mt if n != "calibration"):
+            loaded_mtime.update(mt)
+            pick["robot"] = None
+            log.info("calibration changed on disk: the next pick reloads it")
+            return
         if not loaded_mtime:
             loaded_mtime.update(mt)
             return
