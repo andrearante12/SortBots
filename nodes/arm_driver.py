@@ -1358,12 +1358,12 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
         core_ref.append(core)
         args = dict(pick["args"])
 
-        def back_out(start_pose):
+        def back_out(start_pose, most=RETREAT_MAX_M):
             """After a task's pick: drive back to where the pick began (retreat_move). The box is
             already in the basket, so a back-out that can't run is logged, not a failed pick."""
             mv = retreat_move(start_pose, base.pose) or (0.0, 0.0, 0.0)   # commanded moves (MoveLog)
             dx, dy, turn = mv
-            if math.hypot(dx, dy) > RETREAT_MAX_M:
+            if math.hypot(dx, dy) > most:
                 return log.warning(f"back-out skipped: {math.hypot(dx, dy):.2f} m is more than the line-up "
                                    "can have moved (odometry jumped?)")
             if dx or dy or turn:
@@ -1455,6 +1455,7 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     core.head_goal = core.head_now()
                     result = core.pick_from_here()
                 elif action == "drop":
+                    pick.pop("chain_start", None)    # a drop ends a run of stayed picks
                     core.start()
                     # the pin in the arm's frame: map -> camera_link once, at the table, then the
                     # head model (the live head TF is made from it too)
@@ -1469,14 +1470,24 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                                  f"is {[round(float(v), 3) for v in look]} m in the arm's frame")
                         result = core.unload(look=look, want=look[:2], cls=task.get("cls"))
                 else:
-                    base.pose = start_pose = (0.0, 0.0, 0.0)   # where Nav2 parked it (MoveLog, retreat_move)
+                    # A pick that follows one that stayed at the table ("stay": true) starts where
+                    # that one left the base, and its back-out goes to where THAT one began, where
+                    # Nav2 parked: two boxes side by side are one line-up, a slide over and one
+                    # back-out, not a back-out and a second approach between them (2026-12-14).
+                    chained = pick.pop("chain_start", None)
+                    if chained is None:
+                        base.pose = start_pose = (0.0, 0.0, 0.0)   # where Nav2 parked it (MoveLog, retreat_move)
+                    else:
+                        start_pose = chained
                     core.start()
                     # {"id": N}: that box only (a package task); none: every package in view
                     mid = args.get("id")
                     result = core.auto_pick(marker_id=None if mid is None else int(mid),
                                             place=action != "pick_hold")
-                    if result == "placed" and args.get("return_to_start") and not abort.is_set():
-                        back_out(start_pose)
+                    if result == "placed" and args.get("stay") and not abort.is_set():
+                        pick["chain_start"] = start_pose      # the next pick backs out for both
+                    elif result == "placed" and args.get("return_to_start") and not abort.is_set():
+                        back_out(start_pose, RETREAT_MAX_M * (2 if chained is not None else 1))
                     if action == "pick_hold" and result == "picked":
                         core.say("holding it: drive the arm to the place spot with the pad, then Save place", 1e9)
             except Exception as e:   # the thread must always end in a status, never silently
