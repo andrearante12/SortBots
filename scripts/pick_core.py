@@ -388,9 +388,11 @@ KNOWN_BELOW_M = 0.01
 # operator's second guided place on table B (2026-12-07). The box, held by its top, is turned
 # over in the air so the magnet faces out from the arm (the side pick's pose: flange along the
 # inward radial, cfg.side_pitch_deg), the box sticking out beyond it, and is lowered onto a side
-# face. The magnet's centre heights over the table: in from SIDE_HOVER_M, felt down to
-# SIDE_FLOOR_M, solving at least to SIDE_CONTACT_M. The guided one let go at 7 cm.
-SIDE_HOVER_M, SIDE_CONTACT_M, SIDE_FLOOR_M = 0.11, 0.07, 0.03
+# face. The magnet's centre heights over the table: in from SIDE_PLACE_HOVER_M, felt down to
+# SIDE_PLACE_FLOOR_M, solving at least to SIDE_PLACE_CONTACT_M. The guided one let go at 7 cm.
+# Not SIDE_HOVER_M: under that name this overwrote the side PICK's 3 cm hover, and the pick came
+# in 11 cm along one wrist pose and refused "the approach ... isn't solvable" (2026-12-12).
+SIDE_PLACE_HOVER_M, SIDE_PLACE_CONTACT_M, SIDE_PLACE_FLOOR_M = 0.11, 0.07, 0.03
 SIDE_TURN_UP_M = 0.05     # the turn-over pose: this far over the hover, clear of the table
 SPOT_FRAMES = 3                  # depth frames the survey takes the median of (D435 speckle)
 SPOT_LOOK_BELOW_M = 0.08         # no look point given: this far under the table pose's magnet
@@ -3208,7 +3210,7 @@ class PickCore:
         # the box Unload was asked for (place_box), not marker_id: an Unload of "any box" plans
         # the table before it knows which box it will take out
         if getattr(self, "place_mode", None) == "side":
-            return SIDE_HOVER_M, SIDE_CONTACT_M, SIDE_FLOOR_M
+            return SIDE_PLACE_HOVER_M, SIDE_PLACE_CONTACT_M, SIDE_PLACE_FLOOR_M
         box = getattr(self, "place_box", None)
         h = None if box is None else head_cam.PACKAGE_HEIGHTS_M.get(int(box))
         if h is None:
@@ -3556,7 +3558,12 @@ class PickCore:
             st["lift_tilt_rad"] = 0.0
         side = getattr(self, "place_mode", None) == "side"
         carry_dps = SIDE_CARRY_DPS if st["face"] == "side" or side else PICK_DPS
-        if st["rest_q"] is not None and not self.move_to_rest(carry_dps):
+        if self.long_ee() and not side:
+            # as do_place's carry: the wrist tilted up and turned to the spot's roll there, not via
+            # rest, where the turn swung the box into the body (2026-12-12)
+            if not self.turn_up_high(self.place_roll(spot, float(self.arm_q()[4])), carry_dps):
+                return False
+        elif st["rest_q"] is not None and not self.move_to_rest(carry_dps):
             return False
         roll = float(self.arm_q()[4]) if side else self.place_roll(spot, float(self.arm_q()[4]))
         path = self.spot_path(spot, roll) or self.spot_path(spot)
