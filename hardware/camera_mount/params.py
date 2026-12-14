@@ -46,6 +46,12 @@ class D435:
     therefore SLOTS running in x with +-slot_play of travel, so a spacing
     anywhere in 41-49 mm still bolts up. Measure the real camera and set
     screw_spacing if you want round holes instead.
+
+    Where those holes sit in the camera's 25 mm depth is unmeasured too, which
+    is why plate_d is 30 and the cradle has no registration lip: the body was
+    swept +-10 mm fore-aft over the whole tilt range and never touches the base
+    (2026-12-14), so a wrong guess costs some overhang and nothing else, while
+    a lip drawn from the same guess could stop the camera seating at all.
     """
     screw_spacing: float = 45.0
     screw_d: float = 3.4         # M3 clearance through the cradle

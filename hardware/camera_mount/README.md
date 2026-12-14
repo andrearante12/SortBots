@@ -54,6 +54,15 @@ body is 90 × 25 × 25 mm.  Because of that the cradle's camera holes are **slot
 running in x**, so any real spacing from about **41 to 49 mm** still bolts up.
 Measure the camera and set `D435.screw_spacing` if you want round holes.
 
+Neither assumption blocks a print (checked 2026-12-14). The fore-aft position of
+those holes in the camera's 25 mm depth is the other thing nobody measured, so
+the body was swept at ±10 mm from where it is drawn, over the whole tilt range:
+overlap with the base stays at zero throughout. The only effect of being wrong
+is up to 7.5 mm of camera hanging past the plate's rear edge, which costs
+nothing. That is why the plate is 30 mm deep and has no registration lip — a lip
+placed from a guessed offset would be the one feature that could stop the camera
+seating.
+
 ### Print
 
 PLA, 0.2 mm layers, 4 walls, 25% infill. No supports and no raft for either
