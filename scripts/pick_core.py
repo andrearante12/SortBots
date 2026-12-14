@@ -65,7 +65,10 @@ HIGH_M, HOVER_M = 0.12, 0.05
 CONTACT_ABOVE_M, PRESS_BELOW_M = 0.01, 0.015
 PRESS_TORQUE, FULL_TORQUE = 350, 1000
 PICK_PITCH_DEG = -4.7
-FACE_TOP_DEG, FACE_SIDE_DEG, SIDE_MAX_YAW_DEG = 35.0, 35.0, 12.0
+# SIDE_MAX_YAW_DEG 5, not 12: the arm can't yaw the magnet, so a side face up to the limit off the
+# arm's plane was pressed square to the arm, that many degrees off flush; box 10 at 11 deg off
+# didn't hold (seh5040 demo 2026-12-14). Past it the base turns square first (the line-up).
+FACE_TOP_DEG, FACE_SIDE_DEG, SIDE_MAX_YAW_DEG = 35.0, 35.0, 5.0
 TOP_HIGH_CANDS_M, TOP_HOVER_CANDS_M = (0.12, 0.09, 0.06), (0.05, 0.03, 0.02)
 PITCH_FALLBACK_DEG = (-3, 3, -6, 6, -9, 9, -12, -15, -18, -21)
 LIFT_PRE_M, LIFT_TILT_DEG = 0.015, 15.0
