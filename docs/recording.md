@@ -164,6 +164,36 @@ scripts/recording.py info data/recordings/aisle_3_people --deep   # rates, gaps,
 `--deep` reads every message and writes `summary.json`. It flags any periodic topic that
 went quiet for over a second, and RGB frames that have no depth frame with the same stamp.
 
+### Load: CPU per process
+
+```bash
+scripts/recording.py load data/recordings/nav_before                              # one run
+scripts/recording.py load data/recordings/nav_before data/recordings/nav_after    # two, and the difference
+```
+
+Reads `system.jsonl` (no ROS, no bag): mean and peak CPU of each process as a percentage of
+one core, the load average, how many cores were busy, a subtotal for the navigation path
+(Nav2's servers and the nodes that feed or drive it, marked `*`), and how many times a Nav2
+loop logged that it missed its rate, counted from `bringup.log` inside the recording's
+window. `--start-s` / `--end-s` cut it to a part of the run, such as the drive.
+
+### A navigation test: always recorded
+
+```bash
+scripts/nav_test.sh base_standing              # on the Jetson host, a --nav scenario up
+scripts/nav_test.sh base_driving --seconds 90  # queue the goal first
+```
+
+Every test of the navigation stack on the robot goes through this, so each one leaves a
+bag: it starts a recording named `nav_<time>_<label>`, waits, stops it, checks that the bag
+closed (it exits 3 and says so if nothing was saved), and prints `load` for it. By default
+the recording leaves out `camera/rgb` and `camera/depth` and isn't compressed: recording
+the raw images costs a core or more, which the test would then report as the stack's own
+load. Everything navigation reads and writes is still in. `--full` records the images too,
+for a run to replay through the stack. Compare CPU only between tests recorded the same
+way, and remember the absolute numbers include the recorder (listed as `ros2 bag record`
+and `recording.py`).
+
 ### Frames: TUM RGB-D export
 
 ```bash
