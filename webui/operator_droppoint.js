@@ -811,7 +811,10 @@
         const ring = new THREE.Mesh(new THREE.RingGeometry(0.05, 0.08, 32),
           new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, depthTest: false }));
         ring.position.set(w.place.x, w.place.y, w.place.z + 0.015); ring.renderOrder = 2;
-        g.add(line, ring);
+        // the dashes run from the robot's head to the table: with the robots hidden they cross
+        // the view from nothing (2026-12-14), so they go too and the ring on the table stays
+        if (showBots) g.add(line); else { line.geometry.dispose(); line.material.dispose(); }
+        g.add(ring);
       }
       // What a click hits: the disc (big enough to find from far out) and the robot.
       g.userData = { wp: w, pick: picks };
