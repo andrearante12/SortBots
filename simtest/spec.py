@@ -378,7 +378,17 @@ def _resolve_one(raw: dict) -> dict:
 def _clip_view(raw) -> dict | None:
     """A fixed camera for this test's Tests-tab clip (simtest/clip.py), when riding along
     with robot_0 would miss what the test is about — e.g. a second robot crossing its path.
-    Same shape as a world's `view:`."""
+    Same shape as a world's `view:`, or {chase: [back, up, ahead]} (metres): a camera
+    that rides `back` behind and `up` above the test's first robot, looking `ahead` of
+    it, for a clip that is about what that robot meets."""
+    if isinstance(raw, dict) and set(raw) == {"chase"}:
+        c = raw["chase"]
+        if not (isinstance(c, (list, tuple)) and len(c) == 3
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in c)
+                and 0.3 <= c[0] <= 10 and 0.3 <= c[1] <= 10 and 0 <= c[2] <= 10):
+            raise SpecError("clip_view.chase: expected [back, up, ahead] in metres "
+                            "(back and up 0.3..10, ahead 0..10)")
+        return {"chase": [float(v) for v in c]}
     try:
         return world_lib._validate_view(raw)
     except world_lib.WorldError as e:

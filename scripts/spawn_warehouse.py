@@ -1585,6 +1585,8 @@ class _WorldRuntime:
         # which stands still while a robot is in its way (simtest/world.py
         # blocked_by): that is what makes it wait and then carry on along the
         # same path. `blocked` is refreshed from the true poses in tick().
+        self.view_chase = None      # (back, up, ahead) for the follow camera, see _on_view
+        self.chase_yaw = None
         self.held: dict[str, float] = {}      # actor id -> seconds spent waiting
         self.blocked: set[str] = set()
         self.last_sim = None
@@ -1732,6 +1734,12 @@ class _WorldRuntime:
                     self.view_dirty = True
             if "follow" in d:
                 self.view_follow = str(d["follow"]) if d["follow"] else None
+            if "chase" in d:
+                # [back, up, ahead] metres for the follow camera; null = the
+                # near-overhead default. A chase camera sits low behind the
+                # robot and looks past it at what it is driving towards.
+                c = d["chase"]
+                self.view_chase = tuple(float(v) for v in c) if c and len(c) == 3 else None
         except (TypeError, ValueError) as exc:
             emit(f"  bad /sim/view_cmd {msg.data!r}: {exc}")
 
@@ -1853,9 +1861,20 @@ class _WorldRuntime:
             q = robots[self.view_follow][0].get_joint_positions()
             sx, sy = self.spawn[self.view_follow][:2]
             x, y, yaw = sx + float(q[0]), sy + float(q[1]), float(q[2])
+            back, up, ahead = self.view_chase or (
+                SIM_VIEW_FOLLOW_BACK_M, SIM_VIEW_FOLLOW_UP_M, SIM_VIEW_FOLLOW_AHEAD_M)
+            target_z = 0.0
+            if self.view_chase:
+                # A low camera swings with every wiggle of the robot's heading:
+                # ease the heading it rides on (about 0.5 s at 60 steps/s).
+                if self.chase_yaw is None:
+                    self.chase_yaw = yaw
+                self.chase_yaw += 0.03 * math.atan2(math.sin(yaw - self.chase_yaw),
+                                                    math.cos(yaw - self.chase_yaw))
+                yaw, target_z = self.chase_yaw, 0.4
             c, s = math.cos(yaw), math.sin(yaw)
-            self.view_eye = (x - SIM_VIEW_FOLLOW_BACK_M * c, y - SIM_VIEW_FOLLOW_BACK_M * s, SIM_VIEW_FOLLOW_UP_M)
-            self.view_target = (x + SIM_VIEW_FOLLOW_AHEAD_M * c, y + SIM_VIEW_FOLLOW_AHEAD_M * s, 0.0)
+            self.view_eye = (x - back * c, y - back * s, up)
+            self.view_target = (x + ahead * c, y + ahead * s, target_z)
             self.view_dirty = True
         if not self.view_dirty:
             return
