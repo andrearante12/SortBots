@@ -479,7 +479,11 @@ class PickConfig:
     align_side_pan_deg: float | None = None
     align_top_pan_deg: float | None = None   # a top face's bearing instead (None: align_face_pan_deg)
     arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
-    align_max_move_m: float = 0.60      # a longer line-up move is refused: drive nearer by hand
+    # A longer line-up move is refused: drive nearer by hand. 0.90, not 0.60: task_manager stops
+    # Nav2 and picks from where it first sees the box within EARLY_PICK_M (1.0 m), and box 10
+    # seen 0.99 m off wanted 82 cm and failed the demo's first pick (seh5040, 2026-12-14). Each
+    # move is followed by a fresh look (ALIGN_MAX_MOVES), so a long one is corrected on the way.
+    align_max_move_m: float = 0.90
     align_max_back_m: float = ALIGN_MAX_BACK_M   # the backward part of one, after its turn
     # not handeye's: where Unload sets the package down. "free_spot": a free spot on the table the
     # head camera finds (surface_spot.py), the taught table pose only if it finds no table there;
