@@ -91,7 +91,12 @@ STRAIN_LAG_DEG, STRAIN_EVERY = 12.0, 5
 # track_box (not handeye's; for filming): while a box is held, each arm move turns the head onto
 # where the model puts the magnet, every TRACK_EVERY ticks, at most TRACK_STEP_DEG an update, by a
 # search TRACK_SPAN_DEG round its aim now (aim_head_at's full grid took ~100 ms: too slow at 50 Hz)
+# The search is TRACK_GRIDS, (step, span) coarse then fine, 50 poses in all. Its first form, 1 deg
+# over the whole span and then quarters (370 poses), took 35 ms on the Jetson inside a 20 ms tick,
+# on the very tick of the strain stop's bus read: every fifth goal came late and the next jumped,
+# so every carry with a box held stuttered at 10 Hz (2026-12-14). TRACK_PHASE keeps it off that tick.
 TRACK_EVERY, TRACK_STEP_DEG, TRACK_SPAN_DEG = 5, 4.0, 8.0
+TRACK_GRIDS, TRACK_PHASE = ((4.0, TRACK_SPAN_DEG), (1.0, 2.0)), 2
 # go_rest always runs empty (it refuses with the magnet on): nothing to swing off the magnet, so
 # faster than a carry; at PICK_DPS the trip back from the basket was ~6 s of every box (2026-11-29)
 REST_DPS = 45.0
@@ -973,7 +978,7 @@ class PickCore:
 
     def _track(self, goal_deg, tick):
         """track_box: the head a step onto the magnet at goal_deg (joint -> deg), while holding."""
-        if not self.cfg.track_box or self.st.get("state") != "holding" or tick % TRACK_EVERY:
+        if not self.cfg.track_box or self.st.get("state") != "holding" or tick % TRACK_EVERY != TRACK_PHASE:
             return
         hc, hg = self.hc, self.head_goal or self.head_now()
         p = self.kin.tool_point(np.radians([goal_deg[j] for j in ARM]), self.hc.magnet_m)
@@ -984,7 +989,7 @@ class PickCore:
             return 1.0 - float(T[:3, 2] @ d) / float(np.linalg.norm(d))
         (plo, phi), (tlo, thi) = self.head_lim["head_pan"], self.head_lim["head_tilt"]
         best = (miss(hg["head_pan"], hg["head_tilt"]), hg["head_pan"], hg["head_tilt"])
-        for step, span in ((1.0, TRACK_SPAN_DEG), (0.25, 1.0)):
+        for step, span in TRACK_GRIDS:
             c_p, c_t = best[1], best[2]
             for pan in np.arange(max(plo, c_p - span), min(phi, c_p + span) + 1e-9, step):
                 for tilt in np.arange(max(tlo, c_t - span), min(thi, c_t + span) + 1e-9, step):
