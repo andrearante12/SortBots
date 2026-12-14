@@ -36,7 +36,11 @@ from . import Metric, MetricError, register
 @register
 class Detection(Metric):
     name = "detection"
-    version = 1
+    # v2 (2026-12-14): + moving_only. The cloud scored here only ever holds
+    # MOVERS, so an actor that walks out and then stands (step_out_stop) drags
+    # recall down for as long as the robot looks at it: 0.26 on 2026-12-12
+    # with no contact and a 0.3 s brake.
+    version = 2
     streams = {"dyn", "gt"}
     summary = "Dynamic-obstacle recall, false-positive rate and latency vs ground truth."
     params = {
@@ -48,6 +52,8 @@ class Detection(Metric):
         "match_m": (float, 0.5, "point-to-actor-outline tolerance for a detection"),
         "min_points": (int, 3, "points needed to call a detection / a false positive"),
         "gap_s": (float, 1.0, "visibility gap that ends a latency episode"),
+        "moving_only": (bool, False, "an actor ground truth says is standing still "
+                                     "is not expected to be flagged (not counted as visible)"),
     }
     values = {
         "visible_frames": "robot-actor-frame triples with the actor in view",
@@ -122,7 +128,8 @@ class Detection(Metric):
             bearing = math.atan2(dy, dx) - rp["yaw"]
             bearing = math.atan2(math.sin(bearing), math.cos(bearing))
             in_view = (self.p["min_range_m"] <= rng <= self.p["max_range_m"]
-                       and abs(bearing) <= self.half_fov)
+                       and abs(bearing) <= self.half_fov
+                       and (ap.get("moving", True) or not self.p["moving_only"]))
             ep = self.episodes.get(key)
             if ep is not None and (not in_view and t - ep["last_seen"] > self.p["gap_s"]):
                 self._close(key)

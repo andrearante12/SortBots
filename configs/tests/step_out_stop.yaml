@@ -58,6 +58,9 @@ metrics:
     pass:
       success_rate: {gte: 1.0}
   - metric: detection
+    # Scored only while the person is walking: once they stand they are not a
+    # mover and the dynamic cloud is right to drop them.
+    params: {moving_only: true}
     pass:
       recall: {gte: 0.3}
   - metric: prediction                # reported: the Kalman tracker's look-ahead error

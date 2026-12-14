@@ -378,6 +378,21 @@ def test_detection_ignores_actor_out_of_view():
     assert v["visible_frames"] == 0 and v["recall"] is None and v["frames"] == 1
 
 
+def test_detection_moving_only_skips_an_actor_that_is_standing():
+    def run(**params):
+        ms = metrics.MetricSet(metrics.validate_list([{"metric": "detection", "params": params}]), ctx())
+        for i in range(20):
+            ev = gt(4.0, robot=(0.0, -3.0, math.pi / 2))     # the walker in view, frozen there
+            ev["t"] = i / 10
+            ev["actors"]["w"]["moving"] = i < 5              # walks for 5 frames, then stands
+            ms.feed(ev)
+            a = ev["actors"]["w"]
+            ms.feed(_dyn(i / 10, [[a["x"], a["y"]]] * 4 if i < 5 else []))
+        return ms.score()["metrics"][0]["values"]
+    assert run()["recall"] == pytest.approx(0.25)
+    v = run(moving_only=True)
+    assert v["visible_frames"] == 5 and v["recall"] == pytest.approx(1.0)
+
 
 # -- prediction --------------------------------------------------------------------
 
