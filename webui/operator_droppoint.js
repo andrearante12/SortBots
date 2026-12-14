@@ -264,6 +264,10 @@
     // The robot drawn at each waypoint: one shared geometry, loaded once; null until then
     // (or for good, if the file is missing), when a waypoint is drawn without it.
     let robotGeo = null, robotMat = null, robotLoading = null;
+    // The Robots toggle (2026-12-14): the robot models stand over the benches and hide the
+    // drop rings and the tops behind them in a demo view; off, a waypoint is its floor arrow.
+    let showBots = true;
+    try { showBots = localStorage.getItem("sortbots.dropBots") !== "0"; } catch (e) { /* shown */ }
     const lights = [new THREE.HemisphereLight(0xffffff, 0x404040, 0.9), new THREE.DirectionalLight(0xffffff, 0.6)];
     lights[1].position.set(2, -3, 5);
     root.add(...lights);
@@ -540,6 +544,17 @@
       if (seq !== lookSeq) return;
       applyLook(ok && active);
     }
+    if (ui.bots) {
+      ui.bots.setAttribute("aria-pressed", String(showBots));
+      ui.bots.classList.toggle("active", showBots);
+      ui.bots.addEventListener("click", () => {
+        showBots = !showBots;
+        ui.bots.setAttribute("aria-pressed", String(showBots));
+        ui.bots.classList.toggle("active", showBots);
+        try { localStorage.setItem("sortbots.dropBots", showBots ? "1" : "0"); } catch (err) { /* this page only */ }
+        drawWaypoints();
+      });
+    }
     if (ui.look) ui.look.addEventListener("click", (e) => {
       const b = e.target.closest("button[data-l]");
       if (!b || (b.dataset.l === "splat") === wantSplat) return;
@@ -776,14 +791,14 @@
       tag.position.set(w.x, w.y, f + 1.4);
       g.add(disc, arrow, tag);
       const picks = [disc];
-      if (robotGeo) {
+      if (robotGeo && showBots) {
         // The robot as it will park: base_link on the floor, facing the heading.
         const bot = new THREE.Mesh(robotGeo, robotMat);
         bot.position.set(w.x, w.y, model.meta.floor_z); bot.rotation.z = yaw;
         bot.userData = { shared: true, wp: w, robot: true };
         g.add(bot);
         picks.push(bot);
-      } else {
+      } else if (showBots) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.5, 6), new THREE.MeshBasicMaterial({ color }));
         post.rotation.x = Math.PI / 2; post.position.set(w.x, w.y, f + 0.25);
         g.add(post);
