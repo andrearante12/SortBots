@@ -28,6 +28,7 @@ run:
   dynamic_seg: "off"
   odometry: cuvslam
   camera_fps: "15"
+  lean: true            # the CPU to SLAM: no page-only nodes, no task stack (run_robot.sh --lean)
 
 overrides: [resume]
 

@@ -54,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import zone_grid as zg  # noqa: E402
 
 DEFAULT_CONFIG = REPO / "configs" / "zone_survey.yaml"
+BASE_SETTLE_MAX_S = 4.0   # the longest a survey waits for the wheels to stop before its first pose
 SURVEY_DEFAULTS = {
     "poses": {"pick": [{"pan_deg": 0.0, "tilt_deg": 67.0}], "drop": [{"pan_deg": 0.0, "tilt_deg": 52.0}]},
     "frames": 5,
@@ -409,6 +410,15 @@ def main(argv=None) -> int:
             if self.seq is None:
                 return
             now = self.now()
+            # Hold the first head move until the wheels are still. task_manager asks for the
+            # survey the moment Nav2 says it arrived, while base_driver is still ramping the
+            # wheels down: the first frame read "driving" and the survey failed (Jetson
+            # 2026-12-08, 30 ms after "Goal succeeded"). Capped, so a base that never reports
+            # still is judged by add_frame as before.
+            if (self.survey is None and self.seq.k == 0 and self.seq.phase == "move"
+                    and self.wheels == "driving" and now - self.wheels_at < 2.0
+                    and now - self.job["t0"] < BASE_SETTLE_MAX_S):
+                return
             head = self.head if now - self.head_at < 1.0 else None
             k = self.seq.k
             d = self.seq.tick(now, head)

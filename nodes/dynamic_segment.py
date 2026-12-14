@@ -578,6 +578,10 @@ def main(argv=None):
                     choices=("sim", "real"))
     ap.add_argument("--mode", choices=("model", "oracle"), default="model")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    ap.add_argument("--query-only", action="store_true",
+                    help="no mover masks: the model runs only to answer a surface query (the "
+                         "place's 'where is the table'), so an idle robot costs ~nothing "
+                         "(dynamic_seg:=query, 2026-12-07)")
     ap.add_argument("--backend", choices=("ort", "trt", "remote"), help="override the config's backend")
     ap.add_argument("--bench", action="store_true",
                     help="time the models on a synthetic frame and exit (no ROS)")
@@ -728,6 +732,8 @@ def main(argv=None):
                 ids = np.frombuffer(m.data, dtype=dt).reshape(m.height, m.width)
                 self._publish(m.header, oracle_mask(ids, self._labels), {"tracks": []}, t0)
                 return
+            if a.query_only and self._query is None:
+                return
             m = self._rgb
             if m is None or m.header.stamp == self._last_stamp:
                 return
@@ -735,6 +741,10 @@ def main(argv=None):
             rgb = rgb_from_image(m.data, m.encoding, m.height, m.width)
             if rgb is None:
                 return
+            if a.query_only:
+                q, self._query = self._query, None
+                qmask, found = pipeline.query(rgb, q["cls"])
+                return self._answer(q, m.header, qmask, found)
             st = stamp_s(m.header.stamp)
             age = float(cfg.get("blob_max_age_s", 0.5))
             blobs = [b for s, b in self._blobs if abs(s - st) <= age]

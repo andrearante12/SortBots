@@ -16,3 +16,15 @@ precheck_path: true
 alpha: 2.0
 max_run_time_s: 1800
 hard_escape_cooldown_s: 180.0
+# Frontier cells kept clear of obstacles by 0.1 m, not the sim's 0.4 m, and clusters from 8
+# cells, not 12. Far-range D435 depth speckles the rim of what the robot has seen with
+# obstacle cells: after the first spin (2026-12-08) 614 frontier cells made 1 cluster of 12+
+# at 0.4 m and 11 of 8+ at 0.1 m, and that 1 had no path, so the run ended a minute in.
+# Goals still keep goal_clearance_m (0.45 m) from obstacles, so Nav2 isn't sent at walls.
+inflate_radius_m: 0.1
+min_frontier_cells: 8
+# And when even that finds nothing, a last pass with no margin and clusters from 3 cells
+# (nodes/explorer.py _plan_and_send), so the robot drives to the edge of its map, where the
+# next path out shows up, instead of declaring the run done. Off in the sim, whose clean
+# depth leaves no speckle and whose scored explore runs would only run longer.
+edge_fallback: true
