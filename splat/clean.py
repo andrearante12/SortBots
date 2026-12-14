@@ -79,6 +79,10 @@ DEFAULTS = {
     # m, three 4 cm cubes. The cubes are a strict set (min_views, the edge test), so a real
     # surface's rim and its thin parts are often a cube or two short of the gaussians on them.
     "margin_m": 0.12,
+    # ...and for a job splat/fill.py has trained on painted views: the back of a chair is
+    # further from the cubes on its front than a rim is. Still near something measured: a
+    # wall the painter made up where no depth ever was does not pass.
+    "fill_margin_m": 0.30,
     "ceiling_m": 2.4,        # over the floor, as the drop model's own crop
     "min_opacity": 0.05,
     "max_scale_m": 0.5,      # longest axis (one standard deviation, as stored)
@@ -88,8 +92,10 @@ DEFAULTS = {
     "floor_keep_m": 0.06,    # this close to the floor's height counts as on it
     "outline_close_m": 0.6,  # the room's outline: the cubes' footprint, gaps this wide closed
     "floor_fill": True,
+    "fill_cover": 0.70,     # a cell the floor gaussians hide less than this much of gets a patch
+    "floor_dark_frac": 0.25, # a floor gaussian darker than this much of the floor's median is a black spot: removed
     "fill_cell_m": 0.04,     # one patch per cell of this size
-    "fill_alpha": 0.30,      # a floor gaussian this opaque covers its cell
+    "fill_alpha": 0.30,      # a floor gaussian this opaque lends a patch its height and colour
     "fill_reach_m": 1.5,     # no patch further than this from floor that was seen
     # the flat tops (drop.json surfaces; top_patches())
     "top_fill": True,
@@ -208,7 +214,7 @@ def keep_masks(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict
     alpha = splat["rgba"][:, 3].astype(np.float64) / 255.0
     margin = float(c["margin_m"])
     if len(centres) and len(pos):
-        d, _ = cKDTree(centres).query(pos, k=1, distance_upper_bound=margin)
+        d, _ = cKDTree(centres).query(pos, k=1, distance_upper_bound=float(c.get("near_m", margin)))
         near = np.isfinite(d)            # nothing within the bound comes back as inf
     else:
         near = np.zeros(len(pos), bool)
@@ -232,24 +238,33 @@ def floor_patches(kept: np.ndarray, outline: Outline, floor_z: float, cfg: dict)
     c = {**DEFAULTS, **(cfg or {})}
     cell = outline.cell
     alpha = kept["rgba"][:, 3].astype(np.float64) / 255.0
-    on = (np.abs(kept["pos"][:, 2] - floor_z) <= 2 * float(c["floor_keep_m"])) \
-        & (alpha >= float(c["fill_alpha"]))
-    floor = kept[on]
+    at_floor = np.abs(kept["pos"][:, 2] - floor_z) <= 2 * float(c["floor_keep_m"])
+    floor = kept[at_floor & (alpha >= float(c["fill_alpha"]))]   # what a patch takes its height and colour from
     if not len(floor):
         return kept[:0]
-    # A gaussian covers the cells its footprint reaches (its second-longest axis: a floor
-    # gaussian is a disc, and one long streak should not count for its whole length).
-    reach = np.clip(np.sort(floor["scale"], axis=1)[:, 1] / cell, 0, 4).round().astype(int)
-    ij, ok = outline.index(floor["pos"][:, :2])
-    covered = np.zeros(outline.mask.shape, bool)
-    disc = ndimage.generate_binary_structure(2, 1)
+    # How much of each cell the floor gaussians hide, all of them together: 1 - the light
+    # that gets through every one whose footprint reaches the cell (its second-longest
+    # axis: a floor gaussian is a disc, and one long streak should not count for its whole
+    # length). It used to be yes or no, "some gaussian of fill_alpha reaches this cell",
+    # and a floor of thin gaussians passed as covered while the dark behind it showed
+    # through in blotches all over (seh5040, 2026-12-12).
+    thin = kept[at_floor]
+    a = np.clip(thin["rgba"][:, 3].astype(np.float64) / 255.0, 0.0, 0.999)
+    reach = np.clip(np.sort(thin["scale"], axis=1)[:, 1] / cell, 0, 4).round().astype(int)
+    ij, ok = outline.index(thin["pos"][:, :2])
+    through = np.zeros(outline.mask.shape, np.float64)            # sum of log(1 - alpha)
     for r in range(int(reach.max()) + 1):
         sel = ok & (reach == r)
         if not sel.any():
             continue
-        m = np.zeros_like(covered)
-        m[tuple(ij[sel].T)] = True
-        covered |= ndimage.binary_dilation(m, disc, iterations=r) if r else m
+        m = np.zeros_like(through)
+        np.add.at(m, tuple(ij[sel].T), np.log1p(-a[sel]))
+        if r:
+            # ...falling off from its centre as the gaussian does (sigma = r cells).
+            d = np.arange(-2 * r, 2 * r + 1, dtype=np.float64)
+            m = ndimage.convolve(m, np.exp(-(d[:, None] ** 2 + d[None, :] ** 2) / (2.0 * r * r)), mode="constant")
+        through += m
+    covered = (1.0 - np.exp(through)) >= float(c["fill_cover"])
     holes = np.argwhere(outline.mask & ~covered)
     if not len(holes):
         return kept[:0]
@@ -463,9 +478,12 @@ def sides(splat: np.ndarray, c2w: np.ndarray, cfg: dict | None = None) -> tuple[
     return out, int(one.sum())
 
 
-def read_cameras(job_dir: Path) -> np.ndarray | None:
+def read_cameras(job_dir: Path, fill: bool = True) -> np.ndarray | None:
     """The keyframes' c2w, (K, 4, 4): as training corrected them, else the dataset's when
-    the job kept it; None when the job has neither (then nothing is given a side)."""
+    the job kept it; None when the job has neither (then nothing is given a side). With
+    `fill`, the views splat/fill.py trained on as well: what a painted view showed was
+    seen from there, and hiding it from that side would undo the fill."""
+    cams = None
     for f, pick in ((job_dir / "keyframe_poses.json", lambda d: d),
                     (job_dir / "dataset" / "transforms.json",
                      lambda d: [x["transform_matrix"] for x in d["frames"]])):
@@ -474,8 +492,21 @@ def read_cameras(job_dir: Path) -> np.ndarray | None:
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if m.ndim == 3 and m.shape[1:] == (4, 4) and len(m):
-            return m
-    return None
+            cams = m
+            break
+    if cams is None or not fill:
+        return cams
+    extra = fill_cameras(job_dir)
+    return cams if extra is None else np.concatenate([cams, extra])
+
+
+def fill_cameras(job_dir: Path) -> np.ndarray | None:
+    """The painted views a filled job was trained on (splat/fill.py), None when it was not."""
+    try:
+        m = np.asarray(json.loads((job_dir / "fill" / "views.json").read_text())["c2w"], dtype=np.float64)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return m if m.ndim == 3 and m.shape[1:] == (4, 4) and len(m) else None
 
 
 def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | None = None,
@@ -491,6 +522,20 @@ def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | No
     keep = np.ones(len(splat), bool)
     for m in masks.values():
         keep &= m
+    # Black spots in the floor: opaque gaussians at the floor's height far darker than the
+    # floor is. The trainer leaves them where it had nothing better (seh5040, 2026-12-12:
+    # 2,979 of them, luminance 0, and the dark blotches all over the floor were these plus
+    # the patches that took their colour from them). They go, and the floor fill below
+    # paints what they leave. Only with the fill: without it they would leave holes.
+    n_dark = 0
+    if outline is not None and c["floor_fill"] and float(c["floor_dark_frac"]) > 0 and keep.any():
+        lum = splat["rgba"][:, :3].astype(np.float64).mean(axis=1)
+        at_floor = keep & (np.abs(splat["pos"][:, 2] - floor_z) <= 2 * float(c["floor_keep_m"])) \
+            & (splat["rgba"][:, 3] >= 255 * float(c["fill_alpha"]))
+        if at_floor.any():
+            dark = at_floor & (lum < float(c["floor_dark_frac"]) * np.median(lum[at_floor]))
+            n_dark = int(dark.sum())
+            keep &= ~dark
     out = splat[keep]
     summary = {
         "gaussians": int(len(splat)),
@@ -501,6 +546,8 @@ def clean(splat: np.ndarray, centres: np.ndarray, floor_z: float, cfg: dict | No
         "top_patches": 0,
         "tops_filled": 0,
     }
+    if n_dark:
+        summary["floor_dark"] = n_dark
     if outline is not None and c["floor_fill"] and len(out):
         patches = floor_patches(out, outline, floor_z, c)
         summary["floor_patches"] = int(len(patches))
@@ -524,12 +571,17 @@ def build(job_dir: Path, cfg: dict | None = None, log=print) -> dict:
     if not len(centres):
         # An empty drop model would "clean" the splat down to nothing.
         raise CleanError("the drop model has no cubes")
-    out, summary = clean(splat, centres, float(meta["floor_z"]), cfg,
+    c = {**DEFAULTS, **(cfg or {})}
+    filled = fill_cameras(job_dir) is not None
+    if filled:
+        c["near_m"] = max(float(c["margin_m"]), float(c["fill_margin_m"]))   # `near` only, not `band`
+    out, summary = clean(splat, centres, float(meta["floor_z"]), c,
                          surfaces=meta.get("surfaces"), voxel=meta.get("voxel"),
                          cubes=read_strict(job_dir, meta))
     if not len(out):
         raise CleanError("no gaussian is near the drop model (is it the same map and frame?)")
-    c = {**DEFAULTS, **(cfg or {})}
+    if filled:
+        summary["filled"] = True
     cams = read_cameras(job_dir) if c["sided"] else None
     summary["sided"] = 0
     if cams is not None:
@@ -538,6 +590,10 @@ def build(job_dir: Path, cfg: dict | None = None, log=print) -> dict:
     # The summary first: a viewer told "sided" must never get a file that is not.
     (job_dir / INFO_NAME).write_text(json.dumps(summary))
     write_splat(job_dir / OUT_NAME, out)
+    # A job with class cubes (splat/hide.py): the labels are per gaussian in file order,
+    # so they are written again with the file, here, whoever ran the clean.
+    import hide
+    hide.write_labels(job_dir, log=log)
     r = summary["removed"]
     log(f"  clean: kept {summary['kept']} of {summary['gaussians']} gaussians "
         f"({100.0 * summary['kept'] / max(1, summary['gaussians']):.0f}%); failed "

@@ -1,4 +1,5 @@
-// Drop point mode of the 3D view (operator_cloud.js): a clean model of a SAVED map that the
+// Reconstruction mode of the 3D view (operator_cloud.js; "Drop point" until 2026-12-12, and
+// still `drop` in ids, job kinds and ?recon=drop): a clean model of a SAVED map that the
 // operator orbits around and clicks to say where a robot sets its package down.
 //
 // The splat is no good for this (2026-12-03): wherever the head camera never looked it is fog,
@@ -13,12 +14,9 @@
 // under the floor, and it can't zoom out further than the whole map. Nothing outside the
 // model exists in this view, so there is nothing noisy to zoom out to.
 //
-// What it LOOKS like is the splat (2026-12-07): 4 cm cubes read as a blocky sketch with holes
-// next to the splat of the same map, and since splat/clean.py the splat no longer has the fog.
-// So when the map has a splat, it is drawn behind (hooks.backdrop, operator_cloud.js) and the
-// cubes are drawn to the depth buffer only: they still hide a surface behind a wall, and the
-// surfaces, which come from the cubes, are still the only thing a click hits. "Voxels" in the
-// bar shows the cubes themselves, which is the model the robot's drop is checked against.
+// What it LOOKS like is the cubes themselves, the model a drop is checked against. From
+// 2026-12-07 the map's Gaussian splat was drawn behind them as the picture; that went with
+// the Splat mode on 2026-12-12 (operator_cloud.js): one model to look at, not two.
 //
 // A confirmed click becomes the same task as the 2D map's Drop tool (task_manager's drop
 // task, {drop: {x, y, cls}}), plus the surface's height and id for the operator's record.
@@ -40,6 +38,12 @@
   // MIN_HEIGHT_RANGE). Chair seats sit 0.43-0.55 m, lab benches 0.75-0.9 m (seh5040, 2026-12-08).
   const NO_CHAIRS_MIN_HEIGHT = 0.6;
   const NO_CHAIRS_KEY = "sortbots.dropNoChairs";
+  // The Voxel slider: the next Build's cube size in cm (splat/worker.py VOXEL_RANGE holds the
+  // limits; the slider's own min/max in operator.html repeat them). The model is cut into
+  // cubes on the worker from the keyframes' depth, so a new size is a rebuild (about a
+  // minute), not a redraw.
+  const VOXEL_KEY = "sortbots.dropVoxelCm";
+  const voxelCm = (ui) => (ui.voxel ? Math.min(8, Math.max(1, Number(ui.voxel.value) || 4)) : null);
   const TERMINAL = ["done", "failed", "cancelled"];
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
   const SURF = 0x2bb3a3, SURF_HOVER = 0x6ff2df; // teal on the dark scene, brighter under the pointer
@@ -74,6 +78,33 @@
     return { meta, positions: pos, colors: col, count: n };
   }
 
+  // The model's cubes drawn at a bigger size: every cube centre falls into a cell of `size`
+  // metres, a cell with any cube in it is drawn at its centre in the mean of their colours.
+  // Only ever coarser than the build: what a smaller cube would show was never measured
+  // apart, so a finer look is a rebuild (Build), not a redraw. Pure, for the tests.
+  function regrid(positions, colors, size) {
+    const cells = new Map();
+    const n = positions.length / 3;
+    for (let i = 0; i < n; i++) {
+      const x = Math.floor(positions[i * 3] / size), y = Math.floor(positions[i * 3 + 1] / size), z = Math.floor(positions[i * 3 + 2] / size);
+      // 17 bits an axis (2.6 km of 2 cm cells): one number as the key, no string per cube,
+      // and under 2^53. 21 bits an axis ran past a double's integers and merged cells that
+      // were metres apart: 15 k cubes at 8 cm where there are 70 k (2026-12-12).
+      const k = (x + 65536) * 17179869184 + (y + 65536) * 131072 + (z + 65536);
+      let c = cells.get(k);
+      if (!c) { c = [x, y, z, 0, 0, 0, 0]; cells.set(k, c); }
+      c[3] += colors[i * 3]; c[4] += colors[i * 3 + 1]; c[5] += colors[i * 3 + 2]; c[6]++;
+    }
+    const pos = new Float32Array(cells.size * 3), col = new Float32Array(cells.size * 3);
+    let j = 0;
+    for (const c of cells.values()) {
+      pos[j] = (c[0] + 0.5) * size; pos[j + 1] = (c[1] + 0.5) * size; pos[j + 2] = (c[2] + 0.5) * size;
+      col[j] = c[3] / c[6]; col[j + 1] = c[4] / c[6]; col[j + 2] = c[5] / c[6];
+      j += 3;
+    }
+    return { positions: pos, colors: col, count: cells.size };
+  }
+
   // vendor/xlerobot.bin -> {positions Float32Array (m), colors Float32Array, index Uint32Array}.
   // Pure, for the tests. Layout: scripts/bake_robot_model.py.
   function parseRobot(buffer) {
@@ -91,6 +122,31 @@
     }
     const index = new Uint32Array(buffer.slice(o, o + nt * 12));
     return { positions, colors, index, count: nv, triangles: nt };
+  }
+
+  // The cubes of each surface's own top, in the surface colour: a copy of `colors` with every
+  // cube over one of a surface's cells and within a band of its height blended toward
+  // `rgb` (0..1). The sheet drawn at a top's measured height lies INSIDE its cube layer
+  // (the height most keyframes saw, not the layer's upper face), so the cubes over it
+  // showed through as grey speckle and a table read as patches (2026-12-12). Pure.
+  function tintSurfaces(positions, colors, surfaces, voxel, rgb, mix = 0.55) {
+    const out = new Float32Array(colors);
+    const at = new Map();
+    for (const s of surfaces || []) {
+      for (const [i, j] of s.cells) {
+        const k = (i + 65536) * 131072 + (j + 65536);
+        const zs = at.get(k);
+        if (zs) zs.push(s.z); else at.set(k, [s.z]);
+      }
+    }
+    if (!at.size) return out;
+    const band = Math.max(0.06, 1.5 * voxel);
+    for (let n = 0, o = 0; o < positions.length; n++, o += 3) {
+      const zs = at.get((Math.floor(positions[o] / voxel) + 65536) * 131072 + (Math.floor(positions[o + 1] / voxel) + 65536));
+      if (!zs || !zs.some((z) => Math.abs(positions[o + 2] - z) <= band)) continue;
+      for (let c = 0; c < 3; c++) out[o + c] = out[o + c] * (1 - mix) + rgb[c] * mix;
+    }
+    return out;
   }
 
   // One surface's cells -> triangle positions (two per cell) just over its top. Pure.
@@ -141,12 +197,51 @@
     varying vec3 vColor;
     void main() { gl_FragColor = vec4(vColor, 1.0); }`;
 
-  // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, look, mapSel, build,
+  // ctx: {THREE, scene, camera, controls, canvas, renderer}; ui: {ctl, pick, mapSel, build,
   // status, msg, pop, popAt, popCls, popWho, popGo, popCancel, hint, wpAdd, wpop, wpTitle,
-  // wpName, wpHead, wpPlace, wpClear, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t), backdrop: {has(map), show(map), hide(), slow} | null,
-  // workerUrl() -> Promise<string|null>, sourceFor(base), ops} where ops is the operator view's
+  // wpName, wpHead, wpPlace, wpClear, wpCls, wpSave, wpCancel, wpDrop}; hooks: {requestRender(), setInfo(t), ops} where ops is the operator view's
   // {selected(), nameOf(id), colorOf(id), surfaceClasses(), queueDrop(drop, park?), waypoints(),
   // nextWaypointName(), saveWaypoint(wp, prevName)}.
+  // "local" when the worker runs on the host that serves this page (sim: the workstation
+  // does both), else this page's origin, which the worker pulls the map's pose graph from
+  // (real: the Jetson's serve.py, GET /api/maps/<name>/db). Pure, for the tests.
+  function sourceFor(worker, loc) {
+    const loopback = (h) => h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+    const wh = new URL(worker).hostname;
+    const ph = loc.hostname;
+    return wh === ph || (loopback(wh) && loopback(ph)) ? "local" : loc.origin;
+  }
+
+  // The worker's base URL: ?splat_worker=, else configs/splat.yaml's worker_url via serve.py
+  // (it is the splat worker, splat/worker.py, that builds drop models). Only a found URL is
+  // kept: with none configured, the next call asks again.
+  // offer: which maps this console's Reconstruction lists and which it opens on
+  // (configs/splat.yaml `reconstruction`, for this console's platform); maps null = all.
+  let workerFound = null, offer = { maps: null, def: null }, offerAsked = false;
+  async function resolveWorker() {
+    if (workerFound && offerAsked) return workerFound;
+    let url = new URLSearchParams(location.search).get("splat_worker");
+    try {
+      const res = await fetch("/api/splat/config");
+      if (res.ok) {
+        const c = await res.json();
+        if (!url) url = c.worker_url;
+        offer = { maps: Array.isArray(c.maps) ? c.maps : null, def: c.default_map || null };
+        offerAsked = true;
+      }
+    } catch (e) { /* older serve.py: no endpoint */ }
+    workerFound = url ? String(url).replace(/\/+$/, "") : null;
+    return workerFound;
+  }
+  // One entry a map, its newest model (the worker lists newest first), and on a console
+  // with a short list only those maps, in the list's order. Pure, for the tests.
+  function offered(drops, maps) {
+    const first = new Map();
+    for (const d of drops) if (!first.has(d.map)) first.set(d.map, d);
+    if (!maps) return [...first.values()];
+    return maps.filter((m) => first.has(m)).map((m) => first.get(m));
+  }
+
   function createPanel(ctx, ui, hooks) {
     const { THREE, scene, camera, controls, canvas } = ctx;
     const root = new THREE.Group();
@@ -155,12 +250,11 @@
     let model = null, loadedUrl = null, points = null, timer = null, active = false;
     let reachable = null, hover = null, picked = null, press = null, savedLimits = null;
     const surfMeshes = [];
-    let modelMap = null, lookSeq = 0, splatBehind = false;
-    let wantSplat = !(hooks.backdrop && hooks.backdrop.slow);
-    try {
-      const l = localStorage.getItem("sortbots.dropLook");
-      if (l === "splat" || l === "voxels") wantSplat = l === "splat";
-    } catch (e) { /* the default */ }
+    // The look: the voxel model itself (the default since 2026-12-12), or the map's Gaussian
+    // splat as the picture with the surfaces and waypoints over it (hooks.backdrop,
+    // operator_cloud.js). The switch shows only when the worker has a splat of this map.
+    let modelMap = null, lookSeq = 0, splatBehind = false, wantSplat = false;
+    try { wantSplat = localStorage.getItem("sortbots.dropLook") === "splat"; } catch (e) { /* voxels */ }
     const seen = new Map(); // job id -> state, to notice "done"
     const ray = new THREE.Raycaster();
     const pin = makePin();
@@ -199,7 +293,7 @@
     const message = (text) => { ui.msg.textContent = text || ""; ui.msg.hidden = !text; };
 
     async function wfetch(path, opts) {
-      const base = await hooks.workerUrl();
+      const base = await resolveWorker();
       if (!base) throw new Error("no splat worker configured (configs/splat.yaml worker_url)");
       const res = await fetch(base + path, opts);
       if (!res.ok) {
@@ -238,12 +332,18 @@
       let drops;
       try { ({ drops } = await (await wfetch("/api/drops")).json()); } catch (e) { setReachable(false, e); return false; }
       setReachable(true);
-      const keep = ui.pick.value;
+      // Every build of every map the worker ever made was one flat list here: 28 entries on
+      // the real console, sim warehouses among them (2026-12-12).
+      drops = offered(drops, offer.maps);
+      // By map, not by model: a rebuild replaces the map's entry, and the view stays on the map.
+      const keep = (ui.pick.selectedOptions[0] && ui.pick.selectedOptions[0].dataset.map) || null;
       ui.pick.textContent = "";
       for (const d of drops) {
         const o = document.createElement("option");
         o.value = d.url; o.dataset.map = d.map;
-        o.textContent = `${d.map} · ${plural(d.surfaces, "surface")}`;
+        // The cube size too: two builds of one map differ by nothing else you can read here.
+        const cm = d.voxel ? ` · ${+(d.voxel * 100).toFixed(1)} cm` : "";
+        o.textContent = `${d.map} · ${plural(d.surfaces, "surface")}${cm}`;
         o.title = `${d.job} · ${(d.count || 0).toLocaleString()} voxels · from ${d.source}`;
         ui.pick.appendChild(o);
       }
@@ -254,16 +354,21 @@
       } else if (follow && [...ui.pick.options].some((o) => o.dataset.map === live)) {
         ui.pick.value = [...ui.pick.options].find((o) => o.dataset.map === live).value; // newest first
         remember();
-      } else if (keep && [...ui.pick.options].some((o) => o.value === keep)) ui.pick.value = keep;
-      else {
-        // First load: the newest model OF THE MAP last looked at, not the newest of any map
-        // (a rebuild of another map took over the view, 2026-12-03). ?drop_map= wins.
-        const want = new URLSearchParams(location.search).get("drop_map") || remembered();
-        const opt = want && [...ui.pick.options].find((o) => o.dataset.map === want);
+      } else if (keep && [...ui.pick.options].some((o) => o.dataset.map === keep)) {
+        ui.pick.value = [...ui.pick.options].find((o) => o.dataset.map === keep).value;
+      } else {
+        // First load: ?drop_map=, else the map starred in this browser, else the map last
+        // looked at, else this console's default: never just the newest model of any map
+        // (a rebuild of another map took over the view, 2026-12-03).
+        const byMap = (m) => m && [...ui.pick.options].find((o) => o.dataset.map === m);
+        const opt = byMap(new URLSearchParams(location.search).get("drop_map")) || byMap(startupMap())
+          || byMap(remembered()) || byMap(offer.def);
         if (opt) ui.pick.value = opt.value;
       }
+      syncStartup();
       let maps = [];
       try { maps = ((await (await fetch("/api/maps")).json()).maps || []).filter((m) => m.db_state === "complete"); } catch (e) { /* no library */ }
+      if (offer.maps) maps = offer.maps.map((n) => maps.find((m) => m.name === n)).filter(Boolean);
       const keepMap = ui.mapSel.value;
       ui.mapSel.textContent = "";
       for (const m of maps) {
@@ -281,16 +386,39 @@
       ui.build.disabled = !maps.length;
       if (follow && !drops.some((d) => d.map === live)) {
         const note = maps.some((m) => m.name === live)
-          ? `No drop model of ${live} yet, the map this run uses. Press Build (about a minute).`
+          ? `No reconstruction of ${live} yet, the map this run uses. Press Build (about a minute).`
           : `This run uses ${live}, which isn't in this machine's saved maps, so no model can be built here.`;
-        if (!model) message(note); else status(`${live}: no drop model yet`, note);
+        if (!model) message(note); else status(`${live}: no reconstruction yet`, note);
       } else if (!model) {
         message(drops.length ? "" : maps.length
-          ? "No drop model yet. Pick a saved map and press Build (about a minute)."
-          : "No drop model yet, and no saved map to build one from. Save a map first.");
+          ? "No reconstruction yet. Pick a saved map and press Build (about a minute)."
+          : "No reconstruction yet, and no saved map to build one from. Save a map first.");
       }
       return true;
     }
+
+    // The star: the map this browser opens on, whatever was looked at last. Pressed while
+    // the map in view is that one; a press on another map moves it, a second press clears it.
+    const STARTUP_KEY = "sortbots.dropStartup";
+    function startupMap() { try { return localStorage.getItem(STARTUP_KEY); } catch (e) { return null; } }
+    function syncStartup() {
+      if (!ui.startup) return;
+      const o = ui.pick.selectedOptions[0], map = o && o.dataset.map;
+      const on = !!map && startupMap() === map;
+      ui.startup.disabled = !map;
+      ui.startup.setAttribute("aria-pressed", String(on));
+      ui.startup.textContent = on ? "★" : "☆";
+      ui.startup.title = on ? `${map} opens when the page starts in this browser. Click to clear`
+        : "Open this map when the page starts (kept in this browser)";
+    }
+    if (ui.startup) ui.startup.addEventListener("click", () => {
+      const o = ui.pick.selectedOptions[0], map = o && o.dataset.map;
+      if (!map) return;
+      try {
+        if (startupMap() === map) localStorage.removeItem(STARTUP_KEY); else localStorage.setItem(STARTUP_KEY, map);
+      } catch (e) { /* private mode */ }
+      syncStartup();
+    });
 
     // The map of the model in view, kept across reloads.
     function remembered() { try { return localStorage.getItem("sortbots.dropMap"); } catch (e) { return null; } }
@@ -302,7 +430,7 @@
     async function loadPicked() {
       const rel = ui.pick.value;
       if (!rel) return;
-      const base = await hooks.workerUrl();
+      const base = await resolveWorker();
       const url = base + rel;
       if (url === loadedUrl) return;
       loadedUrl = url;
@@ -310,7 +438,7 @@
       try {
         const meta = await (await fetch(url)).json();
         const buf = await (await fetch(url.replace(/\.json$/, ".bin"))).arrayBuffer();
-        modelMap = (ui.pick.selectedOptions[0] && ui.pick.selectedOptions[0].dataset.map) || null;
+        modelMap = (ui.pick.selectedOptions[0] && ui.pick.selectedOptions[0].dataset.map) || meta.map || null;
         show3d(parseModel(meta, buf));
         syncLook();
         status("");
@@ -326,6 +454,8 @@
       clearModel();
       model = m;
       const g = new THREE.BufferGeometry();
+      m.colors = tintSurfaces(m.positions, m.colors, m.meta.surfaces, m.meta.voxel,
+        [(SURF >> 16 & 255) / 255, (SURF >> 8 & 255) / 255, (SURF & 255) / 255]);
       g.setAttribute("position", new THREE.BufferAttribute(m.positions, 3));
       g.setAttribute("vcol", new THREE.BufferAttribute(m.colors, 3));
       const mat = new THREE.ShaderMaterial({
@@ -345,9 +475,40 @@
         mesh.renderOrder = 1;
         root.add(mesh); surfMeshes.push(mesh);
       }
-      hooks.setInfo(`drop model · ${plural(m.count, "voxel")} · ${plural(m.meta.surfaces.length, "surface")}`);
       applyLimits(); frame(); scaleUniform();
+      applyVoxel();
       drawWaypoints();
+      hooks.requestRender();
+    }
+
+    // The Voxel slider, live (2026-12-12: it only set the next Build's size, so moving it
+    // did nothing you could see). Coarser than the model was built: its cubes are drawn
+    // merged to that size at once (regrid). Finer: nothing to draw that was not measured, so
+    // the model stays as built and the bar says to press Build. The tops are not redrawn:
+    // they are the build's, and they are what a drop is checked against.
+    function infoLine() {
+      if (!model) return "reconstruction";
+      const built = +(model.meta.voxel * 100).toFixed(1);
+      const shown = points ? points.geometry.getAttribute("position").count : model.count;
+      const at = shown === model.count ? `${built} cm` : `${voxelCm(ui)} cm, built at ${built} cm`;
+      return `reconstruction · ${plural(shown, "voxel")} at ${at} · ${plural(model.meta.surfaces.length, "surface")}`;
+    }
+    function applyVoxel() {
+      if (!model || !points) return;
+      const cm = voxelCm(ui), built = model.meta.voxel;
+      const size = cm != null && cm / 100 > built + 1e-6 ? cm / 100 : built;
+      const src = size > built ? regrid(model.positions, model.colors, size) : model;
+      const g = points.geometry;
+      g.setAttribute("position", new THREE.BufferAttribute(src.positions, 3));
+      g.setAttribute("vcol", new THREE.BufferAttribute(src.colors, 3));
+      points.material.uniforms.size.value = size * 1.05;
+      if (ui.voxelV) {
+        ui.voxelV.textContent = `${cm} cm`;
+        ui.voxelV.title = cm != null && cm / 100 < built - 1e-6
+          ? `This model was built at ${+(built * 100).toFixed(1)} cm: press Build for ${cm} cm cubes` : "";
+        ui.voxelV.classList.toggle("needs-build", !!ui.voxelV.title);
+      }
+      hooks.setInfo(infoLine());
       hooks.requestRender();
     }
 
@@ -356,8 +517,14 @@
     function applyLook(on) {
       splatBehind = on;
       if (points) points.material.colorWrite = !on;
-      // A little fainter over the splat: the real table top should show through its highlight.
-      for (const m of surfMeshes) m.material.opacity = on ? 0.42 : 0.55;
+      // Over the splat the highlight is all there is to see of a top (the cubes are not
+      // drawn, and the tint on them with them), so it is stronger, and raised clear of its
+      // own cube layer: the hidden cubes still write depth, to keep a top behind a wall
+      // hidden, and at the measured height they cut the sheet to speckle (2026-12-12; it
+      // was 0.42, fainter than over the cubes, and hard to make out). Clicks read the
+      // surface's own z, not the sheet's.
+      const lift = on && model ? Math.max(0.03, 1.5 * model.meta.voxel) : 0;
+      for (const m of surfMeshes) { m.material.opacity = on ? 0.72 : 0.55; m.position.z = lift; }
       hooks.requestRender();
     }
     async function syncLook() {
@@ -960,35 +1127,48 @@
       if (finished) {
         await refreshLists();
         const opt = [...ui.pick.options].find((o) => o.value === finished.drop_url);
-        if (opt) { ui.pick.value = opt.value; remember(); loadPicked(); }
+        if (opt) { ui.pick.value = opt.value; remember(); syncStartup(); loadPicked(); }
       }
     }
     async function build() {
       const map = ui.mapSel.value;
       if (!map) return;
       const noChairs = !!(ui.noChairs && ui.noChairs.checked);
+      const cm = voxelCm(ui);
       ui.build.disabled = true;
       try {
-        const base = await hooks.workerUrl();
+        const base = await resolveWorker();
         const job = await (await wfetch("/api/jobs", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ map, source: hooks.sourceFor(base), kind: "drop",
-            ...(noChairs ? { min_height: NO_CHAIRS_MIN_HEIGHT } : {}) }),
+          body: JSON.stringify({ map, source: sourceFor(base, location), kind: "drop",
+            ...(noChairs ? { min_height: NO_CHAIRS_MIN_HEIGHT } : {}),
+            ...(cm != null ? { voxel_m: cm / 100 } : {}) }),
         })).json();
         seen.set(job.id, job.state);
-        status(`${map}: queued${noChairs ? ", no chairs" : ""}`);
+        status(`${map}: queued${noChairs ? ", no chairs" : ""}${cm != null ? `, ${cm} cm cubes` : ""}`);
       } catch (e) {
         status("build refused", String(e.message || e));
       } finally {
         ui.build.disabled = !reachable;
       }
     }
-    ui.pick.addEventListener("change", () => { remember(); loadPicked(); });
+    ui.pick.addEventListener("change", () => { remember(); syncStartup(); loadPicked(); });
     ui.build.addEventListener("click", build);
     if (ui.noChairs) {
       try { ui.noChairs.checked = localStorage.getItem(NO_CHAIRS_KEY) === "1"; } catch (e) { /* private mode */ }
       ui.noChairs.addEventListener("change", () => {
         try { localStorage.setItem(NO_CHAIRS_KEY, ui.noChairs.checked ? "1" : "0"); } catch (e) { /* private mode */ }
+      });
+    }
+
+    if (ui.voxel) {
+      const showCm = () => { if (ui.voxelV) ui.voxelV.textContent = `${voxelCm(ui)} cm`; };
+      try { const v = Number(localStorage.getItem(VOXEL_KEY)); if (v >= 2 && v <= 8) ui.voxel.value = String(v); } catch (e) { /* private mode */ }
+      showCm();
+      ui.voxel.addEventListener("input", () => {
+        showCm();
+        applyVoxel();
+        try { localStorage.setItem(VOXEL_KEY, String(voxelCm(ui))); } catch (e) { /* private mode */ }
       });
     }
 
@@ -999,8 +1179,8 @@
       loadRobot();
       if (hooks.ops && hooks.ops.waypoints) setWaypoints(hooks.ops.waypoints());
       setTool("drop");
-      if (model) { syncLook(); applyLimits(); frame(); hooks.setInfo(`drop model · ${plural(model.count, "voxel")} · ${plural(model.meta.surfaces.length, "surface")}`); }
-      else hooks.setInfo("drop model");
+      if (model) { syncLook(); applyLimits(); frame(); }
+      hooks.setInfo(infoLine());
       if (!timer) {
         refreshLists().then((ok) => { if (ok && active) loadPicked(); });
         poll();
@@ -1027,7 +1207,6 @@
       show, hide, resize: scaleUniform, setWaypoints,
       get waypointObjects() { return wpGroup.children; },
       get tool() { return tool; },
-      get splatBehind() { return splatBehind; },
       get model() { return model; },
       get surfaces() { return surfMeshes; },
       get picked() { return picked; },
@@ -1043,5 +1222,5 @@
     };
   }
 
-  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, nearbySurfaces, BIN_STRIDE };
+  window.sortbotsDrop = { createPanel, parseModel, parseRobot, surfaceGeometry, tintSurfaces, nearbySurfaces, sourceFor, resolveWorker, offered, regrid, BIN_STRIDE };
 })();

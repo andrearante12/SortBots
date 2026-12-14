@@ -1,22 +1,23 @@
 #!/usr/bin/env node
 /**
- * Headless test for the 3D view's Drop point mode (webui/operator_droppoint.js + operator_cloud.js).
+ * Headless test for the 3D view's Reconstruction mode ("Drop point" until 2026-12-12; webui/operator_droppoint.js + operator_cloud.js).
  *
  *     node webui/tests/droppoint_test.mjs [--screenshot DIR] [--port N]
  *
- * Its own file, like splat_test.mjs, and for the same reason: deterministic, no fixture, ROS,
+ * Its own file: deterministic, no fixture, ROS,
  * GPU or splat worker. A FAKE worker in this process serves a synthetic drop model (a floor
  * and one table, the exact drop.json + drop.bin layout splat/dropmodel.py writes):
  *   1. pure node: parseModel decodes the 10-byte voxels, surfaceGeometry makes 2 triangles a cell;
  *   2. headless Chrome on SwiftShader over the real serve.py: ?recon=drop opens the 3D tab in
- *      Drop point mode, the model loads and draws, the camera is held to it (zoom-out limit,
+ *      Reconstruction mode, the model loads and draws, the camera is held to it (zoom-out limit,
  *      orbit point kept over the floor plan), a REAL click on the table (projected to the
  *      screen, pointer events on the canvas) opens the confirm, no robot selected means no
  *      Drop, a selected robot gets {drop: {x, y, cls, z, surface}} on its dispatch_task, a
  *      click off every surface does nothing, waypoints show with their heading and place, a
  *      drag on the floor in the waypoint tool adds one with a nearby surface to place on (saved
  *      through the real serve.py), a click on one opens it, Build posts kind "drop" and the
- *      finished model loads by itself, and leaving the mode puts the orbit limits and the
+ *      finished model loads by itself at the Voxel slider's cube size, there is no Splat mode
+ *      or look any more, and leaving the mode puts the orbit limits and the
  *      live cloud back.
  * Zero npm dependencies, like the other webui tests: node's WebSocket/fetch drive CDP.
  */
@@ -108,8 +109,28 @@ function pureChecks() {
   const ctx = vm.createContext({ window: win, location: { search: '' }, URL, URLSearchParams, console, DataView, Float32Array });
   vm.runInContext(fs.readFileSync(path.join(WEBUI_DIR, 'operator_droppoint.js'), 'utf8'), ctx);
   const mod = win.sortbotsDrop;
+  const loc = (href) => { const u = new URL(href); return { hostname: u.hostname, origin: u.origin }; };
+  check('build source: same host is "local" (sim: the workstation serves the page and builds)',
+        mod.sourceFor('http://ws.example:8082', loc('http://ws.example:8081/')) === 'local');
+  check('build source: localhost vs 127.0.0.1 is still "local"',
+        mod.sourceFor('http://localhost:8082', loc('http://127.0.0.1:8081/')) === 'local');
+  check('build source: a page served by the robot hands the worker its own origin',
+        mod.sourceFor('http://ws.example:8082', loc('http://jetson.example:8081/op')) === 'http://jetson.example:8081');
   check('operator_droppoint.js exposes createPanel, parseModel, surfaceGeometry',
         mod && typeof mod.createPanel === 'function' && typeof mod.parseModel === 'function' && typeof mod.surfaceGeometry === 'function');
+  const ds = [{ map: 'b', job: 'b-2' }, { map: 'a', job: 'a-2' }, { map: 'b', job: 'b-1' }, { map: 'sim', job: 'sim-1' }];
+  check('the list is one entry a map, its newest model', mod.offered(ds, null).map((d) => d.job).join() === 'b-2,a-2,sim-1');
+  check('a console with a short list offers only those maps, in its order', mod.offered(ds, ['a', 'b', 'none']).map((d) => d.job).join() === 'a-2,b-2');
+  {
+    // tintSurfaces: only the cubes over a surface's cells and near its height change colour
+    const tp = new Float32Array([0.02, 0.02, 0.80, 0.02, 0.02, 0.20, 0.50, 0.02, 0.80]);
+    const tc = mod.tintSurfaces(tp, new Float32Array(9), [{ z: 0.79, cells: [[0, 0]] }], 0.04, [1, 1, 1], 0.5);
+    check("tintSurfaces colours a top's own cubes and nothing under or beside it",
+      tc[0] === 0.5 && tc[3] === 0 && tc[6] === 0, JSON.stringify([...tc]));
+  }
+  const rg = mod.regrid(new Float32Array([0.02, 0.02, 0.02, 0.06, 0.02, 0.02, 0.10, 0.02, 0.02]), new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), 0.08);
+  check('regrid: cubes merge into the bigger cell they fall in, at its centre, colours averaged',
+        rg.count === 2 && Math.abs(rg.positions[0] - 0.04) < 1e-6 && Math.abs(rg.colors[0] - 0.5) < 1e-6 && Math.abs(rg.positions[3] - 0.12) < 1e-6, JSON.stringify([...rg.positions]));
   const ab = MODEL.bin.buffer.slice(MODEL.bin.byteOffset, MODEL.bin.byteOffset + MODEL.bin.byteLength);
   const m = mod.parseModel(MODEL.meta, ab);
   check('parseModel: one voxel per 10 bytes', m.count === MODEL.meta.count, m.count);
@@ -144,19 +165,7 @@ function pureChecks() {
 
 // ---------------------------------------------------------------- fake worker
 
-// A few gaussians over the table, in the .splat layout (32 bytes each): the picture behind the model.
-function makeSplat(n) {
-  const buf = Buffer.alloc(32 * n);
-  for (let i = 0; i < n; i++) {
-    const o = 32 * i;
-    buf.writeFloatLE(1.2 + 0.6 * ((i * 7) % n) / n, o); buf.writeFloatLE(0.6 + 0.6 * ((i * 3) % n) / n, o + 4); buf.writeFloatLE(0.76, o + 8);
-    for (let k = 0; k < 3; k++) buf.writeFloatLE(0.05, o + 12 + 4 * k);
-    buf.set([200, 60, 60, 255, 255, 128, 128, 128], o + 24);
-  }
-  return buf;
-}
-const SPLAT = makeSplat(400);
-const worker = { posts: [], jobs: [], polls: 0, dropRequests: [], splats: [], splatRequests: [],
+const worker = { posts: [], jobs: [], polls: 0, dropRequests: [],
   drops: [{ map: MAP, job: `${MAP}-20261009T120000Z`, source: 'local', kind: 'drop', finished: 1791500000,
             count: MODEL.meta.count, surfaces: 1, url: `/drops/${MAP}/${MAP}-20261009T120000Z.json` }] };
 // A NEWER model of another map, listed first: the page must still open the map last looked at.
@@ -170,12 +179,6 @@ function startFakeWorker() {
     const json = (obj, code = 200) => { res.writeHead(code, { ...cors, 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
     const url = new URL(req.url, 'http://x');
     if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
-    if (url.pathname === '/api/splats') return json({ splats: worker.splats });
-    if (url.pathname.startsWith('/splats/')) {
-      worker.splatRequests.push(url.pathname);
-      res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream', 'Content-Length': SPLAT.length });
-      return res.end(SPLAT);
-    }
     if (url.pathname === '/api/drops') return json({ drops: worker.drops });
     if (url.pathname === '/api/jobs' && req.method === 'GET') {
       worker.polls++;
@@ -271,7 +274,7 @@ const PRESERVE_BUFFER = `
 `;
 // Pixels that are neither the scene's background (0x0a0c10) nor transparent.
 const LIT_PIXELS = `(() => {
-  const c = document.querySelector('#cloud canvas:not(.splat-canvas)');
+  const c = document.querySelector('#cloud canvas');
   if (!c || !c.width) return -1;
   const gl = c.getContext('webgl2') || c.getContext('webgl');
   const px = new Uint8Array(c.width * c.height * 4);
@@ -283,7 +286,8 @@ const LIT_PIXELS = `(() => {
 const STATE = `(() => { const q = (s) => document.querySelector(s); const d = window.sortbotsCloud && window.sortbotsCloud.drop;
   return { view: window.__operator.stageView, mode: window.sortbotsCloud && window.sortbotsCloud.mode,
     active: q('#cl-mode [data-m="drop"]').classList.contains('active'),
-    ctl: !q('#drop3d-ctl').hidden, splatCtl: !q('#splat-ctl').hidden, hint: !q('#drop3d-hint').hidden,
+    ctl: !q('#drop3d-ctl').hidden, modes: [...document.querySelectorAll('#cl-mode button')].map((b) => b.textContent).join('|'),
+    splatBits: document.querySelectorAll('#splat-ctl, #drop3d-look, #cl-mode [data-m="splat"], canvas.splat-canvas').length, hint: !q('#drop3d-hint').hidden,
     info: q('#cloud .cloud-info').textContent, status: q('#drop3d-status').textContent,
     msg: q('#drop3d-msg').textContent, pop: !q('#drop3d-pop').hidden, popGo: q('#drop3d-go').disabled,
     popAt: q('#drop3d-at').textContent, popWho: q('#drop3d-who').textContent,
@@ -293,7 +297,7 @@ const STATE = `(() => { const q = (s) => document.querySelector(s); const d = wi
     stage: q('#stage').classList.contains('splatting'),
     cloudSubs: (window.__topics['/fleet/recon_cloud'] || []).length }; })()`;
 // The table's centre on screen, from the page's own camera: where a real click goes.
-const TABLE_ON_SCREEN = `(() => { const c = document.querySelector('#cloud canvas:not(.splat-canvas)'); const r = c.getBoundingClientRect();
+const TABLE_ON_SCREEN = `(() => { const c = document.querySelector('#cloud canvas'); const r = c.getBoundingClientRect();
   const cam = window.__dropCam; const v = new THREE.Vector3(1.5, 0.9, 0.76).project(cam);
   return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height }; })()`;
 
@@ -337,7 +341,7 @@ async function browserChecks() {
   await page.send('Page.addScriptToEvaluateOnNewDocument', { source: PRESERVE_BUFFER });
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
 
-  // A. ?recon=drop opens the 3D tab in Drop point mode, whatever tab was last used.
+  // A. ?recon=drop opens the 3D tab in Reconstruction mode, whatever tab was last used.
   await page.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/operator.html` });
   await waitFor(() => page.eval(`!!window.__operator`), { what: 'operator view' });
   await page.eval(`localStorage.setItem('sortbots.mapView', 'sim'); localStorage.setItem('sortbots.cloudMode', 'cloud'); localStorage.setItem('sortbots.dropMap', '${MAP}')`);
@@ -347,15 +351,21 @@ async function browserChecks() {
   // The page's camera, for projecting the table to the screen. OrbitControls' object is it.
   await page.eval(`window.__dropCam = window.sortbotsCloud.camera; window.__dropControls = window.sortbotsCloud.controls`);
   let s = await page.eval(STATE);
-  check('?recon=drop opens the 3D cloud tab in Drop point mode', s.view === '3d' && s.mode === 'drop' && s.active, JSON.stringify({ view: s.view, mode: s.mode }));
-  check('Drop point shows its controls and hint, not the splat\'s', s.ctl && s.hint && !s.splatCtl);
+  check('?recon=drop opens the 3D cloud tab in Reconstruction mode', s.view === '3d' && s.mode === 'drop' && s.active, JSON.stringify({ view: s.view, mode: s.mode }));
+  check('Reconstruction shows its controls and hint', s.ctl && s.hint);
+  check('the 3D view has two modes, Point cloud and Reconstruction, and nothing of the splat\'s', s.modes === 'Point cloud|Reconstruction' && s.splatBits === 0, `${s.modes} ${s.splatBits}`);
+  const star = async () => page.eval(`(() => { const b = document.getElementById('drop3d-startup'); return b.getAttribute('aria-pressed') + '|' + localStorage.getItem('sortbots.dropStartup'); })()`);
+  await page.eval(`document.getElementById('drop3d-startup').click()`);
+  check('the star makes the map in view the one this browser opens on', (await star()) === `true|${MAP}`, await star());
+  await page.eval(`document.getElementById('drop3d-startup').click()`);
+  check('a second press clears it', (await star()) === 'false|null', await star());
   check('the model is listed and loaded from the worker', s.picks.length === 2 && worker.dropRequests.some((p) => p.endsWith('.bin')), worker.dropRequests.join(','));
   check('it opens the map last looked at, not the newest model of another map',
         worker.dropRequests.every((p) => p.startsWith(`/drops/${MAP}/`)), worker.dropRequests.join(','));
   check('info line counts voxels and surfaces', s.info.includes(MODEL.meta.count.toLocaleString('en-US')) && s.info.includes('1 surface') && !s.info.includes('1 surfaces'), s.info);
   check('one highlightable surface per model surface', s.surfaces === 1, s.surfaces);
-  check('Drop point does not subscribe the live cloud', s.cloudSubs === 0, s.cloudSubs);
-  check('Drop point hides the waiting-for-robots card (a saved map)', s.stage);
+  check('Reconstruction does not subscribe the live cloud', s.cloudSubs === 0, s.cloudSubs);
+  check('Reconstruction hides the waiting-for-robots card (a saved map)', s.stage);
   await sleep(500);
   const lit = await page.eval(LIT_PIXELS);
   check('the model renders pixels', lit > 2000, `${lit} lit px`);
@@ -379,7 +389,7 @@ async function browserChecks() {
   const tbl = await page.eval(TABLE_ON_SCREEN);
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tbl.x, y: tbl.y, button: 'none' });
   await sleep(150);
-  const cursor = await page.eval(`document.querySelector('#cloud canvas:not(.splat-canvas)').style.cursor`);
+  const cursor = await page.eval(`document.querySelector('#cloud canvas').style.cursor`);
   check('hovering the table shows a pointer', cursor === 'pointer', cursor);
   await click(tbl.x, tbl.y);
   await sleep(200);
@@ -388,7 +398,7 @@ async function browserChecks() {
   check('the pin stands at the click', s.pin === true);
   check('no robot selected: the confirm says to pick one, Drop is disabled', s.popGo && /Select the robot/.test(s.popWho), s.popWho);
   // A click on the floor (no surface there) closes it and sets nothing.
-  const floorPt = await page.eval(`(() => { const c = document.querySelector('#cloud canvas:not(.splat-canvas)'); const r = c.getBoundingClientRect();
+  const floorPt = await page.eval(`(() => { const c = document.querySelector('#cloud canvas'); const r = c.getBoundingClientRect();
     const v = new THREE.Vector3(0.3, 1.8, 0.05).project(window.__dropCam); return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height }; })()`);
   await click(floorPt.x, floorPt.y);
   await sleep(200);
@@ -421,7 +431,7 @@ async function browserChecks() {
   }
 
   // E. Waypoints: shown with heading and place; added by a drag in the waypoint tool; edited by a click.
-  const screenOf = async (x, y, z) => page.eval(`(() => { const c = document.querySelector('#cloud canvas:not(.splat-canvas)'); const r = c.getBoundingClientRect();
+  const screenOf = async (x, y, z) => page.eval(`(() => { const c = document.querySelector('#cloud canvas'); const r = c.getBoundingClientRect();
     const v = new THREE.Vector3(${x}, ${y}, ${z}).project(window.__dropCam); return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height }; })()`);
   await waitFor(() => page.eval(`window.sortbotsCloud.drop.waypointObjects.length === 1`), { what: 'seeded waypoint in 3D' });
   const seeded = await page.eval(`(() => { const g = window.sortbotsCloud.drop.waypointObjects[0];
@@ -498,7 +508,7 @@ async function browserChecks() {
   const path3 = [];
   for (let i = 0; i <= 8; i++) { const a = Math.PI + (i / 8) * Math.PI; path3.push(await screenOf(1.5 + 0.42 * Math.cos(a), 0.2 + 0.42 * Math.sin(a), 0)); }
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: path3[0].x, y: path3[0].y, button: 'none' });
-  const grabCur = await page.eval(`document.querySelector('#cloud canvas:not(.splat-canvas)').style.cursor`);
+  const grabCur = await page.eval(`document.querySelector('#cloud canvas').style.cursor`);
   await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: path3[0].x, y: path3[0].y, button: 'left', buttons: 1, clickCount: 1 });
   for (const q of path3.slice(1)) await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: q.x, y: q.y, button: 'left', buttons: 1 });
   await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: path3.at(-1).x, y: path3.at(-1).y, button: 'left', buttons: 0, clickCount: 1 });
@@ -524,13 +534,16 @@ async function browserChecks() {
 
   // F. Build posts a drop job; the finished model is picked and loaded by itself.
   const reqsBefore = worker.dropRequests.length;
+  await page.eval(`(() => { const v = document.getElementById('drop3d-voxel'); v.value = '3'; v.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  check('the Voxel slider shows the size it is set to', (await page.eval(`document.getElementById('drop3d-voxel-v').textContent`)) === '3 cm');
   await page.eval(`document.getElementById('drop3d-build').click()`);
   await waitFor(() => worker.posts.length === 1, { what: 'build POST' });
+  check('Build sends the slider\'s cube size in metres', Math.abs(worker.posts[0].voxel_m - 0.03) < 1e-9, JSON.stringify(worker.posts[0]));
   check('Build posts kind "drop" for the selected map, source "local"',
         worker.posts[0].kind === 'drop' && worker.posts[0].map === MAP && worker.posts[0].source === 'local', JSON.stringify(worker.posts[0]));
   await waitFor(() => worker.dropRequests.length >= reqsBefore + 2, { what: 'auto-load of the new model', tries: 60 });
   s = await page.eval(STATE);
-  check('a finished drop job is picked and loaded automatically', s.picks.length === 3 && worker.dropRequests.at(-1).includes('20261010T000000Z'), worker.dropRequests.slice(-2).join(','));
+  check('a finished drop job is picked and loaded automatically', s.picks.length === 2 && worker.dropRequests.at(-1).includes('20261010T000000Z'), worker.dropRequests.slice(-2).join(','));
 
   // G. Back to the point cloud: limits back, polls stop, the cloud subscribed again.
   await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
@@ -542,52 +555,6 @@ async function browserChecks() {
   check('Point cloud gets its orbit limits back', lim2.max === 'Infinity' && lim2.ssp === true, JSON.stringify(lim2));
   check('Point cloud stops polling the worker', worker.polls === p0, `${worker.polls - p0} polls after leaving`);
   check('Point cloud subscribes the live cloud again', s.cloudSubs === 1, s.cloudSubs);
-
-  // The map's splat as the picture behind the model.
-  const LOOK = `(() => { const q = (s) => document.querySelector(s); const d = window.sortbotsCloud.drop; const sc = q('#cloud canvas.splat-canvas');
-    return { seg: !q('#drop3d-look').hidden, on: (q('#drop3d-look button.active') || {}).textContent, behind: d.splatBehind,
-      canvas: !!sc && sc.style.display !== 'none', under: !!sc && sc.classList.contains('backdrop'),
-      z: sc ? getComputedStyle(sc).zIndex : null, surfaces: d.surfaces.length,
-      opacity: d.surfaces.length ? d.surfaces[0].material.opacity : null }; })()`;
-  await page.eval(`document.querySelector('#cl-mode [data-m="drop"]').click()`);
-  await waitFor(() => page.eval(`window.sortbotsCloud.drop.surfaces.length > 0`), { what: 'drop model again' });
-  await sleep(400);
-  let k = await page.eval(LOOK);
-  check('a map with no splat offers no Splat look', !k.seg && !k.behind && !k.canvas, JSON.stringify(k));
-  worker.splats = [{ map: 'other_map', job: 'other_map-20261011T000000Z', gaussians: 400, url: '/splats/other_map/other_map-20261011T000000Z.splat' },
-    { map: MAP, job: `${MAP}-20261009T130000Z`, gaussians: 400, url: `/splats/${MAP}/${MAP}-20261009T130000Z.splat`,
-      clean_url: `/splats/${MAP}/${MAP}-20261009T130000Z.clean.splat`, clean_gaussians: 400 }];
-  await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
-  await page.eval(`document.querySelector('#cl-mode [data-m="drop"]').click()`);
-  await waitFor(() => page.eval(`!document.querySelector('#drop3d-look').hidden`), { what: 'the Splat / Voxels choice' });
-  k = await page.eval(LOOK);
-  check('with a splat of the map the look can be chosen; on software GL it starts on Voxels', k.seg && k.on === 'Voxels' && !k.behind && worker.splatRequests.length === 0, JSON.stringify(k));
-  await page.eval(`document.querySelector('#drop3d-look [data-l="splat"]').click()`);
-  await waitFor(() => page.eval(`window.sortbotsCloud.drop.splatBehind`), { what: 'the splat behind the model' });
-  await sleep(500);
-  k = await page.eval(LOOK);
-  check('Splat draws the map\'s cleaned splat under the model', k.behind && k.canvas && k.under && k.z === '-1'
-        && worker.splatRequests.length === 1 && worker.splatRequests[0] === `/splats/${MAP}/${MAP}-20261009T130000Z.clean.splat`, `${JSON.stringify(k)} ${worker.splatRequests}`);
-  const splatLit = await page.eval(`(() => { const c = document.querySelector('#cloud canvas.splat-canvas'); const gl = c.getContext('webgl2');
-    const px = new Uint8Array(c.width * c.height * 4); gl.readPixels(0, 0, c.width, c.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    let n = 0; for (let i = 0; i < px.length; i += 4) if (px[i] > 100) n++; return n; })()`);
-  check('the splat renders behind', splatLit > 50, `${splatLit} px`);
-  const over = await page.eval(LIT_PIXELS);
-  check('the voxels stop drawing colour, the surfaces still draw', over > 20 && over < lit / 2, `${over} lit px, ${lit} as voxels`);
-  await page.eval(`window.sortbotsCloud.drop.pickSurface(0, 1.5, 0.9)`);
-  check('a surface is still what a click hits', (await page.eval(STATE)).pop);
-  await page.eval(`document.querySelector('#drop3d-cancel').click()`);
-  await page.eval(`document.querySelector('#drop3d-look [data-l="voxels"]').click()`);
-  await sleep(300);
-  k = await page.eval(LOOK);
-  check('Voxels puts the model back', !k.behind && !k.canvas && Math.abs(k.opacity - 0.55) < 1e-6 && (await page.eval(LIT_PIXELS)) > 2000, JSON.stringify(k));
-  await page.eval(`document.querySelector('#drop3d-look [data-l="splat"]').click()`);
-  await waitFor(() => page.eval(`window.sortbotsCloud.drop.splatBehind`), { what: 'the splat behind again' });
-  await page.eval(`document.querySelector('#cl-mode [data-m="splat"]').click()`);
-  await sleep(300);
-  k = await page.eval(LOOK);
-  check('Splat mode gets its canvas back on top', k.canvas && !k.under && !k.behind, JSON.stringify(k));
-  await page.eval(`document.querySelector('#cl-mode [data-m="cloud"]').click()`);
 
   check('no uncaught page errors', pageErrors.length === 0, pageErrors.join(' | '));
   fake.close();

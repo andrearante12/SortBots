@@ -434,7 +434,7 @@ REAL_RUN_FLAGS = {
     # keyframe stream (tasks/slam_offload.md@6501799). Real-only: sim has no Jetson.
     "slam_role": _choice("--slam-role", {"all", "robot"}),
     # No oracle on hardware: there is no simulator to ask.
-    "dynamic_seg": _omit_at("off", _choice("--dynamic-seg", {"off", "model"})),
+    "dynamic_seg": _omit_at("off", _choice("--dynamic-seg", {"off", "model", "query"})),
     "seg_policy": RUN_FLAGS["seg_policy"],
     "recon_source": RUN_FLAGS["recon_source"],
     # Nav2 + the explorer (run_robot.sh --nav): the Explore button on the real robot.
@@ -451,6 +451,8 @@ REAL_RUN_FLAGS = {
     # bids and the gateway's board shows it win; nothing drives the task. --nav runs
     # fleet_tasks anyway, beside task_manager.
     "fleet_tasks": _switch("--fleet-tasks", when=True),
+    # The CPU to SLAM (run_robot.sh --lean): no page-only nodes, no task_manager. Mapping runs.
+    "lean": _switch("--lean", when=True),
     # camera = the D435 stack (RTAB-Map, obstacles, Nav2 if asked); none = the support
     # robot's depth-less one (launch/sortbots_support.launch.py): base driver, wheel
     # odometry as the pose, IMU, fleet link; color = that plus its CSI colour camera on
@@ -485,17 +487,17 @@ REAL_RUN_FLAGS = {
 # dynamic_seg ON again, with odometry on the GPU (2026-12-02): rgbd_odometry was 46% of a core
 # against gpu_odometry's ~18% (node + host server) on the same frames (docs/real-robot.md, GPU
 # odometry), the CPU the detector needs. Benched on a rendered drive only, with the camera
-# unplugged: real_tasks_cpu is the previous defaults (CPU odometry, no detector) if it doesn't
+# unplugged: the launch form's Odometry -> CPU is the previous setup if it doesn't
 # hold up on the D435. run_robot.sh falls back to rgbd_odometry when the host's cuvslam server
 # is down, so a missing server costs the GPU, not the odometry.
 # dynamic_seg OFF by default again (2026-12-08): live in real_explore it took the load from 5 to
 # 12 and, while driving, masked monitors and walls as "person" with 0 detections (stale tracks
 # kept alive by motion/conflict blobs), deleting static structure from SLAM's depth. Fixed in
-# nodes/seg_tracks.py (class_confirm_s) on andre/reconstruction, not yet checked on a bag. The
+# nodes/seg_tracks.py (class_confirm_s) but not yet checked on a bag; on again once it is. The
 # launch form's People filter turns it on per run.
 REAL_RUN_DEFAULTS = {key: RUN_DEFAULTS.get(key) for key in REAL_RUN_FLAGS} | {
     "slam_role": "all", "nav": True, "dynamic_seg": "off", "odometry": "cuvslam", "fleet_tasks": False,
-    "sensors": "camera", "fleet": False, "mono_map": False, "camera_fps": "15"}
+    "sensors": "camera", "fleet": False, "mono_map": False, "camera_fps": "15", "lean": False}
 
 PLATFORM_FLAGS = {"sim": RUN_FLAGS, "real": REAL_RUN_FLAGS}
 
@@ -736,8 +738,8 @@ CONFIG_SIM_KEYS = {"scene", "robots", "map", "mode", "explore", "waypoints",
 # The robot stack's switches (2026-12-08): the launch form turns each on or off. Same names as the
 # run keys, and the same allowlist (REAL_RUN_FLAGS via build_argv) checks the values. The form
 # shows the switches the robot's own console lists, so a robot with other switches shows others.
-REAL_STACK_KEYS = ("nav", "dynamic_seg", "odometry", "camera_fps", "slam_role", "fleet_tasks")
-REAL_STACK_BOOLS = {"nav", "fleet_tasks"}
+REAL_STACK_KEYS = ("nav", "dynamic_seg", "lean", "odometry", "camera_fps", "slam_role", "fleet_tasks")
+REAL_STACK_BOOLS = {"nav", "lean", "fleet_tasks"}
 CONFIG_REAL_KEYS = {"map", "mode", "waypoints", "bag", "demo", *REAL_STACK_KEYS}
 CONFIG_KEYS = {"sim": CONFIG_SIM_KEYS, "real": CONFIG_REAL_KEYS}
 CONFIG_DEFAULTS = {
@@ -889,9 +891,11 @@ def describe_config(cfg: dict, platform: str = "sim") -> str:
         if full.get("world") not in (None, "", "none"):
             bits.append(f"world: {full['world']}")
     # Waypoints are an Advanced setting: only mention a non-default choice
-    # (the default is the map's own set for a saved map, else keep current).
-    default_wp = "keep" if full["map"] in ("new", "working") else "map"
-    if full["waypoints"] != default_wp:
+    # (the default is the map's own set: a saved map's, none for a new map,
+    # the current set for the working map — see _apply_waypoint_policy).
+    default_wp = {"new": "none", "working": "keep"}.get(full["map"], "map")
+    # "map" on a new/working map IS that default (a preset that never says).
+    if full["waypoints"] not in (default_wp, "map"):
         bits.append({"map": "map's waypoints", "keep": "current waypoints",
                      "none": "no waypoints"}[full["waypoints"]])
     if platform == "real":
@@ -899,6 +903,8 @@ def describe_config(cfg: dict, platform: str = "sim") -> str:
         seg = str(full["dynamic_seg"])
         if seg != "off":
             bits.append({"model": "people filter", "query": "table finder"}.get(seg, seg))
+        if _as_bool(full["lean"]):
+            bits.append("lean")
         if str(full["odometry"]) == "rtabmap":
             bits.append("CPU odometry")
         if str(full["camera_fps"]) != "15":
@@ -1292,6 +1298,7 @@ class SessionManager:
         self._bag_proc: subprocess.Popen | None = None
         self._alive_cache = (0.0, False)
         self._adopt()
+        self._migrate_legacy_waypoints()
 
     # -- public API --------------------------------------------------------
 
@@ -1450,17 +1457,70 @@ class SessionManager:
             threading.Thread(target=self._stop_blocking, daemon=True).start()
             return self.status()
 
-    def _apply_waypoint_policy(self, run: dict) -> None:
-        """run["waypoints"]: map = the library map's own set (if it carries
-        one — same as the dashboard's Load button), keep = untouched,
+    def _apply_waypoint_policy(self, run: dict, policy: str | None = None) -> None:
+        """run["waypoints"]: map = the run's own map's set: a library map's
+        (empty if it carries none, same as the dashboard's Load button), an
+        empty one for a new map, the current one for the working map (the db
+        the last run left, whose pins those are); keep = the current pins,
+        carried over but no longer written through to the map they came from;
         none = start empty."""
-        policy = run.get("waypoints", "map")
+        policy = policy or run.get("waypoints", "map")
+        lib_map = maps_lib.map_name_for_path(run["map"]) if run.get("map") else None
+        is_new = not lib_map and not (run.get("resume") or run.get("localize"))
+        tagged = maps_lib.working_waypoints_owner(self.platform)[0]
+        legacy = None if tagged else self._legacy_waypoint_owner()
         if policy == "none":
-            maps_lib.write_working_waypoints(self.platform, [])
-        elif policy == "map":
-            lib_map = maps_lib.map_name_for_path(run["map"]) if run.get("map") else None
-            if lib_map:
-                maps_lib.restore_waypoints(lib_map, self.platform)
+            maps_lib.use_map_waypoints(self.platform, None, legacy)
+        elif policy == "keep":
+            maps_lib.detach_working_waypoints(self.platform)
+        elif lib_map or is_new:
+            # A new map used to fall through here and keep the previous map's
+            # pins, which then showed (and saved) in an unrelated frame.
+            maps_lib.use_map_waypoints(self.platform, lib_map, legacy)
+        elif not tagged:
+            # Working map with a pre-tag file: attach a copy to the map it was
+            # most likely made on, and keep the pins as this db's own.
+            maps_lib.retire_working_waypoints(self.platform, legacy)
+            maps_lib.detach_working_waypoints(self.platform)
+
+    def _legacy_waypoint_owner(self) -> str | None:
+        """Best guess at which saved map an untagged (pre-tag) working set was
+        made on: the library map of the latest session on this platform that
+        ran on one. Only a guess, so retire_working_waypoints never lets it
+        overwrite a map's existing waypoints.json."""
+        best = (0.0, None)
+        for f in SESSIONS_DIR.glob("*/session.json"):
+            try:
+                s = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(s, dict) or s.get("platform", "sim") != self.platform:
+                continue
+            m = (s.get("run") or {}).get("map")
+            name = maps_lib.map_name_for_path(m) if m else None
+            started = s.get("started_at") or 0.0
+            if name and isinstance(started, (int, float)) and started > best[0]:
+                best = (float(started), name)
+        return best[1]
+
+    def _migrate_legacy_waypoints(self) -> None:
+        """A console restarted onto a LIVE run with a pre-tag working set: give
+        the pins to the map they were made on and the run its own set now,
+        before a save could copy them into the wrong map. Only with a live
+        session: a console that runs nothing (the fleet hub) keeps its file."""
+        if self._session is None or self._session.get("state") != "running":
+            return
+        if maps_lib.working_waypoints_owner(self.platform)[0]:
+            return
+        if not maps_lib.read_working_waypoints(self.platform):
+            return
+        run = self._session.get("run") or {}
+        # "map" whatever the run asked for: a run started with `keep` before
+        # this fix is exactly the one carrying another map's pins.
+        try:
+            self._apply_waypoint_policy(run, policy="map")
+        except (maps_lib.MapError, OSError) as exc:
+            print(f"[session] waypoint migration skipped: {exc}", file=sys.stderr)
 
     def finish(self, name: str, robot_id: str = "robot_0") -> dict:
         """Save the run into maps/<name>, then stop it — the dashboard's

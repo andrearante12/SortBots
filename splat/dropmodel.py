@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A clean, clickable model of a saved map: the operator view's Drop point mode.
+"""A clean, clickable model of a saved map: the operator view's Reconstruction mode.
 
     python3 splat/dropmodel.py DATASET_DIR OUT_DIR      # a keyframe set from splat/dataset.py
 
@@ -67,7 +67,18 @@ DEFAULTS = {
     "clear_m": 0.20,        # nothing this far above a top cube (a package has to fit)
     "flat_tol": 0.06,       # m: a sheet thicker than this is not one flat top
     "min_area": 0.12,       # m^2 (~35 x 35 cm): a package and room to miss by
+    "table_band_m": 0.0,    # > 0: only tops this close to the room's table height (tables_only); 0: all
+    "surface_m": 0.04,      # tops are looked for on cubes at least this big (find_surfaces)
     "solid_m": 0.12,        # a top must survive losing this much off every edge (strips don't)
+    # ...and what survived then takes back the flat cells within this of it. solid_m decides
+    # WHETHER there is a top; it must not also decide its outline. A bench with a keyboard
+    # and a monitor on it is a wide top with notches, and shaving 12 cm off every notch and
+    # giving back only what a square can left clearly flat bench unmarked: seh5040,
+    # 2026-12-12, 5.5 of 11.1 m2 of clear table-height top marked; 7.2 with this, the same
+    # 10 tops. Bounded, not the whole connected flat band: unbounded it ran out along
+    # every ledge and cable tray the bench touches. 0 turns it off.
+    "regrow_m": 0.24,
+    "regrow_tol": 0.06,     # ...also through flat cells this far above or below its band
     "stack_m": 0.30,        # two tops over the same spot closer than this in height are one
     # The biggest N. A cluttered room has a hundred small flat things (chair seats, box
     # lids, the top of a monitor); offered all at once they bury the tables.
@@ -198,6 +209,67 @@ def find_floor(iz: np.ndarray) -> int:
 
 def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print,
                   zs: np.ndarray | None = None, views: np.ndarray | None = None) -> list[dict]:
+    """Flat tops (_find_surfaces), looked for on cubes of surface_m or more whatever size
+    the model's own cubes are. A whole number of model cubes makes one surface cube, so a
+    top's cells come back as model cells and nothing lands half in one.
+
+    Finer cubes each catch fewer depth points and fewer keyframes, so a table top built at
+    3 cm is a sheet full of holes and the bands cut it into strips: the same three maps
+    marked 6.1, 6.0 and 7.0 m2 of top at 3 cm against 10 to 15 at 4 cm (seh6040_4, seh3040,
+    seh5040, 2026-12-12). Found on 6 cm cubes made of those 3 cm ones: 11.0, 10.7, 9.6."""
+    f = int(math.ceil(c.get("surface_m", 0.0) / voxel - 1e-6))
+    if f <= 1 or not len(ijk):
+        return tables_only(_find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=views), c, log)
+    big, inv = np.unique(ijk // f, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    bz = bv = None
+    if zs is not None:
+        # A surface cube's height is that of the model cubes in its highest filled layer:
+        # the ones under them are the inside of the thing, not its top.
+        w = np.ones(len(ijk), np.float64) if views is None else np.asarray(views, np.float64)
+        kmax = np.full(len(big), -(1 << 30))
+        np.maximum.at(kmax, inv, ijk[:, 2])
+        on_top = (ijk[:, 2] == kmax[inv]) & (w > 0)
+        sw = np.bincount(inv[on_top], w[on_top], len(big))
+        sz = np.bincount(inv[on_top], (w * zs)[on_top], len(big))
+        bz = np.where(sw > 0, sz / np.maximum(sw, 1e-9), np.nan).astype(np.float32)
+        bv = np.zeros(len(big), np.float32)
+        np.maximum.at(bv, inv, w.astype(np.float32))
+    out = _find_surfaces(big, voxel * f, int(round((floor_iz + 1) / f)) - 1, c, log, zs=bz, views=bv)
+    di, dj = [a.ravel() for a in np.meshgrid(np.arange(f), np.arange(f), indexing="ij")]
+    for s in out:
+        cells = np.asarray(s["cells"], int)
+        s["cells"] = np.stack([(cells[:, :1] * f + di).ravel(), (cells[:, 1:] * f + dj).ravel()], 1).tolist()
+        s["height"] = round(s["z"] - (floor_iz + 1.0) * voxel, 4)
+    return tables_only(out, c, log)
+
+
+def tables_only(surfaces: list, c: dict, log=print) -> list:
+    """The tops at the room's table height, when table_band_m says so (0: all of them).
+
+    A lab's benches are all one height, and most of the flat top in the room is theirs: the
+    height with the most top area within table_band_m of it is the tables', and a top
+    further than that from it is something else. In the three seh maps every bench is at
+    0.81 to 0.93 m, and what else was offered was a cardboard box, a cabinet, a wall ledge,
+    monitor and shelf tops at 0.98 to 1.45 m and low boxes at 0.23 m (2026-12-12: "only
+    the tables should be detected")."""
+    band = float(c.get("table_band_m", 0.0))
+    if band <= 0 or not surfaces:
+        return surfaces
+    h = np.array([s["height"] for s in surfaces])
+    a = np.array([s["area_m2"] for s in surfaces])
+    table = h[int(np.argmax([a[np.abs(h - x) <= band].sum() for x in h]))]
+    near = np.abs(h - table) <= band
+    table = float(np.average(h[near], weights=a[near]))        # the benches' own height, not one bench's
+    keep = [s for s in surfaces if abs(s["height"] - table) <= band]
+    log(f"  tables at {table:.2f} m: {len(keep)} of {len(surfaces)} tops within {band:.2f} m of it kept")
+    for i, s in enumerate(keep):
+        s["id"] = i
+    return keep
+
+
+def _find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=print,
+                   zs: np.ndarray | None = None, views: np.ndarray | None = None) -> list[dict]:
     """Flat horizontal tops over the floor (see the module docstring).
 
     zs, views: the mean height of the depth points in each cube and how many keyframes saw
@@ -269,6 +341,38 @@ def find_surfaces(ijk: np.ndarray, voxel: float, floor_iz: int, c: dict, log=pri
             # gone (seh6040_4 without this: 403 "surfaces").
             core = ndimage.binary_opening(np.pad(cells2, solid + 1), np.ones((3, 3), bool),
                                           iterations=solid)[solid + 1:-solid - 1, solid + 1:-solid - 1]
+            if core.sum() < min_cells:
+                continue
+            # The flat cells around what survived (DEFAULTS regrow_m): only through cells
+            # of this band's own closed top, so never over an edge or onto what stands on it.
+            grow = int(round(c.get("regrow_m", 0.0) / voxel))
+            ext_up = int(round(c.get("regrow_tol", 0.0) / voxel)) if grow > 0 else 0
+            if grow > 0:
+                # ...and of the bands next to it (regrow_tol): one table is not one height
+                # across a map. Its far end sits a few centimetres off after a second lap,
+                # and a band stopped there (seh5040, 2026-12-12: benches marked in patches).
+                ext = int(round(c.get("regrow_tol", 0.0) / voxel))
+                sl2 = tuple(slice(max(0, a.start - grow), min(d, a.stop + grow)) for a, d in zip(sl, dims[:2]))
+                off = (sl[0].start - sl2[0].start, sl[1].start - sl2[1].start)
+                inner = (slice(off[0], off[0] + cells2.shape[0]), slice(off[1], off[1] + cells2.shape[1]))
+                mask = top[sl2[0], sl2[1], max(0, k0 - ext):min(dims[2], k1 + ext)].any(axis=2) if ext > 0 \
+                    else np.zeros((sl2[0].stop - sl2[0].start, sl2[1].stop - sl2[1].start), bool)
+                if ext > 0:
+                    mask = ndimage.binary_closing(np.pad(mask, 1), iterations=1)[1:-1, 1:-1]
+                mask[inner] |= cells2
+                seed = np.zeros_like(mask)
+                seed[inner] = core
+                core = ndimage.binary_dilation(seed, np.ones((3, 3), bool), iterations=grow, mask=mask)
+                core = ndimage.binary_fill_holes(core)
+                sl = sl2
+                m = flat[sl]
+            # Not the cells with something standing on them. Closing and filling holes put
+            # them back (the top is not seen under a box, so it is a hole in it), and the
+            # operator was offered the bag on the bench as bench (seh5040, 2026-12-12).
+            # Anything from just over the top, past the height steps regrow allows, up to
+            # clear_m counts; a hole with nothing over it is still filled.
+            over = min(dims[2], k1 + ext_up)
+            core = core & ~occ[sl[0], sl[1], over:min(dims[2], over + clear)].any(axis=2)
             if core.sum() < min_cells:
                 continue
             cells2 = core
@@ -353,7 +457,7 @@ def load_poses(path: Path, frames: list[dict]) -> list | None:
     transforms.json order) when they are corrections of THESE frames; else None.
 
     The splat is trained from the corrected cameras and the cubes used to be built from
-    the dataset's, so in the Drop point view the highlighted top sat a few centimetres off
+    the dataset's, so in the Reconstruction view the highlighted top sat a few centimetres off
     the table the splat draws (2026-12-07). Built from the same cameras, they agree.
     """
     try:
@@ -393,7 +497,14 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     frames = [f for f in every if f.get("depth_file_path")]
     if not frames:
         raise DropModelError("the keyframe set has no depth")
-    tally = _Tally()
+    # Tops are found on cubes of surface_m whatever size the model's are, from a second
+    # tally of the same depth points. Small cubes each catch few points from few keyframes,
+    # so min_views thins a table top out before any surface step sees it: seh5040 at 1.5 cm
+    # kept 3 tops of the 12 it has at 3 cm (2026-12-12). Joining the small cubes back into
+    # big ones (find_surfaces) only helps with what survived that.
+    sv = float(c.get("surface_m", 0.0))
+    sv = sv if sv > voxel + 1e-9 else None
+    tally, stally = _Tally(), (_Tally() if sv else None)
     n_masked = 0
     for n, f in enumerate(frames):
         if should_stop and should_stop():
@@ -411,40 +522,28 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
             rgb = None
         pts, col = frame_points(d, rgb, f, c)
         # The points' height rides along with their colour: a fourth column, averaged the same way.
-        tally.add_frame(_pack(np.floor(pts / voxel)), np.column_stack([col.astype(np.float64), pts[:, 2]]))
+        cols = np.column_stack([col.astype(np.float64), pts[:, 2]])
+        tally.add_frame(_pack(np.floor(pts / voxel)), cols)
+        if stally is not None:
+            stally.add_frame(_pack(np.floor(pts / sv)), cols)
         if n and n % 200 == 0:
             log(f"  {n}/{len(frames)} keyframes")
-    tally.reduce()
     if n_masked:
         log(f"  movers masked out of {n_masked} keyframes")
-    total = len(tally.keys)
-    keep = tally.views >= int(c["min_views"])
-    ijk = _unpack(tally.keys[keep])
-    views = tally.views[keep]
-    rgb = np.column_stack([tally.rgb[keep], views])   # colour, mean z, views: filtered together below
-    log(f"  {total} cubes seen, {int(keep.sum())} seen from {c['min_views']}+ keyframes")
-    floor_iz = find_floor(ijk[:, 2])
-    # Stricter above the floor. The floor is seen at a grazing angle from far off, by few
-    # keyframes each, and thinning it leaves holes where a waypoint goes; an object is
-    # seen from close by many, and the cubes only a few saw are its halo: the same chair
-    # where a second lap put it, a few centimetres over (seh6040_4, 2026-12-06).
-    # The looser set is still written, as drop.wide.bin: splat/clean.py keeps a gaussian
-    # that is near a cube, and for that a halo cube is evidence of a surface, not noise.
-    wide_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
-    wide = ijk[(ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= wide_iz)]
-    wide, _ = _drop_small_clusters(wide, np.zeros((len(wide), 3)), int(c["min_cluster"]),
-                                   int(c["max_grid_cells"]), lambda m: None)
-    solid = (ijk[:, 2] <= floor_iz + 1) | (views >= int(c["min_views_above"]))
-    ijk, rgb = ijk[solid], rgb[solid]
-    log(f"  {int(solid.sum())} left with {c['min_views_above']}+ keyframes above the floor")
-    top_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
-    band = (ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= top_iz)
-    ijk, rgb = ijk[band], rgb[band]
+    ijk, rgb, floor_iz, wide = _solid_cubes(tally, voxel, c, log)
     floor_z = (floor_iz + 1.0) * voxel
-    log(f"  floor at z = {floor_z:.2f} m; {len(ijk)} cubes between it and {c['ceiling_m']} m above")
-    ijk, rgb = _drop_small_clusters(ijk, rgb, int(c["min_cluster"]), int(c["max_grid_cells"]), log)
     rgb, zs, seen = rgb[:, :3], rgb[:, 3], rgb[:, 4]
-    surfaces = find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=seen)
+    if stally is None:
+        surfaces = find_surfaces(ijk, voxel, floor_iz, c, log, zs=zs, views=seen)
+    else:
+        quiet = lambda m: None
+        sijk, srgb, sfloor, _ = _solid_cubes(stally, sv, c, quiet, wide=False)
+        surfaces = find_surfaces(sijk, sv, sfloor, c, log, zs=srgb[:, 3], views=srgb[:, 4])
+        for s in surfaces:
+            # ...handed back in the model's own cells: every one whose centre is in a
+            # surface cube. Height is over the MODEL's floor, the one the page draws.
+            s["cells"] = _fine_cells(np.asarray(s["cells"], int), sv, voxel)
+            s["height"] = round(s["z"] - floor_z, 4)
     log(f"  {len(surfaces)} flat tops between {c['min_height']} and {c['max_height']} m"
         + (": " + ", ".join(f"{s['height']:.2f} m / {s['area_m2']:.2f} m2" for s in surfaces[:6]) if surfaces else ""))
     if len(ijk) and (np.abs(ijk).max() >= 32767):
@@ -483,6 +582,56 @@ def build(ds_dir: Path, out_dir: Path, cfg: dict | None = None, log=print, shoul
     tmp.write_text(json.dumps(summary, separators=(",", ":")))
     os.replace(tmp, out_dir / "drop.json")
     return summary
+
+
+def _fine_cells(cells: np.ndarray, big: float, small: float) -> list:
+    """The cells of a grid of `small` metres whose centres lie in the given cells of a
+    grid of `big` metres. [[i, j], ...]."""
+    out = []
+    for axis in (0, 1):
+        lo = np.ceil(cells[:, axis] * big / small - 0.5 - 1e-9).astype(int)
+        hi = np.ceil((cells[:, axis] + 1) * big / small - 0.5 - 1e-9).astype(int)   # exclusive
+        out.append((lo, hi))
+    (ilo, ihi), (jlo, jhi) = out
+    res = []
+    for a, b, c0, d in zip(ilo, ihi, jlo, jhi):
+        ii, jj = np.meshgrid(np.arange(a, b), np.arange(c0, d), indexing="ij")
+        res.append(np.stack([ii.ravel(), jj.ravel()], 1))
+    return np.concatenate(res).tolist() if res else []
+
+
+def _solid_cubes(tally, voxel: float, c: dict, log, wide: bool = True):
+    """A tally of depth points -> the cubes that are the room: (ijk, [r, g, b, mean z, views]
+    per cube, the floor's layer, the looser set for splat/clean.py or None)."""
+    tally.reduce()
+    total = len(tally.keys)
+    keep = tally.views >= int(c["min_views"])
+    ijk = _unpack(tally.keys[keep])
+    views = tally.views[keep]
+    rgb = np.column_stack([tally.rgb[keep], views])   # colour, mean z, views: filtered together below
+    log(f"  {total} cubes seen, {int(keep.sum())} seen from {c['min_views']}+ keyframes")
+    floor_iz = find_floor(ijk[:, 2])
+    # Stricter above the floor. The floor is seen at a grazing angle from far off, by few
+    # keyframes each, and thinning it leaves holes where a waypoint goes; an object is
+    # seen from close by many, and the cubes only a few saw are its halo: the same chair
+    # where a second lap put it, a few centimetres over (seh6040_4, 2026-12-06).
+    # The looser set is still written, as drop.wide.bin: splat/clean.py keeps a gaussian
+    # that is near a cube, and for that a halo cube is evidence of a surface, not noise.
+    wide_set = None
+    if wide:
+        wide_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
+        wide_set = ijk[(ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= wide_iz)]
+        wide_set, _ = _drop_small_clusters(wide_set, np.zeros((len(wide_set), 3)), int(c["min_cluster"]),
+                                           int(c["max_grid_cells"]), lambda m: None)
+    solid = (ijk[:, 2] <= floor_iz + 1) | (views >= int(c["min_views_above"]))
+    ijk, rgb = ijk[solid], rgb[solid]
+    log(f"  {int(solid.sum())} left with {c['min_views_above']}+ keyframes above the floor")
+    top_iz = floor_iz + int(math.ceil(c["ceiling_m"] / voxel))
+    band = (ijk[:, 2] >= floor_iz - 1) & (ijk[:, 2] <= top_iz)
+    ijk, rgb = ijk[band], rgb[band]
+    log(f"  floor at z = {(floor_iz + 1.0) * voxel:.2f} m; {len(ijk)} cubes between it and {c['ceiling_m']} m above")
+    ijk, rgb = _drop_small_clusters(ijk, rgb, int(c["min_cluster"]), int(c["max_grid_cells"]), log)
+    return ijk, rgb, floor_iz, wide_set
 
 
 def _drop_small_clusters(ijk, rgb, min_cluster: int, max_cells: int, log):
