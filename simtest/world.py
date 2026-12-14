@@ -692,9 +692,12 @@ def footprint(item: dict, x: float, y: float, yaw: float) -> tuple:
 # How far ahead a `gives_way` actor looks: a fixed gap plus the distance it
 # covers in GIVE_WAY_TIME_S (a forklift at 2 m/s looks 2.1 m ahead, a walker
 # at 1.1 m/s about 1.4 m). Sideways, the strip is the actor's own width plus
-# the robot's corner reach (0.32 m, configs/nav2_params.yaml footprint) and a
-# hand's breadth.
-GIVE_WAY_GAP_M, GIVE_WAY_TIME_S, GIVE_WAY_SIDE_M = 0.5, 0.8, 0.42
+# the robot's corner reach (0.32 m, configs/nav2_params.yaml footprint), a
+# hand's breadth, and GIVE_WAY_SIDE_S of the actor's own speed: a robot coming
+# in from the side has to be noticed before it is in front. Without that last
+# term the mixed_route forklift (1.5 m/s) stopped with the robot 2 cm off its
+# fork tips, which the robot's depth camera cannot see (2026-12-14).
+GIVE_WAY_GAP_M, GIVE_WAY_TIME_S, GIVE_WAY_SIDE_M, GIVE_WAY_SIDE_S = 0.5, 0.8, 0.42, 0.3
 
 
 def blocked_by(actor: dict, pose: dict, robots) -> bool:
@@ -707,11 +710,12 @@ def blocked_by(actor: dict, pose: dict, robots) -> bool:
         sx, sy = actor["size"][:2] if actor["shape"] == "box" else actor["footprint"]
         half_len, half_wid = sx / 2.0, sy / 2.0
     reach = half_len + GIVE_WAY_GAP_M + GIVE_WAY_TIME_S * actor["path"]["speed_mps"]
+    half_wid += GIVE_WAY_SIDE_M + GIVE_WAY_SIDE_S * actor["path"]["speed_mps"]
     c, s = math.cos(pose["yaw"]), math.sin(pose["yaw"])
     for r in robots:
         dx, dy = r["x"] - pose["x"], r["y"] - pose["y"]
         ahead, side = dx * c + dy * s, -dx * s + dy * c
-        if 0.0 < ahead <= reach and abs(side) <= half_wid + GIVE_WAY_SIDE_M:
+        if 0.0 < ahead <= reach and abs(side) <= half_wid:
             return True
     return False
 

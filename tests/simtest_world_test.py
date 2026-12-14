@@ -449,9 +449,9 @@ def test_blocked_by_only_counts_robots_in_the_strip_ahead():
     a = _gw_actor(gives_way=True)
     pose = world.pose_at(a["path"], 2.0)          # at (2, 0), walking +x
     assert world.blocked_by(a, pose, [{"x": 3.0, "y": 0.0}])
-    assert world.blocked_by(a, pose, [{"x": 3.0, "y": 0.5}])
+    assert world.blocked_by(a, pose, [{"x": 3.0, "y": 0.9}])      # coming in from the side
     assert not world.blocked_by(a, pose, [])
     assert not world.blocked_by(a, pose, [{"x": 6.0, "y": 0.0}])     # too far ahead
-    assert not world.blocked_by(a, pose, [{"x": 3.0, "y": 1.2}])     # off to the side
+    assert not world.blocked_by(a, pose, [{"x": 3.0, "y": 1.5}])     # off to the side
     assert not world.blocked_by(a, pose, [{"x": 1.0, "y": 0.0}])     # behind
-    assert not world.blocked_by(a, pose, [{"x": 2.0, "y": 0.6}])     # abreast
+    assert not world.blocked_by(a, pose, [{"x": 1.9, "y": 0.6}])     # abreast, a touch behind
