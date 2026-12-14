@@ -273,7 +273,8 @@ class Task:
     def __init__(self, kind: str, stops: list[Waypoint | None], task_id: str | None = None,
                  carrying: bool = False, package: str | None = None,
                  place: dict | None = None, cargo: dict | None = None,
-                 marker: int | None = None, survey: bool = True, drop: dict | None = None):
+                 marker: int | None = None, survey: bool = True, drop: dict | None = None,
+                 keep: bool = False):
         self.task_id = task_id or uuid.uuid4().hex[:8]
         # a drop task: {x, y, cls}, the pin in the map; its one leg is filled in at the start
         self.drop = drop if kind == "drop" else None
@@ -298,6 +299,10 @@ class Task:
         # from the others in view (configs/packages.yaml); and whether to survey each zone.
         self.marker = marker
         self.survey = survey
+        # Real robot, no dropoff: the box stays in the basket and the task is done once it is
+        # there, for a run that loads several boxes before any drop (two picks at A, then drop
+        # tasks at B and C, 2026-12-14). Without it a dropoff of None unloads where it picked.
+        self.keep = keep and kind == "pickup" and stops[1] is None
         self.first_try: float | None = None   # monotonic; see NAV_STARTUP_GRACE_SEC
 
     def summary(self) -> dict:
@@ -312,7 +317,8 @@ class Task:
                 "pickup": name(self.stops[0]), "dropoff": name(self.stops[1]),
                 **({"carrying": True} if self.carrying else {}),
                 **({"package": self.package} if self.package else {}),
-                **({"marker": self.marker} if self.marker is not None else {})}
+                **({"marker": self.marker} if self.marker is not None else {}),
+                **({"keep": True} if self.keep else {})}
 
     def first_leg_needs_nav(self) -> bool:
         """Does popping this task need Nav2? Not when it starts with a pick that has no
@@ -575,7 +581,7 @@ class TaskManager(Node):
                 return
         task = Task(kind, stops, task_id=task_id, carrying=bool(payload.get("carrying", False)),
                     package=package or None, place=place, cargo=cargo,
-                    marker=marker, survey=survey)
+                    marker=marker, survey=survey, keep=bool(self.real and payload.get("keep", False)))
         task.await_pick = bool(payload.get("await_pick", False))
         self.queue.append(task)
         self.get_logger().info(
@@ -1064,7 +1070,9 @@ class TaskManager(Node):
                 def on():
                     if task is not self.current_task:
                         return
-                    if task.stops[1] is None:
+                    if task.keep:
+                        self._end_task("DONE")
+                    elif task.stops[1] is None:
                         self._arrived("drop")
                     else:
                         self._start_nav(task.stops[1], next_state="NAV_TO_DROPOFF")
