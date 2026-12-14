@@ -28,6 +28,10 @@
 // outside instead of through its own back. Only for a file the worker says is sided: in
 // any other those bytes are just the scale.
 //
+// A splat may come with class labels (splat/hide.py, 2026-12-08): one byte per gaussian in
+// file order, 0 = the room, k = the worker's classes[k - 1] ("chair"). A hidden class is
+// left out of the sort order, so hiding and showing is one re-sort and no upload.
+//
 // The splat is trained post-run by splat/worker.py on the WORKSTATION, never on the
 // Jetson. This page may be served by the Jetson's serve.py, so the worker is another
 // origin: its URL is ?splat_worker= or /api/splat/config, and every request is CORS.
@@ -39,6 +43,7 @@
   const WORKER_SRC = `
   "use strict";
   let buffer = null, count = 0, f32 = null, u8 = null, lastView = null, sorting = false, pendingView = null, sided = false;
+  let labels = null, hidden = new Uint8Array(256), anyHidden = false;
 
   function packHalf2x16(x, y) {
     return (toHalf(x) | (toHalf(y) << 16)) >>> 0;
@@ -133,15 +138,19 @@
     }
     const depthInv = (256 * 256 - 1) / ((maxDepth - minDepth) || 1);
     const counts = new Uint32Array(256 * 256);
+    const skip = anyHidden && labels && labels.length === count;
+    let shown = 0;
     for (let i = 0; i < count; i++) {
+      if (skip && hidden[labels[i]]) { sizeList[i] = -1; continue; }   // a hidden class
       sizeList[i] = ((depths[i] - minDepth) * depthInv) | 0;
       counts[sizeList[i]]++;
+      shown++;
     }
     const starts = new Uint32Array(256 * 256);
     for (let i = 1; i < 256 * 256; i++) starts[i] = starts[i - 1] + counts[i - 1];
     const depthIndex = new Uint32Array(count);
-    for (let i = 0; i < count; i++) depthIndex[starts[sizeList[i]]++] = i;  // near first
-    self.postMessage({ type: "order", depthIndex, count }, [depthIndex.buffer]);
+    for (let i = 0; i < count; i++) if (sizeList[i] >= 0) depthIndex[starts[sizeList[i]]++] = i;  // near first
+    self.postMessage({ type: "order", depthIndex, count: shown }, [depthIndex.buffer]);
   }
 
   function maybeSort() {
@@ -168,7 +177,22 @@
       u8 = new Uint8Array(buffer, 0, count * 32);
       lastView = null;
       sided = !!m.sided;
+      labels = null;               // another file: its labels come after it, or never
       buildTexture();
+    } else if (m.type === "labels" || m.type === "hide") {
+      if (m.type === "labels") labels = m.labels ? new Uint8Array(m.labels) : null;
+      else {
+        hidden = new Uint8Array(256);
+        for (const k of m.classes) if (k > 0 && k < 256) hidden[k] = 1;
+        anyHidden = m.classes.length > 0;
+      }
+      // The same camera, another set of gaussians: sort again where it stands.
+      if (lastView && !pendingView) pendingView = lastView;
+      lastView = null;
+      if (!sorting) {
+        sorting = true;
+        setTimeout(() => { sorting = false; maybeSort(); }, 0);
+      }
     } else if (m.type === "view") {
       // Coalesce: views that queued up behind a running sort just overwrite
       // each other; one sort runs for the newest.
@@ -360,6 +384,18 @@
       });
     }
 
+    // labels: Uint8Array, one class per gaussian of the loaded file (see the top), or null.
+    // A load forgets them: call this after it, with labels fetched for that very file.
+    setLabels(labels) {
+      const copy = labels ? labels.slice().buffer : null;
+      this.worker.postMessage({ type: "labels", labels: copy }, copy ? [copy] : []);
+    }
+
+    // classes: the label values not to draw; [] draws everything.
+    setHidden(classes) {
+      this.worker.postMessage({ type: "hide", classes: [...classes] });
+    }
+
     _onWorker(m) {
       const gl = this.gl;
       if (m.type === "texture") {
@@ -466,7 +502,7 @@
   const POLL_MS = 3000;
   const DOWN_MSG = "Splat worker not running. Start it on the workstation: scripts/splat.sh serve";
 
-  // ui: {pick, clean, mapSel, build, status, msg} elements; container: where the splat canvas goes.
+  // ui: {pick, clean, hide, mapSel, build, status, msg} elements; container: where the splat canvas goes.
   // hooks: requestRender(), frame(bounds) (camera fit), setInfo(text), softwareGL.
   function createPanel(container, ui, hooks) {
     const QS = new URLSearchParams(location.search);
@@ -492,6 +528,57 @@
 
     // hidden follows emptiness, so an empty status or message takes no room whichever
     // way the markup starts out.
+    // Hide: classes the worker labelled in a splat (splat/hide.py), one button each. Which
+    // are hidden is kept by NAME, across splats and reloads; a splat without that class
+    // just has no button for it.
+    const classUrls = new Map(); // raw url -> { classes, raw, clean } (labels urls)
+    let hiddenNames = new Set();
+    try { hiddenNames = new Set(JSON.parse(localStorage.getItem("sortbots.splatHide") || "[]")); } catch (e) { /* none */ }
+    let labelled = null;         // classes of the labels the view holds now, or null
+
+    function syncHide() {
+      if (!ui.hide) return;
+      const c = classUrls.get(ui.pick.value);
+      const has = !!(c && (wantClean && cleanUrls.has(ui.pick.value) ? c.clean : c.raw));
+      ui.hide.hidden = !has;
+      ui.hide.textContent = "";
+      if (!has) return;
+      for (const name of c.classes) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn small";
+        b.dataset.cls = name;
+        b.textContent = `Hide ${name}s`;
+        b.setAttribute("aria-pressed", hiddenNames.has(name) ? "true" : "false");
+        b.title = `Leave every ${name} out of the picture. What was behind one was never seen, so it leaves a hole`;
+        ui.hide.appendChild(b);
+      }
+    }
+    function applyHidden() {
+      if (!view) return;
+      view.setHidden(labelled ? labelled.map((n, k) => (hiddenNames.has(n) ? k + 1 : 0)).filter(Boolean) : []);
+      hooks.requestRender();
+    }
+    // The labels of the file just loaded. Never a reason to fail the load: without them
+    // the splat is simply shown whole.
+    async function loadLabels(base, raw, cleaned, count) {
+      labelled = null;
+      const c = classUrls.get(raw);
+      const rel = c && (cleaned ? c.clean : c.raw);
+      if (!rel) return;
+      const url = base + rel;
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const lab = new Uint8Array(await res.arrayBuffer());
+        // Another file was picked meanwhile, or the labels are of an older clean.
+        if (loadedUrl !== base + (cleaned ? cleaned.url : raw) || lab.length !== count) return;
+        view.setLabels(lab);
+        labelled = c.classes;
+        applyHidden();
+      } catch (e) { /* shown whole */ }
+    }
+
     const status = (text, title) => {
       ui.status.textContent = text || ""; ui.status.title = title || ""; ui.status.hidden = !text;
     };
@@ -533,7 +620,11 @@
       const keep = ui.pick.value;
       ui.pick.textContent = "";
       cleanUrls.clear();
+      classUrls.clear();
       for (const sp of splats) {
+        if (Array.isArray(sp.classes) && (sp.labels_url || sp.clean_labels_url)) {
+          classUrls.set(sp.url, { classes: sp.classes, raw: sp.labels_url, clean: sp.clean_labels_url });
+        }
         if (sp.clean_url) cleanUrls.set(sp.url, { url: sp.clean_url, gaussians: sp.clean_gaussians, sided: !!sp.clean_sided });
         const o = document.createElement("option");
         o.value = sp.url;
@@ -553,6 +644,7 @@
         ui.pick.value = keep;
       }
       syncClean();
+      syncHide();
       // The maps a build can start from: this page's own library (/api/maps on the host
       // serving it, the Jetson on the robot), complete DBs only — a "pending" entry has
       // no pose graph yet, and serve.py refuses to stream one anyway.
@@ -588,12 +680,18 @@
     // reframe: false for a Clean/Raw flip, which is the same scene and must not move the camera.
     async function loadPicked({ reframe = true } = {}) {
       syncClean();
+      syncHide();
       const raw = ui.pick.value;
       if (!raw || !view) return;
       const cleaned = wantClean && cleanUrls.get(raw);
       const rel = cleaned ? cleaned.url : raw;
-      const url = (await workerUrl()) + rel;
-      if (url === loadedUrl) return;
+      const base = await workerUrl();
+      const url = base + rel;
+      if (url === loadedUrl) {
+        // The Drop point backdrop loaded this same file, without labels.
+        if (!labelled && view.count) loadLabels(base, raw, cleaned, view.count);
+        return;
+      }
       loadedUrl = url;
       status("loading…");
       message("");
@@ -607,6 +705,7 @@
         status("");
         if (bounds && reframe) hooks.frame(bounds);
         hooks.requestRender();
+        loadLabels(base, raw, cleaned, count);
       } catch (e) {
         loadedUrl = null;
         status("load failed", String(e.message || e));
@@ -678,6 +777,17 @@
         loadPicked({ reframe: false });
       });
     }
+    if (ui.hide) {
+      ui.hide.addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-cls]");
+        if (!b) return;
+        const name = b.dataset.cls;
+        if (hiddenNames.has(name)) hiddenNames.delete(name); else hiddenNames.add(name);
+        b.setAttribute("aria-pressed", hiddenNames.has(name) ? "true" : "false");
+        try { localStorage.setItem("sortbots.splatHide", JSON.stringify([...hiddenNames])); } catch (err) { /* this page only */ }
+        applyHidden();
+      });
+    }
     ui.build.addEventListener("click", build);
 
     function ensureView() {
@@ -704,6 +814,7 @@
       if (!url || !ensureView()) return false;
       if (url !== loadedUrl) {
         loadedUrl = url;
+        labelled = null;   // the backdrop is always the whole room
         try { await view.load(url, null, sided); } catch (e) { loadedUrl = null; return false; }
       }
       view.canvas.classList.add("backdrop");

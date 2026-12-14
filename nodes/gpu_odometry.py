@@ -270,8 +270,16 @@ def run_node(a) -> None:
 
     tf_buf = Buffer()
     # its own thread: the lookups below wait for a head TF that lags the image, and a listener
-    # fed by this node's executor could never fill while the callback blocks on it
-    TransformListener(tf_buf, node, spin_thread=True)
+    # fed by this node's executor could never fill while the callback blocks on it.
+    # And its own NODE (None makes one), or the thread does nothing (2026-12-07): rclpy moves
+    # a node to whichever executor added it last, so rclpy.spin(node) below took this node
+    # back from the listener's thread, and /tf was served by the same single thread as the
+    # images, one message per wait. Once a frame's lookups timed out (2 x tf_wait_s), /tf
+    # fell behind and later frames timed out too: on the robot frames took 132 ms instead of
+    # 12, odometry ran at 7 Hz and reached Nav2 ~260 ms after its image, and the collision
+    # monitor, which wants odom -> base_link under 0.3 s old, stopped the base ~60% of an
+    # explore run (recording nav_20261207_200901_explore_stopstart).
+    tf_listener = TransformListener(tf_buf, None, spin_thread=True)  # noqa: F841 - kept alive
     tf_pub = TransformBroadcaster(node)
     odom_pub = node.create_publisher(Odometry, f"/{rid}/odom", 10)
 

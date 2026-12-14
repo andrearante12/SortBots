@@ -6,6 +6,11 @@
 # frame, and a fresh map's frame is wherever the robot happened to start, so pins
 # placed in one run mean nothing in the next. A saved map keeps them (waypoints: map
 # loads the map's own set).
+#
+# Merged with real_localize_lite (2026-12-08): the segmenter only answers table queries
+# (dynamic_seg query). With the person detector on, seh3040 2026-12-07, the Orin sat at load ~17
+# on 6 cores, the Nav2 controller fell from 10 Hz to 2 Hz and the BT aborted a drive to the
+# drop-off (error 105). A read-only map can't learn people, so the detector buys nothing here.
 name: real_nav
 
 title: Real robot — saved map, navigate tasks
@@ -26,6 +31,9 @@ run:
   resume: false
   map: null              # null = the working DB; the Map dropdown sets this
   nav: true
+  # query: the segmenter answers only the place's "where is the table" (the look-then-close-in
+  # approach and the unload's survey), no mover masks and no depth filter (2026-12-07)
+  dynamic_seg: "query"
   waypoints: map
 
 overrides: [map]

@@ -18,6 +18,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -276,6 +277,8 @@ def test_serve_map_db_endpoint(env, robot_dashboard):
     assert json.loads(_get(base + "/api/maps")[1])["platform"] == "real"
     cfg = json.loads(_get(base + "/api/splat/config")[1])
     assert cfg["platform"] == "real" and cfg["worker_url"].startswith("http")
+    # The Reconstruction's short list, for this console's platform only.
+    assert cfg["maps"] == ["seh3040", "seh5040", "seh6040_4"] and cfg["default_map"] == "seh5040"
 
 
 def test_remote_job_pulls_the_db_from_the_robot(env, robot_dashboard):
@@ -410,6 +413,40 @@ def test_drop_job_builds_the_model_and_never_trains(env, monkeypatch):
     # The kind survives a restart.
     assert env["make"]().jobs[job.id].kind == "drop"
 
+
+
+def test_drop_job_min_height_overrides_the_config(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["drop"] = {"min_height": 0.3}
+    w = env["make"](isaac=lambda: True)
+    for bad in (2.0, 0.0, "0.6", True):
+        with pytest.raises(W.JobError):
+            w.submit("warehouse", kind="drop", min_height=bad)
+    w.submit("warehouse", kind="drop", min_height=0.6)
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert calls == [{"min_height": 0.6}]
+    assert job.to_dict()["min_height"] == 0.6
+    assert env["make"]().jobs[job.id].min_height == 0.6
+
+
+def test_drop_job_voxel_size_overrides_the_config(env, monkeypatch):
+    calls = []
+    fake_dropmodel(monkeypatch, calls)
+    seed_map(env["maps"], "warehouse")
+    env["cfg"]["drop"] = {"voxel_m": 0.04}
+    w = env["make"](isaac=lambda: True)
+    for bad in (0.005, 0.2, "0.03", True):
+        with pytest.raises(W.JobError):
+            w.submit("warehouse", kind="drop", voxel_m=bad)
+    w.submit("warehouse", kind="drop", voxel_m=0.03)
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert calls == [{"voxel_m": 0.03}]
+    assert job.to_dict()["voxel_m"] == 0.03
+    assert env["make"]().jobs[job.id].voxel_m == 0.03
 
 def test_splat_job_builds_a_drop_model_too(env, monkeypatch):
     calls = []
@@ -711,3 +748,142 @@ def test_masks_that_cannot_be_built_do_not_fail_the_job(env, monkeypatch):
     assert job.state == "done", job.error
     assert "building unmasked" in job.log_path.read_text()
     assert not (job.dir / "dataset" / W.movers.MASK_DIR).exists()     # no half-written masks
+
+
+# --------------------------------------------------------------------------
+# Fill: painted views trained in, last, only when asked for
+# --------------------------------------------------------------------------
+
+FAKE_FILL = """
+import json, sys, pathlib
+out = pathlib.Path(sys.argv[1])
+assert sys.argv[2] == "--dataset" and (pathlib.Path(sys.argv[3]) / "transforms.json").is_file()
+assert (out / "model.clean.splat").is_file()        # it is shown the cleaned splat
+if (out / "fail").exists():
+    sys.exit(1)
+(out / "model.splat").write_bytes(bytes(32 * 9))
+p = json.loads((out / "progress.json").read_text())
+(out / "progress.json").write_text(json.dumps({**p, "gaussians": 9, "fill": {"clips": 3}}))
+"""
+
+
+def fill_worker(env, tmp_path, monkeypatch):
+    fake_dropmodel(monkeypatch, [])
+    monkeypatch.setattr(W.clean, "build", lambda job_dir, cfg=None, log=print:
+                        (job_dir / W.clean.OUT_NAME).write_bytes(b"") or {"kept": 1})
+    script = tmp_path / "fake_fill.py"
+    script.write_text(FAKE_FILL)
+    w = env["make"]()
+    w.fill_argv = lambda ds, job: [sys.executable, str(script), str(job.dir), "--dataset", str(ds)]
+    return w
+
+
+def test_fill_runs_last_and_only_when_the_job_or_the_config_asks(env, tmp_path, monkeypatch):
+    seed_map(env["maps"], "wh")
+    w = fill_worker(env, tmp_path, monkeypatch)
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done" and "fill" not in job.result
+    w.submit("wh", fill=True)
+    job = run_next(w)
+    assert job.state == "done" and job.result["fill"] == {"clips": 3} and job.result["gaussians"] == 9
+    text = job.log_path.read_text()
+    assert text.index("clean (splat/clean.py)") < text.index("fill (splat/fill.py)")
+    assert job.to_dict()["fill"] is True
+    w.cfg = {**w.cfg, "fill": {"enabled": True}}
+    w.submit("wh")
+    assert "fill" in run_next(w).result
+    w.submit("wh", fill=False)
+    assert "fill" not in run_next(w).result
+    with pytest.raises(W.JobError, match="fill must be"):
+        w.submit("wh", fill="yes")
+
+
+def test_a_failed_fill_leaves_the_splat_as_it_was(env, tmp_path, monkeypatch):
+    seed_map(env["maps"], "wh")
+    w = fill_worker(env, tmp_path, monkeypatch)
+    job = w.submit("wh", fill=True)
+    job.dir.mkdir(parents=True, exist_ok=True)
+    (job.dir / "fail").write_text("")
+    job = run_next(w)
+    assert job.state == "done" and "fill" not in job.result
+    assert (job.dir / "model.splat").stat().st_size == 32 * 2
+    assert "the splat stays as it was" in job.log_path.read_text()
+
+
+# --------------------------------------------------------------------------
+# Hide: class labels beside the splat, only when asked for
+# --------------------------------------------------------------------------
+
+def fake_hide_vote(monkeypatch, calls):
+    def vote(ds_dir, cfg=None, poses=None, log=print, should_stop=None, models=None):
+        assert (Path(ds_dir) / "transforms.json").is_file() and "enabled" not in cfg
+        calls.append(cfg)
+        cubes = np.zeros(1, W.hide.CUBE_DTYPE)      # at the origin, where the fake trainer's gaussians are
+        cubes["cls"] = 1
+        return cubes, {"schema": 1, "classes": ["chair"], "voxel": 0.05, "frames": 2,
+                       "detected": {"chair": 2}, "cubes": {"chair": 1}}
+    monkeypatch.setattr(W.hide, "vote", vote)
+
+
+def test_hide_labels_the_splat_only_when_the_job_or_the_config_asks(env, monkeypatch):
+    calls = []
+    fake_hide_vote(monkeypatch, calls)
+    seed_map(env["maps"], "wh")
+    W.WORKER = w = env["make"]()
+    w.submit("wh")
+    job = run_next(w)
+    assert job.state == "done" and not calls and "classes" not in w.splats()[0]
+    w.cfg = {**w.cfg, "hide": {"enabled": False, "reach_m": 0.1}}
+    w.submit("wh", hide=True)
+    job = run_next(w)
+    assert job.state == "done", job.error
+    assert calls == [{"reach_m": 0.1}] and job.result["hide"] == {"chair": 1} and job.to_dict()["hide"] is True
+    n = (job.dir / "model.splat").stat().st_size // 32
+    s = w.splats()[0]
+    assert s["classes"] == ["chair"] and s["labels_url"] == f"/splats/wh/{job.id}.labels" and "clean_labels_url" not in s
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), W.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        for which in ("latest", job.id):
+            code, body = _get(f"{base}/splats/wh/{which}.labels")
+            assert code == 200 and body == bytes([1]) * n
+        assert _get(f"{base}/splats/wh/latest.clean.labels")[0] == 404
+        assert _get(f"{base}/splats/wh/latest.splat")[0] == 200
+    finally:
+        srv.shutdown()
+    # Labels that are not this file's (a clean by an older checkout) are not offered.
+    (job.dir / "model.labels").write_bytes(bytes(n + 1))
+    assert "classes" not in w.splats()[0]
+    w.cfg = {**w.cfg, "hide": {"enabled": True}}
+    w.submit("wh", hide=False)
+    assert "hide" not in run_next(w).result and len(calls) == 1
+    with pytest.raises(W.JobError, match="hide must be"):
+        w.submit("wh", hide="yes")
+
+
+def test_a_failed_hide_does_not_fail_the_job(env, monkeypatch):
+    def vote(*a, **k):
+        raise W.hide.HideError("models/yolo.onnx is missing")
+    monkeypatch.setattr(W.hide, "vote", vote)
+    seed_map(env["maps"], "wh")
+    w = env["make"]()
+    w.submit("wh", hide=True)
+    job = run_next(w)
+    assert job.state == "done" and "hide" not in job.result and "classes" not in w.splats()[0]
+    assert "the splat has no classes to hide" in job.log_path.read_text()
+
+
+def test_gpu_stages_run_on_another_python_when_told(env, monkeypatch):
+    # the Jetson Thor (2026-12-12): the worker's python has no torch, the container beside it does
+    w = env["make"]()
+    job = W.Job(w.root, "warehouse", "local", 300, False)
+    ds = job.dir / "dataset"
+    monkeypatch.delenv("SORTBOTS_SPLAT_GPU_PYTHON", raising=False)
+    assert w._default_train_argv(ds, job)[:2] == [sys.executable, str(W.HERE / "train.py")]
+    monkeypatch.setenv("SORTBOTS_SPLAT_GPU_PYTHON", "scripts/splat_gpu.sh --some flag")
+    assert w._default_train_argv(ds, job) == ["scripts/splat_gpu.sh", "--some", "flag", str(W.HERE / "train.py"),
+                                              str(ds), str(job.dir), "--iters", "300"]
+    assert w._default_refine_argv(ds, job)[:4] == ["scripts/splat_gpu.sh", "--some", "flag", str(W.HERE / "refine.py")]
+    assert w._default_fill_argv(ds, job)[:4] == ["scripts/splat_gpu.sh", "--some", "flag", str(W.HERE / "fill.py")]
