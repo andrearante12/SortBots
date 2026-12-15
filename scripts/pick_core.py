@@ -3384,6 +3384,9 @@ class PickCore:
                 self.st["flag"] = "ABORTED"
                 return "aborted"
             moved = True
+            cx = getattr(self, "_closed_xy", None)
+            if cx is not None:
+                cx[0] += float(u[0] * step); cx[1] += float(u[1] * step)
             look = look - [u[0] * step, u[1] * step, 0.0]   # the same table, from where the base is now
         return "closed"
 
@@ -4202,6 +4205,21 @@ class PickCore:
                 f"{err:.0f} mm from where the camera puts the circle")
 
     def unload(self, marker_id=None, look=None, want=None, cls=None):
+        """_unload, then back out of any close-in: the drop at B closed in to 11 cm off the
+        table and the next leg's Nav2 saw "collision ahead" there until it gave up (2026-12-14).
+        The pick backs out the same way (arm_driver back_out). Placed or not, it goes back."""
+        self._closed_xy = [0.0, 0.0]
+        try:
+            return self._unload(marker_id, look, want, cls)
+        finally:
+            dx, dy = self._closed_xy
+            if math.hypot(dx, dy) > 0.02 and self.base is not None and not self.abort.is_set():
+                self.say(f"backing out the {math.hypot(dx, dy) * 100:.0f} cm it closed in on the table", 8.0)
+                if not self.base.move_xy(-dx, -dy, CLOSE_MPS):
+                    log.warning("close-in back-out stopped short")
+            self._closed_xy = [0.0, 0.0]
+
+    def _unload(self, marker_id=None, look=None, want=None, cls=None):
         """The operator view's Unload: the package the place pose left in the body, out onto the
         table. The head aimed at the place pose's magnet spot, then the pick's own lock, plan and
         press (no pull-in), then the taught table pose with the base where it is. No table pose:
