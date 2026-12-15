@@ -2411,6 +2411,19 @@
     syncCamButtons(c);
     startCam(id);
   }
+  // A real robot Nav2 is driving (a task leg, a direct goal, the explorer): the camera polls every
+  // CAM_DRIVE_MS, not 400 ms, and the depth feed waits. Each snapshot is web_video_server encoding
+  // a JPEG on the Orin (and depth_colorizer colouring a frame for depth), CPU that Nav2's
+  // controller and localization were short of mid-drive (2026-12-14).
+  const CAM_DRIVE_MS = 2000;
+  const DRIVE_STATES = ["NAV_TO_PICKUP", "NAV_TO_DROPOFF", "NAV_TO_GOAL"];
+  function camDriving(id) {
+    const r = robots.get(id), now = performance.now();
+    if (!r || platform !== "real") return false;
+    return (!!r.task && DRIVE_STATES.includes(r.task.state) && now - r.taskAt < EXPLORE_TTL_MS * 4)
+      || (!!r.nav && !r.nav.done)
+      || (!!r.explore && r.explore.state === "exploring" && now - r.exploreAt < EXPLORE_TTL_MS);
+  }
   function startCam(id) {
     stopCam(id);
     const c = camFor(id), token = c.token;
@@ -2418,12 +2431,18 @@
       const pic = c.pics[feed], msg = pic.querySelector(".msg"), label = CAM_LABEL[feed];
       const tick = () => {
         if (token !== c.token) return;
+        if (feed === "depth" && camDriving(id)) {
+          pic.style.backgroundImage = "";
+          msg.textContent = "Depth paused while driving";
+          c.timers[feed] = setTimeout(tick, CAM_DRIVE_MS);
+          return;
+        }
         const probe = new Image();
         probe.onload = () => {
           if (token !== c.token) return;
           pic.style.backgroundImage = `url(${probe.src})`;
           msg.textContent = "";
-          c.timers[feed] = setTimeout(tick, 400);
+          c.timers[feed] = setTimeout(tick, camDriving(id) ? CAM_DRIVE_MS : 400);
         };
         probe.onerror = () => {
           if (token !== c.token) return;
