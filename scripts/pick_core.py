@@ -453,6 +453,11 @@ class PickConfig:
     top_aims: list | None = None
     top_roll_deg: float | None = None   # not handeye's: a top face only at this wrist roll (the offsets' own)
     head: tuple = PICK_HEAD
+    # not handeye's (2026-12-14, for speed): start() ramps the head onto `head` at this speed, by
+    # distance, and settles SEARCH_SETTLE_S, instead of handeye's fixed 2 s ramp and 0.5 s settle:
+    # 2.5 s at the start of every pick, unload and drop, for the ~25 deg from the nav pose.
+    # None: handeye's (the tests that hold PickCore to handeye's writes).
+    head_ramp_dps: float | None = None
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
     place_hover: bool = False  # not handeye's: release at the hover above the place pose, no descent
@@ -3988,18 +3993,24 @@ class PickCore:
     def start(self, head=None, ramp_s=2.0):
         """cmd_pick's start-up (1494-1498): the head held and ramped to `head` (default cfg.head;
         handeye hold_head_at, no snap of the mast camera), then the press joints back to full
-        torque (a crashed press can leave the RAM limit low)."""
+        torque (a crashed press can leave the RAM limit low). cfg.head_ramp_dps: ramp_s by
+        distance instead."""
         pan, tilt = self.cfg.head if head is None else head
         lim = self.head_lim
         goal = {"head_pan": min(lim["head_pan"][1], max(lim["head_pan"][0], pan)),
                 "head_tilt": min(lim["head_tilt"][1], max(lim["head_tilt"][0], tilt))}
         self.io.hold(HEAD)
         start = self.head_now()
+        settle = 0.5
+        if self.cfg.head_ramp_dps:
+            # by distance at the head search's own speed, and its settle (head_ramp_dps)
+            ramp_s = max(0.2, max(abs(goal[m] - start[m]) for m in goal) / self.cfg.head_ramp_dps)
+            settle = SEARCH_SETTLE_S
         n = max(1, int(ramp_s / 0.05))
         for k in range(1, n + 1):
             self.io.write({m: start[m] + (goal[m] - start[m]) * k / n for m in goal})
             self.clock.sleep(0.05)
-        self.clock.sleep(0.5)
+        self.clock.sleep(settle)
         self.head_goal = self.head_now()
         for j in PRESS_JOINTS:
             self.io.set_torque_limit(j, FULL_TORQUE)
