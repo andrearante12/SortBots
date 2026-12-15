@@ -1660,7 +1660,7 @@
         <button type="button" data-drive="rot-left" aria-label="Rotate left">&#8634;</button><button type="button" data-drive="back" aria-label="Back">&#9660;</button><button type="button" data-drive="rot-right" aria-label="Rotate right">&#8635;</button>
         <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L3</button><button type="button" class="lvl wheelsbtn" data-wheels aria-pressed="false" title="Wheels: drive each wheel servo alone, and read its load, temperature and voltage" hidden>Wheels</button>
       </div>
-      <div class="wheels" role="group" aria-label="Wheel servos one at a time" hidden></div>
+      <div class="wheelspop" role="group" aria-label="Wheel servos one at a time" hidden></div>
       <div class="pickline" hidden><b></b><span></span><div class="pboxes" hidden></div><div class="pcargo" hidden></div></div>
       <div class="armpad" role="group" aria-label="Move the arm" hidden>
         <div class="tp hand" title="Drag to move the hand: up = away, down = toward, left / right; let go and it stops. Keys: arrows"><i class="ax t">away</i><i class="ax b">toward</i><i class="ax l">left</i><i class="ax r">right</i><b class="knob"></b></div>
@@ -1694,7 +1694,7 @@
     wirePadMode(id, c, el);
     syncCamButtons(c);
     wireDrivePad(id, el.querySelector(".drive"));
-    wireWheels(id, c, el.querySelector("[data-wheels]"), el.querySelector(".wheels"));
+    wireWheels(id, c, el.querySelector("[data-wheels]"), el.querySelector(".wheelspop"));
     return c;
   }
 
@@ -1910,8 +1910,17 @@
   const WHEEL_LABELS = ["Left", "Back", "Right"];
   function wireWheels(id, c, btn, panel) {
     if (!btn || !panel) return;
+    // A popover on the page, not inside the tile: the camera tile on a robot card is ~200 px
+    // and clips what's in it (overflow: hidden), so the panel sits beside the button instead.
+    document.body.appendChild(panel);
+    const place = () => {
+      const r = btn.getBoundingClientRect();
+      if (!r.width) { if (!panel.hidden) close(); return; }   // the tile went away
+      panel.style.left = `${Math.min(r.right + 8, innerWidth - panel.offsetWidth - 8)}px`;
+      panel.style.top = `${Math.max(8, Math.min(r.bottom - panel.offsetHeight, innerHeight - panel.offsetHeight - 8))}px`;
+    };
     let held = null, timer = null, pct = 30;
-    panel.innerHTML = `<div class="wh"><b>Wheels</b><label title="How fast a held wheel turns: a share of the drive's top wheel speed">speed <input type="range" min="5" max="100" step="5" value="${pct}" data-wheel-pct><output data-wheel-pct-out>${pct}%</output></label></div>`
+    panel.innerHTML = `<div class="wh"><b>Wheels · ${nameOf(id)}</b><label title="How fast a held wheel turns: a share of the drive's top wheel speed">speed <input type="range" min="5" max="100" step="5" value="${pct}" data-wheel-pct><output data-wheel-pct-out>${pct}%</output></label></div>`
       + WHEEL_LABELS.map((n, i) => `<div class="wr" data-wheel-row="${i}"><span class="wn">${n} <i data-wheel-id></i></span>`
         + `<button type="button" data-wheel="${i}" data-dir="-1" aria-label="${n} wheel backward">&#9664;</button>`
         + `<button type="button" data-wheel="${i}" data-dir="1" aria-label="${n} wheel forward">&#9654;</button>`
@@ -1944,17 +1953,27 @@
       b.addEventListener("click", (e) => e.stopPropagation());
     }
     panel.addEventListener("click", (e) => e.stopPropagation());   // not a card click
+    function close() {
+      panel.hidden = true;
+      btn.setAttribute("aria-pressed", "false");
+      btn.classList.remove("sel");
+      stop();
+    }
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      panel.hidden = !panel.hidden;
-      btn.setAttribute("aria-pressed", String(!panel.hidden));
-      btn.classList.toggle("sel", !panel.hidden);
-      if (panel.hidden) stop();
+      if (!panel.hidden) return close();
+      panel.hidden = false;
+      btn.setAttribute("aria-pressed", "true");
+      btn.classList.add("sel");
+      place();
     });
+    addEventListener("resize", () => { if (!panel.hidden) place(); });
+    addEventListener("scroll", () => { if (!panel.hidden) place(); }, true);
     const num = (v, unit, d = 0) => (v === null || v === undefined ? "?" : `${Number(v).toFixed(d)}${unit}`);
     c.wheelsSync = (b) => {
       const w = b && b.wheels;
       const note = panel.querySelector("[data-wheel-note]");
+      if (!panel.hidden) place();
       if (!w) { note.textContent = "This base doesn't report its wheels."; return; }
       const missing = new Set(b.missing || []);
       panel.querySelectorAll("[data-wheel-row]").forEach((row) => {
