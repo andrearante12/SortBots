@@ -557,11 +557,15 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--overlay", type=Path, default=None,
                         help="YAML whose keys override --config's (configs/obstacle_detector_real.yaml)")
+    parser.add_argument("--rate-hz", type=float, default=None,
+                        help="override rate_hz (the bringup's, when only the page reads the tracks)")
     args, ros_args = parser.parse_known_args(argv)
     cfg = load_config(args.config)
     if args.overlay and args.overlay.exists():
         with open(args.overlay) as f:
             cfg.update(yaml.safe_load(f) or {})
+    if args.rate_hz:
+        cfg["rate_hz"] = args.rate_hz
 
     import rclpy
     from rclpy.duration import Duration

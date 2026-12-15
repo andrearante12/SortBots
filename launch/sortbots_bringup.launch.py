@@ -271,7 +271,10 @@ def _make_per_robot_actions(
                 os.path.join(REPO_ROOT, "nodes", "obstacle_detector.py"),
                 "--robot-id", rid,
             ] + (["--overlay", os.path.join(REPO_ROOT, "configs", "obstacle_detector_real.yaml")]
-                 if platform == "real" else []),
+                 if platform == "real" else [])
+            # ...and with no mover filter reading the tracks, only the page's boxes do: 2 Hz, not
+            # the filter's 5 (2026-12-14): at 5 Hz it was ~23% of an Orin core (the 2026-12-04 bags).
+            + (["--rate-hz", "2.0"] if platform == "real" and not depth_filter_on else []),
             output="screen",
         ))
         # The magnet plates in front of the robot, in the map frame (/<id>/packages):
