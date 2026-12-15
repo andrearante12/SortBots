@@ -1138,6 +1138,8 @@
       }
       if ((b.state === "busy" || b.state === "error") && b.state !== was) toast(`${nameOf(id)}: base ${b.state}. ${b.message || ""}`);
       noteBoard(id, "wheel board", wasBoard, b);
+      const wc = cams.get(id);
+      if (wc && wc.wheelsSync) wc.wheelsSync(b);
     });
 
     // Only the twist is used (speed / turn rate on the card); the pose comes from /tf.
@@ -1656,8 +1658,9 @@
         <span></span><button type="button" data-drive="fwd" aria-label="Forward">&#9650;</button><span></span>
         <button type="button" data-drive="left" aria-label="Strafe left">&#9664;</button><button type="button" data-drive="stop" aria-label="Stop">&#9632;</button><button type="button" data-drive="right" aria-label="Strafe right">&#9654;</button>
         <button type="button" data-drive="rot-left" aria-label="Rotate left">&#8634;</button><button type="button" data-drive="back" aria-label="Back">&#9660;</button><button type="button" data-drive="rot-right" aria-label="Rotate right">&#8635;</button>
-        <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L3</button>
+        <button type="button" class="lvl" data-drive-level="0" title="Speed L1: 0.1 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L1</button><button type="button" class="lvl" data-drive-level="1" title="Speed L2: 0.2 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L2</button><button type="button" class="lvl" data-drive-level="2" title="Speed L3: 0.3 m/s; turns are capped at 20 deg/s so the camera doesn't blur" hidden>L3</button><button type="button" class="lvl wheelsbtn" data-wheels aria-pressed="false" title="Wheels: drive each wheel servo alone, and read its load, temperature and voltage" hidden>Wheels</button>
       </div>
+      <div class="wheels" role="group" aria-label="Wheel servos one at a time" hidden></div>
       <div class="pickline" hidden><b></b><span></span><div class="pboxes" hidden></div><div class="pcargo" hidden></div></div>
       <div class="armpad" role="group" aria-label="Move the arm" hidden>
         <div class="tp hand" title="Drag to move the hand: up = away, down = toward, left / right; let go and it stops. Keys: arrows"><i class="ax t">away</i><i class="ax b">toward</i><i class="ax l">left</i><i class="ax r">right</i><b class="knob"></b></div>
@@ -1691,6 +1694,7 @@
     wirePadMode(id, c, el);
     syncCamButtons(c);
     wireDrivePad(id, el.querySelector(".drive"));
+    wireWheels(id, c, el.querySelector("[data-wheels]"), el.querySelector(".wheels"));
     return c;
   }
 
@@ -1869,6 +1873,8 @@
   }
   function wireDrivePad(id, pad) {
     const levels = pad.querySelectorAll("[data-drive-level]");
+    const wb = pad.querySelector("[data-wheels]");
+    if (wb) wb.hidden = platform !== "real";
     const showLevel = () => levels.forEach((b) => {
       b.hidden = platform !== "real";
       b.classList.toggle("sel", Number(b.dataset.driveLevel) === (driveOf(id).level || 0));
@@ -1895,6 +1901,80 @@
     pad.addEventListener("pointerdown", () => { pad.classList.add("on"); clearTimeout(fade); });
     pad.addEventListener("pointerup", () => { clearTimeout(fade); fade = setTimeout(() => pad.classList.remove("on"), 3000); });
   }
+  // -- the wheel servos one at a time (nodes/base_driver.py /<id>/wheel_test) ---------------------
+  // 2026-12-14: the drive went out mid-demo and the pad could only say "the base". Hold a
+  // wheel's arrow and base_driver turns that servo alone (the others held at 0) at the slider's
+  // share of the drive's top wheel speed; re-sent at DRIVE_HZ while held, the same deadman as the
+  // pad, and a stop the moment it is let go. Each row reads back what that servo says: its
+  // speed, load, temperature, current and voltage (a wheel that never answers shows "no reply").
+  const WHEEL_LABELS = ["Left", "Back", "Right"];
+  function wireWheels(id, c, btn, panel) {
+    if (!btn || !panel) return;
+    let held = null, timer = null, pct = 30;
+    panel.innerHTML = `<div class="wh"><b>Wheels</b><label title="How fast a held wheel turns: a share of the drive's top wheel speed">speed <input type="range" min="5" max="100" step="5" value="${pct}" data-wheel-pct><output data-wheel-pct-out>${pct}%</output></label></div>`
+      + WHEEL_LABELS.map((n, i) => `<div class="wr" data-wheel-row="${i}"><span class="wn">${n} <i data-wheel-id></i></span>`
+        + `<button type="button" data-wheel="${i}" data-dir="-1" aria-label="${n} wheel backward">&#9664;</button>`
+        + `<button type="button" data-wheel="${i}" data-dir="1" aria-label="${n} wheel forward">&#9654;</button>`
+        + `<span class="wv" data-wheel-read></span></div>`).join("")
+      + `<div class="wnote" data-wheel-note></div>`;
+    const slider = panel.querySelector("[data-wheel-pct]"), out = panel.querySelector("[data-wheel-pct-out]");
+    slider.addEventListener("input", () => { pct = Number(slider.value); out.textContent = `${pct}%`; if (held) send(); });
+    const maxRaw = () => { const r = robots.get(id); return (r && r.base && r.base.wheels && r.base.wheels.max_raw) || 3000; };
+    function send() {
+      if (!held) return publish(`/${id}/wheel_test`, "std_msgs/String", { data: JSON.stringify({ stop: true }) });
+      publish(`/${id}/wheel_test`, "std_msgs/String", { data: JSON.stringify({ wheel: held.i, raw: Math.round(held.dir * maxRaw() * pct / 100) }) });
+    }
+    function start(i, dir) {
+      if (driveOf(id).held.size) driveRelease(id);
+      held = { i, dir };
+      send();
+      if (!timer) timer = setInterval(send, 1000 / DRIVE_HZ);
+      for (const b of panel.querySelectorAll("[data-wheel]")) b.classList.toggle("held", Number(b.dataset.wheel) === i && Number(b.dataset.dir) === dir);
+    }
+    function stop() {
+      if (!held) return;
+      held = null;
+      if (timer) { clearInterval(timer); timer = null; }
+      send();
+      for (const b of panel.querySelectorAll("[data-wheel]")) b.classList.remove("held");
+    }
+    for (const b of panel.querySelectorAll("[data-wheel]")) {
+      b.addEventListener("pointerdown", (e) => { e.preventDefault(); e.stopPropagation(); b.setPointerCapture(e.pointerId); start(Number(b.dataset.wheel), Number(b.dataset.dir)); });
+      b.addEventListener("pointerup", stop); b.addEventListener("pointercancel", stop); b.addEventListener("lostpointercapture", stop);
+      b.addEventListener("click", (e) => e.stopPropagation());
+    }
+    panel.addEventListener("click", (e) => e.stopPropagation());   // not a card click
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      panel.hidden = !panel.hidden;
+      btn.setAttribute("aria-pressed", String(!panel.hidden));
+      btn.classList.toggle("sel", !panel.hidden);
+      if (panel.hidden) stop();
+    });
+    const num = (v, unit, d = 0) => (v === null || v === undefined ? "?" : `${Number(v).toFixed(d)}${unit}`);
+    c.wheelsSync = (b) => {
+      const w = b && b.wheels;
+      const note = panel.querySelector("[data-wheel-note]");
+      if (!w) { note.textContent = "This base doesn't report its wheels."; return; }
+      const missing = new Set(b.missing || []);
+      panel.querySelectorAll("[data-wheel-row]").forEach((row) => {
+        const i = Number(row.dataset.wheelRow), sid = w.ids && w.ids[i];
+        row.querySelector("[data-wheel-id]").textContent = sid !== undefined ? `#${sid}` : "";
+        const d = w.diag && w.diag[i], sp = (w.present || [])[i] || 0;
+        const read = row.querySelector("[data-wheel-read]");
+        row.classList.toggle("bad", missing.has(sid) || !!(d && d.load === null && d.volts === null));
+        if (missing.has(sid)) read.textContent = "no reply";
+        else if (!d) read.textContent = "released";
+        else if (d.load === null && d.volts === null) read.textContent = "no reply";
+        else read.textContent = `spd ${sp} · load ${num(d.load, "%")} · ${num(d.current, " A", 2)} · ${num(d.temp_c, "°C")} · ${num(d.volts, " V", 1)}`;
+      });
+      note.textContent = b.estop ? "E-stop is latched: release it to turn a wheel."
+        : b.state === "busy" || b.state === "error" ? `Board: ${b.message || b.state}` : "Hold an arrow: that wheel turns alone. Readings while the board is held.";
+    };
+    const r = robots.get(id);
+    if (r && r.base) c.wheelsSync(r.base);
+  }
+
   // -- the real arm (nodes/arm_driver.py on /<id>/arm_cmd) -------------------------------------
   // Hold a button to move the HAND that way (arm_driver solves the joints); the pad re-sends
   // at 10 Hz while held, the deadman, and a stop the moment nothing is held. Several held

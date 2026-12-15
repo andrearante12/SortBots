@@ -325,6 +325,23 @@
   .cam .drive .lvl[hidden] { display: none; }
   .cam .drive .lvl.sel { background: rgba(255,255,255,.9); color: #15191e; }
   @media (pointer: coarse) { .cam .drive { grid-template-columns: repeat(3, 36px); } .cam .drive button { width: 36px; height: 32px; font-size: .9rem; } }
+  /* The Wheels button spans the pad's row; its panel sits beside the pad (operator.js wireWheels). */
+  .cam .drive .wheelsbtn { grid-column: 1 / -1; width: auto; }
+  .cam .wheels { position: absolute; left: 100px; bottom: 6px; display: grid; gap: 3px; padding: 6px 8px; border-radius: 6px;
+                 background: rgba(10,12,16,.78); color: #e6ebf0; font: .68rem system-ui, sans-serif; touch-action: none; user-select: none;
+                 max-width: calc(100% - 112px); }
+  .cam .wheels[hidden] { display: none; }
+  .cam .wheels .wh { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+  .cam .wheels .wh label { display: flex; gap: 4px; align-items: center; }
+  .cam .wheels .wh input { width: 80px; }
+  .cam .wheels .wr { display: grid; grid-template-columns: 70px 26px 26px 1fr; gap: 3px; align-items: center; }
+  .cam .wheels .wr.bad .wv { color: #ff8a80; }
+  .cam .wheels .wn i { opacity: .6; font-style: normal; }
+  .cam .wheels .wv { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  .cam .wheels button { width: 26px; height: 22px; padding: 0; border: 1px solid rgba(255,255,255,.28); border-radius: 5px;
+                        background: rgba(10,12,16,.65); color: #e6ebf0; font-size: .7rem; touch-action: none; }
+  .cam .wheels button.held { background: rgba(255,255,255,.9); color: #15191e; }
+  .cam .wheels .wnote { opacity: .7; }
   /* The pick's phase and note in Arm mode (operator.js syncPickLine), under the mode switch. */
   .cam .pickline { position: absolute; top: 36px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 24px);
                    display: flex; gap: 8px; align-items: baseline; padding: 4px 10px; border-radius: 6px;

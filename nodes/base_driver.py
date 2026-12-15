@@ -81,6 +81,11 @@ RESEND_S = 0.2       # Goal_Velocity re-sent this often unchanged: a sync write 
 RETRY_OPEN_S = 2.0   # a busy or missing board is retried this often while commands come in
 STATUS_HZ = 2.0
 PROBE_S = 3.0
+# The per-wheel test (/<id>/wheel_test, the operator view's Wheels panel, 2026-12-14: the drive
+# went out mid-demo and we had no way to tell which wheel). Ramp to full in this long; the
+# load/temperature/current/voltage read this often while the board is held.
+WHEEL_TEST_RAMP_S = 0.4
+DIAG_S = 0.5
 TELEOP_STALE_S = 0.3   # a pad command this much later than the best recent delay is dropped
 TELEOP_BASE_S = 60.0   # how long the best delay is remembered (the two clocks' offset)        # not driving: look for the board (plugged in? powered?) this often
 ODOM_HZ = 30.0       # /wheel_odom and its TF; rgbd_odometry interpolates the TF per image
@@ -175,6 +180,33 @@ class Drive:
         self.estop = False
         self.odom = WheelOdom()
         self.read_errors = 0
+        self.test, self.test_at = None, -1e9   # {wheel index: raw}: one wheel driven alone
+        self.present = [0, 0, 0]               # each wheel's Present_Speed, raw
+        self.diag, self.diag_at = None, -1e9
+
+    def test_max_raw(self):
+        """A wheel test turns a wheel no faster than driving straight ahead at the cap does."""
+        return max(abs(r) for r in body_to_wheel_raw(self.ros["max_xy"], 0.0, 0.0, self.cfg)) or 1
+
+    def wheel_test(self, wheel, raw, now):
+        """Drive one wheel alone at `raw` (Goal_Velocity units), the others held at 0. Like
+        cmd_vel it lapses after ros.watchdog_s, so the page re-sends it while held. wheel is
+        0..2 (left, back, right) or the servo id; None or a stop clears it."""
+        if self.estop:
+            return
+        if wheel is None:
+            self.test, self.test_at = None, now
+            return
+        w = int(wheel)
+        i = w if 0 <= w < len(self.ids) else (self.ids.index(w) if w in self.ids else None)
+        if i is None:
+            return
+        m = self.test_max_raw()
+        self.test, self.test_at = {i: int(max(-m, min(m, int(raw))))}, now
+        self.target, self.target_at = (0.0, 0.0, 0.0), now   # the two never mix
+
+    def _testing(self, now):
+        return self.test is not None and now - self.test_at <= self.ros["watchdog_s"]
 
     def set_estop(self, on: bool, now: float):
         """Latch (on) or release the e-stop. Latching drops the target at once; tick() brakes."""
@@ -188,6 +220,8 @@ class Drive:
     def command(self, x, y, w, now):
         if self.estop:
             return                      # latched: nothing drives until it is released
+        if any((x, y, w)):
+            self.test = None            # a drive command ends a wheel test
         self.target = clamp_cmd(x, y, w, self.ros["max_xy"], self.ros["max_w"])
         self.target_at = now
 
@@ -211,11 +245,37 @@ class Drive:
         except (OSError, feetech.BusError):
             self.read_errors += 1
             return
+        self.present = raw
         self.measured = wheel_raw_to_body(raw, self.cfg)
+
+    def _diagnose(self, now):
+        """Load, temperature, current and voltage of each wheel, for the Wheels panel. A wheel
+        that doesn't answer reads None (the panel says no reply), it never stops the tick."""
+        if now - self.diag_at < DIAG_S:
+            return
+        self.diag_at = now
+        out = []
+        for sid in self.ids:
+            d = {}
+            for key, reg, sign in (("load", feetech.PRESENT_LOAD, 10), ("temp_c", feetech.PRESENT_TEMPERATURE, None),
+                                   ("current", feetech.PRESENT_CURRENT, 15), ("volts", feetech.PRESENT_VOLTAGE, None)):
+                try:
+                    d[key] = self.bus.read(sid, reg, sign_bit=sign, retries=0)
+                except (OSError, feetech.BusError):
+                    d[key] = None
+            if d["load"] is not None:
+                d["load"] = round(d["load"] / 10.0, 1)          # % of max torque
+            if d["current"] is not None:
+                d["current"] = round(d["current"] * 0.0065, 2)  # A
+            if d["volts"] is not None:
+                d["volts"] = round(d["volts"] / 10.0, 1)
+            out.append(d)
+        self.diag = out
 
     def _tick(self, now, dt):
         tgt = self._wanted(now)
-        moving_wanted = any(abs(v) > 1e-6 for v in tgt)
+        testing = self._testing(now) and not self.estop
+        moving_wanted = any(abs(v) > 1e-6 for v in tgt) or (testing and any(self.test.values()))
         if self.estop:
             tgt, moving_wanted = (0.0, 0.0, 0.0), False
         if self.bus is None:
@@ -233,8 +293,18 @@ class Drive:
         # tall base is the tip-over the ramp exists for.
         a = float(self.cfg.get("estop_decel_mps2" if self.estop else "accel_mps2", 3.0 if self.estop else 1.0)) * dt
         al = math.radians(self.ros["alpha_dps2"] * (3.0 if self.estop else 1.0)) * dt
-        self.vel = (ramp(self.vel[0], tgt[0], a), ramp(self.vel[1], tgt[1], a), ramp(self.vel[2], tgt[2], al))
-        raw = body_to_wheel_raw(*self.vel, self.cfg)
+        if testing or (self.test is not None and any(self.raw)):
+            # One wheel alone: ramp each wheel's raw toward the test's (0 for the others, and
+            # for all of them once the test lapses), the body ramp held at rest meanwhile.
+            step = self.test_max_raw() * dt / WHEEL_TEST_RAMP_S
+            want = [(self.test or {}).get(i, 0) if testing else 0 for i in range(len(self.ids))]
+            raw = [int(round(ramp(c, w_, step))) for c, w_ in zip(self.raw, want)]
+            self.vel = (0.0, 0.0, 0.0)
+            if not testing and not any(raw):
+                self.test = None
+        else:
+            self.vel = (ramp(self.vel[0], tgt[0], a), ramp(self.vel[1], tgt[1], a), ramp(self.vel[2], tgt[2], al))
+            raw = body_to_wheel_raw(*self.vel, self.cfg)
         if raw != self.raw or now - self.sent_at >= RESEND_S:
             try:
                 self.bus.sync_velocity(dict(zip(self.ids, raw)))
@@ -243,6 +313,7 @@ class Drive:
                 return
             self.raw, self.sent_at = raw, now
         self._measure()
+        self._diagnose(now)
         if self.estop:
             # Braking, then holding 0 with the board kept (never released while latched).
             self.stopped_since = None
@@ -314,6 +385,10 @@ class Drive:
                 "board": self.board, "missing": self.missing, "estop": self.estop,
                 "max_mps": self.ros["max_xy"], "max_dps": round(math.degrees(self.ros["max_w"])),
                 "speed_level": self.ros["speed_level"], "wheels_raw": self.raw,
+                # the Wheels panel: which servo is which, what each turns at and reads
+                "wheels": {"names": list(WHEELS), "ids": self.ids, "present": self.present if self.bus is not None else [0, 0, 0],
+                           "diag": self.diag if self.bus is not None else None, "max_raw": self.test_max_raw(),
+                           "test": None if self.test is None else {str(k): v for k, v in self.test.items()}},
                 "speed_levels": [[float(l["xy_mps"]), float(l["theta_dps"])] for l in self.cfg["speed_levels"]],
 
                 "odom": {"x": round(self.odom.x, 3), "y": round(self.odom.y, 3),
@@ -405,6 +480,25 @@ def run_node(robot_id: str, cfg: dict, odom_tf: bool = False):
 
     from std_msgs.msg import Bool
     node.create_subscription(Bool, f"/{robot_id}/estop", on_estop, 10)
+
+    def on_wheel_test(msg):
+        # {"wheel": 0..2 or servo id, "raw": Goal_Velocity} re-sent while held; {"stop": true} ends it
+        try:
+            cmd = json.loads(msg.data)
+        except ValueError:
+            return
+        if not hasattr(drive, "wheel_test") or not isinstance(cmd, dict):
+            return
+        if cmd.get("stop") or cmd.get("wheel") is None:
+            drive.wheel_test(None, 0, time.monotonic())
+        elif isinstance(cmd.get("raw"), (int, float)):
+            was = drive.test
+            drive.wheel_test(cmd["wheel"], cmd["raw"], time.monotonic())
+            if drive.test and drive.test != was and (was is None or list(was) != list(drive.test)):
+                i = next(iter(drive.test))
+                log.info(f"wheel test: {WHEELS[i]} (servo {drive.ids[i]}) alone, raw {drive.test[i]}")
+
+    node.create_subscription(String, f"/{robot_id}/wheel_test", on_wheel_test, 10)
 
     from geometry_msgs.msg import TwistStamped
     lag = TeleopLag()
