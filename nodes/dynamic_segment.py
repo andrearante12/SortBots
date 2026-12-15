@@ -49,6 +49,8 @@ import seg_tracks  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "dynamic_segment.yaml"
 
+# --query-only: the rgb subscription is kept this long after a query (DynamicSegment)
+RGB_HOLD_S = 30.0
 # SAM's pixel normalisation (ImageNet mean/std on 0-255).
 SAM_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
 SAM_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
@@ -624,16 +626,23 @@ def main(argv=None):
             self._labels: dict = {}
             self._blobs: list[tuple[float, dict]] = []
             self._last_stamp = None
-            self._tf = Buffer()
-            self._tfl = TransformListener(self._tf, self)
             p = f"/{rid}/camera"
-            if a.mode == "model":
+            # --query-only answers the place's "where is the table" and nothing else, from one rgb
+            # frame. Its rgb is subscribed from a query until RGB_HOLD_S after the last (a place
+            # asks a few in a row), and no depth, info, blobs or TF listener at all (2026-12-14):
+            # idle it decoded the 15 fps rgb and depth and all of /tf in Python through every
+            # drive (real_nav), for a query a few times a task.
+            self._qos, self._rgb_topic, self._rgb_sub, self._rgb_until = qos, f"{p}/rgb", None, 0.0
+            if not a.query_only:
+                self._tf = Buffer()
+                self._tfl = TransformListener(self._tf, self)
+            if a.mode == "model" and not a.query_only:
                 self.create_subscription(Image, f"{p}/rgb", lambda m: setattr(self, "_rgb", m), qos)
                 self.create_subscription(Image, f"{p}/depth", lambda m: setattr(self, "_depth", m), qos)
                 self.create_subscription(CameraInfo, f"{p}/camera_info",
                                          lambda m: setattr(self, "_info", m), qos)
                 self.create_subscription(String, f"{p}/dynamic_blobs", self._on_blobs, qos)
-            else:
+            elif a.mode != "model":
                 self.create_subscription(Image, f"{p}/instance_seg",
                                          lambda m: setattr(self, "_ids", m), qos)
                 self.create_subscription(String, f"{p}/instance_seg_labels", self._on_labels, 10)
@@ -675,6 +684,12 @@ def main(argv=None):
             if q["cls"] not in surface_classes:
                 return self._answer(q, error=f"{q['cls']!r} is not a surface class ({', '.join(surface_classes)})")
             self._query = q
+            if a.query_only:
+                self._rgb = None   # a frame from after the query only
+                self._rgb_until = time.monotonic() + RGB_HOLD_S
+                if self._rgb_sub is None:
+                    self._rgb_sub = self.create_subscription(Image, self._rgb_topic,
+                                                             lambda m: setattr(self, "_rgb", m), self._qos)
 
         def _answer(self, q, header=None, mask=None, found=(), error=None):
             if mask is not None:
@@ -733,6 +748,9 @@ def main(argv=None):
                 self._publish(m.header, oracle_mask(ids, self._labels), {"tracks": []}, t0)
                 return
             if a.query_only and self._query is None:
+                if self._rgb_sub is not None and time.monotonic() > self._rgb_until:
+                    self.destroy_subscription(self._rgb_sub)
+                    self._rgb_sub, self._rgb = None, None
                 return
             m = self._rgb
             if m is None or m.header.stamp == self._last_stamp:
