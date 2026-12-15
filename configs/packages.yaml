@@ -22,4 +22,7 @@ boxes:
   - id: 6
     right_mm: 35.68
     above_mm: 47.93
+    # the same white box as 10, so its height (2026-12-14): without one a high table (B, +15 cm in
+    # the arm's frame) has no side place for it and the drop is refused
+    height_mm: 55
     locators: []
