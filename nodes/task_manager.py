@@ -306,6 +306,9 @@ class Task:
         # ...and stay: no back-out after it, the robot stays at the table for the next pick, a
         # pickup of null (no Nav2 leg) for the box beside it; that one backs out for both.
         self.stay = stay and self.keep
+        # the pick started early, Nav2 stopped where the box came into view (_on_package_seen):
+        # the zone survey is told, and may skip the look round (configs/zone_survey.yaml)
+        self.early = False
         self.first_try: float | None = None   # monotonic; see NAV_STARTUP_GRACE_SEC
 
     def summary(self) -> dict:
@@ -767,6 +770,7 @@ class TaskManager(Node):
             if self._nav_goal_handle is not None:
                 self._nav_goal_handle.cancel_goal_async()
             self._nav_goal_handle = None
+            task.early = True
             # Through the fleet's pick permit like any arrival: going straight
             # to _arrived skipped AWAIT_PICK (merge of main into fleetsim).
             self._arrive_at_pickup(task)
@@ -937,7 +941,8 @@ class TaskManager(Node):
         self._survey = {"deadline": time.monotonic() + SURVEY_TIMEOUT_SEC, "kind": kind, "then": then}
         self._set_state("PICKING" if kind == "pick" else "PLACING")
         self._send(self.survey_pub, {"cmd": "survey", "task_id": task.task_id, "kind": kind,
-                                     "zone": leg.name if leg is not None else "here"})
+                                     "zone": leg.name if leg is not None else "here",
+                                     **({"early": True} if kind == "pick" and task.early else {})})
 
     def _on_survey_result(self, msg: String) -> None:
         try:
