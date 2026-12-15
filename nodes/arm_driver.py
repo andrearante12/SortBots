@@ -1480,6 +1480,8 @@ def run_node(robot_id: str, cfg: dict, head_tf: str = "static"):
                     else:
                         start_pose = chained
                     core.start()
+                    # backing out after: the place's base back-off isn't driven forward again first
+                    core.backs_out = bool(args.get("return_to_start") and not args.get("stay"))
                     # {"id": N}: that box only (a package task); none: every package in view
                     mid = args.get("id")
                     result = core.auto_pick(marker_id=None if mid is None else int(mid),

@@ -910,6 +910,7 @@ class PickCore:
         self.head_goal = None
         self.unloading = False   # unload(): no pull-in, the table pose, no base move
         self.unload_spot = None   # unload(): the place spot the cargo says the box is in
+        self.backs_out = False    # the caller drives the base back after (do_place: no return)
         self._reported = None
         self._ik_memo = {}
         # the taught rest pose with a wrist roll that keeps the off-axis plate clear (LONG_EE_*)
@@ -2789,7 +2790,10 @@ class PickCore:
                 self.say(f"placed: confirmed in spot {placed_spot + 1} of the basket", 8.0)
             else:
                 self.say(f"placed, but the basket look doesn't see a box in spot {placed_spot + 1}: check it", 1e9)
-        if backed:
+        # Not when the caller backs out after (arm_driver's back_out, a package task): forward 5 cm
+        # at 5 cm/s only to drive the same 5 cm back straight after was ~2 s of every task's pick
+        # (2026-12-14). The back-out counts the back-off in (MoveLog), so it ends where it would.
+        if backed and not self.backs_out:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
