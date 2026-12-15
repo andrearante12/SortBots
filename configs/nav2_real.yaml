@@ -18,6 +18,13 @@
 /**/controller_server:
   ros__parameters:
     controller_frequency: 10.0
+    # 1.0 s, not 0.3 (2026-12-14): how long RPP may refuse ("collision ahead") before FollowPath
+    # fails. Inside it the controller sends zero velocity, so the base stands still either way;
+    # past it the BT runs its recoveries (clear the costmaps, spin, a 5 s wait, back up). At 0.3,
+    # three ticks at 10 Hz, a speckle of depth noise by a table edge that the next cloud clears
+    # was enough to start that round. UNTRIED: compare "Controller patience exceeded" and the
+    # recovery lines ("Running spin", "Running wait") in the bringup log before and after.
+    failure_tolerance: 1.0
     # Regulated Pure Pursuit behind the rotation shim on the real robot, not the sim's MPPI
     # (2026-12-07, seh3040). MPPI rolls out ~600 candidate motions per tick against the costmap;
     # on the Orin it fell from 10 Hz to 2-7 Hz ("Optimizer fail to compute path", "Failed to make
