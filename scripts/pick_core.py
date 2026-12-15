@@ -493,6 +493,12 @@ class PickConfig:
     # move is followed by a fresh look (ALIGN_MAX_MOVES), so a long one is corrected on the way.
     align_max_move_m: float = 0.90
     align_max_back_m: float = ALIGN_MAX_BACK_M   # the backward part of one, after its turn
+    # The line-up's wheel speeds (drive_xy: the arm at rest, the magnet off, nothing held). The
+    # moves close on odometry and slow down for the last few cm (pick_ros.CmdVelBase), so the
+    # top speed mostly sets how long the middle takes: a 40 cm line-up is 8 s at handeye's 5 cm/s.
+    # The back-offs with a box held keep BASE_SPEED_MPS.
+    align_mps: float = BASE_SPEED_MPS
+    align_turn_dps: float = BASE_TURN_DPS
     # not handeye's: where Unload sets the package down. "free_spot": a free spot on the table the
     # head camera finds (surface_spot.py), the taught table pose only if it finds no table there;
     # "table_q": the taught pose always
@@ -2446,11 +2452,11 @@ class PickCore:
                   if turn_deg else "")
         self.say(f"LINING UP: {turned}base {dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left, then looking again",
                  1e9)
-        if turn_deg and not self.base.turn(turn_deg, BASE_TURN_DPS):
+        if turn_deg and not self.base.turn(turn_deg, self.cfg.align_turn_dps):
             st["flag"] = "ABORTED"
             self.say("ABORTED: base stopped", 1e9)
             return False
-        if not self.base.move_xy(dx, dy, BASE_SPEED_MPS):
+        if not self.base.move_xy(dx, dy, self.cfg.align_mps):
             st["flag"] = "ABORTED"
             self.say("ABORTED: base stopped", 1e9)
             return False

@@ -80,6 +80,12 @@ pick:
   # 10 cm, where the camera can't see): 10 refused an 11 cm back-off next to a chair, and backing
   # up is wanted (2026-11-28). An ultrasonic sensor on the back is planned to watch behind.
   align_max_back_m: 0.60
+  # The line-up's wheel speeds: 8 cm/s and 25 deg/s, not handeye's 5 and 20 (2026-12-14, for
+  # speed; Nav2 drives this base at 15 cm/s and turns it at 29 deg/s). Closed on odometry, slowing
+  # for the last few cm, and followed by a fresh look. UNTRIED on the robot: back to 0.05 / 20 if
+  # the line-ups land worse (the "base: move ... asked; odometry: ..." log lines say how far off).
+  align_mps: 0.08
+  align_turn_dps: 25.0
   # start() ramps the head to the pick pose at the head search's 60 deg/s, not over a fixed 2 s
   # plus 0.5 s settle (2026-12-14): ~0.7 s instead of 2.5 at the start of every pick and unload.
   head_ramp_dps: 60.0
