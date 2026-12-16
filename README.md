@@ -6,7 +6,9 @@
 
 <sub>A full package task on the real robot (left) and the operator dashboard driving it (right), 6× speed.</sub>
 
-▶ **[Watch the full demo video](videos/pipeline_a_to_bc_big_map_4x_stop.mp4)** (MP4, 17 MB).
+https://github.com/user-attachments/assets/303753c5-efa7-47e1-81c0-cdf13232c954
+
+<sub>Full demo video.</sub>
 
 Fully autonomous mobile robots performing collaborative
 indoor logistics, built on
