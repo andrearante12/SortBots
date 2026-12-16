@@ -6,6 +6,8 @@
 
 <sub>A full package task on the real robot (left) and the operator dashboard driving it (right), 6× speed.</sub>
 
+▶ **[Watch the full demo video](videos/pipeline_a_to_bc_big_map_4x_stop.mp4)** (MP4, 17 MB).
+
 Fully autonomous mobile robots performing collaborative
 indoor logistics, built on
 [XLeRobot](https://github.com/Vector-Wangel/XLeRobot).
