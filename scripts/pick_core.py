@@ -3071,6 +3071,11 @@ class PickCore:
         log.info("table spots: frame head %s (aimed %.0f/%.0f), %d points, heights %s cm, %d in the window",
                  [round(float(x)) for x in fr["head_deg"]], aim[0], aim[1], len(P),
                  np.round(np.percentile(P[:, 2], [5, 50, 95]) * 100, 1) if len(P) else [], len(win))
+        if len(win) == 0 and len(P) >= 1000 and not self._table_used:
+            # Plenty seen and none of it table where the box would land: the robot isn't at the
+            # table. It went on to place there, over the floor, on "the next is +0 cm" (2026-12-16).
+            log.info("table spots: no table where the box would land")
+            return None
         if len(win) < 100:
             return by_memory(f"{len(win)} table points in view")
         # the table: the commonest 1 cm of height in that window (its biggest flat surface). The
@@ -4349,8 +4354,8 @@ class PickCore:
                 return "aborted" if self.abort.is_set() else "failed"
             dy = self.table_free_shift()
             if dy is None:
-                self.say(f"NOT unloading: the table is taken here and {cfg.table_spot_shift_cm:.0f} cm either side: "
-                         "move the robot along the table, or clear it", 20.0)
+                self.say(f"NOT unloading: no free table here or {cfg.table_spot_shift_cm:.0f} cm either side: "
+                         "move the robot closer or along the table, or clear it", 20.0)
                 return "failed"
             st["table_dy"] = 0.0
             if dy:
