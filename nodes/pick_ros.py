@@ -259,6 +259,12 @@ class CmdVelBase:
                     turned = (o[2] - yaw0 + math.pi) % (2 * math.pi) - math.pi
                     ex, ey, eyaw = dx - done_x, dy - done_y, dyaw - turned
                     e = math.hypot(ex, ey)
+                    # Driven for the whole nominal time and the odometry says it hardly moved: it is
+                    # looking at something that rides along (the basket), or the wheels slip. Stop
+                    # at the timed distance; running on to the cap overshot over twofold (2026-12-16).
+                    if now - t0 >= nominal_s + 0.5 and (e > 0.7 * dist if dist else abs(eyaw) > 0.7 * abs(dyaw)):
+                        _log.warning("base: odometry sees almost no motion: stopped on the clock")
+                        break
                     # done on what was asked for only: a turn in place shifts the base a few cm
                     # (it doesn't pivot on base_link), and a strafe turns it a degree or so. Judged on
                     # both, a finished turn sent zeros until base_driver idled and the pick read

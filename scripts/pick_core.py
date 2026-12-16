@@ -167,6 +167,8 @@ ANY_MIN_R_M = 0.35
 # head search found box 10 in the basket, 16 cm out, and moved it to the other half (2026-11-29).
 BASKET_R_M = 0.12
 BASKET_UP_M = 0.12
+LOOK_FRAME_WAIT_S = 2.0   # look_in_basket: this long for a colour/depth pair
+BACK_OUT_TILT_DEG = 30.0  # the head for the back-out after a task's pick: the table, not the basket
 BASKET_CARGO_R_M = 0.20   # in_basket: a box the cargo lists, this far from the spots' line
 # basket_survey: a spot whose depth points stand up less than this is read empty (a box reads
 # well over PLACE_DEPTH_FRAC; the bare floor of the basket near 0)
@@ -2783,13 +2785,19 @@ class PickCore:
             self._head_pre = None
         if not self.unloading and placed_spot is not None and self.cam is not None:
             # The head looks into the basket and confirms the box is there (asked for 2026-12-12)
-            seen = self.look_in_basket(q_pl)
+            seen = self.look_in_basket(q_pl, confirm=True)
             if seen is None:
                 self.say(f"placed in spot {placed_spot + 1}; the head couldn't look to confirm it", 8.0)
             elif placed_spot in seen:
                 self.say(f"placed: confirmed in spot {placed_spot + 1} of the basket", 8.0)
             else:
                 self.say(f"placed, but the basket look doesn't see a box in spot {placed_spot + 1}: check it", 1e9)
+        if self.backs_out and not self.unloading and self.head_goal:
+            # Up off the basket before the caller drives: the basket moves with the robot, so the
+            # odometry saw a 17 cm strafe as 2 and a 20 cm back-off as 0, and both ran on to their
+            # time cap (2026-12-16).
+            self.move_head(0.0, BACK_OUT_TILT_DEG)
+            self.clock.sleep(0.8)   # the odometry resumes 0.6 s after the head stops (arm_driver VO_SETTLE_S)
         # Not when the caller backs out after (arm_driver's back_out, a package task): forward 5 cm
         # at 5 cm/s only to drive the same 5 cm back straight after was ~2 s of every task's pick
         # (2026-12-14). The back-out counts the back-off in (MoveLog), so it ends where it would.
@@ -3076,11 +3084,12 @@ class PickCore:
             return by_memory("every spot unseen")
         return free
 
-    def look_in_basket(self, q_pl):
+    def look_in_basket(self, q_pl, confirm=False):
         """Not handeye's (place_look): with the package lifted, the arm is out over the pick, clear
         of the basket: turn the head onto the place pose and read every marker there. The
         place_spots_cm indices with a marker within PLACE_TAKEN_R_M of them (at basket height), or
-        None if the head couldn't get there. The head goes back where it was."""
+        None if the head couldn't get there. The head goes back where it was. The cargo record's
+        spots count as taken as well, except with confirm (after a place: only what is seen)."""
         kin, mm, cfg = self.kin, self.hc.magnet_m, self.cfg
         tool = kin.tool_point(q_pl, mm)
         back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
@@ -3091,7 +3100,14 @@ class PickCore:
             hp = self.head_now()
             T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
             pts = [(T @ np.append(e["centre"], 1.0))[:3] for e in ents if e.get("centre") is not None]
-            fr = self.cam.latest() if self.cam is not None else None
+            # latest() is None while no colour/depth pair is close enough in time (a loaded Jetson):
+            # one such moment was read as an empty basket (2026-12-16). Waited for instead.
+            fr, until = None, self.clock.monotonic() + LOOK_FRAME_WAIT_S
+            while self.cam is not None:
+                fr = self.cam.latest()
+                if fr is not None or self.abort.is_set() or self.clock.monotonic() > until:
+                    break
+                self.clock.sleep(0.05)
         finally:
             # Back where it was: the next box of a run is locked from there, straight away. Left on
             # the basket to save a second, the next box was "seen in 0/20 frames" from either
@@ -3107,6 +3123,15 @@ class PickCore:
         for k, (frac, top) in enumerate(deep or ()):
             if (frac is not None and frac > PLACE_DEPTH_FRAC) or (top is not None and top > PLACE_DEPTH_TOP_M):
                 taken.add(k)
+        # The record has a say too, not only the eyes: seeing nothing is not seeing it empty. With
+        # no frame and no marker, box 6 was put on top of box 10, which the record had in spot 1
+        # (2026-12-16); the depth reads a lying box as "0% up" as well. The box in hand doesn't count.
+        listed = {e["spot"] for e in _CARGO if e["spot"] is not None and e["id"] != self.marker_id}
+        if listed - taken:
+            log.info("place: spot(s) %s taken by the cargo record, not seen by the look",
+                     ", ".join(str(k + 1) for k in sorted(listed - taken)))
+        if not confirm:
+            taken |= listed
         log.info("place: looked in the basket: %d marker sightings; depth %s; spot(s) %s taken", len(pts),
                  "none" if deep is None else ", ".join(
                      f"spot {k + 1} {'no points' if f is None else f'{f:.0%} up, top {t * 100:+.1f} cm'}"
