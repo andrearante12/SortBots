@@ -449,6 +449,9 @@ class PickConfig:
     table_align: bool = False          # table_align before an Unload onto the taught table pose
     table_edge_cm: float = 31.0        # ...the table's near edge this far ahead of the arm's base
     table_spot_shift_cm: float = 0.0   # table_free_shift's spots either side; 0: the taught pose only
+    # unload onto the table pose: the base back this far before the box is lifted, and forward the
+    # same once it is raised, so the lift is clear of the table's edge (asked for 2026-12-16)
+    unload_back_cm: float = 0.0
     table_back_cm: float = 0.0   # not handeye's: unload onto the table pose from this far back (base), then in
     # not handeye's: [x_cm, y_cm, roll_deg, radial_mm, left_mm, up_mm] rows, each measured by touch
     # samples about that point at that roll; a top face takes the nearest row's roll and aim
@@ -2516,6 +2519,19 @@ class PickCore:
             self.say("ABORTED: base stopped", 1e9)
         return ok
 
+    def drive_timed(self, dist_m):
+        """Straight by dist_m on the clock, not the odometry: for a back-off and its return, which
+        must cancel. The head is on the basket and the raised box in its view, and both ride along:
+        odometry seeing half the motion would drive one of the two twice as far, into the table."""
+        self.st["flag"] = "MOVING"
+        self.publish()
+        ok = bool(self.base._drive(math.copysign(BASE_SPEED_MPS, dist_m), 0.0, 0.0, abs(dist_m) / BASE_SPEED_MPS))
+        log.info("base: %+.0f cm on the clock, %s", dist_m * 100, "done" if ok else "stopped")
+        if not ok:
+            self.st["flag"] = "ABORTED"
+            self.say("ABORTED: base stopped", 1e9)
+        return ok
+
     def do_place(self, q_pl=None, base_back=True):
         """handeye cmd_pick.do_place: back the base off, via rest to a few cm above the place pose
         (its tilt kept), straight down, magnet off, rest, base back. True if released there.
@@ -2884,6 +2900,10 @@ class PickCore:
         hr[4] = roll
         if abs(float(h[4] - roll)) > math.radians(2.0) and not self.move_to(hr, "MOVING", dps=LONG_EE_ROLL_DPS):
             return False
+        if getattr(self, "_unload_backed", 0.0):
+            back, self._unload_backed = self._unload_backed, 0.0
+            if not self.drive_timed(back):
+                return False
         across, f = self._line(self.arm_q(), np.array([tool[0], tool[1], z_c]), axis, roll, (4.0, 8.0, 15.0))
         log.info("unload: up %.0f cm, wrist tilted %.0f deg, raised to %.0f cm, turned to %+.0f deg, across %.0f%% "
                  "of the way at %.0f cm", UNLOAD_UP_M * 100, UNLOAD_TILT_DEG,
@@ -4370,11 +4390,26 @@ class PickCore:
                          "table pose", 8.0)
             elif got == "none":
                 self.say("no table seen: unloading onto the taught table pose", 8.0)
+        self._unload_backed = 0.0
+        if not drop and cfg.unload_target == "table_q" and cfg.unload_back_cm and getattr(self.base, "_drive", None):
+            # Lifted where it stood, the box caught the table's edge and came off the magnet
+            # (2026-12-16): back first, unload_carry comes forward again with the box raised.
+            log.info("unload: base back %.0f cm, so the box clears the table on the way up", cfg.unload_back_cm)
+            if not self.drive_timed(-cfg.unload_back_cm / 100.0):
+                return "aborted" if self.abort.is_set() else "failed"
+            self._unload_backed = cfg.unload_back_cm / 100.0
         self.unloading = True
         try:
             result = self._chain(unload=True)
         finally:
             self.unloading = False
+        if self._unload_backed and st["state"] != "holding" and not self.abort.is_set():
+            # nothing picked: back to where it stood, so the next Unload starts there
+            back, self._unload_backed = self._unload_backed, 0.0
+            self.drive_timed(back)
+        if result == "placed" and self.still_in_basket():
+            self.say(f"NOT unloaded: box {self.marker_id} is still in the basket", 1e9)
+            return "failed"
         if result in ("placed", "picked"):
             cargo_remove(self.marker_id)
         if self.abort.is_set():
@@ -4382,6 +4417,17 @@ class PickCore:
         if result == "picked" and st["table_q"] is None:
             self.say("holding it: drive the arm over the table with the pad, then Save table", 1e9)
         return result
+
+    def still_in_basket(self):
+        """After an unload: the box's marker seen in the basket. The board's "on" is no proof of a
+        hold: box 10 came off against the table's edge and the arm set nothing down, "placed"
+        (2026-12-16). False when it isn't seen: no proof either way."""
+        if self.cam is None or self.st.get("place_q") is None:
+            return False
+        pb = self.kin.tool_point(self.st["place_q"], self.hc.magnet_m)
+        if not self.move_head(*self.aim_head_at(np.array([pb[0], pb[1], pb[2] - 0.05]))):
+            return False
+        return any(self.in_basket(e) for e in self.entries((self.marker_id,), n=5, timeout=2.0, give_up_s=1.5))
 
     def unload_all(self, most=4):
         """Unload every box the cargo lists, the last one in first (a stacked box is on top); with
