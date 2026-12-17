@@ -18,14 +18,6 @@ mechanism for both efficiency and resilience. Robots divide work via decentraliz
 coordinate passage through shared spaces, and dynamically
 re-allocate tasks when one is blocked or delayed. Applications to autonomous delivery logistics in dynamic enviornemnts, such as warehouses, shelf restocking, or serving foods in restaurants.
 
-## Warehouse Logistics
-
-<img src="docs/media/demos/pick_and_place.gif" alt="Real robot pick and place" width="220" align="right">
-
-Using a magnetic end effector, the robot picks up a package from a pick location, loads it into its storage basket, then brings it to the dropoff location.
-
-<br clear="right">
-
 ## Operator dashboard
 
 A warehouse operator can manage multiple robots and assign tasks for avaliable robots to pick up. 
