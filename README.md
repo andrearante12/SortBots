@@ -32,12 +32,6 @@ Robots are able to operate in an enviornment with no prior knowledge of what the
 
 ## Obstacle detection
 
-Robots use a combination of vision and depth based algorithms in order to identify and avoid dynamic obstacles
-
-| Pedestrian | Another robot |
-|---|---|
-| ![Detect-pedestrian test case](docs/media/demos/detect_pedestrian.gif) | ![Detect-other-robot test case](docs/media/demos/detect_robot.gif) |
-
 Obstacle avoidance test cases in simulation: yield to people and forklifts, stop for step-outs, pass head-on, avoid other robots, and share tracks around blind corners.
 
 <img src="docs/media/demos/obstacle_avoidance_grid.gif" alt="Grid of nine obstacle avoidance test cases in the warehouse simulation, all passing" width="100%">
