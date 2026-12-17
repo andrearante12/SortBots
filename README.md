@@ -2,13 +2,9 @@
 
 ![ci](https://github.com/andrearante12/SortBots/actions/workflows/ci.yml/badge.svg)
 
-<img src="docs/media/demos/package_task_demo.gif" alt="Real robot running a package task, beside the operator dashboard" width="100%">
+<img src="docs/media/demos/full_demo_big_map.gif" alt="Full demo: the robot runs its package tasks on the 3D map, beside its camera view" width="100%">
 
-<sub>A full package task on the real robot (left) and the operator dashboard driving it (right), 6× speed.</sub>
-
-https://github.com/user-attachments/assets/303753c5-efa7-47e1-81c0-cdf13232c954
-
-<sub>Full demo video.</sub>
+<sub>Full demo: the 3D map with waypoints and mission steps (left) and the robot camera (right). The GIF plays at 2× the speed shown. [Full-quality video](https://github.com/user-attachments/assets/303753c5-efa7-47e1-81c0-cdf13232c954).</sub>
 
 Fully autonomous mobile robots performing collaborative
 indoor logistics, built on
@@ -49,6 +45,10 @@ Robots use a combination of vision and depth based algorithms in order to identi
 | Pedestrian | Another robot |
 |---|---|
 | ![Detect-pedestrian test case](docs/media/demos/detect_pedestrian.gif) | ![Detect-other-robot test case](docs/media/demos/detect_robot.gif) |
+
+Obstacle avoidance test cases in simulation: yield to people and forklifts, stop for step-outs, pass head-on, avoid other robots, and share tracks around blind corners.
+
+<img src="docs/media/demos/obstacle_avoidance_grid.gif" alt="Grid of nine obstacle avoidance test cases in the warehouse simulation, all passing" width="100%">
 
 ## Fleet mesh comms
 
