@@ -42,9 +42,19 @@ Obstacle avoidance test cases in simulation: yield to people and forklifts, stop
 
 ## Fleet mesh comms
 
-| Both in range | 2-hop relay | Direct vs. routed |
-|---|---|---|
-| ![Comms overlay: both robots in range of the gateway](docs/media/demos/comms_in_range.gif) | ![Comms overlay: a 2-hop relay through the other robot](docs/media/demos/comms_relay_hop.gif) | ![Comms overlay: direct link vs. routed relay around obstacles](docs/media/demos/comms_direct_vs_relay.gif) |
+Robots relay messages for each other over a mesh, so a robot out of the gateway's range can still reach it. Shaded circles are each radio's range; the log at the bottom left lists each delivery, its hop count and its latency.
+
+**Both in range.** Both robots are inside the gateway's range, so Robot 1's message to Robot 0 goes through the gateway.
+
+<img src="docs/media/demos/comms_in_range.gif" alt="Comms overlay: both robots in range of the gateway" width="100%">
+
+**2-hop relay.** Robot 1 is out of the gateway's range, so Robot 0 forwards its message.
+
+<img src="docs/media/demos/comms_relay_hop.gif" alt="Comms overlay: a 2-hop relay through the other robot" width="100%">
+
+**Direct vs. routed.** Obstacles block the direct link (red dashes), so the message goes around through Robot 0 (green).
+
+<img src="docs/media/demos/comms_direct_vs_relay.gif" alt="Comms overlay: direct link vs. routed relay around obstacles" width="100%">
 
 ## Docs
 
