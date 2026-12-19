@@ -2,9 +2,13 @@
 
 ![ci](https://github.com/andrearante12/SortBots/actions/workflows/ci.yml/badge.svg)
 
-<img src="docs/media/demos/full_demo_big_map.gif" alt="Full demo: the robot runs its package tasks on the 3D map, beside its camera view" width="100%">
+<img src="docs/media/demos/full_exploration.gif" alt="Real robot exploring an unmapped lab and building a 3D map" width="100%">
 
-<sub>Full demo: the 3D map with waypoints and mission steps (left) and the robot camera (right). The GIF plays at 2× the speed shown. [Full-quality video](https://github.com/user-attachments/assets/303753c5-efa7-47e1-81c0-cdf13232c954).</sub>
+<sub>Exploration: the robot drives through an unmapped lab and builds a 3D map with RTAB-Map. Left: camera and depth. Right: the point cloud and the path driven. About 27× speed.</sub>
+
+<img src="docs/media/demos/full_demo_big_map.gif" alt="Real robot running package tasks on the 3D map, beside its camera view" width="100%">
+
+<sub>Package tasks: the robot picks up boxes at A and delivers them to B and C on the 3D map. Left: map and mission steps. Right: robot camera. About 24× speed. [Full-quality video](https://github.com/user-attachments/assets/303753c5-efa7-47e1-81c0-cdf13232c954).</sub>
 
 Fully autonomous mobile robots performing collaborative
 indoor logistics, built on
