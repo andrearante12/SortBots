@@ -80,6 +80,9 @@ FLEET_RADIO_CONFIG = REPO_ROOT / "configs" / "fleet_radio.yaml"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_radio as fleet_radio_mod  # noqa: E402
 
+# How long a goal may wait for its path check and Nav2's acceptance before another is picked.
+GOAL_ANSWER_S = 10.0
+
 # RTAB-Map's /map is published latched (see sortbots_rtabmap_robot.launch.py /
 # nav2_params.yaml's static_layer note) — match that QoS so a late-starting
 # explorer still gets the current map immediately instead of waiting for the
@@ -1011,6 +1014,18 @@ class ExplorerNode(Node):
             # Fall through only if we already have a live goal; otherwise wait.
             if self._goal_handle is None:
                 return
+
+        if self._goal_handle is None and self._goal_target is not None:
+            # A goal is picked and its path check, or Nav2's yes, is still on the way. Picking
+            # again here disowned it: with every answer slower than one tick the robot asked 295
+            # times in 5 minutes and never moved (2026-12-21, offline, a 1.5 s planner). Bounded,
+            # so a planner that died mid-answer doesn't hold the run.
+            if self._now() - self._goal_sent_at < GOAL_ANSWER_S:
+                self._publish_status()
+                return
+            self.get_logger().warn(
+                f"no answer from Nav2 on {self._goal_target} in {GOAL_ANSWER_S:.0f}s — picking again")
+            self._cancel_active_goal(cancel_on_server=False)
 
         superseded = None
         if self._goal_handle is not None:
