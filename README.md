@@ -2,14 +2,6 @@
 
 ![ci](https://github.com/andrearante12/SortBots/actions/workflows/ci.yml/badge.svg)
 
-<img src="docs/media/demos/full_exploration.gif" alt="Real robot exploring an unmapped lab and building a 3D map" width="100%">
-
-<sub>Exploration: the robot drives through an unmapped lab and builds a 3D map with RTAB-Map. Left: camera and depth. Right: the point cloud and the path driven. About 27× speed.</sub>
-
-<img src="docs/media/demos/full_demo_big_map.gif" alt="Real robot running package tasks on the 3D map, beside its camera view" width="100%">
-
-<sub>Package tasks: the robot picks up boxes at A and delivers them to B and C on the 3D map. Left: map and mission steps. Right: robot camera. About 24× speed. [Full-quality video](https://github.com/user-attachments/assets/303753c5-efa7-47e1-81c0-cdf13232c954).</sub>
-
 Fully autonomous mobile robots performing collaborative
 indoor logistics, built on
 [XLeRobot](https://github.com/Vector-Wangel/XLeRobot).
@@ -21,6 +13,20 @@ in unmapped environments, with collaboration as the primary
 mechanism for both efficiency and resilience. Robots divide work via decentralized task allocation,
 coordinate passage through shared spaces, and dynamically
 re-allocate tasks when one is blocked or delayed. Applications to autonomous delivery logistics in dynamic enviornemnts, such as warehouses, shelf restocking, or serving foods in restaurants.
+
+## The robot
+
+<img src="docs/media/demos/robot_full_body.gif" alt="The real robot, full body: picking a box from a table, driving, and unloading it" width="100%">
+
+<sub>The real robot on a package task. Left to right: picking a box from a table, driving to the drop-off, and unloading it. Sped up.</sub>
+
+<img src="docs/media/demos/full_exploration.gif" alt="Real robot exploring an unmapped lab and building a 3D map" width="100%">
+
+<sub>Exploration: the robot drives through an unmapped lab and builds a 3D map with RTAB-Map. Left: camera and depth. Right: the point cloud and the path driven. About 27× speed.</sub>
+
+<img src="docs/media/demos/full_demo_big_map.gif" alt="Real robot running package tasks on the 3D map, beside its camera view" width="100%">
+
+<sub>Package tasks: the robot picks up boxes at A and delivers them to B and C on the 3D map. Left: map and mission steps. Right: robot camera. About 24× speed. [Full-quality video](https://github.com/user-attachments/assets/303753c5-efa7-47e1-81c0-cdf13232c954).</sub>
 
 ## Operator dashboard
 
