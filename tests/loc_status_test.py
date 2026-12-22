@@ -38,3 +38,26 @@ def test_rtabmap_declares_its_memory_mode_as_a_string():
     assert incremental_from_param("true") is True
     assert incremental_from_param(True) is True
     assert incremental_from_param("") is None
+
+
+def test_home_is_wanted_only_before_anything_has_placed_the_robot():
+    t = LocTracker()
+    assert not t.wants_home()                 # mapping, or not known yet: no Home
+    t.saw_localizing = True
+    assert t.wants_home()
+    t.on_set_pose(1.0)                        # the operator got there first
+    assert not t.wants_home()
+    t = LocTracker()
+    t.saw_localizing = True
+    t.on_info(12, 0, {}, 1.0)                 # or a real match did
+    assert not t.wants_home()
+
+
+def test_the_home_waypoint_is_found_by_name_in_any_case():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "nodes"))
+    from waypoints import Waypoint, home_of
+    pts = {n: Waypoint({"name": n, "x": i, "y": 0, "yaw": 0.5}) for i, n in enumerate(["A", "Home ", "homework"])}
+    assert home_of(pts).x == 1.0
+    assert home_of({"A": pts["A"], "homework": pts["homework"]}) is None

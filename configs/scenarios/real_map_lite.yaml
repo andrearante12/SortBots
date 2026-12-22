@@ -30,6 +30,7 @@ run:
   nav: false
   dynamic_seg: "off"
   odometry: cuvslam
+  lean: true            # the CPU to SLAM: no page-only nodes, no task stack (run_robot.sh --lean)
 
 overrides: [resume]
 

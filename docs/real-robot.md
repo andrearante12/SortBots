@@ -140,6 +140,21 @@ The only real-robot difference is that the whole chain is behind `run_robot.sh -
    (`goto`) or a pick-up → drop-off. Pick-up and drop-off are 2 s dwells on the robot: no
    arm. Task state streams on `/robot_0/task_status`.
 
+**Home.** Name a waypoint `Home` and a run on that map starts there: once RTAB-Map is up in
+localization mode and nothing has placed the robot yet, task_manager sends Home's pose to
+`/robot_0/initialpose`, the message Set pose sends (0.5 m, 15 deg). Park the robot on Home,
+facing the way the waypoint points, before starting `real_nav`: it is localized at once (the
+card says "(set)" until the first real match) and nothing has to be put in the room for it,
+no tag and no dock. Put Home where the camera looks at things that stay: a wall, a rack, a
+door frame, not chairs. A robot started somewhere else on a map that has a Home is wrong
+until Set pose corrects it; `task_manager.py --no-home-start` turns the rule off.
+
+**A map without the chairs.** `python3 splat/strip_movers.py maps/NAME/map.db OUT.db` (on the
+workstation, with the models `mask` needs) writes a copy of a map with the visual features on
+chairs, people and carts deleted, so localization matches desks and walls only.
+`seh6040_4_static` is `seh6040_4` through it: 153,501 of 504,201 features gone, the thinnest
+keyframe keeps 156. The occupancy grid is untouched: a mapped chair is still an obstacle.
+
 From a shell in the container (`scripts/jetson.sh shell`), the same without the GUI:
 
 ```bash
@@ -231,8 +246,8 @@ is too low.
 ### Drop tasks: a package set down on a pinned table
 
 The map's **Drop** tool: click a table on the map, choose a surface class (`table`), confirm.
-Or in 3D: 3D cloud → **Drop point**, click the table's top in a model of the saved map (see
-"Drop point" under Gaussian splats).
+Or in 3D: 3D cloud → **Reconstruction**, click the table's top in a model of the saved map (see
+"Reconstruction" under Gaussian splats).
 Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"}}` →
 `nodes/task_manager.py`:
 
@@ -250,7 +265,7 @@ Operator view → `/robot_0/dispatch_task` `{"task_id", "drop": {"x", "y", "cls"
    segmenter calls `table`. The answer is `/robot_0/pick_result`
    `{"task_id", "result", "note"}`.
 
-**From a waypoint.** In Drop point mode, a waypoint can have a place on a nearby surface
+**From a waypoint.** In Reconstruction mode, a waypoint can have a place on a nearby surface
 (**+ Waypoint**, drag for the heading, then click the spot on a surface in the model, within 2 m). Each waypoint shows the robot as it will park (`webui/vendor/xlerobot.bin`, baked from the XLeRobot URDF by `scripts/bake_robot_model.py`). While it is open, a ring round it turns it: drag the ring or its arrow, Shift for 15° steps. **Drop here** in its popover
 saves it and sends the drop with the waypoint's pose as `park`:
 `{"drop": {"x", "y", "cls"}, "park": {"name", "x", "y", "yaw"}}`. Step 1 is then skipped:
@@ -313,8 +328,8 @@ Without a workstation, the default `--slam-role all` maps on the Jetson at `nice
 
 Since 2026-12-02 visual odometry runs on the Orin's GPU by default, with the person
 detector on (`odometry: cuvslam`, `dynamic_seg: model` in `webui/session.py`'s real
-defaults). Scenario `real_tasks_cpu` brings back the earlier setup, with CPU odometry
-(`rgbd_odometry`) and the detector off, for comparison or as a fallback. If the host
+defaults; the detector is off by default again since 2026-12-08). The launch form's
+Advanced → Odometry → CPU brings back `rgbd_odometry`, for comparison or as a fallback. If the host
 server isn't up, `run_robot.sh` falls back to `rgbd_odometry` and says so. Running
 `run_robot.sh` by hand still defaults to CPU odometry; pass `--odometry cuvslam`.
 `nodes/gpu_odometry.py` replaces `rgbd_odometry` in the container. It publishes the
@@ -351,12 +366,69 @@ later, but run `fastdds shm clean` after killing ROS processes by hand. Not yet
 measured: tracking on the D435 in the warehouse. With this backend the Features overlay
 is empty, because there is no `odom_info`.
 
+### Navigation's CPU on the Orin
+
+Nav2 and the nodes round it share six cores with SLAM, odometry and the camera, and when
+they run short Nav2 misses its control rate and fails goals.
+
+The one recording with Nav2 up from before any of this (`seh6040_3`, 2026-12-05: a mapping
+run, the person detector on, MPPI still the controller, a full uncompressed recording
+running) had 5.4 of 6 cores busy at load 30. The navigation path was 0.94 of a core, and
+its biggest parts were not Nav2's servers: `fleet_tasks.py` 15.6% of a core,
+`base_driver.py` 14.2%, `map_merge.py` 11.3%, `obstacle_cloud.py` 10.0%, then
+`controller_server` 9.8%, `planner_server` 9.4%, `bt_navigator` 8.1% and `behavior_server`
+7.4% (`scripts/recording.py load`; the collision monitor and velocity smoother were not
+sampled then). Most of the machine went elsewhere: the bag recorder 73%, RTAB-Map 48%, the
+depth filter 38%, rosbridge 37%, the segmenter 28%, the camera 24%, the obstacle tracker 23%.
+
+What has been cut so far, none of it changing what the robot does (2026-12-07; each
+change's own comment has the detail):
+
+| change | where | what it saves |
+|---|---|---|
+| an unchanged `/map` goes out every 5 s, not every second, and isn't fused again | `nodes/map_merge.py`, `configs/map_merge_real.yaml` | on a saved map (`real_nav`): the global costmap re-inflating the whole map, `fleet_tasks` rebuilding its distance grid and rosbridge turning it into JSON, each once a second |
+| the map anchors read off `/tf_static`, no TF listener | `nodes/map_merge.py` | decoding all of `/tf` in Python to find one static transform |
+| the bid-distance grid built with numpy | `nodes/grid_dist.py` | `fleet_tasks` walked every cell of each `/map` in Python: 16 ms a map on a laptop, now 0.4 |
+| metres for 1 depth pixel in 16, pixel rays built once | `nodes/obstacle_cloud.py` | about a third of the node's arithmetic per frame; the cloud is the same bit for bit |
+| no `smoother_server` | `sortbots_nav2.launch.py smoother:=false` | a process nothing calls, with its copy of the global costmap and its TF listener |
+| collision monitor steps 0.1 s, not 0.05 | `configs/nav2_real.yaml` | half its passes over the obstacle cloud per command; 15 mm a step at 0.15 m/s |
+| velocity smoother at 10 Hz, not 20 | `configs/nav2_real.yaml` | half the commands the collision monitor checks; the controller only makes 10 a second |
+
+**The effect is not measured on the Orin yet.** The savings above are from reading the
+code and Nav2's source, and from timings on a laptop. What has been checked is that
+nothing else changed, under ROS Jazzy in a container on a laptop with a stand-in for the
+base and RTAB-Map (2026-12-07): the real robot's Nav2 comes up active without
+`smoother_server` and drives a goal to success, and the whole bringup as `run_robot.sh
+--nav` starts it reaches "Managed nodes are active" as fast as it did before (6-7 s, three
+starts each way); `/map` goes out when a cell changes and
+every 5 s otherwise, and a late subscriber still gets it at once; two robots' maps fuse to
+the `/map` the old node made, cell for cell, at the same anchors; the obstacle cloud is
+the old one byte for byte; and the collision monitor lets through the same speed as before
+or 0.0075 m/s less, never more. The before and after on the robot come from
+`scripts/nav_test.sh`, which records every test ([recording](recording.md), "A navigation
+test"):
+
+```bash
+scripts/nav_test.sh base_standing              # real_nav up, robot still
+scripts/nav_test.sh base_driving --seconds 90  # during a goal, E-STOP in reach
+scripts/recording.py load data/recordings/nav_<before> data/recordings/nav_<after>
+```
+
+After the collision monitor or smoother changes, also check the stop itself: a box in the
+robot's path, a goal past it, and the base slows and halts short of the box as before.
+
+Left for when the numbers ask for them: `fleet_tasks` still keeps a Python TF listener for
+its own pose (the repo measured one at 15-20% of a core; it needs the pose all the time, so
+it can't just sleep like the explorer's); the behavior tree checks its path at 4 Hz against
+a global costmap that updates at 2; and Nav2's servers are separate processes, each with
+its own TF listener and DDS participant, where one composed container would do.
+
 **Next hardware steps:**
 
 - Wheel odometry from the base driver (`odom`): the base drives open-loop today, and
   Nav2's odometry is RTAB-Map's visual odometry alone.
 - An MPU6050 driver feeding `imu_filter_madgwick`.
-- cuVSLAM on the D435: the default, but benched offline only (above). Compare against `real_tasks_cpu`.
+- cuVSLAM on the D435: the default, but benched offline only (above). Compare against Odometry → CPU in the launch form.
 - Mesh radios (see [Fleet comms](commsim.md)).
 
 ## The fleet hub: one page for every robot
@@ -608,8 +680,17 @@ after a reboot stop it again before starting the Robot view.
 
 ## Gaussian splats
 
-The operator view's **3D cloud** view has a **Splat** mode (`webui/operator_splat.js`): a
-photoreal Gaussian splat of a saved map, next to the live point cloud. It is trained after
+**The operator view no longer shows splats (2026-12-12).** Its 3D cloud view has two modes:
+the live **Point cloud** and the **Reconstruction**, a voxel model of a saved map to set
+drop points on (below; it was called Drop point). The Splat mode, its Clean / Raw and Hide
+chairs buttons and the splat backdrop behind the voxels were taken out, with
+`webui/operator_splat.js` and its test. What follows about viewing a splat in the page is
+history; the worker side is unchanged and still runs. Later the same day the splat came back
+as a look of the Reconstruction: **Voxels | Splat** in its bar, shown when the worker has a
+splat of that map, Voxels by default. Splat draws the map's (cleaned) splat as the picture
+with the surfaces and waypoints over it; `webui/operator_splat.js` is back for that alone.
+
+A splat is a photoreal Gaussian splat of a saved map. It is trained after
 the run, **on a workstation GPU only, never the Jetson**, by the splat worker
 (`splat/worker.py`, :8082). The pipeline: the map's RTAB-Map DB becomes keyframes + poses
 (`splat/extract.py`), gsplat trains, and the result is anchored into the fleet `map` frame.
@@ -623,9 +704,7 @@ scripts/splat.sh status | log JOB
 scripts/splat.sh clean NAME            # redo only the cleanup of NAME's newest splat (below)
 ```
 
-Or from the GUI: 3D cloud → **Splat**, pick a saved map, **Build**. Progress shows in the
-bar and the splat loads when it's done. `?recon=splat` opens straight into that mode.
-The "waiting for the robots" card is hidden in splat mode: a saved map needs no robot online.
+There is no build button for a splat in the page any more: use `scripts/splat.sh build`.
 
 **The env.** `requirements-splat.txt` is the one package list (Python 3.10, torch 2.4.1+cu124,
 gsplat 1.5.3: the newest pair gsplat ships prebuilt CUDA wheels for, so no `nvcc` is
@@ -685,7 +764,9 @@ with no stored
 features, comes out unchanged. Not yet measured: a splat trained on realigned poses.
 
 **The real robot.** Save the map on the Jetson as usual. `worker_url` points at the team's
-worker, the RTX 4070 laptop: `http://workstation.tail0d28f9.ts.net:8082`. So the Jetson's
+worker, the Jetson Thor from 2026-12-12: `http://thor.tail0d28f9.ts.net:8082` (the RTX 4070
+laptop, `workstation`, before that; Thor's worker builds reconstructions, `kind: drop`,
+on its system python3, and has no splat training env). So the Jetson's
 operator view reaches it from any browser on the tailnet, and **Build** sends the Jetson's
 address as the source, so the worker pulls the DB over the tailnet
 (`GET /api/maps/<name>/db`, sha256-checked). For a different worker, set
@@ -780,10 +861,66 @@ under the NVIDIA Open Model License. If the host is off or the step fails, the j
 still finishes with the splat as trained, and the job log says so. The drop model is
 built before any of this and never sees a painted pixel.
 
+**Fill (optional): NVIDIA GEN3C.** The head camera is level and at one height, so a table
+is only ever seen from the aisle, at eye level. From above or from its far side the splat
+is smear, Clean can only hide it, and Refine only repaints views a step off the path.
+`scripts/splat.sh build NAME --fill` (or `fill.enabled`) adds a last stage (`splat/fill.py`)
+that puts something there: [GEN3C](https://github.com/nv-tlabs/GEN3C), a video diffusion
+model, is given a camera path that starts on a real keyframe (its photo is the first
+frame), backs off, climbs 2.6 m and swings 35 degrees round what the keyframe was looking
+at, with the cleaned splat rendered along it as "what is known". It paints the 121 frames;
+the splat is then trained on them beside the real keyframes, and cleaned again. Which
+keyframes start a clip is planned from the drop model: the things standing on the floor,
+each looked at from as many quarters of the compass as a path can reach, up to
+`fill.max_clips`.
+
+| | |
+|---|---|
+| From where a clip looked | a table goes from smear to a flat top with separate chairs round it; desks along a wall become legible (seh6040_4, 2026-12-07) |
+| From where none did | unchanged |
+| Time | ~26 min a clip on the Jetson Thor, 12 clips by default: an overnight job, and the worker's queue waits behind it |
+| The whole room | 12 clips, 5 h 30 min: the middle of the room (its table, the desk rows round it) is sharper, the far walls are as they were. 26.96 to 27.09 dB on the real keyframes (seh6040_4, 2026-12-09) |
+| Cost | ~0.3 dB on the real keyframes after two clips (26.96 to 26.70) |
+| What it is | a guess. A painted wall or door was never measured. It is in the splat only: the drop model, its surfaces and every click stay on measured depth |
+
+The fill changes only what the robot saw from close by: the floor cells that
+`fill.close_views` (5) keyframes measured within `fill.close_m` (2 m), about 65 m2 of
+seh6040_4. A painted pixel counts only there and inside the splat's own outline in that
+view, and outside those cells the gaussians are put back as they were trained. Without
+that the clutter along the far walls, seen from across the room and spikes in the splat,
+came out bigger and spikier than before the fill: the video model paints what it is shown
+solid, past the walls it makes things up, and 30,000 more steps sharpen spikes by
+themselves (2026-12-09, three runs).
+
+Clean treats a filled job a little differently: the painted views count as cameras when
+it works out which side a gaussian was seen from (or it would hide the fill again), and
+`clean.fill_margin_m` (0.30) replaces `margin_m` for how far from a measured cube a
+gaussian may be, so the back of a thing measured from the front stays and a wall painted
+where no depth ever was still goes. The trained model is kept as `model.prefill.ply` /
+`.splat` in the job; copying both back over `model.ply` / `model.splat` and running
+`scripts/splat.sh clean NAME` undoes the fill.
+
+**The worker on the Jetson Thor (2026-12-12).** The team's worker runs on the Thor, not the
+workstation, GPU stages included. Its system python builds the voxel models; training,
+refine, fill and the masks run in the container Fixer and GEN3C already use there
+(`SORTBOTS_SPLAT_GPU_PYTHON=scripts/splat_gpu.sh`, which says what has to be where: the
+checkout and `SORTBOTS_SPLAT_DIR` both under `~/sortbots-fixer`, the mask models in the
+checkout's `models/`). Inside that container GEN3C is run in place
+(`SORTBOTS_FIXER_HOST=local`), with no SSH and no copy.
+
+GEN3C runs where Fixer does (`SORTBOTS_FIXER_HOST`, same directory and container). Set
+it up once from the workstation with `scripts/gen3c.sh install` (~31 GB there, no login;
+`scripts/gen3c.sh status` checks it). It needs ~47 GB of memory for a clip, one clip at
+a time. A clip that fails (the host is off, SSH wants re-authenticating) is skipped and the
+rest go on; a job whose fill fails keeps the splat it had. Clips already painted are kept
+in the job's `fill/`, so a run that was stopped picks up where it was:
+`scripts/splat.sh fill NAME --dataset DIR` runs the stage by hand on the newest job, for
+which the job's keyframe set must still exist (`worker.keep_dataset`; the worker deletes
+it otherwise, which is why the usual way in is `build --fill`).
+
 ```bash
-/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine (no GPU)
-node webui/tests/splat_test.mjs                     # renderer + Splat mode in headless Chrome
-node webui/tests/droppoint_test.mjs                 # Drop point mode in headless Chrome
+/usr/bin/python3 -m pytest tests/splat_*_test.py   # extract, realign, dataset, convert, worker, drop model, clean, refine, fill (no GPU)
+node webui/tests/droppoint_test.mjs                 # Reconstruction mode in headless Chrome
 ```
 
 ### Masking what moves: chairs, people, carts
@@ -810,16 +947,58 @@ vocabulary (`scripts/dynamic_seg_models.sh export`), NanoSAM's two ONNX files (`
 since 2026-12-07; an older env needs `scripts/install_splat.sh` again). If any is missing
 the job log says so and the build goes on unmasked.
 
-Checked 2026-12-07 on 50 keyframes of seh6040_4, detector and SAM only: 40 had something
-masked, 14% of all pixels, chairs at 0.3 to 0.88. Far chairs and ones in a different
-colour were missed in some frames. **Not yet run: a full build with masks on**, so off by
-default. `python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
+The detector misses a chair in some keyframes, and those few views paint it back: the
+first masked build of seh6040_4 still had nearly every chair. So the masks are then made
+to agree in 3D (`movers.vote`): a 5 cm cube masked in a quarter of the keyframes that saw
+it is masked in all of them.
 
-### Drop point: a clean 3D model to click a drop on
+Run on seh6040_4, 2026-12-07 (`scripts/splat.sh build seh6040_4 --mask`, about 4 minutes
+more than an unmasked build, on CPU): 407 of 419 keyframes masked, 46 of them only by the
+vote, and the chairs and the person at the desk are gone from the splat. What it costs,
+and why it is still off by default:
 
-3D cloud → **Drop point** (`webui/operator_droppoint.js`). The splat is for looking at, not
+- where a chair stood nothing was ever asked to explain the spot. The trainer now ends by
+  removing every gaussian that only ever showed where keyframes are masked
+  (`train.mask_prune`; 29,942 on this map), which took out the loose white, pink and red
+  blobs the first try left on the floor. A few small ones remain;
+- desk edges and legs right behind a chair are rougher, they were seen less;
+- the main bench's drop surface came out smaller (1.97 m2, from 5.11 unmasked);
+- PSNR reads higher (29.6) only because masked pixels count as perfect.
+
+`python3 splat/movers.py DATASET_DIR` writes the masks for one keyframe set.
+
+### Hide chairs: a toggle, not a rebuild
+
+Masking takes chairs out for good. `scripts/splat.sh build NAME --hide` (one job) or
+`hide.enabled: true` (every job) trains the splat with the chairs in, and labels which
+gaussians are one (`splat/hide.py`). The Splat view (removed from the page 2026-12-12) then showed a **Hide chairs** button
+beside Clean / Raw: pressed, every chair is left out of the picture; pressed again, they
+are back. Nothing is downloaded or rebuilt either way, and the choice is kept across
+splats and reloads.
+
+The labels come from the same detector, SAM and 3D vote as the masks: a 5 cm cube that
+was inside a chair's mask in a quarter of the keyframes that saw it is a chair
+(`classes.bin` in the job), and a gaussian within 7.5 cm of such a cube takes the class
+(`model.labels`, `model.clean.labels`: one byte per gaussian). They hang on position
+alone, so Clean and Fill write them again whenever they rewrite a splat, without the
+keyframes. `hide.classes` lists what gets a button (`[chair]`); a class that is also
+masked in the same build has nothing left to hide.
+
+Run on seh6040_4, 2026-12-08 (`python3 splat/hide.py JOB --dataset DIR` on a copy of the
+unmasked job, 3 min 20 s on CPU): 817 chair detections, 69,062 cubes, 194,783 of the
+572,729 cleaned gaussians labelled. Hidden, the chairs are gone and the desks, floor and
+walls stay. What is left: a hole or a dark smudge in the floor where a chair stood (no
+camera saw under it), a few yellow specks, and rougher desk edges behind them.
+
+It needs the same models and packages as masking. If they are missing the job log says
+so and the splat has no button.
+
+### Reconstruction: a clean 3D model to click a drop on
+
+3D cloud → **Reconstruction** (`webui/operator_droppoint.js`; "Drop point" until 2026-12-12,
+and still `drop` in job kinds, file names and `?recon=drop`). The splat is for looking at, not
 for pointing into: wherever the head camera never looked it is fog, so zoomed out you see
-mostly floaters, and a gaussian has no surface for a click to land on. Drop point shows a
+mostly floaters, and a gaussian has no surface for a click to land on. Reconstruction shows a
 model the same worker builds from the same keyframes (`splat/dropmodel.py`), with every
 source of that fog removed:
 
@@ -838,24 +1017,37 @@ out to. The flat tops a package can sit on (0.3 to 1.6 m up, 0.12 m² or more, s
 legs or sides) are highlighted. They are found one 6 cm height band at a time, so a bench
 with monitors and boxes on it is still one top (the free part of it); two tops over the
 same spot within 30 cm of height count as one, the bigger; a top must survive losing
-12 cm off every edge; and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). A top's `z` is the height most keyframes measured it at, not the top of its cube layer (that floated the highlight 2 to 4 cm over the table the splat draws). Select the robot, click a top, confirm: the same drop task as
+12 cm off every edge (it then takes back the flat cells within 24 cm of what survived, `regrow_m`, also through flat cells up to 6 cm above or below its band, `regrow_tol`, since one table is not one height across a map, and never a cell with something standing on it: the test decides whether there is a top, not its outline); and only the 40 biggest are offered (`drop:` in `configs/splat.yaml`). On a real map only the benches are: tops within 8 cm of the room's table height, the height that holds the most top area (`reconstruction.real.drop.table_band_m`; boxes, cabinets, ledges and shelf tops are left out, and sim keeps every top). Tops are looked for on cubes of at least 4 cm (`surface_m`) made of whole model cubes, so a model built finer than that for its looks keeps its tops: at 3 cm the cubes alone marked about half the table area. A top's `z` is the height most keyframes measured it at, not the top of its cube layer (that floated the highlight 2 to 4 cm over the table the splat draws). Select the robot, click a top, confirm: the same drop task as
 the map's Drop tool (below), `{"drop": {"x", "y", "cls", "z", "height", "surface"}}`;
 task_manager uses `x, y, cls`. A click off every top does nothing.
 
-When the map also has a splat, the bar offers **Splat / Voxels**. Splat (the default, except
-on a browser without GPU WebGL) draws the map's cleaned splat as the picture and the tops
-and waypoints over it; the cubes are still there, unseen, hiding what is behind a wall, and
-the tops built from them are still the only thing a click hits. Voxels shows the cubes
-themselves: the model a drop is checked against. Both are built from the same cameras: a
-splat job rebuilds its drop model from the ones training corrected, and a drop job borrows
-the cameras of the map's newest splat (`drop.splat_poses`; `drop.json` says whose in
-`poses`). A model built before the map had a splat is from the dataset's own cameras and
-can sit a few cm off it: press Build again.
+The view draws the cubes themselves: the model a drop is checked against. (Until
+2026-12-12 the map's splat could be drawn behind them as the picture.) A splat job still
+rebuilds its model from the cameras training corrected, and a drop job borrows the cameras
+of the map's newest splat (`drop.splat_poses`; `drop.json` says whose in `poses`).
 
-The model comes from a `kind: "drop"` job: **Build** in the Drop point bar, or
+The model comes from a `kind: "drop"` job: **Build** in the Reconstruction bar, or
 `curl -X POST -d '{"map": "NAME", "kind": "drop"}' http://<workstation>:8082/api/jobs`. No
 GPU, no Isaac wait. A splat job builds one too (`configs/splat.yaml` `drop.with_splat`).
 `?recon=drop` opens straight into this mode.
+
+**Which map.** The list in the bar is one entry a map: its newest model. A rebuild replaces
+the entry, so to compare two cube sizes look before and after. On a real console it holds
+only the maps named in `configs/splat.yaml` `reconstruction.real.maps` (seh3040, seh5040,
+seh6040_4: not the sim warehouses or the earlier takes of a room), and Build offers the
+same ones. The view opens on `?drop_map=NAME`, else the map starred in this browser (the ☆
+beside the list: press it on the map you want at startup, again to clear), else the map
+last looked at, else `reconstruction.real.default`. A run started on a saved map still
+switches the view to that map once.
+
+**Voxel** in the bar is the cube size, 1 to 8 cm. Bigger than the model was built at, the
+view redraws at once: the cubes are merged in the page (`regrid`), nothing is rebuilt and
+the tops stay the build's. Smaller, the value turns amber and says Build: a finer model
+has to be cut again from the keyframes' depth on the worker (a job's `voxel_m`, over
+`drop.voxel_m`, 4 cm by default). Smaller cubes make a table edge a finer staircase, not a
+straight line, at about four times the cubes for half the size; under the depth camera's
+error (a few cm at 3 to 5 m) the far surfaces go speckled. Each model in the list shows the
+size it was built at.
 
 **Measured** (RTX 4070 Laptop, 2026-12-03): `warehouse`, 1,160 keyframes: 17 s for the model
 (65 s for the job with extraction), 476 k voxels (4.8 MB), 93 surfaces at the shelf levels

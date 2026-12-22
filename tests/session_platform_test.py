@@ -34,6 +34,8 @@ def test_real_scenario_uses_run_robot_and_only_its_flags(tmp_path):
                              "run": {"robot_id": "robot_0", "resume": True}})
     argv = sm.launcher_argv(s, s["run"])
     assert argv[0].endswith("scripts/run_robot.sh")
+    # nav + tasks on, odometry on the GPU; the people filter is off by default (session.py,
+    # 2026-11-30 and the launch form 2026-12-08), so no --dynamic-seg
     assert argv[1:] == ["--robot-id", "robot_0", "--resume", "--slam-role", "all",
                         "--nav", "--odometry", "cuvslam",
                         "--keep-console"]   # nav + tasks on, odometry on the GPU; dynamic_seg off
@@ -148,6 +150,21 @@ def test_real_runs_default_to_gpu_odometry_and_no_people_filter():
         argv = sm.build_argv(run, "real")
         assert "--dynamic-seg" not in argv
         assert argv[argv.index("--odometry") + 1] == "cuvslam"
+
+
+def test_launch_form_sets_every_robot_stack_switch():
+    # The form's Robot stack settings (2026-12-08) reach the launcher, through the same allowlist.
+    import session as sm
+    cfg = {"map": "new", "nav": False, "lean": True, "dynamic_seg": "model", "odometry": "rtabmap",
+           "camera_fps": "30", "slam_role": "robot", "fleet_tasks": True}
+    argv = sm.build_argv(sm.config_to_run(cfg, "real"), "real")
+    assert "--nav" not in argv and "--lean" in argv and "--fleet-tasks" in argv
+    assert argv[argv.index("--dynamic-seg") + 1] == "model"
+    assert argv[argv.index("--camera-fps") + 1] == "30"
+    assert argv[argv.index("--slam-role") + 1] == "robot"
+    assert "--odometry" not in argv  # rtabmap is the launcher's own default
+    assert sm.run_to_config(sm.config_to_run(cfg, "real"), "real")["config"] == {
+        **cfg, "mode": "extend", "waypoints": "map", "bag": False}
     off = sm.build_argv({**sm.REAL_RUN_DEFAULTS, "dynamic_seg": "off", "odometry": "rtabmap"}, "real")
     assert "--dynamic-seg" not in off and "--odometry" not in off
     assert sm.RUN_DEFAULTS["dynamic_seg"] == "off"   # the sim keeps it opt-in
