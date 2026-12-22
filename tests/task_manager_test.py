@@ -279,6 +279,9 @@ def test_exploration_resumes_only_after_the_task_that_stopped_it(tm):
     assert tm.state == "IDLE"   # explorer hasn't confirmed the stop yet
     explore(_Msg(json.dumps({"state": "stopped"})))
     tm._tick()
+    assert tm.state == "IDLE"   # Nav2 is still halting the explorer's goal: ours would go down with it
+    tm.clock["t"] += tm.mod.EXPLORER_HALT_SEC
+    tm._tick()
     answer(tm, succeeded=True)
     tm._tick()
     assert cmds == ["stop", "start"]
