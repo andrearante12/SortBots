@@ -309,6 +309,13 @@ class ExplorerNode(Node):
 
         self._goal_handle = None
         self._goal_target: tuple[float, float] | None = None
+        # (generation, handle) of the goal Nav2 last said yes to, until it ends: what the robot is
+        # really driving to. Not always _goal_handle: a goal dropped for a replacement drives on
+        # until the replacement reaches Nav2, which with precheck_path takes a path check and may
+        # never happen. A stop has to cancel THIS. It used to cancel _goal_handle, and pressed
+        # during a path check it found none: the path check came back, the goal went out, and the
+        # robot drove another 3.9 m with the explorer "stopped" (2026-12-21, offline).
+        self._nav2_goal = None
         # (fx, fy): the frontier look-at point the active goal was chosen to
         # reveal, and the map seq it was chosen on. Both drive
         # _frontier_consumed(); cleared wherever _goal_target is cleared.
@@ -364,6 +371,7 @@ class ExplorerNode(Node):
         # grab navigate_to_pose mid-spin if the explorer looked idle.
         self._spin_state = "pending" if (autostart and cfg["startup_spin"]) else "done"
         self._spin_deadline: float | None = None
+        self._spin_handle = None               # the running spin's, so a stop can stop it
         self._spin_reason = "startup"          # or "hard escape", for logging
         self._last_hard_escape_at: float | None = None
 
@@ -495,6 +503,7 @@ class ExplorerNode(Node):
                 # another full rotation.
                 if self.cfg["startup_spin"] and self._goals_sent == 0:
                     self._spin_state = "pending"
+                    self._spin_deadline = None  # a new attempt, not the one the stop ended
                 self._publish_status()
         elif cmd == "stop":
             self.get_logger().info("explore_cmd: stop")
@@ -579,18 +588,13 @@ class ExplorerNode(Node):
         # Pointing at the map should mean "go there", not "go there once
         # you're finished".
         #
-        # Not a failure: no blacklist, no _consec_failures. Bump the
-        # generation before cancelling so the CANCELED result this produces
-        # isn't misread as a navigation failure by _on_nav_result — the same
-        # trap the no-replacement path in _tick documents.
-        if self._goal_handle is not None:
-            superseded = self._goal_handle
+        # Not a failure: no blacklist, no _consec_failures. And only while
+        # exploring: a hint to a stopped explorer waits in the queue for the
+        # start, it does not set the robot moving.
+        if self.state == "exploring":
             self._cancel_active_goal(cancel_on_server=False)
             if not self._plan_and_send():
-                self._goal_generation += 1
-                superseded.cancel_goal_async()
-        else:
-            self._plan_and_send()
+                self._halt_nav2()
         self._publish_status()
 
     def _active_hint(self) -> tuple[float, float] | None:
@@ -684,8 +688,18 @@ class ExplorerNode(Node):
         # instantly" until traced back to this. Reserve the real cancel for
         # explore_cmd=stop, where there is deliberately no replacement goal
         # about to preempt it.
-        if cancel_on_server and self._goal_handle is not None:
-            self._goal_handle.cancel_goal_async()
+        #
+        # Disown it first, whichever it is: a path check or an acceptance still
+        # on its way must not send it out after all, and the CANCELED result a
+        # cancel causes must not come back with a generation that still matches,
+        # or _on_nav_result scores our own housekeeping as a navigation failure
+        # — blacklists the target and increments _consec_failures. Observed live
+        # 2026-08-02: that misattribution blacklisted the only frontier on the
+        # map within seconds of startup and drove a spurious escape.
+        self._goal_generation += 1
+        if cancel_on_server:
+            self._halt_nav2()
+            self._cancel_spin()
         # Explicit release rather than waiting out claim_ttl_s — frees the
         # frontier for a peer immediately, whether this goal succeeded,
         # failed, was superseded by a hint, or explore_cmd=stop fired. The
@@ -700,6 +714,12 @@ class ExplorerNode(Node):
         self._goal_map_seq = None
         self._goal_start_pose = None
         self._goal_sent_at = None
+
+    def _halt_nav2(self):
+        """Nothing is coming to replace what Nav2 is driving to for this node: cancel it."""
+        if self._nav2_goal is not None:
+            self._nav2_goal[1].cancel_goal_async()
+            self._nav2_goal = None
 
     # -- fleet mesh intent / status (no peer TF lookups) -------------------
 
@@ -1027,7 +1047,6 @@ class ExplorerNode(Node):
                 f"no answer from Nav2 on {self._goal_target} in {GOAL_ANSWER_S:.0f}s — picking again")
             self._cancel_active_goal(cancel_on_server=False)
 
-        superseded = None
         if self._goal_handle is not None:
             # Order is load-bearing: a wedged robot must trip the stuck
             # watchdog (which blacklists and counts a failure) rather than be
@@ -1047,7 +1066,6 @@ class ExplorerNode(Node):
                 self._publish_status()  # heartbeat while a goal is in flight
                 return
 
-            superseded = self._goal_handle
             gx, gy = self._goal_target
             if reason == "consumed":
                 fx, fy = self._goal_frontier
@@ -1088,26 +1106,16 @@ class ExplorerNode(Node):
                 self._consec_failures += 1
             self._cancel_active_goal(cancel_on_server=False)
 
-        if not self._plan_and_send() and superseded is not None:
+        if not self._plan_and_send():
             # _cancel_active_goal(cancel_on_server=False) above relies on a
             # REPLACEMENT goal preempting the old one on the server. No
-            # replacement went out (no map, no TF, or no candidates), so
-            # nothing will — and Nav2 would keep driving to a goal this node
-            # no longer tracks, invisible to the stuck watchdog. Cancelling
-            # for real is safe here for exactly the reason it's unsafe on the
-            # normal path: there is no brand-new goal for it to race against.
-            #
-            # Bump the generation FIRST, to disown the goal before cancelling
-            # it. Otherwise the CANCELED result we are about to cause comes
-            # back with a generation that still matches, and _on_nav_result
-            # scores our own housekeeping as a navigation failure — blacklists
-            # the target and increments _consec_failures. Observed live
-            # 2026-08-02: that misattribution blacklisted the only frontier on
-            # the map within seconds of startup and drove a spurious escape.
-            # On the normal path _send_goal does this bump for us; this branch
-            # is the only one where nothing otherwise would.
-            self._goal_generation += 1
-            superseded.cancel_goal_async()
+            # replacement went out (no map, no TF, or no candidates, now or
+            # since a path check found the last one unreachable), so nothing
+            # will — and Nav2 would keep driving to a goal this node no longer
+            # tracks, invisible to the stuck watchdog. Cancelling for real is
+            # safe here for exactly the reason it's unsafe on the normal path:
+            # there is no brand-new goal for it to race against.
+            self._halt_nav2()
 
     def _goal_progress(self) -> float:
         """Straight-line distance covered since the active goal was sent."""
@@ -1231,7 +1239,17 @@ class ExplorerNode(Node):
     def _check_startup_spin(self):
         if self._spin_deadline is not None and self._now() > self._spin_deadline:
             self.get_logger().warn("startup spin: deadline passed — carrying on without it")
+            self._cancel_spin()
+
+    def _cancel_spin(self):
+        """Call off a spin that is running or still on its way. Its handle used not to be
+        kept, so a stop in the first seconds of a run, the e-stop's included, left the robot
+        turning "stopped" for up to the 20 s allowance (2026-12-21, offline)."""
+        if self._spin_state == "running":
             self._spin_state = "done"
+        if self._spin_handle is not None:
+            self._spin_handle.cancel_goal_async()
+            self._spin_handle = None
 
     def _on_spin_response(self, future, retry: bool = False):
         handle = future.result()
@@ -1254,9 +1272,16 @@ class ExplorerNode(Node):
                 self.get_logger().warn("spin rejected — carrying on without it")
                 self._spin_state = "done"
             return
-        handle.get_result_async().add_done_callback(self._on_spin_result)
+        if self._spin_state != "running":
+            handle.cancel_goal_async()  # called off while behavior_server was saying yes
+            return
+        self._spin_handle = handle
+        handle.get_result_async().add_done_callback(lambda f: self._on_spin_result(f, handle))
 
-    def _on_spin_result(self, future):
+    def _on_spin_result(self, future, handle):
+        if handle is not self._spin_handle:
+            return  # called off, and maybe another one started since
+        self._spin_handle = None
         status = future.result().status
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().info(f"{self._spin_reason} spin complete — recoveries are functional")
@@ -1711,9 +1736,20 @@ class ExplorerNode(Node):
         self._publish_status()
 
     def _on_goal_response(self, future, gen: int, target: tuple[float, float]):
-        if gen != self._goal_generation:
-            return  # superseded by a newer goal before this one was even accepted
         goal_handle = future.result()
+        if goal_handle.accepted:
+            # Nav2 is driving to it, whether or not it is still wanted here,
+            # unless a newer one has already been accepted over it.
+            if self._nav2_goal is None or gen > self._nav2_goal[0]:
+                self._nav2_goal = (gen, goal_handle)
+            goal_handle.get_result_async().add_done_callback(
+                lambda f: self._on_nav_result(f, gen, target))
+        if gen != self._goal_generation:
+            # Superseded before it was even accepted: its replacement preempts
+            # it. Stopped before that, and nothing will.
+            if self._goal_target is None:
+                self._halt_nav2()
+            return
         if not goal_handle.accepted:
             # Do NOT blacklist on rejection. A rejection is Nav2 refusing to
             # even try — in practice bt_navigator still activating during
@@ -1747,12 +1783,10 @@ class ExplorerNode(Node):
             return
         self._rejections = 0
         self._goal_handle = goal_handle
-        result_future = goal_handle.get_result_async()
-        result_future.add_done_callback(
-            lambda f: self._on_nav_result(f, gen, target)
-        )
 
     def _on_nav_result(self, future, gen: int, target: tuple[float, float]):
+        if self._nav2_goal is not None and self._nav2_goal[0] == gen:
+            self._nav2_goal = None
         if gen != self._goal_generation:
             # A late result for a goal we've already moved past (preempted by
             # a newer goal, e.g. via the timeout path in _tick). Do NOT touch
