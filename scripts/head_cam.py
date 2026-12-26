@@ -483,7 +483,7 @@ def ik_down(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=0.0,
 # kin.flange's ten 4x4 products. ik_down_batch gives the SAME answer bit for bit: each seed's LM
 # is _lm's own control flow (_lm_steps below, a line-for-line copy that yields the points it wants
 # evaluated), and only the residuals are computed together, by kin.flange_many, whose slices are
-# flange() exactly. The small linear algebra stays per seed, in the same numpy calls. A kin whose
+# flange() exactly. The small linear algebra is stacked too (lm_many, below). A kin whose
 # flange_many doesn't match flange bit for bit on this machine (another BLAS) falls back to
 # flange() per point: slower, never different.
 
@@ -515,8 +515,128 @@ def _lm_steps(x, iters=300, lam=1e-3):
 
 
 def lm_many(f_many, x0s, iters=300, lam=1e-3):
-    """_lm from each start in x0s, in lockstep: f_many(list of points) -> one residual row per
-    point. -> [(x, r)] in x0s order, each what _lm(f, x0) returns."""
+    """_lm from each start in x0s, in lockstep: f_many(points) -> one residual row per point.
+    -> [(x, r)] in x0s order, each what _lm(f, x0) returns."""
+    if len(x0s) and _lm_stack_exact():
+        return _lm_many_stacked(f_many, x0s, iters, lam)
+    return _lm_many_gens(f_many, x0s, iters, lam)
+
+
+# _lm_steps' small linear algebra, every seed at once. Per seed it was a dozen numpy calls on
+# 4x4s, ~45 us of Python overhead each, and 60% of ik_down_batch once flange_many had taken
+# the residuals (2026-12-25: a pick test made 367 calls x ~81 seeds). Elementwise steps are
+# the same arithmetic stacked; the matmuls and the solve are numpy's per-slice kernels, and
+# _lm_stack_exact checks once that each slice comes out as the 2-D call's, else lm_many keeps
+# the generators. The Jacobians' steps and the rejected trials' re-solves share one stacked
+# solve per round. The scalar tests (cost, step size) stay per seed, in _lm_steps' own calls.
+
+def _lm_stack_gH(J, r):
+    """g = J.T @ r and H = J.T @ J, for J (n, m, d) C-ordered as _lm_steps builds its J."""
+    Jt = J.transpose(0, 2, 1)
+    return (Jt @ r[:, :, None])[:, :, 0], Jt @ J
+
+
+def _lm_stack_step(H, g, lam):
+    d = H.shape[-1]
+    i = np.arange(d)
+    D = np.zeros_like(H)
+    D[:, i, i] = H[:, i, i] + 1e-9                     # np.diag(np.diag(H) + 1e-9)
+    return np.linalg.solve(H + lam[:, None, None] * D, -g[:, :, None])[:, :, 0]
+
+
+_LM_STACK_OK = []
+
+
+def _lm_stack_exact():
+    """Do _lm_stack_gH and _lm_stack_step match _lm_steps' per-seed calls bit for bit here?
+    Checked once per process, over LM-like scales (lam 1e-9..1e8, residuals near and far)."""
+    if not _LM_STACK_OK:
+        rng = np.random.default_rng(0)
+        n, m, d = 96, 6, 4
+        J = rng.normal(size=(n, m, d)) * 10.0 ** rng.uniform(-3, 3, (n, 1, 1))
+        r = rng.normal(size=(n, m)) * 10.0 ** rng.uniform(-6, 0, (n, 1))
+        lam = 10.0 ** rng.uniform(-9, 8, n)
+        g, H = _lm_stack_gH(J, r)
+        step = _lm_stack_step(H, g, lam)
+        ok = True
+        for k in range(n):
+            gk, Hk = J[k].T @ r[k], J[k].T @ J[k]
+            sk = np.linalg.solve(Hk + lam[k] * np.diag(np.diag(Hk) + 1e-9), -gk)
+            ok = ok and gk.tobytes() == g[k].tobytes() and Hk.tobytes() == H[k].tobytes() \
+                and sk.tobytes() == step[k].tobytes()
+        _LM_STACK_OK.append(ok)
+    return _LM_STACK_OK[0]
+
+
+def _lm_many_stacked(f_many, x0s, iters, lam0):
+    """_lm_many_gens' answer, with each round's linear algebra stacked over the seeds. The
+    rounds are the generators' rounds: every seed still running asks for its Jacobian's d
+    points or one trial point, in seed order, and f_many sees the same points in the same
+    order."""
+    X = np.array([np.array(x0, float) for x0 in x0s])
+    n, d = X.shape
+    R = np.array(f_many(X), float)
+    cost = np.array([r @ r for r in R])
+    out = [None] * n
+    if iters <= 0:
+        return [(X[i].copy(), R[i].copy()) for i in range(n)]
+    m = R.shape[1]
+    nudge = np.eye(d) * 1e-6
+    lam = np.full(n, float(lam0))
+    done_iters = np.zeros(n, int)
+    need_jac = np.ones(n, bool)
+    H = np.zeros((n, d, d))
+    g = np.zeros((n, d))
+    step = np.zeros((n, d))
+    active = np.arange(n)
+    ar = np.arange(d)
+    while active.size:
+        jac = need_jac[active]
+        J_ids, T_ids = active[jac], active[~jac]
+        counts = np.where(jac, d, 1)
+        start = np.cumsum(counts) - counts
+        P = np.empty((int(counts.sum()), d))
+        jrows = (start[jac][:, None] + ar).ravel()
+        P[jrows] = (X[J_ids][:, None, :] + nudge).reshape(-1, d)      # x + nudge[k]
+        trows = start[~jac]
+        P[trows] = X[T_ids] + step[T_ids]                               # x + step
+        rows = np.asarray(f_many(P), float)
+
+        resolve = J_ids                                     # seeds whose step is (re)computed
+        if T_ids.size:
+            RT = rows[trows]
+            c = np.array([r @ r for r in RT])
+            acc = c < cost[T_ids]
+            a, b = T_ids[acc], T_ids[~acc]
+            if a.size:
+                X[a] = X[a] + step[a]
+                R[a], cost[a] = RT[acc], c[acc]
+                lam[a] = np.maximum(lam[a] / 3, 1e-9)
+                done_iters[a] += 1
+                small = np.array([math.sqrt(s.dot(s)) < 1e-10 for s in step[a]])
+                fin = small | (done_iters[a] >= iters)
+                for i in a[fin]:
+                    out[i] = (X[i].copy(), R[i].copy())
+                need_jac[a[~fin]] = True
+            if b.size:
+                lam[b] *= 4
+                over = lam[b] > 1e8
+                for i in b[over]:
+                    out[i] = (X[i].copy(), R[i].copy())
+                resolve = np.concatenate([J_ids, b[~over]])
+        if J_ids.size:
+            RS = rows[jrows].reshape(len(J_ids), d, m)
+            Jm = np.ascontiguousarray(((RS - R[J_ids][:, None, :]) / 1e-6).transpose(0, 2, 1))
+            g[J_ids], H[J_ids] = _lm_stack_gH(Jm, R[J_ids])
+            need_jac[J_ids] = False
+        if resolve.size:
+            step[resolve] = _lm_stack_step(H[resolve], g[resolve], lam[resolve])
+        active = np.array([i for i in active if out[i] is None], int)
+    return out
+
+
+def _lm_many_gens(f_many, x0s, iters=300, lam=1e-3):
+    """lm_many with one _lm_steps generator per seed: the reference the stacked path matches."""
     gens = [_lm_steps(np.array(x0, float), iters, lam) for x0 in x0s]
     out = [None] * len(gens)
     want = {i: g.send(None) for i, g in enumerate(gens)}
@@ -566,7 +686,9 @@ def ik_down_batch(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=
     exact = _flange_many_exact(kin)
 
     def res_many(pts):
-        Q = np.array([[*p, roll] for p in pts])
+        P = np.asarray(pts, float)                       # the same values as [[*p, roll], ...]
+        Q = np.empty((len(P), P.shape[1] + 1))
+        Q[:, :-1], Q[:, -1] = P, roll
         F = kin.flange_many(Q) if exact else np.array([kin.flange(q) for q in Q])
         face = (F @ tool)[:, :3]
         return np.concatenate([face - face_target, DOWN_W * (F[:, :3, 2] - up)], axis=1)
@@ -578,9 +700,18 @@ def ik_down_batch(kin, face_target, seeds, lo, hi, magnet_m=MAGNET_FACE_M, roll=
         F0 = kin.flange_many(Q) if exact else np.array([kin.flange(q) for q in Q])
         order = np.argsort(np.linalg.norm((F0 @ tool)[:, :3] - face_target, axis=1), kind="stable")
         groups = [[starts[i] for i in order[j:j + chunk]] for j in range(0, len(order), chunk)]
-    for group in groups:
+    # The first group alone (a reachable pose's answer is nearly always there), then every
+    # other group in ONE lockstep run, read back group by group in the same order. A seed's LM
+    # doesn't depend on which seeds share its run, so this is the one-group-at-a-time answer;
+    # an unreachable pose ran its ~11 groups one after another, ~11x the rounds (2026-12-25).
+    solved = [lm_many(res_many, groups[0], iters=120)]
+    if len(groups) > 1:
+        rest = lm_many(res_many, [x0 for g in groups[1:] for x0 in g], iters=120)
+        sizes = np.cumsum([len(g) for g in groups[1:]])
+        solved += [rest[a:b] for a, b in zip(np.concatenate([[0], sizes[:-1]]), sizes)]
+    for results in solved:
         best = None
-        for x, r in lm_many(res_many, group, iters=120):
+        for x, r in results:
             x = np.array(x, float)
             F = kin.flange(np.array([*x, roll]))
             pos_err = float(np.linalg.norm(r[:3]))

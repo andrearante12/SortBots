@@ -149,8 +149,12 @@ class SO101Kin:
             T = T @ To
             if rev:
                 R = np.zeros((n, 4, 4))
-                c = np.array([math.cos(v) for v in Q[:, i]])
-                s = np.array([math.sin(v) for v in Q[:, i]])
+                # math's cos/sin as flange() uses, not numpy's (which can differ in the last
+                # bit); over a plain list, since iterating numpy scalars was a third of
+                # flange_many's time (2026-12-25)
+                col = Q[:, i].tolist()
+                c = np.fromiter(map(math.cos, col), float, n)
+                s = np.fromiter(map(math.sin, col), float, n)
                 R[:, 0, 0], R[:, 0, 1], R[:, 1, 0], R[:, 1, 1] = c, -s, s, c
                 R[:, 2, 2] = R[:, 3, 3] = 1.0
                 T = T @ R
