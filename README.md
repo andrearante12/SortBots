@@ -16,9 +16,9 @@ re-allocate tasks when one is blocked or delayed. Applications to autonomous del
 
 ## The robot
 
-<img src="docs/media/demos/robot_full_body.gif" alt="The real robot, full body: picking a box from a table, driving, and unloading it" width="100%">
+<img src="docs/media/demos/pick_and_place_wide.gif" alt="The real robot, full body, picking up a box with its arm" width="100%">
 
-<sub>The real robot on a package task. Left to right: picking a box from a table, driving to the drop-off, and unloading it. Sped up.</sub>
+<sub>The real robot during a pick and place, split into three parts that play side by side: the start, middle and end of the clip.</sub>
 
 <img src="docs/media/demos/full_exploration.gif" alt="Real robot exploring an unmapped lab and building a 3D map" width="100%">
 
