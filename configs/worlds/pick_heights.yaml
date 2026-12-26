@@ -3,8 +3,8 @@
 #
 # The arm cannot reach the floor or a low deck: its TCP stays between 0.65 and
 # 1.29 m above the floor (simtest/magnet.TCP_Z_RANGE_BASE, from the URDF's joint
-# limits), and at the nominal dock a plate below ~0.72 m above the floor (a deck
-# under ~0.66 m) can only be reached by tilting the magnet further than the capture
+# limits), and at the nominal dock a plate below ~0.73 m above the floor (a deck
+# under ~0.67 m; 38.1 mm TCP) can only be reached by tilting the magnet further than the capture
 # rule allows. These three decks span the part of that band a warehouse shelf would
 # use; pick_low.yaml and pick_floor.yaml are the ones below it, which must fail
 # cleanly instead.

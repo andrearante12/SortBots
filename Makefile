@@ -5,14 +5,23 @@
 # CI runs the exact same targets (see .github/workflows/ci.yml).
 PYTHON ?= /usr/bin/python3   # never conda's python3 — it has no pytest and leads PATH
 
-.PHONY: ci test smoke deps cad-setup cad cad-arm cad-test cad-open cad-open-arm \
+.PHONY: ci test test-changed smoke deps cad-setup cad cad-arm cad-test cad-open cad-open-arm \
 	cam-cad cam-test cam-preview cam-open
 
 deps:
 	$(PYTHON) -m pip install -r requirements-dev.txt
 
+# Parallel when pytest-xdist is installed (requirements-dev.txt has it; CI does).
+# --dist worksteal hands out single tests and rebalances, because one file
+# (pick_core_test.py) is most of the wall clock. Without xdist this is a plain run.
+XDIST = $(shell $(PYTHON) -c "import xdist" 2>/dev/null && echo "-n auto --dist worksteal")
+
 test:
-	$(PYTHON) -m pytest
+	$(PYTHON) -m pytest $(XDIST)
+
+# Only the tests that cover what this branch changed (see scripts/test_changed.py).
+test-changed:
+	$(PYTHON) scripts/test_changed.py
 
 # --print-argv builds the run_demo.sh argv without launching anything; it
 # exercises the scenario override / --set path that --list alone doesn't.

@@ -772,9 +772,13 @@ def test_auction_is_the_same_when_every_message_arrives_three_times():
         bus.run(1.0)
         tid = bus.request()
         bus.run(3.0)
+        # Compare against each bus's own id, not the raw ids: they are seeded
+        # from the wall clock (0.1 s ticks), so the two buses' ids differ
+        # whenever their requests straddle a tick (flaked CI 2026-12-22).
+        mine = f"{ft.TASK_PREFIX}{tid}"
         results.append((bus.gw.alloc.tasks[tid].owner,
-                        [d["task_id"] for d in bus.dispatched["robot_0"]],
-                        [d["task_id"] for d in bus.dispatched["robot_1"]]))
+                        [d["task_id"] == mine for d in bus.dispatched["robot_0"]],
+                        [d["task_id"] == mine for d in bus.dispatched["robot_1"]]))
         if copies == 3:
             assert sum(n.duplicates for n in bus.nodes.values()) > 0
     assert results[0] == results[1]
