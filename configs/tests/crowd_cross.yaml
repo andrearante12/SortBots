@@ -1,0 +1,63 @@
+# A test case (simtest/spec.py has the schema; docs/testing.md the how-to).
+
+# In detail (the description below is what the Tests tab shows):
+#
+#   robot_0 is sent from its aisle to the far side of the open floor,
+#   straight through four people, a worker and two AMRs on crossing beats
+#   (configs/worlds/crowd_floor.yaml). A lane down the east edge stays
+#   empty. Pass = no contact with anyone and the goal reached inside its
+#   timeout: the freezing-robot failure (every gap closes before it is
+#   taken, so it never moves) fails on the goal, not on contact.
+#
+#   Reported, and the point of the test: goals' detour ratio and time (did
+#   it go round, and what did the crowd cost), reaction's encounters and
+#   yield_s (how much of the run it spent stopped for someone), safety's
+#   min_pet_s (the closest call), prediction with seven tracks at once.
+#   The crowd is scripted and never gives way; peer_crossing is the test
+#   with a second real robot in it.
+#
+#   NOT YET RUN LIVE (2026-12-26).
+
+name: crowd_cross
+title: Across a floor of people and AMRs — through them or round them, touching no one
+section: Obstacle avoidance
+description: The robot has to cross an open floor crowded with people and AMRs on crossing paths, by threading through or taking the clear lane round them.
+
+scenario: moving_obstacles_mapped
+overrides:
+  world: crowd_floor
+
+warmup_s: 5
+
+goals:
+  - robot: robot_0
+    pose: [-9.0, 0.0, -1.5708]   # the far side: the straight line runs through the crowd
+    timeout_s: 240
+
+stop:
+  sim_s: 280
+  until: [goals_done]
+  settle_s: 3
+
+metrics:
+  - metric: clearance
+    pass:
+      contacts: {eq: 0}
+  - metric: goals
+    pass:
+      success_rate: {gte: 1.0}
+  - metric: reaction
+  - metric: safety
+  - metric: detection
+  - metric: prediction
+  - metric: run_stats
+
+variants:
+  - label: nav2
+    set: {overrides.world: crowd_floor}
+  - label: plan
+    set: {overrides.world: crowd_floor, overrides.speed_plan: true}
+
+record: [dyn, trk]
+repeats: 1
+pass_rate: 1.0

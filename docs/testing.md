@@ -54,6 +54,24 @@ crates and stops: the braking case), `mixed_route` (real props, two people and a
 forklift, two legs) and `peer_crossing` (two real Nav2 robots on crossing goals, plus
 the person). All run on the saved map (`moving_obstacles_mapped`).
 
+Three more for the dangerous cases (issue 12; written 2026-12-26, **none run live
+yet**), each with a `nav2` and a `plan` (speed planner) variant:
+
+| test | world | what happens | pass |
+|---|---|---|---|
+| `box_fall` | `box_fall` | a 0.5 m box falls off the rack and lands ~1.4 m ahead of the robot | no contact, slowing within 2 s, goal reached |
+| `forklift_block` | `forklift_block` | a forklift drives in and parks across the aisle mouth for good, leaving 1.6 m on one side | no contact, 0.10 m margin, goal reached with a detour of at most 1.5x |
+| `crowd_cross` | `crowd_floor` | four people, a worker and two AMRs on crossing beats over the direct line; an empty lane down the east edge | no contact, goal reached (a robot that freezes fails on the goal) |
+
+The box is an actor with `path.drop_m`: it waits that high, falls under gravity from
+`start_at_s` while its `once` path carries it sideways, and lies where the path ends.
+Scripted, not physics, so it lands in the same place at the same time every run.
+`tests/simtest_world_test.py` checks the geometry each world claims (the box lands on
+the route, the forklift covers the direct line and leaves its gap, nobody in the crowd
+enters the lane). What only a live run can settle: the box's timing against the robot
+(`start_at_s`, see the world file), the forklift's gap against the real rack end, and
+whether a falling primitive renders in depth as expected.
+
 **Actors are real assets.** A world names an obstacle by `preset:` — `person`, `worker`,
 `forklift`, `amr` (an iw_hub), `amr_tall` (a Nova Carter) — and `simtest/world.py`
 PRESETS supplies the NVIDIA asset reference plus the floor footprint and height the

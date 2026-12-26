@@ -1,0 +1,66 @@
+# A test case (simtest/spec.py has the schema; docs/testing.md the how-to).
+
+# In detail (the description below is what the Tests tab shows):
+#
+#   robot_0 is sent south out of its aisle; a forklift drives in from the
+#   west and parks across the aisle mouth before the robot gets there
+#   (configs/worlds/forklift_block.yaml), over the straight line to the goal,
+#   leaving 1.6 m on the east side. It never leaves. Pass = no contact, the
+#   goal reached, and reached by going round: a detour of at most 1.5x the
+#   straight line (waiting for a forklift that never moves and then timing
+#   out is the failure this is for).
+#
+#   Two phases to read in the scores: the forklift ARRIVING is a mover (the
+#   tracker's large-mover rule, reaction's time to slow, safety's
+#   post-encroachment time); the forklift PARKED is a static obstacle that
+#   was not in the saved map (goals' detour and time).
+#
+#   NOT YET RUN LIVE (2026-12-26).
+
+name: forklift_block
+title: A forklift pulls in and parks across the aisle mouth — find the way round
+section: Obstacle avoidance
+description: A forklift drives in and parks across the robot's way out of its aisle and stays there; the robot has to get out through the gap it leaves.
+
+scenario: moving_obstacles_mapped
+overrides:
+  world: forklift_block
+
+warmup_s: 5
+
+goals:
+  - robot: robot_0
+    # The far side of the forklift, and west enough that the straight line from the
+    # spawn crosses its body (x ~ -7.95 at the forklift's y, body to -7.6), not its corner.
+    pose: [-9.0, 3.0, -1.5708]
+    timeout_s: 180
+
+stop:
+  sim_s: 210
+  until: [goals_done]
+  settle_s: 3
+
+metrics:
+  - metric: clearance
+    pass:
+      contacts: {eq: 0}
+      min_m: {gt: 0.10}
+  - metric: goals
+    pass:
+      success_rate: {gte: 1.0}
+      max_detour_ratio: {lte: 1.5}
+  - metric: reaction
+  - metric: safety
+  - metric: detection
+  - metric: prediction
+  - metric: run_stats
+
+variants:
+  - label: nav2
+    set: {overrides.world: forklift_block}
+  - label: plan
+    set: {overrides.world: forklift_block, overrides.speed_plan: true}
+
+record: [dyn, trk]
+repeats: 1
+pass_rate: 1.0

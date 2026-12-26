@@ -1,0 +1,47 @@
+# A world layout (simtest/world.py has the full schema and the rationale).
+# Coordinates are the `map` frame (see configs/worlds/person_crossing.yaml for
+# the frame and the aisle: racks along +y at x ~ -10 and x ~ -6, robot_0
+# spawns at (-7.15, 11.62) between them and the aisle opens south at y ~ 8.8).
+#
+# The box is an ACTOR that falls (path.drop_m, simtest/world.py "FALLING"):
+# scripted, not physics, so it lands in the same place at the same time every
+# run. It is a plain box, not a carton asset: what is tested is something
+# appearing on the route with no approach to track, and a primitive scores
+# and renders the same with or without the asset server.
+#
+# NOT YET RUN LIVE (2026-12-26). start_at_s is set from crossing_yield's
+# timing (the robot is moving ~2 s after its goal and drives ~0.43 m/s), which
+# puts the robot ~1.4 m short of the landing spot when the box lets go. Check
+# that on the first run (reaction.min_gap_m at onset) and move start_at_s,
+# not the landing spot: 1.26 m is what the robot took to brake from 0.43 m/s
+# on 2026-11-06, so much later than this is a box it cannot stop for.
+
+name: box_fall
+title: Rack aisle — a box falls off a shelf onto the route
+description: >
+  A 0.5 m box sits 1.6 m up the east rack of robot_0's aisle and, 4 s after
+  the robot is sent south, falls into the aisle about 1.4 m in front of it
+  and stays there. Nothing moves toward the robot beforehand, so there is no
+  track to predict from: it is the depth camera, the costmap and the brakes.
+  The aisle is ~4 m wide, so once stopped there is room to go round.
+
+scenes: [nvidia]
+autostart: true
+
+actors:
+  - id: box_0
+    label: box
+    shape: box
+    size: [0.5, 0.5, 0.5]     # tall enough to stay in the head camera's view close up
+                              # (a 0.15 m pallet is not: warehouse_mixed.yaml)
+    color: [0.76, 0.60, 0.42]
+    path:
+      # Off the rack and out over the aisle: 1.2 m sideways in the 0.57 s a
+      # 1.6 m fall takes. It starts 1.37 m off the robot's line on purpose:
+      # the reaction metric calls anything that would pass within ~1 m a
+      # threat, and a box still on its shelf must not start that clock.
+      waypoints: [[-6.0, 9.4], [-7.2, 9.4]]
+      speed_mps: 2.1
+      mode: once
+      start_at_s: 4.0
+      drop_m: 1.6

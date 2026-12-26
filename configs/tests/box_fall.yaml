@@ -1,0 +1,64 @@
+# A test case (simtest/spec.py has the schema; docs/testing.md the how-to).
+
+# In detail (the description below is what the Tests tab shows):
+#
+#   robot_0 is sent south out of its aisle. Four seconds later a 0.5 m box
+#   falls off the east rack and lands on the route about 1.4 m ahead of it
+#   (configs/worlds/box_fall.yaml), and stays. There is no approach to track
+#   or predict: step_out_stop's person walks out for 1.3 s, this is there in
+#   half a second. Pass = no contact with the box, braking started within
+#   2 s of it becoming a threat, and the goal reached (round it: the aisle
+#   is 4 m wide).
+#
+#   `plan` adds the speed planner. It plans for MOVING tracks, and a box
+#   that has landed is not one, so expect no difference; the variant is here
+#   to show it does not make this worse.
+#
+#   NOT YET RUN LIVE (2026-12-26). The box's timing is the first thing to
+#   check; see the world file.
+
+name: box_fall
+title: A box falls off a shelf in front of the robot — brake, then go round
+section: Obstacle avoidance
+description: A box drops from a rack onto the route about 1.4 m ahead of the robot, which has to brake for it and then get past.
+
+scenario: moving_obstacles_mapped
+overrides:
+  world: box_fall
+
+warmup_s: 5
+
+goals:
+  - robot: robot_0
+    pose: [-8.0, 3.0, -1.5708]   # out on the open floor (crossing_yield's goal)
+    timeout_s: 120
+
+stop:
+  sim_s: 150
+  until: [goals_done]
+  settle_s: 3
+
+metrics:
+  - metric: clearance
+    pass:
+      contacts: {eq: 0}
+  - metric: reaction
+    pass:
+      encounters: {gte: 1}
+      max_time_to_slow_s: {lte: 2.0}
+  - metric: goals
+    pass:
+      success_rate: {gte: 1.0}
+  - metric: safety                    # reported: braking and jerk of the stop
+  - metric: detection                 # reported: how soon the box is a cluster at all
+  - metric: run_stats
+
+variants:
+  - label: nav2
+    set: {overrides.world: box_fall}
+  - label: plan
+    set: {overrides.world: box_fall, overrides.speed_plan: true}
+
+record: [dyn, trk]
+repeats: 1
+pass_rate: 1.0

@@ -427,3 +427,74 @@ def test_unreachable_worlds_really_are_below_the_envelope(name):
     from simtest import magnet
     for pkg, centre, _, base in _docks(world.load(name)):
         assert magnet.to_base(base, centre)[2] < magnet.TCP_Z_RANGE_BASE[0]
+
+
+# -- an actor that falls (path.drop_m) and the three worlds of issue 12 ------------------
+
+def _fall_path(**kw):
+    return world._validate_path({"waypoints": [[0, 0], [0.9, 0]], "speed_mps": 1.6,
+                                 "mode": "once", "start_at_s": 4.0, "drop_m": 1.6, **kw}, "p")
+
+
+def test_a_falling_actor_waits_up_high_falls_under_gravity_and_lies_there():
+    p = _fall_path()
+    up = world.pose_at(p, 3.9)
+    assert up["z"] == 1.6 and up["x"] == 0.0 and not up["moving"]
+    mid = world.pose_at(p, 4.3)
+    assert mid["z"] == pytest.approx(1.6 - 0.5 * 9.81 * 0.09) and mid["moving"]
+    assert mid["x"] == pytest.approx(0.48)
+    down = world.pose_at(p, 4.0 + (2 * 1.6 / 9.81) ** 0.5 + 0.01)
+    assert down["z"] == 0.0
+    later = world.pose_at(p, 60.0)
+    assert later["z"] == 0.0 and later["x"] == pytest.approx(0.9) and not later["moving"]
+
+
+def test_only_a_falling_actor_has_a_z_and_a_fall_is_once_without_dwell():
+    flat = world._validate_path({"waypoints": [[0, 0], [1, 0]]}, "p")
+    assert "drop_m" not in flat and "z" not in world.pose_at(flat, 1.0)
+    for bad in ({"mode": "pingpong"}, {"dwell_s": 1.0}, {"drop_m": 0}, {"drop_m": 9}):
+        with pytest.raises(world.WorldError):
+            _fall_path(**bad)
+
+
+def _sweep(name, t1=120.0, dt=0.1):
+    w = world.load(name)
+    for i in range(int(t1 / dt)):
+        for a in w["actors"]:
+            yield a, i * dt, world.pose_at(a["path"], i * dt)
+
+
+def test_box_fall_lands_on_the_route_inside_the_aisle():
+    w = world.load("box_fall")
+    path = w["actors"][0]["path"]
+    fall_s = (2 * path["drop_m"] / world.GRAVITY) ** 0.5
+    leg_s = world.cycle_s(path)
+    assert abs(fall_s - leg_s) < 0.1               # it stops moving sideways as it lands
+    end = world.pose_at(path, 60.0)
+    assert -10.0 < end["x"] - 0.25 and end["x"] + 0.25 < -6.0 and end["z"] == 0.0
+    # robot_0's straight line from its spawn to the goal is at x ~ -7.35 at this y.
+    assert abs(end["x"] - (-7.35)) < 0.25 + 0.32
+
+
+def test_forklift_block_parks_across_the_line_and_leaves_a_way_round():
+    w = world.load("forklift_block")
+    f = w["actors"][0]
+    parked = world.pose_at(f["path"], 300.0)
+    assert not parked["moving"] and parked == world.pose_at(f["path"], 30.0)
+    xs = [x for x, _y in world.actor_footprint(f, 300.0)[1]]
+    assert min(xs) < -10.0                          # to the west rack: no way round that side
+    # Over the straight line from the spawn to forklift_block's goal, body and all.
+    assert min(xs) < -7.95 - 0.25 and -7.95 + 0.25 < max(xs)
+    assert 1.4 < -6.0 - max(xs) < 2.0               # the gap on the east, to the rack line
+
+
+def test_crowd_floor_keeps_its_east_lane_empty_and_its_middle_busy():
+    reach = {}
+    for a, _t, p in _sweep("crowd_floor"):
+        reach[a["id"]] = max(reach.get(a["id"], -99.0), p["x"] + world.half_extent(a))
+        assert -15.0 < p["x"] < -5.5 and -2.0 < p["y"] < 8.5        # on the open floor
+    assert len(reach) == 7 and max(reach.values()) < -7.3           # nobody in the lane
+    # The straight line aisle mouth -> goal (x ~ -8.3 .. -9) is crossed by most of them.
+    crossers = {a["id"] for a, _t, p in _sweep("crowd_floor")
+                if abs(p["x"] - (-8.6)) < 0.4 and 0.5 < p["y"] < 8.0}
+    assert len(crossers) >= 5
