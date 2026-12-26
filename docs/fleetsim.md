@@ -2570,17 +2570,19 @@ speed_plan --only 'walkers_r12_*'`, the three variants below; mean ± sd):
 | utilisation.lost_actor_s | 52.8 ± 19.0 | 69.6 ± 9.2 | 73.3 ± 13.0 |
 
 Contacts are the same within the spread between seeds, and the planner costs stops
-(nearly twice as many) and, within noise, about a tenth of the throughput. Two things
-are not noise and are the next work: `contacts.driven` is no longer zero (two in three
-runs, where `stop_replan` has none). The one traced (seed 1, robot_7, t = 559): the
-robot had stopped 0.22 m off the walker's line, closer than the two bodies, so no speed
-was free and standing still was a contact too; a replan let it start again and it had
-moved 3 cm when the walker reached it, so the one contact is logged both `by: actor`
-and `by: robot`. Not a new collision, but it should have stayed put: `clear` drives on
-whenever that leaves more gap than braking, even when the gap it leaves is none. And
-a contact in `walkers` is mostly not a crossing. The walkers pace along the rack aisles
-the robots work in and never yield, so most contacts are a walker walking into a robot
-stopped in its lane, where no speed along the path helps. The rest of the suite
+(nearly twice as many) and, within noise, about a tenth of the throughput. `contacts.driven` is
+no longer zero (two in three runs, where `stop_replan` has none), and both were traced:
+neither is a choice the planner made. In each the walker came from outside the camera's
+87 degree cone the whole way in (seed 1, robot_7, t = 559: from behind its shoulder
+after a turn, bearing over 100 degrees; seed 2, robot_6, t = 148: from the side at 58
+to 83 degrees while the robot drove up the aisle at full speed), so the planner had no
+mover to plan for and followed its path, exactly as `stop_replan` would have. The
+contact is logged both `by: actor` and `by: robot` because the robot was moving when
+they met. The same is true of most contacts in `walkers`: the walkers pace along the
+rack aisles the robots work in and never yield, and they arrive from the side or walk
+into a robot stopped in its lane, where no speed along the path helps. What would help
+is seeing them: a wider or second camera, or the peers' obstacle notices carrying a
+velocity so they can be predicted too. The rest of the suite
 (`bench_walkers`, 5 robots, `orca`, the hold variant) has not been run.
 
 ## First benchmark (2026-11-27)
