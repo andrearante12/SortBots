@@ -207,6 +207,12 @@ def _validate(s: dict) -> None:
     for key in ("pad_s", "pad_per_s", "lead_s", "trail_s", "stand_s", "end_s", "replan_s"):
         if not _num(stc[key]) or stc[key] < 0:
             raise ScenarioError(f"config.intent.spacetime.{key}: a number >= 0")
+    mv = ic["movers"]
+    if not isinstance(mv["enabled"], bool):
+        raise ScenarioError("config.intent.movers.enabled: true | false")
+    for key in ("horizon_s", "step_s", "min_speed_mps", "vel_smoothing", "min_hits"):
+        if not _num(mv[key]) or mv[key] <= 0:
+            raise ScenarioError(f"config.intent.movers.{key}: a number > 0")
     zc = cfg["zones"]
     if zc["mode"] is False:
         zc["mode"] = "off"  # --set zones.mode=off arrives as YAML's false
@@ -268,6 +274,17 @@ def _validate(s: dict) -> None:
     for key in ("margin_m", "wall_m", "reciprocal_mps", "track_s", "stall_mps", "resume_mps"):
         if not _num(oc[key]) or oc[key] < 0:
             raise ScenarioError(f"config.nav.orca.{key}: a number >= 0")
+    sp = cfg["nav"]["speed_plan"]
+    for key in ("horizon_s", "step_s", "look_m", "decel_mps2", "yield_max_s", "track_s",
+                "vel_smoothing", "min_hits", "vel_sigma0_mps", "sigma_max_m"):
+        if not _num(sp[key]) or sp[key] <= 0:
+            raise ScenarioError(f"config.nav.speed_plan.{key}: a number > 0")
+    for key in ("min_speed_mps", "lead_s", "trail_s", "standoff_m", "n_sigma", "hyst_s", "stall_mps"):
+        if not _num(sp[key]) or sp[key] < 0:
+            raise ScenarioError(f"config.nav.speed_plan.{key}: a number >= 0")
+    for key in ("map_aware", "peers"):
+        if not isinstance(sp[key], bool):
+            raise ScenarioError(f"config.nav.speed_plan.{key}: true | false")
     dsp = cfg["dispatch"]
     if dsp["method"] not in DISPATCH_METHODS:
         raise ScenarioError(f"config.dispatch.method: {' | '.join(DISPATCH_METHODS)}")

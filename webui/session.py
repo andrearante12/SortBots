@@ -395,6 +395,9 @@ RUN_FLAGS = {
     # 3D reconstruction from RTAB-Map's OctoMap, which clears space seen through,
     # instead of the ever-growing cloud_map (nodes/recon_cloud_relay.py).
     "recon_source": _omit_at("cloud_map", _choice("--recon-source", {"cloud_map", "octomap"})),
+    # nodes/speed_planner.py: cap Nav2's speed for where tracked movers are
+    # predicted to be. Off emits no flag.
+    "speed_plan": _switch("--speed-plan", when=True),
 }
 
 RUN_DEFAULTS = {
@@ -418,6 +421,7 @@ RUN_DEFAULTS = {
     "dynamic_seg": "off",
     "seg_policy": "open",
     "recon_source": "cloud_map",
+    "speed_plan": False,
 }
 
 

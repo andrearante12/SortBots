@@ -23,7 +23,9 @@ OPEN = {**SMALL, "staging_m": 12.0}  # the apron: open floor, x 0.4-29.6, y 0.4-
 AISLE_Y = 13.2  # aisle 1 of SMALL, 12.0-14.4 between racks; segment 0 spans x 3.4-13.8
 
 
-def _sim(homes, local="orca", floor=OPEN, actors=None, duration=60.0, **nav):
+def _sim(homes, local="orca", floor=OPEN, actors=None, duration=60.0, speed_plan_peers=None, **nav):
+    if speed_plan_peers is not None:
+        nav["speed_plan"] = {**config.load_base()["nav"]["speed_plan"], "peers": speed_plan_peers}
     raw = {"name": "t", "seed": 1, "duration_s": duration, "robots": len(homes),
            "config": {"world": {"synthetic": floor, "homes": [list(h) for h in homes]},
                       "map_share": {"prior": "truth"},
@@ -304,3 +306,118 @@ def test_orca_does_not_push_into_what_it_bumped():
     r.bumps.append((r.x + 0.05, r.y, s.now))
     d = r.local.decide(0.1, s.now)
     assert d.act == "drive" and d.vel is not None and d.vel[0] <= 1e-6
+
+
+# ---- speed_plan: stop_replan with a planned speed ahead of it --------------------------
+
+
+def test_a_drive_decision_can_cap_the_followers_speed():
+    from fleetsim.local import DRIVE, Decision
+    s = _sim([(6.0, 6.0)], local="stop_replan")
+    r = s.robots[0]
+    r.local.decide = lambda dt, now: Decision(DRIVE, speed=0.2)
+    trace, _ = _drive(s, [(12.0, 6.0)])
+    steps = [(b[2] - a[2]) / (b[0] - a[0]) for a, b in zip(trace[:-1], trace[1:]) if b[0] > a[0]]
+    assert max(steps) == pytest.approx(0.2, abs=1e-3)  # x only: the path is a hair off the axis
+    assert not _nav(s, "blocked")  # slowed, not stopped: no stop is booked
+
+
+def test_speed_plan_gives_way_to_a_walker_stop_replan_is_walked_into_by():
+    # The walker reaches the crossing half a second after the undisturbed
+    # robot would: stop_replan sees it 0.9 m out, stops on its line and is
+    # walked into; speed_plan stops short of the line seconds earlier.
+    def run(local):
+        start = W_START + 0.5
+        actors = [{"id": "w", "shape": "cylinder", "radius": 0.25, "height": 1.75,
+                   "path": {"waypoints": [list(W_FROM), list(W_TO)], "speed_mps": 1.2,
+                            "mode": "once", "start_at_s": start}}]
+        s = _sim([(6.0, 6.0)], local=local, actors=actors, duration=60.0)
+        trace, _ = _drive(s, [(24.0, 6.0)])
+
+        def walker(t):
+            f = min(max((t - start) * 1.2, 0.0), 9.0)
+            return (W_FROM[0] + f * U[0], W_FROM[1] + f * U[1])
+        return s, min(math.dist((x, y), walker(t)) for t, _k, x, y in trace)
+
+    old, old_gap = run("stop_replan")
+    assert old.counts["contacts"] >= 1 and old_gap < 0.3
+    new, new_gap = run("speed_plan")
+    assert new.counts["contacts"] == 0 and new_gap >= 0.55
+    assert _arrived(new, [(24.0, 6.0)])
+    assert _nav(new, "blocked")  # the wait is booked as a stop, for the actor
+    assert all(e["by"] == "actor" for e in _nav(new, "blocked"))
+
+
+def test_speed_plan_without_movers_is_stop_replan():
+    # Nothing moving to plan for: the same run, event for event.
+    homes = [(6.0, 6.0), (20.0, 6.0), (13.0, 2.0)]
+    goals = [(20.0, 6.0), (6.0, 6.0), (13.0, 10.0)]
+    a, b = _sim(homes, local="stop_replan"), _sim(homes, local="speed_plan", speed_plan_peers=False)
+    _drive(a, goals)
+    _drive(b, goals)
+    strip = lambda evs: [{k: v for k, v in e.items() if k not in ("wall", "wall_s", "summary")}  # noqa: E731
+                         for e in evs]
+    assert strip(a.events) == strip(b.events)
+
+
+def test_speed_plan_settings_are_validated():
+    with pytest.raises(config.ScenarioError, match="nav.speed_plan.lead_s"):
+        _sim([(6.0, 6.0)], local="speed_plan", speed_plan={
+            **config.load_base()["nav"]["speed_plan"], "lead_s": -1})
+
+
+def test_a_walker_the_camera_sees_becomes_an_intent_nothing_outranks():
+    actors = [{"id": "w", "shape": "cylinder", "radius": 0.25, "height": 1.75,
+               "path": {"waypoints": [list(W_FROM), list(W_TO)], "speed_mps": 1.2,
+                        "mode": "once", "start_at_s": W_START}}]
+    base = config.load_base()["intent"]["movers"]
+    raw = {"name": "t", "seed": 1, "duration_s": 60.0, "robots": 1,
+           "config": {"world": {"synthetic": OPEN, "homes": [[6.0, 6.0]]},
+                      "map_share": {"prior": "truth"},
+                      "nav": {"return_home_s": None, "local": "stop_replan"},
+                      "intent": {"enabled": True, "movers": {**base, "enabled": True}}},
+           "actors": actors}
+    s = sim.Sim(config.resolve(raw))
+    r = s.robots[0]
+    seen = []
+    sense = r.sense
+
+    def logged(now):
+        sense(now)
+        if -1 in r.intents:
+            seen.append((now, r.intents[-1]))
+    r.sense = logged
+    _drive(s, [(24.0, 6.0)])
+    assert seen, "the walker was in view for seconds and never became an intent"
+    now, it = seen[len(seen) // 2]
+    assert it["prio"] < r.prio() and it["at"] <= now
+    p = it["pts"]
+    assert p.shape[1] == 3 and p[0, 2] == pytest.approx(it["at"]) \
+        and p[-1, 2] == pytest.approx(it["at"] + base["horizon_s"])
+    # Predicted along its real heading (north-west), within the smoothing's error.
+    d = p[-1, :2] - p[0, :2]
+    assert d[0] < 0 < d[1]
+    # A yield to it is named as the actor, not as a robot with a negative index.
+    assert all(e["to"] == "actor_0" for e in _nav(s, "yield"))
+    assert _arrived(s, [(24.0, 6.0)])
+
+
+def test_speed_plan_is_walked_into_less_often_across_crossing_times():
+    # One meeting proves little: move the walker's start so it reaches the
+    # crossing from half a second before the robot would to two seconds
+    # after. 2026-12-25: stop_replan is walked into in four of the six,
+    # speed_plan in one (the latest, where the walker comes into the camera's
+    # cone with the robot already on its line).
+    def contacts(local, start):
+        actors = [{"id": "w", "shape": "cylinder", "radius": 0.25, "height": 1.75,
+                   "path": {"waypoints": [list(W_FROM), list(W_TO)], "speed_mps": 1.2,
+                            "mode": "once", "start_at_s": start}}]
+        s = _sim([(6.0, 6.0)], local=local, actors=actors, duration=60.0)
+        _drive(s, [(24.0, 6.0)])
+        assert _arrived(s, [(24.0, 6.0)])
+        return s.counts["contacts"] > 0
+
+    starts = [W_START + d for d in (-0.5, 0.0, 0.5, 1.0, 1.5, 2.0)]
+    old = sum(contacts("stop_replan", t) for t in starts)
+    new = sum(contacts("speed_plan", t) for t in starts)
+    assert old >= 3 and new <= 2 and new < old

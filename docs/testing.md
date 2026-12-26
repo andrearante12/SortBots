@@ -79,6 +79,40 @@ actor path — exact, since paths are analytic — with `cv_fde_m`, what constan
 extrapolation of the TRUE state scores, as the floor. Judge the values that are the
 point of a test and leave the rest reported: a clean head-on pass need not slow at all.
 
+`prediction` v2 (2026-12-25) also scores the tracks' multi-mode futures (`modes`, see
+[architecture](architecture.md)): `min_ade_m` / `min_fde_m` (the best mode, the usual
+self-driving score), `top_fde_m` (the heaviest mode), `miss_rate` (frames whose best
+mode ends more than `miss_m` from the truth) and `sigma_coverage` (how often the truth
+is inside `sigma_k` sigmas of the best mode: calibration, near 0.95 at 2 sigma if the
+uncertainty is honest). `safety` is new: **post-encroachment time** (`min_pet_s`: the
+least time between the robot and a mover being on the same floor, and `pet_first`, who
+was there first) and the drive's peak acceleration, braking and jerk. PET is what
+separates a good yield from a near miss once nothing touched; the comfort numbers are
+for comparing two runs of one test, not absolutes.
+
+**The speed planner's tests (prepared 2026-12-25, none run live yet).** Each mover test
+has a variant with `overrides.speed_plan: true`: `crossing_yield` `person_plan` /
+`forklift_plan`, `head_on_pass` `person_plan`, `step_out_stop` `plan`. `crossing_sweep`
+is the one to judge it by: `crossing_yield`'s drive against five walkers (the base
+world, the beat shifted by a quarter, a half and three quarters, and 0.7 and 1.8 m/s:
+`configs/worlds/person_crossing_{p25,p50,p75,slow,fast}.yaml`), each with Nav2 alone
+(`*_nav2`) and with the planner (`*_plan`). One world is one meeting, and a planner
+tuned on it can pass by luck.
+
+```bash
+scripts/simtest.py run crossing_yield --variant person_plan    # the first one to try
+scripts/simtest.py run crossing_sweep                          # all 12, ~1 h at 0.25x
+scripts/simtest.py run crossing_sweep --variant p50_plan
+scripts/simtest.py report <nav2 run> <plan run>                # contacts, min_pet_s, time, jerk
+```
+
+In a first run check, in this order: `/robot_0/speed_plan` is publishing and the robot
+drives at all (the remap is right); its `action` leaves `off` when the walker is in view
+(tracks carry `modes`, the map→odom transform resolves); then the scores. By hand:
+`scripts/sim_ctl.sh start moving_obstacles_mapped speed_plan=true` (the override is on
+that scenario only; the launch form has no switch for it yet), or
+`scripts/run_demo.sh ... --speed-plan`.
+
 **Prediction into Nav2.** `nodes/obstacle_detector.py` publishes
 `/<id>/predicted_obstacles`, each moving track's footprint swept 1.5 s along its
 velocity, which the LOCAL costmap reads as `predicted_scan`. Flip `predict_cloud` in

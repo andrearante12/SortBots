@@ -1,0 +1,29 @@
+# A world layout (simtest/world.py has the full schema and the rationale).
+# configs/worlds/person_crossing.yaml with one thing changed, for the
+# crossing_sweep test: the walker strolls at 0.7 m/s.
+# A robot meets a pingpong walker at whatever phase of their beat its own
+# timing happens to give, so ONE world tests one phase, and a planner tuned
+# on it can pass by luck. The sweep moves the phase and the speed; keep the
+# rest of this file identical to person_crossing.yaml so a difference between
+# two variants is the walker and nothing else.
+
+name: person_crossing_slow
+title: Aisle mouth — a slow person crossing
+description: >
+  person_crossing at 0.7 m/s, a stroll: they are on the robot's route for 7 s
+  at a time, so going first is rarely free and waiting is long. Slow movers
+  are where a planner that only ever yields loses the most time.
+
+scenes: [nvidia]
+autostart: true
+
+actors:
+  - id: person_0
+    label: person
+    preset: person
+    path:
+      waypoints: [[-11.0, 6.5], [-6.0, 6.5]]
+      speed_mps: 0.7
+      mode: pingpong
+      start_at_s: 0.0
+      dwell_s: 1.0

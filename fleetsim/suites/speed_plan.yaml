@@ -1,0 +1,34 @@
+# The speed planner as fleetsim's local layer (nav.local: speed_plan;
+# fleetsim/local/speed_plan.py, the robots' nodes/speed_plan.py) against the
+# two it sits beside, on the scenarios with people in them, and movers as
+# intents on top (intent.movers; docs/fleetsim.md "Speed planning for movers").
+#   /usr/bin/python3 -m fleetsim bench speed_plan --jobs 4
+# What to read: contacts.actor (a walker and a robot touched, whoever moved),
+# contacts.driven (the robot drove into it), clearance.near_s, and what it
+# cost in fleet_tasks.per_hour and utilisation.lost_actor_s.
+#
+# Read contacts.actor with care: walkers never yield and pace ALONG the rack
+# aisles robots work in, so most of these contacts are a walker walking into a
+# robot that is stopped in its lane with nowhere to go. A speed along the path
+# cannot fix that (the planner's `brake` case); what it changes is the
+# crossings at the aisle mouths. fleetsim/tests/test_local.py has the
+# controlled crossing sweep, where the difference is clear.
+name: speed_plan
+description: >
+  walkers and bench_walkers at 5 and 12 robots with stop_replan, ORCA and the
+  speed planner, and the speed planner with movers as intents under the hold
+  and under space-time planning; three seeds.
+scenarios:
+  - {scenario: walkers, robots: [5, 12]}
+  - {scenario: bench_walkers, robots: [5, 12]}
+seeds: [1, 2, 3]
+variants:
+  stop_replan: {}
+  orca: {nav.local: orca}
+  speed_plan: {nav.local: speed_plan}
+  speed_plan_hold: {nav.local: speed_plan, intent.enabled: true, intent.movers.enabled: true}
+  speed_plan_st: {nav.local: speed_plan, intent.enabled: true, intent.plan: spacetime,
+                  intent.movers.enabled: true}
+headline: contacts.actor
+also: [contacts.driven, contacts.robot, clearance.near_s, fleet_tasks.per_hour, fleet_tasks.mean_s,
+       nav.blocked, nav.yields, utilisation.lost_actor_s, utilisation.lost_s, nav.gave_up]

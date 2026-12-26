@@ -126,6 +126,10 @@ def _make_nav2_group(context, use_sim_time, params_file, overlay_file):
     prefix = LaunchConfiguration("node_prefix").perform(context) or None
     depth_to_cloud = LaunchConfiguration("depth_to_cloud").perform(context).lower() in ("true", "1")
     smoother = LaunchConfiguration("smoother").perform(context).lower() in ("true", "1")
+    # nodes/speed_planner.py sits between the controller and velocity_smoother
+    # (started by sortbots_bringup.launch.py). Only the topic name changes here:
+    # off, the controller publishes cmd_vel_nav itself, as it always has.
+    speed_plan = LaunchConfiguration("speed_plan").perform(context).lower() in ("true", "1")
     rewritten_params = _rewrite_robot_0(params_file.perform(context), robot_id,
                                         overlay_file.perform(context))
     # The launch's use_sim_time, over nav2_params.yaml's `use_sim_time: true` (written for
@@ -185,8 +189,9 @@ def _make_nav2_group(context, use_sim_time, params_file, overlay_file):
                 name="controller_server",
                 output="screen",
                 parameters=params,
-                # Raw output goes to velocity_smoother first, not the robot.
-                remappings=[("cmd_vel", "cmd_vel_nav")],
+                # Raw output goes to velocity_smoother first, not the robot
+                # (through nodes/speed_planner.py with speed_plan:=true).
+                remappings=[("cmd_vel", "cmd_vel_ctrl" if speed_plan else "cmd_vel_nav")],
             ),
             Node(
                 prefix=prefix,
@@ -291,6 +296,15 @@ def generate_launch_description():
             "use_sim_time",
             default_value="true",
             description="Use /clock sim time. Must match sortbots_rtabmap_robot.launch.py.",
+        ),
+        DeclareLaunchArgument(
+            "speed_plan",
+            default_value="false",
+            description=(
+                "The controller publishes cmd_vel_ctrl instead of cmd_vel_nav, for "
+                "nodes/speed_planner.py to cap and pass on. Set by sortbots_bringup.launch.py, "
+                "which starts that node; true without it leaves the robot with no commands."
+            ),
         ),
         DeclareLaunchArgument(
             "params_file",

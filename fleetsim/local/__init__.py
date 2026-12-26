@@ -9,6 +9,11 @@ Plan item A7 (docs/fleetsim-plan.md); docs/fleetsim.md "Local avoidance".
                Nav2 stand-in, and what every run did before this seam.
   orca         Optimal Reciprocal Collision Avoidance (fleetsim/local/orca.py):
                a velocity each step, from half-planes per neighbour.
+  speed_plan   stop_replan, and ahead of it a speed along the path planned
+               against where each mover is predicted to be, and when: go
+               first, slow, or stop short and wait
+               (fleetsim/local/speed_plan.py; nodes/speed_plan.py is the
+               planner, the one the robots' nodes/speed_planner.py runs).
 
 What stays outside the seam, in robot.py and sim.py: the global planner
 (A* on the robot's own belief), the path follower, the intent hold
@@ -23,6 +28,8 @@ asks its layer once per step
 and does what the answer says:
 
   Decision(DRIVE)                   follow the path at the follower's own speed
+  Decision(DRIVE, speed=v)          follow the path, no faster than v (it brakes
+                                    to it at once, as the follower brakes)
   Decision(DRIVE, vel=(vx, vy))     track this world-frame velocity instead
                                     (`Robot._track`: a diff drive turns toward
                                     it and drives the part along its heading;
@@ -84,6 +91,7 @@ class Decision(NamedTuple):
     vel: tuple | None = None       # DRIVE: (vx, vy) to track; None = the follower's own speed
     by: str | None = None          # STOP, GIVE_UP: what the robot stopped for
     around: list | None = None     # STOP: (x, y, r) discs to replan around
+    speed: float | None = None     # DRIVE without vel: follow the path no faster than this
 
 
 FOLLOW = Decision(DRIVE)
@@ -152,6 +160,44 @@ def perceive(r, now: float, predict_s: float = 0.0, status_m: float = 4.0) -> li
     return out
 
 
+class Tracks:
+    """A smoothed velocity, and how far to trust it, per camera detection.
+
+    The robot's own (`Robot.sense`) is the difference of two scans of "the
+    nearest point the cone saw", which moves over the mover's body as the
+    geometry changes: a walker at (-0.85, 0.85) m/s read (-0.23, 0.69),
+    (-1.27, 1.37), (-0.08, 1.21) on successive scans, and a speed plan made
+    on each went slow, brake, clear, go, brake (2026-12-25). On the robots
+    this is obstacle_detector's Kalman filter. What plans seconds ahead on a
+    velocity (local/speed_plan.py, the mover intents of robot.py) reads it
+    here; stop_replan and ORCA keep the raw one, as they always had.
+
+    `sigma` is the smoothed distance of each new sample from the estimate:
+    the velocity error a prediction should be widened by."""
+
+    def __init__(self, smoothing: float, sigma0: float, ttl_s: float):
+        self.a, self.sigma0, self.ttl = float(smoothing), float(sigma0), float(ttl_s)
+        self.t: dict = {}  # (kind, ident) -> [det time, vx, vy, velocity samples, sigma]
+
+    def update(self, dets: list, now: float) -> None:
+        a = self.a
+        for kind, ident, _x, _y, t, vx, vy in dets:
+            tr = self.t.get((kind, ident))
+            if tr is None:
+                self.t[(kind, ident)] = [t, 0.0, 0.0, 0, self.sigma0]  # first sight: no velocity yet
+            elif t > tr[0]:
+                n = tr[3]
+                err = math.hypot(vx - tr[1], vy - tr[2]) if n else tr[4]
+                tr[:] = [t, vx if n == 0 else tr[1] + a * (vx - tr[1]),
+                         vy if n == 0 else tr[2] + a * (vy - tr[2]), n + 1, tr[4] + a * (err - tr[4])]
+        self.t = {k: v for k, v in self.t.items() if now - v[0] <= self.ttl}
+
+    def get(self, kind: str, ident, min_hits: int = 1):
+        """(vx, vy, sigma), or None while it has fewer than min_hits samples."""
+        tr = self.t.get((kind, ident))
+        return None if tr is None or tr[3] < min_hits else (tr[1], tr[2], tr[4])
+
+
 def cluster(blk: tuple, obs: list, link_m: float = 1.8, limit: int = 8) -> list:
     """The blocking disc (x, y, r) plus every disc of `obs` within link_m of
     one already taken (transitively), in the order found, at most `limit`:
@@ -212,11 +258,12 @@ class Overlay:
 
 def _methods() -> dict:
     from .orca import Orca
+    from .speed_plan import SpeedPlan
     from .stop_replan import StopReplan
-    return {"stop_replan": StopReplan, "orca": Orca}
+    return {"stop_replan": StopReplan, "orca": Orca, "speed_plan": SpeedPlan}
 
 
-METHODS = ("stop_replan", "orca")
+METHODS = ("stop_replan", "orca", "speed_plan")
 
 
 def build(r):
