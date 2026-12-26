@@ -178,6 +178,15 @@ uses one core).
 | `map_sharing` | A pallet blocks an aisle; does sharing save the others finding it? | **on:** 0 stale cells, mean delivery 98 s · **off:** 147 stale cells, 107 s |
 | `partition_heal` | 4 of 10 robots cut off for 60 s | all delivered, 0 duplicates |
 | `walkers` | #18: walkers stepping out of rack aisles | robot-driven contacts 0–1 per run; **notices made no measurable difference** (seeds 1–4) |
+| `comms_relay_chain` | #18: radio at 0 dBm; can a robot in the far corner reach the gateway through three parked relays? | yes: 3 hops at the far shelf, reach never below 1.0, task done |
+| `comms_relay_dropout` | the same, and its first relay dies for 40 s | the runner is cut off (no other path to that corner) until it drives back within reach of robot_0, then rejoins; task done |
+| `comms_blind_corner` | #18: a parked robot sees a walker round a corner the runner can't; does its notice stop the runner? | **on:** stops on the notice, 0.71 m clearance · **off** (`--set obstacle_share.enabled=false`): 2 driven contacts, FAIL. Tuned timing: most timings come out the same either way, as on `walkers` |
+
+The README's comms test grid is these three, the notice-off run, `partition_heal` and a
+24-robot `fleet_scale`, drawn top-down from their recorded events:
+`/usr/bin/python3 scripts/comms_gifs.py` (about a minute, CPU only; `--no-run` re-renders).
+Radio runs record each robot's route to the gateway in the `links` event (`routes`), and
+every delivered obstacle notice is a `notice` event (who warned whom, and where).
 | `fleet_scale` | 50 robots, radio, neighbour-only Status | 108/140 done, 9× real time; **fails** its criteria (finding 4) |
 | `fleet_scale` + `--set status.recipients=all --set status.hz=5 --set status.session_liveness=false` | the same with today's fleet-wide Status | **0/140 done**: `/fleet/tasks` delivery 0.01 %, mean load 324 % |
 | the same + `--set network.capacity=unlimited` | is that the radio, or the protocol? | 117/140 done, every kind delivered >99 %, offered load 265 % mean / 511 % peak: the radio. **2 duplicates** with near-perfect delivery, so not only the radio |

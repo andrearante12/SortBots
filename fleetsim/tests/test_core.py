@@ -203,6 +203,21 @@ def test_radio_close_pair_links_and_far_pair_needs_relays():
     assert net.snr[0, 1] < net.snr[0, 2]
     assert net.reach[0, 1]
     assert net.hops[0, 1] == 2
+    # route() walks the next hops Floyd-Warshall kept: through the relay,
+    # and as many links as `hops` counts (the comms GIFs draw it)
+    assert net.route(0, 1) == [0, 2, 1]
+    assert net.route(1, 0) == [1, 2, 0]
+    assert net.route(2, 2) == [2]
+
+
+def test_radio_route_is_empty_when_cut_off():
+    g = G.Grid(300, 100, 0.2, 0.0, 0.0)
+    occ = np.zeros((g.height, g.width), dtype=bool)
+    for x0 in range(40, 220, 30):  # six racks wall to wall: no way round them
+        occ[:, x0:x0 + 10] = True
+    net = _radio([(4, 10), (56, 10)], occ, g)
+    assert not net.reach[0, 1]
+    assert net.route(0, 1) == []
 
 
 def test_radio_load_grows_with_traffic_and_slows_delivery():

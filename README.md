@@ -62,6 +62,10 @@ Robots relay messages for each other over a mesh, so a robot out of the gateway'
 
 <img src="docs/media/demos/comms_direct_vs_relay.gif" alt="Comms overlay: direct link vs. routed relay around obstacles" width="100%">
 
+**Comms tests.** Fleet comms test cases in the headless fleet sim (no GPU): a 3-hop relay chain, a relay dying mid-route, a robot warning another about a walker round a blind corner (and the same case with warnings off, which fails), a network partition, and a 24-robot mesh. Green lines are each robot's route to the gateway (black triangle), amber lines are obstacle warnings, and a dashed red ring marks a robot that can't reach the gateway.
+
+<img src="docs/media/demos/comms_tests_grid.gif" alt="Grid of six fleet comms test cases in the fleet sim: relay chain, relay dropout, blind corner with and without warnings, partition, 24-robot mesh" width="100%">
+
 ## Docs
 
 [Setup](docs/setup.md) · [Running](docs/running.md) · [Architecture](docs/architecture.md) ·
