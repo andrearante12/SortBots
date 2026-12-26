@@ -162,6 +162,12 @@ DWELL_SEC = 2.0
 # is retried every NAV_RETRY_SEC; after it, a rejection is a real failure.
 NAV_STARTUP_GRACE_SEC = 90.0
 NAV_RETRY_SEC = 3.0
+# How long after stopping the explorer a task's first goal waits. The explorer reports "stopped"
+# as it cancels its goal, and bt_navigator is then still halting that goal's tree: a goal sent
+# into that lands in the pending slot and is aborted with the old one, so the task ended FAILED
+# without moving (2026-12-21, Nav2 1.3.14's own action server with a 100 ms halt: every goal
+# sent 20-100 ms after the cancel, none sent 150 ms after or later).
+EXPLORER_HALT_SEC = 1.0
 
 # Safety net for a package task's pick_request, wall seconds on the steady clock.
 # Generous because the arm moves in SIM time (0.3-0.8x real time here) and a pick is
@@ -635,6 +641,8 @@ class TaskManager(Node):
         msg = String()
         msg.data = cmd
         self.explore_cmd_pub.publish(msg)
+        if cmd == "stop":
+            self._hold_until = max(self._hold_until, time.monotonic() + EXPLORER_HALT_SEC)
 
     # -- FSM ------------------------------------------------------------
 
