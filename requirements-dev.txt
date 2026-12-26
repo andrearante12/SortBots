@@ -6,6 +6,10 @@ pytest>=7.4
 numpy>=1.26
 PyYAML>=6.0
 opencv-python-headless>=4.8
+# the splat worker's tests build a keyframe set (PIL) and a drop model (scipy) for real;
+# without these 23 of them failed on the runner (2026-12-12)
+Pillow>=10.0
+scipy>=1.11
 # scripts/recording.py info/export read rosbag2 (mcap) without ROS; tests/recording_test.py
 # writes a synthetic bag with it.
 rosbags>=0.10

@@ -6,8 +6,15 @@
 # Plain top-level keys, loaded by this node's own yaml.safe_load — matches
 # configs/explorer.yaml's convention, not ROS 2's rcl_yaml_param_parser.
 
-# How often to re-fuse and publish /map.
+# How often to look for a changed grid, fuse and publish /map.
 publish_period_s: 1.0
+
+# When no robot's grid or anchor changed since the last /map, nothing is fused, and the
+# last /map goes out again only this often (seconds). 0 = every tick, as it always did.
+# /map is latched, so a node that starts late has it at once whatever this is; the resend
+# is for a second browser tab, which rosbridge gives nothing until the next message.
+# The real robot raises it (configs/map_merge_real.yaml).
+resend_unchanged_s: 0.0
 
 # Occupied/free classification threshold, matching nav2_params.yaml's
 # inflation_layer / nodes/explorer.py's occupied_thresh convention: a cell

@@ -243,6 +243,19 @@ def test_a_table_with_something_on_it_is_still_a_surface():
     assert sum(s["area_m2"] for s in out if s["height"] > 0.9) < 0.3     # the box's slope is not a table
 
 
+def test_a_top_with_a_notch_keeps_the_flat_part_beside_it():
+    # seh5040 (2026-12-12): clearly flat bench beside a keyboard was left unmarked, because
+    # the 12 cm shaved off every edge came back only where a square fits
+    floor = slab(-10, 60, -10, 50, 0)
+    top = slab(0, 30, 0, 20, 20)                                   # 1.2 x 0.8 m
+    tongue = slab(30, 34, 8, 12, 20)                               # a 16 x 16 cm corner sticking out
+    cubes = np.concatenate([floor, top, tongue, *[legs(x, y, 20) for x in (0, 29) for y in (0, 19)]])
+    cells = lambda c: {tuple(ij) for s in D.find_surfaces(cubes, 0.04, 0, c, log=lambda m: None) for ij in s["cells"]}
+    off, on = cells({**D.DEFAULTS, "regrow_m": 0.0}), cells({**D.DEFAULTS})
+    assert (32, 10) not in off and (32, 10) in on
+    assert off < on and all(0 <= i < 34 and 0 <= j < 20 for i, j in on)    # never past the top's own cells
+
+
 def test_a_strip_is_not_a_surface_and_only_the_biggest_are_kept():
     floor = slab(-10, 120, -10, 40, 0)
     strip = np.concatenate([slab(0, 60, 0, 2, 20), legs(0, 0, 20), legs(59, 1, 20)])    # 2.4 m x 8 cm: 0.19 m2
@@ -330,3 +343,85 @@ def test_a_masked_object_is_not_in_the_model(tmp_path):
     assert s["surfaces"] == []
     rec = np.fromfile(tmp_path / "out" / "drop.bin", dtype=D.BIN_DTYPE)
     assert len(rec) > 100                                   # the floor
+
+
+def test_a_top_built_of_small_cubes_is_found_on_bigger_ones():
+    # 2026-12-12: the three seh maps rebuilt at 3 cm marked about half the top they had at
+    # 4 cm. Small cubes leave a table a sheet full of holes, and the bands cut it to strips
+    floor = slab(-20, 100, -20, 80, 0)
+    top = slab(0, 60, 0, 40, 40)                                   # 1.2 x 0.8 m of 2 cm cubes
+    top = top[(top[:, 0] % 4 == 1) | (top[:, 0] % 4 == 2)]             # ...in 4 cm stripes 4 cm apart
+    cubes = np.concatenate([floor, top] + [legs(x, y, 40) for x in (0, 59) for y in (0, 39)])
+    zs = (cubes[:, 2] + 0.5) * 0.02
+    fine = D.find_surfaces(cubes, 0.02, 0, {**D.DEFAULTS, "surface_m": 0.0}, log=lambda m: None, zs=zs)
+    out = D.find_surfaces(cubes, 0.02, 0, {**D.DEFAULTS}, log=lambda m: None, zs=zs)
+    assert sum(s["area_m2"] for s in fine) < 0.5
+    assert len(out) == 1 and 0.8 <= out[0]["area_m2"] <= 0.97, [(s["height"], s["area_m2"]) for s in out]
+    assert abs(out[0]["height"] - 0.79) <= 0.011                   # the top's own cubes, not the 4 cm layer
+    cells = np.asarray(out[0]["cells"])
+    assert len(cells) * 0.02 * 0.02 == pytest.approx(out[0]["area_m2"], abs=1e-3)
+    assert cells.min() >= 0 and cells[:, 0].max() < 60 and cells[:, 1].max() < 40
+
+
+def test_a_top_runs_on_into_the_part_of_it_a_few_centimetres_higher():
+    # seh5040 (2026-12-12): one bench marked in patches. Its far end was mapped on a later
+    # lap a few centimetres off, outside the band, and too narrow there to be a top alone
+    floor = slab(-10, 60, -10, 50, 0)
+    low = slab(0, 20, 0, 20, 20)                                   # 0.8 x 0.8 m
+    high = slab(20, 24, 0, 20, 23)                                 # 16 cm more of it, 12 cm up
+    cubes = np.concatenate([floor, low, high] + [legs(x, y, 20) for x in (0, 19) for y in (0, 19)])
+    cells = lambda c: {tuple(ij) for s in D.find_surfaces(cubes, 0.04, 0, c, log=lambda m: None) for ij in s["cells"]}
+    apart, joined = cells({**D.DEFAULTS, "regrow_tol": 0.0}), cells({**D.DEFAULTS})
+    assert (10, 10) in apart and (22, 10) not in apart
+    assert (10, 10) in joined and (22, 10) in joined
+    out = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
+    assert len(out) == 1 and abs(out[0]["height"] - 0.80) <= 0.05  # ...at the big part's height
+
+
+def test_what_stands_on_a_table_is_not_part_of_its_top():
+    # seh5040 (2026-12-12): a bag on the bench was highlighted as bench. The top under it is
+    # a hole (never seen), filling holes gave it back, and with it the cells under the bag
+    floor = slab(-10, 60, -10, 50, 0)
+    top = slab(0, 30, 0, 20, 20)
+    top = top[~((top[:, 0] >= 12) & (top[:, 0] < 18) & (top[:, 1] >= 7) & (top[:, 1] < 13))]
+    bag = np.concatenate([slab(12, 18, 7, 13, k) for k in range(21, 28)])     # 24 cm square, 28 cm tall
+    hole = (top[:, 0] == 5) & (top[:, 1] == 5)                               # a pinhole, nothing over it
+    cubes = np.concatenate([floor, top[~hole], bag] + [legs(x, y, 20) for x in (0, 29) for y in (0, 19)])
+    out = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
+    cells = {tuple(ij) for s in out for ij in s["cells"]}
+    assert (25, 10) in cells and (5, 5) in cells
+    assert not any((i, j) in cells for i in range(12, 18) for j in range(7, 13))
+
+
+def test_a_finer_model_keeps_the_table_it_has_at_4_cm(tmp_path):
+    # seh5040 at 1.5 cm (2026-12-12): 3 tops left of 12. A small cube is seen by too few
+    # keyframes to pass min_views, so the table was thinned out before the surface step
+    ds = make_dataset(tmp_path)
+    s = D.build(ds, tmp_path / "out", {**CFG, "voxel_m": 0.015}, log=lambda m: None)
+    assert s["voxel"] == 0.015
+    tables = [x for x in s["surfaces"] if abs(x["z"] - 0.72) <= 0.05]
+    assert len(tables) == 1, [(x["z"], x["area_m2"]) for x in s["surfaces"]]
+    t = tables[0]
+    assert 0.6 <= t["area_m2"] <= 1.3, t["area_m2"]
+    # ...in the model's own 1.5 cm cells: as many as cover that area, over the table
+    cells = np.array(t["cells"])
+    assert len(cells) * 0.015 ** 2 == pytest.approx(t["area_m2"], rel=0.08)
+    cx, cy = (cells[:, 0].mean() + 0.5) * 0.015, (cells[:, 1].mean() + 0.5) * 0.015
+    assert abs(cx - 0.9) < 0.1 and abs(cy) < 0.1
+    assert len({tuple(c) for c in cells.tolist()}) == len(cells)
+
+
+def test_only_the_tops_at_table_height_when_asked():
+    # 2026-12-12: a cardboard box, a cabinet and a wall ledge were offered beside the benches
+    floor = slab(-10, 120, -10, 60, 0)
+    parts = [floor]
+    for x0, k in ((0, 21), (40, 22), (80, 21)):                    # three benches, one a layer off
+        parts += [slab(x0, x0 + 25, 0, 20, k)] + [legs(x, y, k) for x in (x0, x0 + 24) for y in (0, 19)]
+    parts += [slab(0, 12, 30, 42, 30)] + [legs(x, y, 30) for x in (0, 11) for y in (30, 41)]     # a cabinet, 1.2 m
+    parts += [slab(40, 52, 30, 42, 10)] + [legs(x, y, 10) for x in (40, 51) for y in (30, 41)]   # a low box
+    cubes = np.concatenate(parts)
+    every = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS}, log=lambda m: None)
+    assert len(every) == 5
+    out = D.find_surfaces(cubes, 0.04, 0, {**D.DEFAULTS, "table_band_m": 0.08}, log=lambda m: None)
+    assert len(out) == 3 and all(0.8 <= s["height"] <= 0.9 for s in out), [(s["height"], s["area_m2"]) for s in out]
+    assert [s["id"] for s in out] == [0, 1, 2]
