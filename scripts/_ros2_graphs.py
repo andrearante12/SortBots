@@ -148,8 +148,12 @@ def build_robot_graphs(
     rgb_resolution: Tuple[int, int] = (640, 480),
     base_to_camera: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]] = None,
     base_to_imu: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]] = None,
+    instance_seg_topic: Optional[str] = None,
 ) -> None:
     """Author Odometry + Camera + TF + CmdVel (+ optional IMU) graphs.
+
+    ``instance_seg_topic`` adds an instance-segmentation publisher to the head
+    camera's render product (dynamic_seg:=oracle, nodes/dynamic_segment.py).
 
     Parameters
     ----------
@@ -210,6 +214,7 @@ def build_robot_graphs(
         width=width,
         height=height,
         frame_id=camera_frame_id,
+        instance_seg_topic=instance_seg_topic,
     )
 
     _build_tf_graph(
@@ -343,48 +348,74 @@ def _build_camera_graph(
     width: int,
     height: int,
     frame_id: str,
+    instance_seg_topic: Optional[str] = None,
 ) -> None:
-    """One render product feeds three ROS2 publishers (rgb, depth, camera_info)."""
+    """One render product feeds three ROS2 publishers (rgb, depth, camera_info),
+    plus instance segmentation when `instance_seg_topic` is set.
+
+    The segmentation is another annotator on the SAME render product, not a new
+    render product, so it costs an extra AOV and its readback, not another
+    render. Its id -> prim-path table goes to `<topic>_labels` as JSON; only
+    prims with semantics show up in it (spawn_warehouse labels world actors).
+    """
     keys = og.Controller.Keys
+    nodes = [
+        ("OnPlaybackTick", "omni.graph.action.OnPlaybackTick"),
+        ("CreateRenderProduct", "isaacsim.core.nodes.IsaacCreateRenderProduct"),
+        ("RGBPublish", "isaacsim.ros2.bridge.ROS2CameraHelper"),
+        ("DepthPublish", "isaacsim.ros2.bridge.ROS2CameraHelper"),
+        ("CameraInfoPublish", "isaacsim.ros2.bridge.ROS2CameraInfoHelper"),
+    ]
+    values = [
+        ("CreateRenderProduct.inputs:cameraPrim", [usdrt.Sdf.Path(camera_prim_path)]),
+        ("CreateRenderProduct.inputs:width", width),
+        ("CreateRenderProduct.inputs:height", height),
+        ("RGBPublish.inputs:type", "rgb"),
+        ("RGBPublish.inputs:topicName", rgb_topic),
+        ("RGBPublish.inputs:nodeNamespace", namespace),
+        ("RGBPublish.inputs:frameId", frame_id),
+        ("RGBPublish.inputs:resetSimulationTimeOnStop", True),
+        ("DepthPublish.inputs:type", "depth"),
+        ("DepthPublish.inputs:topicName", depth_topic),
+        ("DepthPublish.inputs:nodeNamespace", namespace),
+        ("DepthPublish.inputs:frameId", frame_id),
+        ("DepthPublish.inputs:resetSimulationTimeOnStop", True),
+        ("CameraInfoPublish.inputs:topicName", camera_info_topic),
+        ("CameraInfoPublish.inputs:nodeNamespace", namespace),
+        ("CameraInfoPublish.inputs:frameId", frame_id),
+        ("CameraInfoPublish.inputs:resetSimulationTimeOnStop", True),
+    ]
+    connect = [
+        ("OnPlaybackTick.outputs:tick", "CreateRenderProduct.inputs:execIn"),
+        ("CreateRenderProduct.outputs:execOut", "RGBPublish.inputs:execIn"),
+        ("CreateRenderProduct.outputs:execOut", "DepthPublish.inputs:execIn"),
+        ("CreateRenderProduct.outputs:execOut", "CameraInfoPublish.inputs:execIn"),
+        ("CreateRenderProduct.outputs:renderProductPath", "RGBPublish.inputs:renderProductPath"),
+        ("CreateRenderProduct.outputs:renderProductPath", "DepthPublish.inputs:renderProductPath"),
+        ("CreateRenderProduct.outputs:renderProductPath", "CameraInfoPublish.inputs:renderProductPath"),
+    ]
+    # In the SAME edit, not a second og.Controller.edit(graph_path, ...): a
+    # later edit resolves "CreateRenderProduct.outputs:execOut" as a USD path
+    # attribute rather than a node in this graph and refuses the connection
+    # (first live --instance-seg run, 2026-11-20).
+    if instance_seg_topic:
+        nodes.append(("InstanceSegPublish", "isaacsim.ros2.bridge.ROS2CameraHelper"))
+        values += [
+            ("InstanceSegPublish.inputs:type", "instance_segmentation"),
+            ("InstanceSegPublish.inputs:topicName", instance_seg_topic),
+            ("InstanceSegPublish.inputs:nodeNamespace", namespace),
+            ("InstanceSegPublish.inputs:frameId", frame_id),
+            ("InstanceSegPublish.inputs:enableSemanticLabels", True),
+            ("InstanceSegPublish.inputs:semanticLabelsTopicName", f"{instance_seg_topic}_labels"),
+            ("InstanceSegPublish.inputs:resetSimulationTimeOnStop", True),
+        ]
+        connect += [
+            ("CreateRenderProduct.outputs:execOut", "InstanceSegPublish.inputs:execIn"),
+            ("CreateRenderProduct.outputs:renderProductPath", "InstanceSegPublish.inputs:renderProductPath"),
+        ]
     og.Controller.edit(
         {"graph_path": graph_path, "evaluator_name": "execution"},
-        {
-            keys.CREATE_NODES: [
-                ("OnPlaybackTick", "omni.graph.action.OnPlaybackTick"),
-                ("CreateRenderProduct", "isaacsim.core.nodes.IsaacCreateRenderProduct"),
-                ("RGBPublish", "isaacsim.ros2.bridge.ROS2CameraHelper"),
-                ("DepthPublish", "isaacsim.ros2.bridge.ROS2CameraHelper"),
-                ("CameraInfoPublish", "isaacsim.ros2.bridge.ROS2CameraInfoHelper"),
-            ],
-            keys.SET_VALUES: [
-                ("CreateRenderProduct.inputs:cameraPrim", [usdrt.Sdf.Path(camera_prim_path)]),
-                ("CreateRenderProduct.inputs:width", width),
-                ("CreateRenderProduct.inputs:height", height),
-                ("RGBPublish.inputs:type", "rgb"),
-                ("RGBPublish.inputs:topicName", rgb_topic),
-                ("RGBPublish.inputs:nodeNamespace", namespace),
-                ("RGBPublish.inputs:frameId", frame_id),
-                ("RGBPublish.inputs:resetSimulationTimeOnStop", True),
-                ("DepthPublish.inputs:type", "depth"),
-                ("DepthPublish.inputs:topicName", depth_topic),
-                ("DepthPublish.inputs:nodeNamespace", namespace),
-                ("DepthPublish.inputs:frameId", frame_id),
-                ("DepthPublish.inputs:resetSimulationTimeOnStop", True),
-                ("CameraInfoPublish.inputs:topicName", camera_info_topic),
-                ("CameraInfoPublish.inputs:nodeNamespace", namespace),
-                ("CameraInfoPublish.inputs:frameId", frame_id),
-                ("CameraInfoPublish.inputs:resetSimulationTimeOnStop", True),
-            ],
-            keys.CONNECT: [
-                ("OnPlaybackTick.outputs:tick", "CreateRenderProduct.inputs:execIn"),
-                ("CreateRenderProduct.outputs:execOut", "RGBPublish.inputs:execIn"),
-                ("CreateRenderProduct.outputs:execOut", "DepthPublish.inputs:execIn"),
-                ("CreateRenderProduct.outputs:execOut", "CameraInfoPublish.inputs:execIn"),
-                ("CreateRenderProduct.outputs:renderProductPath", "RGBPublish.inputs:renderProductPath"),
-                ("CreateRenderProduct.outputs:renderProductPath", "DepthPublish.inputs:renderProductPath"),
-                ("CreateRenderProduct.outputs:renderProductPath", "CameraInfoPublish.inputs:renderProductPath"),
-            ],
-        },
+        {keys.CREATE_NODES: nodes, keys.SET_VALUES: values, keys.CONNECT: connect},
     )
 
 

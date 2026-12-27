@@ -29,6 +29,37 @@ OFFSETS_FILE = (Path(os.environ.get("HF_LEROBOT_CALIBRATION",
                 / "robots" / "so_follower" / "sortbots_arm_kin_offsets.json")
 
 
+# The end effector: where the magnet face sits in the flange frame (gripper_link: +z the roll
+# axis, the tool along -z). The first effector put the magnet ON the roll axis, so the face was
+# just `length` down -z and wrist_roll moved nothing. The 2026-12-08 one (Updated_Arm_end.3mf)
+# hangs it on a plate 66 mm off the axis, so the face is (r cos a, r sin a, -length) and roll
+# swings it round. `a` depends on which of the horn's 4 holes the part went on: `handeye tool`
+# fits it (and the length) from Look/Touch samples and writes it here. No file = on the axis.
+TOOL_FILE = OFFSETS_FILE.parent / "sortbots_tool.json"
+
+
+def load_tool(path=TOOL_FILE):
+    """(radius m, angle rad) of the magnet face off the roll axis, in the flange frame; (0, 0)
+    if no file."""
+    try:
+        d = json.loads(Path(path).read_text())
+        return float(d["radius_m"]), math.radians(float(d["angle_deg"]))
+    except (OSError, KeyError, ValueError, TypeError):
+        return 0.0, 0.0
+
+
+def load_roll_range(path=TOOL_FILE):
+    """(lo, hi) degrees the wrist roll may use with this end effector, or None (the servo's
+    calibrated range). Not the calibration's range_min/max: re-recording that moves the roll's
+    zero (lerobot centres its degrees on the range's middle) and with it the fitted tool angle
+    and every taught roll. arm_end_v9 (2026-12-12) has a plastic stop inside the servo's range."""
+    try:
+        lo, hi = json.loads(Path(path).read_text())["roll_range_deg"]
+        return float(lo), float(hi)
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
 def load_offsets(path=OFFSETS_FILE):
     """Joint offsets (radians, ARM order) to ADD to robot angles to get URDF angles; zeros if
     no file."""
@@ -55,10 +86,13 @@ def _rot_z(q):
 
 
 class SO101Kin:
-    def __init__(self, urdf=URDF, offsets="auto"):
-        """offsets: "auto" (OFFSETS_FILE if it exists), None (none), or 5 radians."""
+    def __init__(self, urdf=URDF, offsets="auto", tool="auto"):
+        """offsets: "auto" (OFFSETS_FILE if it exists), None (none), or 5 radians.
+        tool: "auto" (TOOL_FILE if it exists), None (on the roll axis), or (radius m, angle rad)."""
         self.off = (load_offsets() if isinstance(offsets, str) else
                     np.zeros(len(ARM)) if offsets is None else np.asarray(offsets, float))
+        r, a = load_tool() if isinstance(tool, str) else (0.0, 0.0) if tool is None else map(float, tool)
+        self.tool_r, self.tool_a = r, a
         root = ET.parse(urdf).getroot()
         self.joints = []
         for name in CHAIN:
@@ -115,17 +149,26 @@ class SO101Kin:
             T = T @ To
             if rev:
                 R = np.zeros((n, 4, 4))
-                c = np.array([math.cos(v) for v in Q[:, i]])
-                s = np.array([math.sin(v) for v in Q[:, i]])
+                # math's cos/sin as flange() uses, not numpy's (which can differ in the last
+                # bit); over a plain list, since iterating numpy scalars was a third of
+                # flange_many's time (2026-12-25)
+                col = Q[:, i].tolist()
+                c = np.fromiter(map(math.cos, col), float, n)
+                s = np.fromiter(map(math.sin, col), float, n)
                 R[:, 0, 0], R[:, 0, 1], R[:, 1, 0], R[:, 1, 1] = c, -s, s, c
                 R[:, 2, 2] = R[:, 3, 3] = 1.0
                 T = T @ R
         return T if T.ndim == 3 else np.broadcast_to(T, (n, 4, 4)).copy()
 
+    def tool_vec(self, length):
+        """The magnet face in the flange frame, homogeneous: `length` down the roll axis and the
+        effector's offset off it (TOOL_FILE)."""
+        return np.array([self.tool_r * math.cos(self.tool_a), self.tool_r * math.sin(self.tool_a), -length, 1.0])
+
     def tool_point(self, q, length):
-        """A point `length` metres out along the roll axis from the flange (the magnet face
-        is ~0.047): base_link xyz."""
-        return (self.flange(q) @ np.array([0.0, 0.0, -length, 1.0]))[:3]
+        """The magnet face, `length` metres down the roll axis from the flange plus the
+        effector's offset off it: base_link xyz."""
+        return (self.flange(q) @ self.tool_vec(length))[:3]
 
     def pose(self, q):
         """-> (x, y, z, pitch)"""

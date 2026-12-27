@@ -42,6 +42,7 @@ GOAL_POSITION = (42, 2)
 GOAL_VELOCITY = (46, 2)    # sign-magnitude, sign on bit 15
 LOCK = (55, 1)
 PRESENT_POSITION = (56, 2)
+PRESENT_SPEED = (58, 2)    # steps/s, sign-magnitude on bit 15 like Goal_Velocity
 PRESENT_VOLTAGE = (62, 1)  # 0.1 V
 MAX_ACCELERATION = (85, 1)
 
@@ -173,6 +174,9 @@ class Bus:
             attrs[6][termios.VTIME] = 0
             termios.tcsetattr(fd, termios.TCSANOW, attrs)
             termios.tcflush(fd, termios.TCIOFLUSH)
+        except termios.error as e:   # an adapter mid-reset: "board gone", as in _send
+            os.close(fd)
+            raise OSError(e.args[0] if e.args else 5, f"serial port not ready: {e}") from e
         except Exception:
             os.close(fd)
             raise
@@ -186,7 +190,13 @@ class Bus:
     def _send(self, data: bytes):
         if self.fd is None:
             raise BusError("bus not open")
-        termios.tcflush(self.fd, termios.TCIFLUSH)  # a stale reply must not answer this request
+        try:
+            termios.tcflush(self.fd, termios.TCIFLUSH)  # a stale reply must not answer this request
+        except termios.error as e:
+            # The adapter went away under us (a board power-cycled resets its USB serial):
+            # termios.error isn't an OSError, so it got past every "board gone" handler and killed
+            # arm_driver as the board came back (2026-11-29). Say it the way a failed write does.
+            raise OSError(e.args[0] if e.args else 5, f"serial port gone: {e}") from e
         view = memoryview(data)
         while view:
             n = os.write(self.fd, view)

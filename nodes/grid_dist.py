@@ -9,7 +9,8 @@ Dijkstra over 8-neighbours. A few thousand cells: milliseconds per bid.
 
 Unknown space counts as blocked, so a target outside the explored map has no
 path; callers fall back to the straight line (fleet_tasks._path_m).
-Pure Python, no ROS: the OccupancyGrid fields are passed in.
+No ROS: the OccupancyGrid fields are passed in. The coarse grid is built with
+numpy when it is there (blocked_cells), in plain Python when it isn't.
 """
 from __future__ import annotations
 
@@ -17,6 +18,62 @@ import heapq
 import math
 
 SQRT2 = math.sqrt(2.0)
+
+
+def blocked_cells_py(width: int, height: int, k: int, data, occupied_from: int, grow: int) -> bytearray:
+    """The coarse grid, one byte a cell (1 = blocked), row by row: a coarse cell is blocked
+    if any of its k x k fine cells is unknown or occupied, then every blocked cell blocks
+    the cells within `grow` of it. A Python step per fine cell: the reference, and what
+    runs without numpy."""
+    w = (width + k - 1) // k
+    h = (height + k - 1) // k
+    blocked = bytearray(w * h)
+    for y in range(height):
+        row = y * width
+        cy = (y // k) * w
+        for x in range(width):
+            v = data[row + x]
+            if v < 0 or v >= occupied_from:
+                blocked[cy + x // k] = 1
+    if not grow:
+        return blocked
+    out = bytearray(blocked)
+    for cy in range(h):
+        for cx in range(w):
+            if blocked[cy * w + cx]:
+                for dy in range(-grow, grow + 1):
+                    for dx in range(-grow, grow + 1):
+                        nx, ny = cx + dx, cy + dy
+                        if 0 <= nx < w and 0 <= ny < h:
+                            out[ny * w + nx] = 1
+    return out
+
+
+def blocked_cells(width: int, height: int, k: int, data, occupied_from: int, grow: int) -> bytearray:
+    """blocked_cells_py's grid, byte for byte, without the Python step per cell.
+
+    fleet_tasks builds one of these for every /map it receives, which was once a second:
+    the whole fused map walked a cell at a time (160k cells for a 20 m room, 16 ms on a
+    laptop against 0.4 ms here). On the Orin fleet_tasks was the navigation path's busiest
+    process, 15.6% of a core, ahead of any Nav2 server (the seh6040_3 recording,
+    2026-12-05); how much of that was this walk has not been measured there."""
+    try:
+        import numpy as np
+    except ImportError:
+        return blocked_cells_py(width, height, k, data, occupied_from, grow)
+    w = (width + k - 1) // k
+    h = (height + k - 1) // k
+    a = np.asarray(data)[:width * height].reshape(height, width)
+    bad = np.zeros((h * k, w * k), dtype=bool)      # padded out to whole coarse cells
+    bad[:height, :width] = (a < 0) | (a >= occupied_from)
+    coarse = bad.reshape(h, k, w, k).any(axis=(1, 3))
+    out = coarse.copy()
+    for dy in range(-grow, grow + 1):
+        for dx in range(-grow, grow + 1):
+            if (dy or dx) and abs(dy) < h and abs(dx) < w:
+                out[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] |= \
+                    coarse[max(0, -dy):h + min(0, -dy), max(0, -dx):w + min(0, -dx)]
+    return bytearray(out.astype(np.uint8).tobytes())
 
 
 class GridDistance:
@@ -28,26 +85,7 @@ class GridDistance:
         self.cell = self.k * self.res
         self.w = (int(width) + self.k - 1) // self.k
         self.h = (int(height) + self.k - 1) // self.k
-        blocked = bytearray(self.w * self.h)
-        for y in range(int(height)):
-            row = y * int(width)
-            cy = (y // self.k) * self.w
-            for x in range(int(width)):
-                v = data[row + x]
-                if v < 0 or v >= occupied_from:
-                    blocked[cy + x // self.k] = 1
-        if grow:
-            self.blocked = bytearray(blocked)
-            for cy in range(self.h):
-                for cx in range(self.w):
-                    if blocked[cy * self.w + cx]:
-                        for dy in range(-grow, grow + 1):
-                            for dx in range(-grow, grow + 1):
-                                nx, ny = cx + dx, cy + dy
-                                if 0 <= nx < self.w and 0 <= ny < self.h:
-                                    self.blocked[ny * self.w + nx] = 1
-        else:
-            self.blocked = blocked
+        self.blocked = blocked_cells(int(width), int(height), self.k, data, occupied_from, grow)
 
     def _cell(self, xy) -> tuple[int, int] | None:
         cx = int((float(xy[0]) - self.ox) / self.cell)

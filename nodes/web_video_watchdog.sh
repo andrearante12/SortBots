@@ -8,6 +8,11 @@
 # with and without use_sim_time, so it's not config — it's the workload
 # (streams being opened/aborted as dashboard tabs load, retry, and close).
 #
+# Since 2026-11-28 the operator view no longer hits this server directly: 3.1.0
+# deadlocks (all threads in futex waits) with ~4 /snapshot requests in flight,
+# so serve.py's /api/snapshot fronts it with one request per topic and at most
+# two overall (webui/snapshot_proxy.py). This probe is the only other client.
+#
 # This probes the lightweight /snapshot endpoint every PROBE_SEC; two
 # consecutive zero-byte responses = wedged -> SIGKILL + relaunch. The webui's
 # <img> retry logic (webui/app.js wireCameraStream) then reconnects open tabs
@@ -29,7 +34,11 @@ while true; do
   # rgb/depth publishers dying at sim-t~100-140s on every run, while camera_info
   # (different publisher, never probed) survived. BEST_EFFORT cannot block the
   # writer, so the probe stays harmless no matter how web_video_server behaves.
-  bytes=$(curl -s --max-time 4 -o /dev/null -w '%{size_download}' \
+  #
+  # --max-time 12, not 4: a fresh subscription takes ~5 s for its first frame on
+  # a loaded Jetson (load ~15, 2026-11-28), so 4 s failed healthy servers and the
+  # restart itself became the outage.
+  bytes=$(curl -s --max-time 12 -o /dev/null -w '%{size_download}' \
     "http://localhost:${PORT}/snapshot?topic=${TOPIC}&qos_profile=sensor_data" 2>/dev/null || echo 0)
   if [ "${bytes:-0}" -gt 0 ]; then
     fails=0

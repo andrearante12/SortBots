@@ -47,9 +47,52 @@ STREAMS = {
     "trk": "/<rid>/obstacle_tracks in the map frame, <=5 Hz: {rid, stamp, tracks: "
            "[{id, moving, hits, pos: [x, y], vel: [vx, vy], cov: [sxx, sxy, syy], "
            "pred: [[h_s, x, y], ...], extent_m, height_m}]}",
+    "recon": "/fleet/recon_cloud (the fused 3D reconstruction, map frame), throttled "
+             "(every 10 sim-s, plus the last), as occupied 0.1 m voxels: {cloud: VoxelCloud}",
     "detect": "/<rid>/packages (nodes/package_detector.py), throttled to 2 Hz, map frame: "
               "{rid, plates: [{x, y, z, nx, ny, nz, conf}]} — each plate's centre and "
               "OUTWARD normal, what the pick controller aims at (no image data)",
+    # fleetsim only (docs/fleetsim.md): the headless fleet sim records these
+    # alongside start/end/gt/dispatch/task, which keep the schema above.
+    "announce": "fleetsim: a task the gateway announced: {task_id, pickup, dropoff}",
+    "task_bound": "fleetsim, right after each announce (since 2026-11-26): {task_id, lb_s, "
+                  "drive_m} — the task's lower bound on its delivery time (the shortest "
+                  "drive pickup -> dropoff on the true layout at max speed, plus both "
+                  "dwells); both null when the true layout has no path",
+    "contact": "fleetsim: a body contact: {rid, kind: robot|static|actor, other, x, y}",
+    "nav": "fleetsim: local-layer / planner event: {rid, event: replan|blocked|unblocked|"
+           "gave_up|plan_failed|recovery|empty_shelf|yield|yield_end|yield_timeout, cause?, "
+           "by?: robot|actor|notice|bump, after_s?, to?}; with traffic.passages also "
+           "pass_claim|pass_release|pass_enter|pass_exit|pass_hold|pass_hold_end|"
+           "pass_hold_timeout, box: [x0, y0, x1, y1] (the passage), inside?",
+    "net": "fleetsim, 1 Hz: {model, kinds: {kind: {sent, delivered, lost, bytes, p50_ms, "
+           "p95_ms, msgs, air_ms (radio)}}, load_max, load_mean, over_cap, reach_frac, hops_max; "
+           "record.net_nodes (since 2026-11-26): node_kinds: {kind: {sent, bytes, lost, rx, "
+           "rx_bytes: [per node]}}, and on the radio node_load, node_air: [per node], ogm_air}. "
+           "sent counts copies (one per recipient), msgs the sends; node 0 is the gateway",
+    "belief": "fleetsim: each robot's map vs the truth: {free_cells, cell_m, robots: {rid: "
+              "{known_free, wrong_free, wrong_occ, known}}}",
+    "board": "fleetsim: the gateway's task board, counted: {tasks: {state: n}, alarms, "
+             "robots_alive}",
+    "disturb": "fleetsim: an injected failure starting (on: true) or ending",
+    "map_learn": "fleetsim (since 2026-11-26): a blockage reached one robot's own map: {rid, "
+                 "blockage (disturbance index), on (it appeared / it cleared), after_s (null: "
+                 "never, while it stood), how: sensed|shared|truth|already, and for an appearance "
+                 "path_s (when its path first ran into it while it didn't know; null if never), "
+                 "for a clear ghost_s (null: its map had it at the clear; else when its map took "
+                 "the gone pallet in from a stale peer)}. fleetsim/maplearn.py",
+    "map_pub": "fleetsim (map_share.events): an event-driven map publish: {rid, tiles, cells}",
+    "path": "fleetsim (record.paths): a robot's planned path, on every plan; pts [] when it "
+            "has none: {rid, purpose: task|home, pts: [[x, y], ...]}. The replay draws it; "
+            "`utilisation` reads it for going home and for when a failed plan recovers",
+    # fleetsim, for the operator view's replay (fleetsim/replay.py); no metric reads them.
+    "world": "fleetsim, once after start: {grid: MapGrid JSON (0 free / 100 occupied), "
+             "waypoints: {name: [x, y]}, homes: {rid: [x, y]}, gateway: [x, y], body_r, "
+             "actors: {id: radius}}",
+    "links": "fleetsim, radio network only: usable one-hop links: {links: [[node_a, node_b, "
+             "snr_db], ...]}; node 0 is the gateway, robot_N is node N+1",
+    "belief_map": "fleetsim: one robot's own map (record.belief_maps): {rid, grid: MapGrid "
+                  "JSON, -1 unknown / 0 free / 100 occupied}",
 }
 
 # Recorded on every run whether or not a metric asks, so a NEW metric can be
@@ -98,9 +141,49 @@ class MapGrid:
                    np.frombuffer(raw, dtype=np.int8))
 
 
+class VoxelCloud:
+    """A point cloud as its set of occupied voxels (int ijk, `voxel` metres).
+    The fused reconstruction is ~200k points; as unique 0.1 m voxels, int16 and
+    zlib'd, one sample is tens of kB in events.jsonl.gz instead of megabytes."""
+
+    __slots__ = ("voxel", "ijk")
+
+    def __init__(self, voxel, ijk):
+        import numpy as np
+
+        self.voxel = float(voxel)
+        self.ijk = np.asarray(ijk, dtype=np.int16).reshape(-1, 3)
+
+    @classmethod
+    def from_points(cls, xyz, voxel: float = 0.1) -> "VoxelCloud":
+        import numpy as np
+
+        xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
+        xyz = xyz[np.isfinite(xyz).all(axis=1)]
+        ijk = np.unique(np.floor(xyz / voxel).astype(np.int64), axis=0)
+        ijk = ijk[(np.abs(ijk) < 32767).all(axis=1)]
+        return cls(voxel, ijk)
+
+    def centres(self):
+        return (self.ijk.astype("float64") + 0.5) * self.voxel
+
+    def to_json(self) -> dict:
+        raw = self.ijk.astype("<i2").tobytes()
+        return {"v": self.voxel, "z": base64.b64encode(zlib.compress(raw, 6)).decode("ascii")}
+
+    @classmethod
+    def from_json(cls, obj: dict) -> "VoxelCloud":
+        import numpy as np
+
+        raw = zlib.decompress(base64.b64decode(obj["z"]))
+        return cls(obj["v"], np.frombuffer(raw, dtype="<i2"))
+
+
 def encode(ev: dict) -> str:
     if ev.get("s") == "map":
         ev = {**ev, "grid": ev["grid"].to_json()}
+    elif ev.get("s") == "recon":
+        ev = {**ev, "cloud": ev["cloud"].to_json()}
     return json.dumps(ev, separators=(",", ":"))
 
 
@@ -108,6 +191,8 @@ def decode(line: str) -> dict:
     ev = json.loads(line)
     if ev.get("s") == "map":
         ev["grid"] = MapGrid.from_json(ev["grid"])
+    elif ev.get("s") == "recon":
+        ev["cloud"] = VoxelCloud.from_json(ev["cloud"])
     return ev
 
 

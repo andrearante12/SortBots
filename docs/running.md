@@ -61,7 +61,7 @@ scripts/run_demo.sh stop
 | `fleet_scale` | 4+ robots waiting for goals (`robots=` overridable) |
 | `moving_obstacles`, `_mapped`, `_fleet` | worlds with scripted walkers, for watching live and for tests |
 | `pick_bench` | fresh map, no Nav2 goals: the base for pick and place tests ([Pick and place](manipulation.md#pick-and-place-sim)) |
-| `real_map_fresh`, `real_localize`, `real_map_offload` | the Jetson (`platform: real`) |
+| `real_map_fresh` (the default stack), `real_explore`, `real_map_lite`, `real_map_record`, `real_nav`, `real_map_dynseg`, `real_map_offload`, `real_fleet_demo` | the Jetson (`platform: real`). Any other mix: the launch form's Robot stack settings |
 
 A scenario is one YAML file whose filename matches `name`. `run:` accepts only
 allowlisted keys (`RUN_FLAGS` in `webui/session.py`). Unknown keys make the scenario
@@ -111,8 +111,9 @@ python3 scripts/webui_url.py          # print the tailnet URL
 
 Every port binds `0.0.0.0`, so any device on the Tailscale tailnet can reach the
 operator view at `http://<host>.ts.net:8081/`. Use plain http there: the page
-derives its rosbridge and video hosts from its own origin. For a public URL, Tailscale
-Funnel can expose 8081→443, 9090→8443 and 8080→10000. **The control API is not
+derives its rosbridge host from its own origin, and camera frames come from 8081
+itself (`/api/snapshot`). For a public URL, Tailscale Funnel can expose 8081→443 and
+9090→8443; the page no longer uses 8080→10000. **The control API is not
 authenticated, and rosbridge can publish to any topic.** Tailnet ACLs are the only
 perimeter, so treat a Funnel URL as a secret.
 

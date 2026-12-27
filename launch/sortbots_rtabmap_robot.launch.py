@@ -34,6 +34,7 @@ from launch.substitutions import (
     PythonExpression,
 )
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -146,12 +147,36 @@ GRID_ARGS = (
 #   Grid/RangeMax  5.0 -> 4.0  D435 depth is noisy past ~4 m and Grid/3D ray
 #       tracing cost grows with the swept volume; the filter's own
 #       max_range_m was already 4.5.
+# Loop closures and registration (2026-12-07). SEH 6040 (seh6040_4, 2026-12-04) closed no
+# loop over 20 s apart, and its way back ended 1.6 m, 15 deg off and 1.09 m under the floor;
+# splat/realign.py now recovers such closures offline, and these make the live map's better:
+#   Reg/Force3DoF true  the SLAM node's registrations x, y, yaw only. The robot drives on a
+#       floor, and a closure that tilts or lifts it is the 1.09 m sink above (realign's
+#       `planar`, applied live). The odometry's own Force3DoF stays tied to wheel odometry.
+#   Vis/MaxDepth 4.0  (0 = any) features past 4 m out of a closure's transform: D435 depth
+#       there is centimetres of noise, the same 4 m as Grid/RangeMax.
+#   Vis/MinInliers 20 -> 25  a weak match (a few corners on a poster) stays out of the graph.
+#   Kp/MaxFeatures 500 -> 750  more vocabulary words a keyframe, so a pass back the same way
+#       has more to be recognised by. Costs SLAM CPU; real_map_record leaves it room.
+# Not changed: RGBD/OptimizeMaxError. Its test is against each closure's covariance, and the
+# D435's are optimistic (~5 mm sigma on closures that sat ~10 cm off, docs/real-robot.md), so
+# tightening it would throw out the good closures with the bad. Mem/RawDescriptorsKept must
+# stay true (the default): realign matches those descriptors. Every one of these can be
+# re-run offline, the recording keeps the raw data and the DB.
 REAL_GRID_ARGS = (
     "--RGBD/LinearUpdate 0.05 "
     "--RGBD/AngularUpdate 0.05 "
     "--Rtabmap/DetectionRate 2 "
-    "--Grid/RangeMax 4.0"
+    "--Grid/RangeMax 4.0 "
+    "--Reg/Force3DoF true "
+    "--Vis/MaxDepth 4.0 "
+    "--Vis/MinInliers 25 "
+    "--Kp/MaxFeatures 750"
 )
+# Localizing keeps the 25 too. A 20-inlier override (2026-12-07) let the first match snap to
+# seh3040's look-alike table facing the other way (map->odom yaw 161 deg); from there every right
+# match, 52-68 inliers, was rejected as inconsistent and the robot dead-reckoned 2.8 m to the
+# wrong table. Too strict costs a slow lock; too loose costs a confident wrong one.
 
 
 def generate_launch_description():
@@ -165,7 +190,10 @@ def generate_launch_description():
     rtabmap_args = LaunchConfiguration("rtabmap_args")
     camera_odometry = LaunchConfiguration("camera_odometry")
     depth_filter = LaunchConfiguration("depth_filter")
+    recon_source = LaunchConfiguration("recon_source")
     wait_imu_to_init = LaunchConfiguration("wait_imu_to_init")
+    wheel_odometry = LaunchConfiguration("wheel_odometry")
+    odometry = LaunchConfiguration("odometry")
     slam_role = LaunchConfiguration("slam_role")
     keyframe_rate = LaunchConfiguration("keyframe_rate")
     keyframe_decimation = LaunchConfiguration("keyframe_decimation")
@@ -230,6 +258,17 @@ def generate_launch_description():
     ])
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            "recon_source",
+            default_value="cloud_map",
+            description=(
+                "What the 3D reconstruction relays: cloud_map (every keyframe's "
+                "cloud stacked; a person captured once stays) or octomap (RTAB-Map's "
+                "ray-traced OctoMap, which clears space a later keyframe looks "
+                "through, plus its empty space for cross-robot clearing). See "
+                "nodes/recon_cloud_relay.py."
+            ),
+        ),
         DeclareLaunchArgument(
             "depth_filter",
             default_value="true",
@@ -330,6 +369,17 @@ def generate_launch_description():
             ),
         ),
         DeclareLaunchArgument(
+            "wheel_odometry",
+            default_value="false",
+            description=(
+                "Real robot driving itself (sortbots_bringup sets it with nav2 on "
+                "platform:=real): rgbd_odometry takes nodes/base_driver.py's "
+                "<robot_id>/wheel_odom -> base_link TF as its motion guess and is "
+                "held planar (Reg/Force3DoF). Its TF then becomes "
+                "odom -> wheel_odom, the correction above the wheels."
+            ),
+        ),
+        DeclareLaunchArgument(
             "wait_imu_to_init",
             default_value="true",
             description=(
@@ -337,6 +387,17 @@ def generate_launch_description():
                 "True in sim (IMU at ~60 Hz). MUST be false on hardware with "
                 "no IMU publisher — a plain D435 has none — or RTAB-Map waits "
                 "forever and the map never starts."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "odometry",
+            default_value="rtabmap",
+            description=(
+                "camera_odometry:=true only — what tracks the camera. rtabmap: "
+                "rgbd_odometry, on the CPU. cuvslam: nodes/gpu_odometry.py, with "
+                "the tracking on the Jetson's GPU by scripts/cuvslam_server.py on "
+                "the host (scripts/jetson.sh vo start). Same /<id>/odom, TF and "
+                "pause/resume/reset services either way; no odom_info with cuvslam."
             ),
         ),
         DeclareLaunchArgument(
@@ -500,7 +561,7 @@ def generate_launch_description():
         Node(
             condition=IfCondition(PythonExpression([
                 "'", camera_odometry, "'.lower() in ('true', '1') and '",
-                slam_role, "' != 'workstation'"])),
+                slam_role, "' != 'workstation' and '", odometry, "' == 'rtabmap'"])),
             package="rtabmap_odom",
             executable="rgbd_odometry",
             name="rgbd_odometry",
@@ -535,6 +596,23 @@ def generate_launch_description():
                 # 2.4 -> 1.3 m, SLAM ATE 2.6 -> 0.7 m. At 1x speed SLAM ATE is
                 # unchanged (0.19 m); short-window drift is ~1-2 points higher.
                 "Odom/Strategy": "1",
+                # wheel_odometry:=true. The guess is the wheels' motion since the last
+                # frame, which seeds the feature search (a turn the camera alone would
+                # lose is no longer a jump in the dark), and with it set rgbd_odometry
+                # publishes odom -> wheel_odom instead of odom -> base_link, so the
+                # tree is odom -> wheel_odom -> base_link: base_link moves with the wheels
+                # at 30 Hz, and visual odometry corrects above them. Force3DoF because a
+                # robot on its own wheels moves in the floor's plane (the 6-DoF estimate
+                # had base_link 11 cm under the floor and 3 deg tilted, Jetson 2026-11-29).
+                # Off without Nav2, where the robot may be carried with its wheels free.
+                "guess_frame_id": PythonExpression([
+                    "'", robot_id, "/wheel_odom' if '", wheel_odometry,
+                    "'.lower() in ('true', '1') else ''"]),
+                # value_type str: launch turns a bare 'true' into a bool, and RTAB-Map declares
+                # every Reg/... parameter a string; a bool killed rgbd_odometry at start
+                # ("Wrong parameter type", Jetson 2026-11-30)
+                "Reg/Force3DoF": ParameterValue(PythonExpression([
+                    "'true' if '", wheel_odometry, "'.lower() in ('true', '1') else 'false'"]), value_type=str),
             }],
             remappings=[
                 ("rgb/image", ["/", robot_id, "/camera/rgb"]),
@@ -542,6 +620,23 @@ def generate_launch_description():
                 ("rgb/camera_info", ["/", robot_id, "/camera/camera_info"]),
                 ("odom", ["/", robot_id, "/odom"]),
             ],
+        ),
+
+        # odometry:=cuvslam: the same odometry, tracked on the GPU (nodes/gpu_odometry.py's
+        # docstring). It takes raw depth for the same reason rgbd_odometry does, the wheel
+        # guess and planar hold on the same flag, and serves rgbd_odometry's service names.
+        ExecuteProcess(
+            condition=IfCondition(PythonExpression([
+                "'", camera_odometry, "'.lower() in ('true', '1') and '",
+                slam_role, "' != 'workstation' and '", odometry, "' == 'cuvslam'"])),
+            cmd=[
+                "python3", os.path.join(REPO_ROOT, "nodes", "gpu_odometry.py"),
+                "--robot-id", robot_id,
+                PythonExpression(["'--wheel-guess --planar' if '", wheel_odometry,
+                                  "'.lower() in ('true', '1') else ''"]),
+            ],
+            shell=True,
+            output="screen",
         ),
 
         # slam_role:=robot — the keyframe stream the workstation maps from:
@@ -563,7 +658,10 @@ def generate_launch_description():
             }],
             remappings=[
                 ("rgb/image", ["/", robot_id, "/camera/rgb"]),
-                ("depth/image", ["/", robot_id, "/camera/depth"]),
+                # depth_static when the filter runs (dynamic_seg on hardware), so
+                # the workstation's map never gets the movers either. It keeps
+                # the raw header stamp, so exact sync still holds.
+                ("depth/image", ["/", robot_id, depth_source]),
                 ("rgb/camera_info", ["/", robot_id, "/camera/camera_info"]),
             ],
         ),
@@ -596,7 +694,7 @@ def generate_launch_description():
             cmd=[
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "recon_cloud_relay.py"),
-                "--robot-id", robot_id,
+                "--robot-id", robot_id, "--source", recon_source,
             ],
             output="screen",
         ),

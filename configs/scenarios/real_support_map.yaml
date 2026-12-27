@@ -1,0 +1,31 @@
+# Real-robot scenario for the SUPPORT robot — real_support_drive plus the monocular mapping
+# prototype (run_robot.sh --mono-map): its one colour camera through a monocular metric depth
+# network (nodes/mono_depth.py, configs/mono_depth.yaml) into RTAB-Map, which takes the robot's
+# motion from the wheels and gyro and builds an occupancy grid from the estimated depth. A
+# fresh map every run. Needs the depth engine on the host (scripts/dynamic_seg_models.sh depth
+# + engines) and the camera calibrated (scripts/calibrate_camera.py).
+name: real_support_map
+
+title: Support robot — map from its one camera (prototype)
+description: >
+  Drive the UGV slowly around a room and watch a map build from its colour camera alone:
+  depth is estimated by a neural network, scaled from the floor, and only trusted to 3 m.
+  Expect walls and large furniture, not thin legs or shiny floors. Its pose is the wheels'
+  and the gyro's, corrected by RTAB-Map's loop closures. Prototype: compare the grid with a
+  tape-measured room before trusting it.
+
+platform: real
+role: support
+status: ready
+
+run:
+  sensors: color
+  mono_map: true
+  nav: false
+  localize: false
+  resume: false
+  dynamic_seg: "off"
+  odometry: rtabmap
+
+capture:
+  bag: false

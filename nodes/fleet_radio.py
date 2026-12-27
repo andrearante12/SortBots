@@ -108,6 +108,11 @@ def encode_intent(
             expires_at if expires_at is not None else time.time() + intent_ttl_s
         ),
     }
+    if expires_at is None:
+        # The life left, for the receiver to count on its own monotonic clock:
+        # expires_at against its wall clock dropped every intent from a robot
+        # whose clock wasn't synced yet.
+        data["ttl_s"] = float(intent_ttl_s)
     if corridor:
         data["corridor"] = [[float(px), float(py)] for px, py in corridor]
     if released:
@@ -152,6 +157,7 @@ def parse_intent(raw: str) -> dict | None:
             "corridor": [[float(p[0]), float(p[1])] for p in corridor],
             "priority": int(c.get("priority", 0)),
             "expires_at": float(c.get("expires_at") or (time.time() + 90.0)),
+            "ttl_s": None if c.get("ttl_s") is None else float(c["ttl_s"]),
             "released": False,
         }
     except (json.JSONDecodeError, KeyError, TypeError, ValueError, IndexError):
@@ -189,7 +195,10 @@ def active_peer_intents(
     for rid, (it, ts) in intents.items():
         if rid == self_id or it.get("released"):
             continue
-        if now_wall > it["expires_at"]:
+        if it.get("ttl_s") is not None:
+            if now_mono - ts > it["ttl_s"]:
+                continue
+        elif now_wall > it["expires_at"]:  # a sender without ttl_s
             continue
         if now_mono - ts > ttl_s:
             continue
@@ -309,10 +318,10 @@ def should_yield(
                 conflict = True
                 break
             prev = p
+        if not conflict and math.hypot(own_goal[0] - it["x"], own_goal[1] - it["y"]) <= pad_m:
+            conflict = True  # same spot, with or without a corridor
         if not conflict and len(peer_pts) == 1:
-            if math.hypot(own_goal[0] - it["x"], own_goal[1] - it["y"]) <= pad_m:
-                conflict = True
-            elif math.hypot(own_start[0] - it["x"], own_start[1] - it["y"]) <= pad_m:
+            if math.hypot(own_start[0] - it["x"], own_start[1] - it["y"]) <= pad_m:
                 conflict = True
         if conflict:
             return it
