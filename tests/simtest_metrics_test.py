@@ -228,6 +228,18 @@ def test_reaction_slow_robot_is_counted_but_not_timed():
     assert v["encounters"] >= 1 and v["timed"] == 0 and v["reacted"] == 0
 
 
+def test_reaction_reports_the_speed_the_robot_entered_the_encounter_at():
+    """A robot warned early is already slow at onset: v2's onset speeds show
+    it where v1 only had `timed`."""
+    v, _ = _reaction(_braking_robot)
+    assert v["mean_onset_speed_mps"] == pytest.approx(0.6, abs=0.05)
+    assert v["min_onset_speed_mps"] == pytest.approx(0.6, abs=0.05)
+    v, _ = _reaction(lambda t: (0.0, -1.2 + 0.1 * t, math.pi / 2))
+    assert v["timed"] == 0 and v["min_onset_speed_mps"] == pytest.approx(0.1, abs=0.03)
+    v, _ = _reaction(lambda t: (0.0, -3.0, math.pi / 2))
+    assert v["encounters"] == 0 and v["mean_onset_speed_mps"] is None
+
+
 def test_reaction_check_context_needs_actors():
     with pytest.raises(metrics.MetricError, match="no actors"):
         metrics.MetricSet(metrics.validate_list([{"metric": "reaction"}]),
@@ -365,6 +377,21 @@ def test_detection_ignores_actor_out_of_view():
     v = ms.score()["metrics"][0]["values"]
     assert v["visible_frames"] == 0 and v["recall"] is None and v["frames"] == 1
 
+
+def test_detection_moving_only_skips_an_actor_that_is_standing():
+    def run(**params):
+        ms = metrics.MetricSet(metrics.validate_list([{"metric": "detection", "params": params}]), ctx())
+        for i in range(20):
+            ev = gt(4.0, robot=(0.0, -3.0, math.pi / 2))     # the walker in view, frozen there
+            ev["t"] = i / 10
+            ev["actors"]["w"]["moving"] = i < 5              # walks for 5 frames, then stands
+            ms.feed(ev)
+            a = ev["actors"]["w"]
+            ms.feed(_dyn(i / 10, [[a["x"], a["y"]]] * 4 if i < 5 else []))
+        return ms.score()["metrics"][0]["values"]
+    assert run()["recall"] == pytest.approx(0.25)
+    v = run(moving_only=True)
+    assert v["visible_frames"] == 5 and v["recall"] == pytest.approx(1.0)
 
 
 # -- prediction --------------------------------------------------------------------

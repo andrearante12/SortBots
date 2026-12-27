@@ -1,0 +1,25 @@
+# person_crossing with a walker that gives way (simtest/world.py gives_way):
+# for tests where the person is traffic, not the thing being tested.
+
+name: person_about
+title: Aisle mouth — a person about, who waits for robots
+description: >
+  The person of person_crossing on the same line (y = 6.5, x -11 -> -6), but
+  one who stops for a robot in front of them. peer_crossing uses it: that test
+  is about the two robots, and on 2026-12-12 the walker turned at the end of
+  the line and walked into the side of a robot that had no camera on them.
+
+scenes: [nvidia]
+autostart: true
+
+actors:
+  - id: person_0
+    label: person
+    preset: person
+    gives_way: true
+    path:
+      waypoints: [[-11.0, 6.5], [-6.0, 6.5]]
+      speed_mps: 1.2
+      mode: pingpong
+      start_at_s: 0.0
+      dwell_s: 1.0

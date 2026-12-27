@@ -50,7 +50,6 @@ track_max_age_s: 1.0
 # 0.35 m/s for one frame while turning (live, 2026-10-22); 5 is 0.5 s at 10 Hz,
 # far less than a person takes to cross the view.
 track_min_hits: 5
-velocity_smoothing: 0.4     # EMA weight of each frame's raw velocity
 moving_speed_mps: 0.25      # slow walk is ~1 m/s; well above centroid jitter
 max_moving_extent_m: 1.5    # longer clusters (shelves, walls) never get a velocity
 # Rules for when a centroid's motion counts (can_move in the node has the live
@@ -82,12 +81,19 @@ large_mover_min_z_m: 1.2
 # jitter of one frame; kf_init_vel_sigma how fast a new track might be
 # moving (a brisk walk); kf_gate_chi2 the association gate on the
 # innovation's Mahalanobis distance (9.21 = 99 % for 2 dof), applied with
-# track_gate_m above. velocity_smoothing is no longer used: the filter
-# averages frames itself.
+# track_gate_m above.
 kf_accel_sigma: 1.0
 kf_meas_sigma_m: 0.1
 kf_init_vel_sigma: 1.5
 kf_gate_chi2: 9.21
+
+# Coasting. A moving track that gets no detection is still reported for
+# coast_s under `coasted` in /<id>/obstacle_tracks, predicted forward with a
+# growing covariance: the walker who just stepped behind a rack end. Only
+# nodes/track_share.py reads it (peers can't see that spot at all); it is
+# not in the local predicted cloud. null = track_max_age_s, the longest the
+# tracker keeps an unseen track anyway.
+coast_s: null
 
 # Prediction. pred_horizons_s are the look-ahead points in /<id>/obstacle_tracks
 # (`pred`), drawn by the operator view and scored by the simtest `prediction`
@@ -104,6 +110,27 @@ pred_cloud_step_s: 0.1
 pred_cloud_cell_m: 0.1
 pred_cloud_z_m: 0.5          # inside the costmap's obstacle height band
 pred_cloud_min_radius_m: 0.25
+
+# Yield to crossing movers (obstacle_detector.yield_speed). When the robot's
+# straight path enters the lane a moving track will sweep in the next
+# yield_horizon_s, and the robot cannot be out the far side yield_gap_s before
+# the mover arrives, <ns>/speed_limit caps Nav2 so it stops yield_standoff_m
+# short of the lane instead of on the mover's line (mixed_route, 2026-12-12).
+# Released (0.0 = no limit) once the mover has passed or left the horizon.
+yield_enabled: true
+yield_horizon_s: 4.0
+yield_lookahead_m: 3.5       # lanes farther ahead than this are not acted on yet
+yield_min_cross_deg: 35.0    # a mover within this of the robot's heading isn't crossing
+yield_robot_radius_m: 0.32   # the footprint's corner reach
+yield_max_radius_m: 0.9      # lane half-width cap: a forklift's cluster is 3 m LONG
+yield_margin_m: 0.25
+yield_standoff_m: 0.15
+yield_gap_s: 1.0
+yield_accel_s: 0.5
+yield_cruise_mps: 0.5        # MPPI vx_max
+yield_decel_mps2: 0.2        # gentle on purpose: MPPI lags the cap by a few cycles
+yield_creep_mps: 0.02        # the "stop": Nav2 reads 0.0 as no limit
+yield_hold_s: 1.0            # keep the cap this long after the track drops out
 
 # Multi-mode look-ahead. A moving track also carries `modes`: where it may be
 # over the next 4 s if it carries on (stopping at a wall), stops, or turns at

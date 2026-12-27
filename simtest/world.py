@@ -37,10 +37,22 @@ a rigid body tumbling off a rack lands somewhere else every run, and a test
 needs the box in the same place at the same time. pose_at() carries `z`
 for such an actor and only for such an actor.
 
-Fixed paths, deliberately: an actor never reacts to a robot. That keeps every
+FIXED PATHS, by default: an actor never reacts to a robot. That keeps every
 run of a test the same input, and it means a robot that yields correctly can
 still be walked into — the clearance metric counts contact whoever moved.
 Design paths so a robot that stops has somewhere to be.
+
+`gives_way: true` on an actor is the exception: it stops while a robot is in
+the strip of floor just ahead of it and carries on along the same path when
+the strip is clear, as a person or a driver would. Added 2026-12-14 after the
+mixed_route, forklift and peer_crossing runs of 2026-12-12, where most contacts
+were a mover walking into a robot that had already stopped, or into the side
+of one that could not have seen it. It forgives only what is in FRONT of the
+actor: a robot that drives into an actor's side or back, or into one that is
+waiting, is still a contact. A run with such an actor is no longer the same
+input every time, so the tests that measure the robot's own yielding
+(crossing_yield's person, step_out_stop, head_on_pass, blind_corner_share)
+keep fixed paths.
 """
 from __future__ import annotations
 
@@ -245,7 +257,9 @@ def _shape(raw: dict, what: str, allowed) -> dict:
         # direction of travel, z lifts one whose origin isn't on the floor.
         out["yaw_offset_deg"] = _num(raw.get("yaw_offset_deg", 0.0), f"{what}.yaw_offset_deg",
                                      -360.0, 360.0)
-        out["z"] = _num(raw.get("z", 0.0), f"{what}.z", -1.0, 1.0)
+        # Up to 3 m: a prop stacked on others (cartons on a pallet) sits at the
+        # height of what is under it, which the sim log reports ("measures ...").
+        out["z"] = _num(raw.get("z", 0.0), f"{what}.z", -1.0, 3.0)
         # Where the model's body centre is in its OWN frame: the model is
         # moved by this (before yaw_offset) so that centre lands on the pose.
         off = raw.get("origin_offset", (0.0, 0.0))
@@ -312,7 +326,7 @@ def _validate_item(raw, what, *, actor: bool) -> dict:
         raise WorldError(f"{what}: expected a mapping")
     allowed = {"id", "shape", "size", "radius", "height", "color", "label", "preset",
                "ref", "scale", "footprint", "yaw_offset_deg", "z", "origin_offset", "fallback"}
-    allowed |= {"path", "anim"} if actor else {"pose", "collider", "style"}
+    allowed |= {"path", "anim", "gives_way"} if actor else {"pose", "collider", "style"}
     unknown = set(raw) - allowed
     if unknown:
         raise WorldError(f"{what}: unknown key(s) {sorted(unknown)}")
@@ -348,6 +362,12 @@ def _validate_item(raw, what, *, actor: bool) -> dict:
             if anim != "walk_cycle":
                 raise WorldError(f"{what}.anim: expected 'walk_cycle', got {anim!r}")
         out["anim"] = anim
+        # Waits for a robot that is in its way instead of walking into it
+        # (blocked_by, below). Off by default: see FIXED PATHS in the header.
+        gives_way = raw.get("gives_way", False)
+        if not isinstance(gives_way, bool):
+            raise WorldError(f"{what}.gives_way: expected a boolean")
+        out["gives_way"] = gives_way
     else:
         out["pose"] = _pose(raw.get("pose"), f"{what}.pose")
         collider = raw.get("collider", True)
@@ -705,6 +725,37 @@ def footprint(item: dict, x: float, y: float, yaw: float) -> tuple:
     if item["shape"] == "box":
         return geometry.rect(x, y, yaw, item["size"][0], item["size"][1])
     return geometry.rect(x, y, yaw, item["footprint"][0], item["footprint"][1])
+
+
+# How far ahead a `gives_way` actor looks: a fixed gap plus the distance it
+# covers in GIVE_WAY_TIME_S (a forklift at 2 m/s looks 2.1 m ahead, a walker
+# at 1.1 m/s about 1.4 m). Sideways, the strip is the actor's own width plus
+# the robot's corner reach (0.32 m, configs/nav2_params.yaml footprint), a
+# hand's breadth, and GIVE_WAY_SIDE_S of the actor's own speed: a robot coming
+# in from the side has to be noticed before it is in front. Without that last
+# term the mixed_route forklift (1.5 m/s) stopped with the robot 2 cm off its
+# fork tips, which the robot's depth camera cannot see (2026-12-14).
+GIVE_WAY_GAP_M, GIVE_WAY_TIME_S, GIVE_WAY_SIDE_M, GIVE_WAY_SIDE_S = 0.5, 0.8, 0.42, 0.3
+
+
+def blocked_by(actor: dict, pose: dict, robots) -> bool:
+    """Is any robot (an iterable of {x, y, ...} true poses) in the strip of
+    floor just ahead of the actor at `pose`? What a `gives_way` actor checks
+    before each step. Robots beside or behind it do not count."""
+    if "radius" in actor:
+        half_len = half_wid = actor["radius"]
+    else:
+        sx, sy = actor["size"][:2] if actor["shape"] == "box" else actor["footprint"]
+        half_len, half_wid = sx / 2.0, sy / 2.0
+    reach = half_len + GIVE_WAY_GAP_M + GIVE_WAY_TIME_S * actor["path"]["speed_mps"]
+    half_wid += GIVE_WAY_SIDE_M + GIVE_WAY_SIDE_S * actor["path"]["speed_mps"]
+    c, s = math.cos(pose["yaw"]), math.sin(pose["yaw"])
+    for r in robots:
+        dx, dy = r["x"] - pose["x"], r["y"] - pose["y"]
+        ahead, side = dx * c + dy * s, -dx * s + dy * c
+        if 0.0 < ahead <= reach and abs(side) <= half_wid:
+            return True
+    return False
 
 
 def prop_footprint(prop: dict) -> tuple:

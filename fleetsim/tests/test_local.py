@@ -129,6 +129,10 @@ def _golden_run():
     s.run()
     h, n = hashlib.sha256(), 0
     for e in s.events:
+        # `notice` (2026-12-26): one per delivered obstacle notice, recorded for the comms test
+        # GIFs. Recording only: with them left out the stream is the golden's, event for event.
+        if e["s"] == "notice":
+            continue
         h.update(json.dumps({k: v for k, v in e.items() if k not in ("wall", "wall_s", "summary")},
                             sort_keys=True).encode())
         n += 1

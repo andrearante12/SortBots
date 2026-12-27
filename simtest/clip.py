@@ -55,13 +55,18 @@ def follow_for(resolved: dict) -> str | None:
     """A test with a `clip_view:`, or a world that aims the camera (`view:`), has already
     framed what it is about. Anything else is a robot crossing the floor, so ride along."""
     world = resolved.get("world") or {}
-    return None if resolved.get("clip_view") or world.get("view") else resolved["robots"][0]
+    view = resolved.get("clip_view") or {}
+    if "chase" in view:
+        return resolved["robots"][0]
+    return None if view or world.get("view") else resolved["robots"][0]
 
 
 def capture_cmd(out_dir: Path, resolved: dict) -> str:
     cmd = f"exec python3 -m simtest.clip capture --out {shlex.quote(str(out_dir))}"
     view = resolved.get("clip_view")
-    if view:
+    if view and "chase" in view:
+        cmd += f" --chase={','.join(str(c) for c in view['chase'])}"
+    elif view:
         for key in ("eye", "target"):
             # --key=value: a coordinate list that starts with "-" is otherwise read as a flag
             cmd += f" --{key}={','.join(str(c) for c in view[key])}"
@@ -113,7 +118,7 @@ def encode(frames_dir: Path, out: Path, span: tuple[float, float] = (0.0, 1.0)) 
     return out
 
 
-def capture(out_dir: Path, follow: str | None, eye=None, target=None) -> None:
+def capture(out_dir: Path, follow: str | None, eye=None, target=None, chase=None) -> None:
     import numpy as np
     import rclpy
     from PIL import Image as PilImage
@@ -140,6 +145,8 @@ def capture(out_dir: Path, follow: str | None, eye=None, target=None) -> None:
     # sensor_data, always: a RELIABLE image subscriber kills Isaac's image writers.
     node.create_subscription(Image, "/sim/view/rgb", on_image, qos_profile_sensor_data)
     beat = {"on": True, **({"follow": follow} if follow else {})}
+    if follow:          # null = the sim's own near-overhead follow
+        beat["chase"] = list(chase) if chase else None
     if eye and target:   # a test's clip_view: a fixed camera, resent every beat
         beat.update(eye=eye, target=target)
     last_beat = 0.0
@@ -162,6 +169,7 @@ def main() -> int:
     xyz = lambda s: [float(v) for v in s.split(",")]  # noqa: E731
     c.add_argument("--eye", type=xyz)
     c.add_argument("--target", type=xyz)
+    c.add_argument("--chase", type=xyz)
     e = sub.add_parser("encode")
     e.add_argument("frames", type=Path)
     e.add_argument("out", type=Path)
@@ -169,7 +177,7 @@ def main() -> int:
                    metavar="START,END", help="keep this fraction of the run, e.g. 0,0.6")
     a = ap.parse_args()
     if a.cmd == "capture":
-        capture(a.out, a.follow, a.eye, a.target)
+        capture(a.out, a.follow, a.eye, a.target, a.chase)
     else:
         print(encode(a.frames, a.out, a.span))
     return 0
