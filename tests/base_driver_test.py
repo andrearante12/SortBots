@@ -29,10 +29,16 @@ class FakeBus:
             raise OSError("device disconnected")
         self.frames.append(dict(raw_by_id))
 
+    # The Wheels panel's registers (_diagnose): an idle, cool servo on a 12 V supply.
+    DIAG = {feetech.PRESENT_LOAD: 0, feetech.PRESENT_TEMPERATURE: 30,
+            feetech.PRESENT_CURRENT: 0, feetech.PRESENT_VOLTAGE: 120}
+
     def read(self, sid, reg, sign_bit=None, retries=2):
-        assert reg == feetech.PRESENT_SPEED and sign_bit == 15
+        assert reg == feetech.PRESENT_SPEED and sign_bit == 15 or reg in self.DIAG
         if self.read_fail:
             raise feetech.BusError(f"servo {sid}: no reply")
+        if reg in self.DIAG:
+            return self.DIAG[reg]
         return self.frames[-1][sid] if self.frames else 0
 
     def close(self):
