@@ -27,7 +27,8 @@ What the DB holds, and what it doesn't (checked 2026-11-17 on a 0.22.1 DB):
   * Links with an all-zero transform are RTAB-Map's null Transform (a "bad
     signature" node kept in the graph, weight -9). They constrain nothing and are
     skipped; a node only they connect falls out of the graph, as it does in the export.
-  * Depth is either 16-bit PNG millimetres or, with Mem/SaveDepth16Format false (the
+  * Depth is 16-bit millimetres, as PNG or (a 16UC1 input, 2026-12) RVL-compressed
+    behind a "DEPTHRVL" header (decode_rvl), or, with Mem/SaveDepth16Format false (the
     default), float32 metres bit-cast into an 8-bit 4-channel PNG. cv::imencode
     writes a 4-channel Mat as BGRA, so the float's bytes come back in B,G,R,A order:
     the other order gives depth that looks plausible pixel by pixel (the exponent
@@ -225,8 +226,84 @@ def parse_calibration(blob: bytes) -> dict:
     raise DbError(f"unrecognised calibration blob ({len(blob)} bytes)")
 
 
+def decode_rvl(blob: bytes) -> np.ndarray:
+    """RTAB-Map's "DEPTHRVL" blob -> uint16 (rows, cols), the raw 16-bit depth.
+
+    RTAB-Map stores a 16UC1 depth image this way rather than as PNG (seen first on
+    2026-12-04: real_map_lite runs without the person detector's depth filter, so raw
+    16-bit D435 depth reached RTAB-Map, where the filter had always handed it float32).
+    Layout: "DEPTHRVL", int32 cols, int32 rows, then Wilson's RVL: a stream of
+    variable-length values in 3-bit groups (4-bit nibbles, high bit = more follows),
+    packed eight to a little-endian int32 word from the top nibble down. The values
+    repeat [zero-run length, nonzero-run length, one zigzag delta per nonzero pixel],
+    with the deltas chained across runs. Vectorised: the nibble walk is numpy; only the
+    run headers are a Python loop.
+    """
+    cols, rows = struct.unpack_from("<ii", blob, 8)
+    n = cols * rows
+    words = np.frombuffer(blob, dtype="<u4", offset=16, count=(len(blob) - 16) // 4)
+    shifts = np.arange(28, -4, -4, dtype=np.uint32)
+    nib = ((words[:, None] >> shifts) & 0xF).astype(np.uint8).ravel()
+    ends = (nib & 0x8) == 0
+    group = np.concatenate(([0], np.cumsum(ends)[:-1]))
+    start = np.flatnonzero(np.concatenate(([True], ends[:-1])))
+    pos = np.arange(len(nib)) - start[group]
+    vals = np.bincount(group, weights=(nib & 0x7).astype(np.float64) * (8.0 ** pos)).astype(np.int64)
+    out = np.zeros(n, dtype=np.uint16)
+    nz_pos, deltas = [], []
+    i = p = 0
+    while p < n:
+        zeros = int(vals[i]); nonzeros = int(vals[i + 1]); i += 2
+        p += zeros
+        nz_pos.append(np.arange(p, p + nonzeros))
+        deltas.append(vals[i:i + nonzeros]); i += nonzeros
+        p += nonzeros
+    if p != n:
+        raise DbError(f"RVL depth decoded {p} pixels, expected {n}")
+    z = np.concatenate(deltas) if deltas else np.zeros(0, np.int64)
+    d = (z >> 1) ^ -(z & 1)  # zigzag back to signed
+    out[np.concatenate(nz_pos)] = (np.cumsum(d) & 0xFFFF).astype(np.uint16)
+    return out.reshape(rows, cols)
+
+
+def encode_rvl(depth: np.ndarray) -> bytes:
+    """uint16 (rows, cols) -> "DEPTHRVL" blob, the inverse of decode_rvl (tests use it)."""
+    flat = depth.astype(np.uint16).ravel().tolist()
+    nibbles: list[int] = []
+
+    def vle(v: int) -> None:
+        while True:
+            nb = v & 7
+            v >>= 3
+            nibbles.append(nb | (8 if v else 0))
+            if not v:
+                return
+
+    prev, i, n = 0, 0, len(flat)
+    while i < n:
+        z = i
+        while i < n and flat[i] == 0:
+            i += 1
+        vle(i - z)
+        j = i
+        while j < n and flat[j] != 0:
+            j += 1
+        vle(j - i)
+        for v in flat[i:j]:
+            cur = v - 0x10000 if v > 0x7FFF else v  # RTAB-Map reads the pixels as short
+            dlt = cur - prev
+            vle((dlt << 1) ^ (dlt >> 31))
+            prev = cur
+        i = j
+    nibbles += [0] * (-len(nibbles) % 8)
+    words = [int("".join(f"{x:x}" for x in nibbles[k:k + 8]), 16) for k in range(0, len(nibbles), 8)]
+    return b"DEPTHRVL" + struct.pack("<ii", depth.shape[1], depth.shape[0]) + struct.pack(f"<{len(words)}I", *words)
+
+
 def decode_depth(blob: bytes) -> np.ndarray:
     """Data.depth -> float32 metres (0 where unknown)."""
+    if blob[:8] == b"DEPTHRVL":
+        return decode_rvl(blob).astype(np.float32) * 0.001
     from PIL import Image
     im = Image.open(io.BytesIO(blob))
     a = np.asarray(im)
@@ -285,6 +362,23 @@ def connected_component(node_ids, links, seed: int) -> set[int]:
                 keep.add(m)
                 todo.append(m)
     return keep
+
+
+def largest_component(node_ids, links) -> set[int]:
+    """The biggest connected piece of the graph; the newest one on a tie.
+
+    Not simply the newest node's piece: a robot whose odometry was lost and reset leaves
+    stray nodes, and one RTAB-Map adds as it dies is often the newest. seh6040 (real,
+    2026-12-04) was 186 connected keyframes plus 115 strays, newest among them, and the
+    splat trained on one frame.
+    """
+    left, best = set(node_ids), set()
+    while left:
+        comp = connected_component(left, links, max(left))
+        if len(comp) > len(best):  # max(left) first: the newest piece wins a tie
+            best = comp
+        left -= comp
+    return best
 
 
 def _edge_residuals(Ri, ti, Rj, tj, Zinv_R, Zinv_t):
@@ -574,9 +668,15 @@ def consistency(cache: _DepthCache, candidates: dict[str, dict], pairs) -> dict:
     return out
 
 
-def graph_poses(con, log=None, source: str = "auto"):
+def graph_poses(con, log=None, source: str = "auto", realign=None):
     """(base_link poses in <rid>/map, node table, summary). `source` picks the
-    pose set (see the block comment above); `auto` measures both."""
+    pose set (see the block comment above); `auto` measures both.
+
+    `realign` (True, or a dict of splat/realign.py DEFAULTS overrides) first looks for
+    the loop closures RTAB-Map missed between passes over the same place and adds them
+    to the graph: without them a second lap sits wherever odometry drifted to, and a
+    splat holds the room twice. They are closures like any other afterwards: counted,
+    and among the pairs `auto` scores. `odometry` ignores them, as it does every closure."""
     if source not in POSE_SOURCES:
         raise DbError(f"poses {source!r}: expected one of {', '.join(POSE_SOURCES)}")
     log = log or (lambda m: None)
@@ -584,7 +684,7 @@ def graph_poses(con, log=None, source: str = "auto"):
     if not nodes:
         raise DbError("database has no nodes")
     links = [l for l in read_links(con) if l["from"] in nodes and l["to"] in nodes]
-    keep = connected_component(set(nodes), links, max(nodes))
+    keep = largest_component(set(nodes), links)
     root = min(keep)
     links = [l for l in links if l["from"] in keep and l["to"] in keep]
     n_loop = sum(1 for l in links if l["type"] != NEIGHBOR)
@@ -593,10 +693,29 @@ def graph_poses(con, log=None, source: str = "auto"):
     # Chained along neighbour links first: for one session this IS the odometry.
     odom = initial_guess(nodes, links, root, keep)
     summary = {"nodes": len(keep), "links": len(links), "loop_closures": n_loop}
-    if source == "odometry" or (source == "auto" and not n_loop):
-        summary["poses"] = "odometry" if source == "odometry" else "optimized"
+    if source == "odometry":
+        summary["poses"] = "odometry"
+        return odom, nodes, summary
+    opt = optimize_graph(odom, links, root) if n_loop else odom
+    if realign and (realign is True or realign.get("enabled", True)):
+        import realign as realign_mod      # lazy: it imports this module for the solver
+        rcfg = None if realign is True else realign
+        if n_loop and {**realign_mod.DEFAULTS, **(rcfg or {})}["prune_rtabmap"]:
+            # RTAB-Map's false closures out first: realign's own search starts from these poses
+            opt, links, pruned = realign_mod.prune_rtabmap_closures(opt, links, root, rcfg, log)
+            if pruned:
+                n_loop -= len(pruned)
+                summary.update({"links": len(links), "loop_closures": n_loop,
+                                "rtabmap_closures_dropped": len(pruned)})
+        opt, added, rsum = realign_mod.realign(con, opt, nodes, links, root, rcfg, log)
+        summary["realign"] = rsum
+        if added:
+            links = links + added
+            n_loop += len(added)
+            summary["links"], summary["loop_closures"] = len(links), n_loop
+    if source == "auto" and not n_loop:
+        summary["poses"] = "optimized"
         return odom, nodes, summary     # no closure: the optimum IS the chain
-    opt = optimize_graph(odom, links, root)
     if source == "optimized":
         summary["poses"] = "optimized"
         return opt, nodes, summary
@@ -619,7 +738,8 @@ def graph_poses(con, log=None, source: str = "auto"):
 # Export
 # --------------------------------------------------------------------------
 
-def export(db: Path, out_dir: Path, prefix: str, log=print, poses_source: str = "auto") -> dict:
+def export(db: Path, out_dir: Path, prefix: str, log=print, poses_source: str = "auto",
+           realign=None) -> dict:
     """The rtabmap-export layout splat/dataset.py reads. Returns a small summary."""
     from PIL import Image
 
@@ -629,7 +749,7 @@ def export(db: Path, out_dir: Path, prefix: str, log=print, poses_source: str = 
         d.mkdir(parents=True, exist_ok=True)
     con = connect(db)
     try:
-        poses, nodes, summary = graph_poses(con, log=log, source=poses_source)
+        poses, nodes, summary = graph_poses(con, log=log, source=poses_source, realign=realign)
         lines = ["#timestamp x y z qx qy qz qw id"]
         cloud_xyz, cloud_rgb, chunk_n = [], [], 0
         n_frames = n_depth = 0

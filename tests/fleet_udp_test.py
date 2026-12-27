@@ -110,6 +110,20 @@ def test_late_status_is_dropped_and_a_restart_accepted():
     assert gw.packet(restarted.local(fu.STATUS_TOPIC, status("robot_0"), 0)[0][1], R0, 0)[0]
 
 
+def test_a_quick_restart_is_accepted_and_the_old_run_is_not():
+    # Within 64 statuses (~13 s) of its start: seq alone read the new run as
+    # late packets and dropped its Status until it passed the old seq.
+    gw = fu.Relay("gateway", [R0])
+    r0 = fu.Relay("robot_0", [GW], stream=1)
+    old = [r0.local(fu.STATUS_TOPIC, status("robot_0", x), 0)[0][1] for x in range(10)]
+    for pkt in old[:9]:
+        gw.packet(pkt, R0, 0)
+    restarted = fu.Relay("robot_0", [GW], stream=2)
+    assert gw.packet(restarted.local(fu.STATUS_TOPIC, status("robot_0"), 1)[0][1], R0, 1)[0]
+    assert gw.packet(old[9], R0, 1)[0] == []    # the old run's late packet
+    assert gw.stats["stale"] == 1
+
+
 # ---- tasks / intent: reliable, in order -----------------------------------
 
 def test_tasks_only_ours_go_out_and_arrive_once():
@@ -268,7 +282,7 @@ def test_topics_not_listed_are_neither_sent_nor_published():
 def test_foreign_garbage_and_unknown_senders_are_rejected():
     b = fu.Relay("gateway", [R0])
     r0 = fu.Relay("robot_0", [GW])
-    for pkt in (b"", b"\x00" * 20, fu.STATUS_H.pack(fu.MAGIC, fu.VERSION, fu.STATUS, 0) + b"not json"):
+    for pkt in (b"", b"\x00" * 20, fu.STATUS_H.pack(fu.MAGIC, fu.VERSION, fu.STATUS, 0, 0) + b"not json"):
         assert b.packet(pkt, R0, 0) == ([], [])
     good = r0.local(fu.STATUS_TOPIC, status("robot_0"), 0)[0][1]
     assert b.packet(good, ("192.168.1.5", 7450), 0) == ([], [])   # campus Wi-Fi, say

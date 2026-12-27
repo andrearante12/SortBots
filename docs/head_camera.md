@@ -207,6 +207,33 @@ above the table. It helps only when all touches share one surface; raised sample
 - **Synthetic checks** (`tests/head_cam_test.py`): 22 touches with 1.5 mm noise fit at about
   2 mm RMS; offsets of 20 / -15 / 10 deg come back within half a degree.
 
+## Stage 3b: the off-axis effector
+
+The end effector of 2026-12-08 (`Updated_Arm_end.3mf`: horn disc, riser, a plate 25-30 mm
+out) bolts the magnet on 66 mm off the wrist roll axis, face out. The kinematics used to put
+the magnet face straight down the roll axis, where wrist roll moved nothing and so stayed
+locked. Now the face is `(r cos a, r sin a, -length)` in the flange frame, so roll swings it
+round, and the pad has roll buttons (`roll ⟲`/`roll ⟳`, keys `,` `.`). The angle `a`
+depends on which of the horn's 4 holes the part went on, so it's measured, not assumed:
+
+1. Operator view, the robot's Manip pad, `⋯` > Calibration samples: **Look** with the arm
+   clear of a package marker, then put the magnet flat on its circle and **Touch**. Take
+   3-6, a few at different wrist rolls.
+2. On the robot (host lerobot env):
+
+```bash
+scripts/arm.sh head handeye tool --since 2026-12-08            # samples from then on only
+scripts/arm.sh head handeye tool --since 2026-12-08T14:30 --drop 2
+scripts/calibration.sh save                                    # then commit configs/calibration
+```
+
+It holds the head camera model and the CAD radius (66 mm; `--fit-radius` fits it too), fits
+the angle and the face's length down the axis, and writes `so_follower/sortbots_tool.json`
+plus the camera model's magnet length (which is what the pick reads). Restart `arm_driver` /
+the robot stack to load it. With no `sortbots_tool.json` the model is the old on-axis magnet,
+66 mm off where the face really is. `--since` is required because the older samples in
+`handeye_samples.json` were taken with the on-axis magnet. Tests: `tests/tool_offset_test.py`.
+
 ## Stage 4: check
 
 ```bash
@@ -366,6 +393,53 @@ Side-face flat poses (`r` with the magnet held flat on a side) are stored with `
 "side"`. Their mean is the side pitch until `--side-pitch-deg` is given. Side-face touch
 samples are taken with the same LOOK/TOUCH buttons. They also let `solve` fit the magnet
 length, which magnet-down touches alone cannot separate from the camera height.
+
+### Setting it down on a table (Unload, Drop)
+
+There are no markers at a drop station. Unload (and a Drop task, below) looks at the table with
+the head camera first, with the arm at rest and the package still in the body, and chooses a
+free spot on it (`scripts/surface_spot.py`, numpy only):
+
+1. The depth frame (median of 3) goes into the arm's frame through the head model. Points more
+   than 60 cm from where it looked are dropped, as are the floor and the robot's own body.
+2. The height most points agree on, then a RANSAC plane through the points near it. A plane more
+   than 10 deg off level is refused.
+3. The largest connected patch of plane cells (2 cm) is the table. Cells with points more than
+   1.5 cm above the plane are taken.
+4. Free cells are at least `radius_m` + 2 cm from anything on the table, and `radius_m` + 3 cm
+   from the edge or from anything the camera didn't see as plane (the shadow behind a box).
+   `radius_m` (8 cm) is the held package's footprint round the magnet point.
+5. Of the free cells, those in the arm's flat-down band at that height are tried, nearest the
+   wanted point first (default: the middle of them). A spot counts only if the magnet reaches
+   straight down to the shortest package's height there.
+
+No box heights are known, so the touch-down is by contact. The magnet comes in over the
+tallest package (`place_max_pkg_m`, 12 cm, + 4 cm) and lowers at 2 cm/s with the press joints
+soft. It lets go when the arm lags its goal by 6 mm (the box sat down), the same test
+`place_hover` uses, or at the shortest package's height (`place_min_pkg_m`, 3 cm) above the
+plane. The STS3215 load and position-error readings were not measured for this: the lag test is
+the one already used live.
+
+It refuses, with the package left in the body, when the plane isn't level, nothing is free, or
+the free part is out of reach (too low, a chair seat, or too far). With no table seen at all,
+Unload falls back to the taught table pose; a Drop never does. `unload_target: table_q` brings
+back the old taught pose.
+
+`place_marker_up` (M2) turns the wrist roll at the place so the box's top marker ends up with
+its top edge `away` from the arm (it reads upright from the robot, or the aisle it stands in),
+`toward` it, or at a heading in degrees. The marker's direction is read at the lock and carried
+in the flange's frame. It is off on the robot until tried there.
+
+A Drop gives the survey a surface class (`table`): the segmenter's mask of it picks the plane
+(`/robot_0/surface_query`, answered by `nodes/dynamic_segment.py` on
+`/robot_0/surface_query/result`, the mask on `/robot_0/camera/surface_seg`), but only the mask's points on the plane count, because the masks include the legs and
+bleed at the edges. With no mask (the segmenter off, or nothing detected), it uses the depth
+alone and says so. From depth alone, a table packed solid with boxes of one height reads as a
+table at the boxes' tops: the mask is the fix for that.
+
+With the 38.1 mm magnet the arm reaches a table 14 cm under its base only down to ~7 cm
+over it (offline model, 2026-11-29): a box shorter than that falls the difference, and the
+status says so.
 
 ## Diagnostics
 

@@ -78,6 +78,12 @@ arguments.
 - **Grid.** The test runs on a 10 cm grid.
 - **No "newer wins".** An OctoMap has no per-voxel time.
 
+## Offline: out of the splat too
+
+The same detector and SAM run over a saved map's keyframes on the workstation
+(`splat/movers.py`, `mask.enabled` in `configs/splat.yaml`), where chairs are masked as
+well. See `docs/real-robot.md`, "Masking what moves".
+
 ## Models (`scripts/dynamic_seg_models.sh`)
 
 The weights are not committed, because `models/` is gitignored and an

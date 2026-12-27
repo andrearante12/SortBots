@@ -23,3 +23,7 @@ pyyaml
 # splat/rtabmap_db.py's pose-graph solve: sparse, so a 1,000-keyframe map
 # doesn't need a dense 6000x6000 system.
 scipy
+# splat/movers.py (configs/splat.yaml mask.enabled): the robot's detector + SAM
+# (nodes/dynamic_segment.py) on the keyframes. CPU is enough for a few hundred frames.
+onnxruntime
+opencv-python-headless

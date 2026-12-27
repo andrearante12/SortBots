@@ -49,6 +49,9 @@ platform:=real`. Runbook: `docs/real-robot.md`.
   after recalibrating. On the Jetson the Robot view runs on the host (miniforge's
   lerobot env) with the ROS console stopped, reached by SSH tunnel
   (`docs/real-robot.md`).
+- `scripts/jetson.sh record start|stop` (or the launch form's **record bag** on a real run)
+  writes a full recording: raw RGB-D, every topic, parameters/QoS, system load, host specs.
+  `scripts/recording.py info|export|replay` uses it offline (`docs/recording.md`).
 - A package task (nav → pick into the basket → nav → Unload) is task_manager with
   `--platform real` talking to `arm_driver` (`pick_request` with a `task_id` is
   answered on `/pick_result`), with a head-down zone survey at each stage pose
@@ -72,8 +75,9 @@ This is **not a colcon workspace** — there is no `src/`, no `package.xml`, no
 | `hardware/` | the real magnet end effector's CAD (`magnet_effector/`, CadQuery in its own `hardware/.venv`, never the sim/ROS/lerobot envs); `params.py` is the source of truth for the TCP offset `simtest/magnet.py` uses |
 | pick and place | `nodes/{package_detector,package_vision,box_geometry,magnet_pick,pick_planner,arm_kin}.py`: camera → plate pose → dock → IK, numpy only (no torch in the stack). The `pick_*` tests, `--perception oracle`, the envelope numbers and what is not yet verified live: `docs/manipulation.md` |
 | `maps/` | saved map library — named, committed snapshots of explored maps |
-| `splat/` | optional Gaussian-splat reconstruction of saved maps; runs on the WORKSTATION in its own env (conda `splat`, or a uv venv where there is no conda; `scripts/install_splat.sh`), never on the Jetson; no ROS needed (`splat/rtabmap_db.py`). Shown in the operator view's 3D cloud → Splat (`scripts/splat.sh`, `docs/real-robot.md`) |
+| `splat/` | optional Gaussian-splat reconstruction of saved maps; runs on the WORKSTATION in its own env (conda `splat`, or a uv venv where there is no conda; `scripts/install_splat.sh`), never on the Jetson; no ROS needed (`splat/rtabmap_db.py`). Built with `scripts/splat.sh`; the operator view draws one only as the Reconstruction's optional Splat look (2026-12-12, `docs/real-robot.md`). The same worker builds the clean voxel model + flat surfaces behind 3D cloud → Reconstruction (`splat/dropmodel.py`, a `kind: "drop"` job, no GPU; called Drop point before) |
 | `commsim/` | fleet comms simulation (mesh, Zenoh, task auction), system python3 only; `core/protocol.py` is the allocator `nodes/fleet_tasks.py` runs, `viz/demo.py` the model behind the operator's Comms overlay (`docs/commsim.md`) |
+| `fleetsim/` | headless many-robot sim, system python3 only: each robot plans on its OWN map, shares map patches and runs the real `FleetTasks` auction over an ideal or radio network; scored by simtest's metrics; replayed in the operator view's Tests tab (`fleetsim/replay.py`, `webui/operator_replay.js`) (`docs/fleetsim.md`) |
 | `docs/` | the project docs, one page per topic; `README.md` indexes them |
 
 No custom `.msg`/`.srv`: inter-node protocol is `std_msgs/String` carrying JSON.
@@ -141,13 +145,28 @@ beside it: commsim's live demo became the Comms overlay (2026-10-23).
 
 ## Testing
 
-Prefer offline. Seconds, no GPU, no display, no ROS:
+Prefer offline: no GPU, no display, no ROS.
+
+**After a change, run only the tests that cover it.** The full pytest suite is
+~2000 tests and minutes of wall clock (6-10 min in CI); CI runs all of it on
+every PR, so running it locally too buys nothing. `scripts/test_changed.py`
+picks the test files that mention what you changed (vs `origin/main`, plus
+uncommitted files) and runs those:
 
 ```bash
-node webui/tests/operator_test.mjs    # operator view, fake ROSLIB (no fixture needed)
+scripts/test_changed.py                 # the tests for what this branch changed
+scripts/test_changed.py nodes/explorer.py --list   # which tests cover a file
+/usr/bin/python3 -m pytest tests/explorer_test.py -k stop   # one file / one test
+make test                               # the whole suite, only when asked or a shared helper changed
+```
+
+Other offline checks, seconds each:
+
+```bash
 python3 webui/session.py --list       # scenario validation
-python3 -m pytest tests/              # pure-python node logic (system python3 — see below)
 scripts/simtest.py validate           # scored test cases (configs/tests/) resolve
+python3 -m fleetsim run delivery_smoke  # headless fleet sim (docs/fleetsim.md)
+node webui/tests/operator_test.mjs    # operator view, fake ROSLIB — the user runs this one
 ```
 
 Scored live tests — a world of props and scripted movers
@@ -158,6 +177,24 @@ recorded events without a sim. See `docs/testing.md`.
 `tests/*_test.py` needs the SYSTEM python3 (`/usr/bin/python3 -m pytest`), not
 conda's — conda's base env doesn't have pytest, and this is the same
 PATH-ordering gotcha as the rclpy one above, just for a different package.
+
+### CI is yours to fix
+
+`main` requires the `offline` check (`make ci`) to pass before a PR merges.
+A red check on your PR is your job, even when the failing test looks
+unrelated to your change: until it's fixed, nobody's PR can merge.
+
+```bash
+scripts/ci_failures.sh        # latest run on this branch: failing test ids + first traceback + rerun line
+scripts/ci_failures.sh 86     # latest run of PR #86
+```
+
+(`gh run view --log-failed` shows only the step list for this repo, not the
+test names; use the script.) Rerun the failing ids locally, fix, push, and check
+again: a PR isn't done until its check is green. If the same test also fails on
+`main`, main is broken: fix it in its own PR first and say so, rather than
+calling it unrelated. A test that fails only sometimes is a bug in the test
+(wall-clock ids, ordering, timing), so fix it rather than rerunning until it passes.
 
 Never point a browser at a live sim to test the dashboard — record a bag, build
 a fixture, replay it offline.

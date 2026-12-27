@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from convert import SH_C0, ply_to_splat, to_ply_record, write_ply, write_splat  # noqa: E402
 from dataset import read_ply_vertices  # noqa: E402
+import movers  # noqa: E402
 
 CONFIG = HERE.parent / "configs" / "splat.yaml"
 
@@ -69,6 +70,7 @@ class Keyframes:
         frames = meta["frames"]
         scale = float(meta.get("depth_unit_scale_factor", 0.001))
         rgbs, depths, Ks, c2ws = [], [], [], []
+        masks, any_mask = [], False
         for f in frames:
             img = Image.open(root / f["file_path"]).convert("RGB")
             w, h = img.size[0] // downscale, img.size[1] // downscale
@@ -84,6 +86,12 @@ class Keyframes:
                 d = np.where((d >= depth_min) & (d <= depth_max), d, 0.0)
             else:
                 d = np.zeros((h, w), np.float32)
+            # What moves (splat/movers.py): no depth here, and no colour loss (unmasked()).
+            m = movers.load(root, f, (w, h))
+            if m is not None:
+                d = np.where(m, 0.0, d)
+                any_mask = True
+            masks.append(torch.from_numpy(~m if m is not None else np.ones((h, w), bool)))
             depths.append(torch.from_numpy(d.astype(np.float16)))
             sx, sy = w / f["w"], h / f["h"]
             Ks.append([[f["fl_x"] * sx, 0, f["cx"] * sx],
@@ -93,6 +101,7 @@ class Keyframes:
         self.w, self.h = w, h
         self.rgb = torch.stack(rgbs).to(device)                   # N,H,W,3 u8
         self.depth = torch.stack(depths).to(device)               # N,H,W  f16
+        self.keep = torch.stack(masks).to(device) if any_mask else None   # N,H,W bool, None: no masks
         self.K = torch.tensor(Ks, dtype=torch.float32, device=device)
         c2w = torch.tensor(c2ws, dtype=torch.float32, device=device)
         self.viewmat = torch.linalg.inv(c2w)                      # OpenCV w2c
@@ -101,10 +110,56 @@ class Keyframes:
     def __len__(self):
         return len(self.rgb)
 
+    def unmasked(self, i: int, gt: torch.Tensor, rgb: torch.Tensor) -> torch.Tensor:
+        """Keyframe i's target (1,H,W,3) with the render's own pixels where it is masked:
+        L1 is zero there and SSIM sees no edge, so nothing is trained to paint the chair,
+        and nothing is trained to paint a hole in its place either."""
+        if self.keep is None:
+            return gt
+        return torch.where(self.keep[i][None, ..., None], gt, rgb.detach())
+
     def scene_scale(self) -> float:
         # gsplat's convention: 1.1 x the max camera distance from their centroid.
         c = self.centers
         return float((c - c.mean(0)).norm(dim=1).max()) * 1.1
+
+
+class PoseDelta(torch.nn.Module):
+    """A small correction per keyframe, in its own camera frame, trained with the splat.
+
+    The poses come from a pose graph: good to a few centimetres, and after
+    splat/realign.py has pulled two laps together, 5-7 cm between them (seh6040_4,
+    2026-12-06). To the trainer that is the same table edge in two places, and it
+    paints both, faintly: the smear around every object seen on both laps. The
+    photometric and depth losses know where each camera really was; this lets them say
+    so. gsplat's rasterizer is differentiable in the view matrix.
+    """
+
+    def __init__(self, n: int, device):
+        super().__init__()
+        self.t = torch.nn.Parameter(torch.zeros(n, 3, device=device))    # m
+        self.r = torch.nn.Parameter(torch.zeros(n, 3, device=device))    # axis-angle, rad
+
+    def delta(self, i: int) -> torch.Tensor:
+        """4x4 D with c2w' = c2w @ D."""
+        r = self.r[i]
+        z = torch.zeros((), device=r.device)
+        skew = torch.stack([torch.stack([z, -r[2], r[1]]),
+                            torch.stack([r[2], z, -r[0]]),
+                            torch.stack([-r[1], r[0], z])])
+        D = torch.eye(4, device=r.device)
+        D = D.clone()
+        D[:3, :3] = torch.linalg.matrix_exp(skew)
+        D[:3, 3] = self.t[i]
+        return D
+
+    def viewmat(self, viewmat: torch.Tensor, i: int) -> torch.Tensor:
+        """The corrected world-to-camera matrix, 1x4x4."""
+        return (torch.linalg.inv(self.delta(i)) @ viewmat)[None]
+
+    @torch.no_grad()
+    def c2w(self, viewmats: torch.Tensor) -> torch.Tensor:
+        return torch.stack([torch.linalg.inv(viewmats[i]) @ self.delta(i) for i in range(len(viewmats))])
 
 
 # --------------------------------------------------------------------------
@@ -202,6 +257,37 @@ def export(params, out_dir: Path, *, final: bool) -> int:
     return len(splat)
 
 
+def never_seen(unmasked: torch.Tensor, total: torch.Tensor, min_px: float, min_frac: float) -> torch.Tensor:
+    """Which gaussians no unmasked pixel ever asked for. unmasked / total: each one's blending
+    weight summed over the unmasked pixels / over all pixels of every keyframe (seen_weight).
+    One that is drawn but (almost) only where keyframes are masked was never trained: it is
+    whatever the init cloud or a densification left where a chair stood, in any colour.
+    One that is drawn nowhere at all is not this rule's business (total 0: kept)."""
+    return (total > min_px) & ((unmasked < min_px) | (unmasked < min_frac * total))
+
+
+def seen_weight(params, kf: "Keyframes", viewmat_of) -> tuple[torch.Tensor, torch.Tensor]:
+    """(unmasked, total) blending weight per gaussian, in pixels, over all keyframes.
+    Rendered with a colour per gaussian that has a gradient: d(sum of a channel)/d(colour)
+    is exactly that gaussian's weight in the picture, occlusion included."""
+    from gsplat import rasterization   # here, as in train(): the import needs the GPU build
+
+    n = len(params["means"])
+    unmasked = torch.zeros(n, device=params["means"].device)
+    total = torch.zeros_like(unmasked)
+    fixed = {"means": params["means"].detach(), "quats": params["quats"].detach(),
+             "scales": torch.exp(params["scales"].detach()),
+             "opacities": torch.sigmoid(params["opacities"].detach())}
+    for i in range(len(kf)):
+        c = torch.zeros(n, 3, device=unmasked.device, requires_grad=True)
+        out, _, _ = rasterization(colors=c, viewmats=viewmat_of(i), Ks=kf.K[i:i + 1],
+                                  width=kf.w, height=kf.h, packed=False, **fixed)
+        (out[0, ..., 0] * kf.keep[i]).sum().add(out[0, ..., 1].sum()).backward()
+        unmasked += c.grad[:, 0]
+        total += c.grad[:, 1]
+    return unmasked, total
+
+
 def write_progress(out_dir: Path, data: dict) -> None:
     tmp = out_dir / ".progress.json.tmp"
     tmp.write_text(json.dumps(data))
@@ -227,6 +313,15 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
     iters = int(cfg["iters"])
     # Mean position LR decays 100x over the run, as in the 3DGS paper.
     sched = torch.optim.lr_scheduler.ExponentialLR(optimizers["means"], gamma=0.01 ** (1.0 / iters))
+
+    pose = pose_opt = pose_sched = None
+    if cfg.get("pose_opt", False):
+        pose = PoseDelta(len(kf), device)
+        pose_opt = torch.optim.Adam(pose.parameters(), lr=float(cfg.get("pose_lr", 5e-5)))
+        pose_sched = torch.optim.lr_scheduler.ExponentialLR(pose_opt, gamma=0.01 ** (1.0 / iters))
+    # Not before the scene has a shape to register against: on the first steps the
+    # gradient w.r.t. a pose is noise from a cloud of grey blobs.
+    pose_start = int(cfg.get("pose_start_iter", 1000))
 
     strategy = DefaultStrategy(refine_stop_iter=int(iters * 0.5), verbose=False)
     strategy.check_sanity(params, optimizers)
@@ -255,11 +350,14 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
             means=params["means"], quats=params["quats"],
             scales=torch.exp(params["scales"]), opacities=torch.sigmoid(params["opacities"]),
             colors=params["sh0"], sh_degree=0,
-            viewmats=kf.viewmat[i:i + 1], Ks=kf.K[i:i + 1], width=kf.w, height=kf.h,
+            viewmats=(pose.viewmat(kf.viewmat[i], i) if pose is not None and step >= pose_start
+                      else kf.viewmat[i:i + 1]),
+            Ks=kf.K[i:i + 1], width=kf.w, height=kf.h,
             render_mode="RGB+ED", packed=False,
         )
         rgb = renders[..., :3].clamp(0, 1)
         depth = renders[..., 3]
+        gt = kf.unmasked(i, gt, rgb)
 
         strategy.step_pre_backward(params, optimizers, state, step, info)
         l1 = (rgb - gt).abs().mean()
@@ -281,6 +379,10 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
             opt.step()
             opt.zero_grad(set_to_none=True)
         sched.step()
+        if pose_opt is not None:
+            pose_opt.step()
+            pose_opt.zero_grad(set_to_none=True)
+            pose_sched.step()
         strategy.step_post_backward(params, optimizers, state, step, info, packed=False)
         # Densification would happily grow past the card; freeze it at the cap.
         if len(params["means"]) >= max_g and strategy.refine_stop_iter > step:
@@ -308,10 +410,43 @@ def train(dataset_dir: Path, out_dir: Path, cfg: dict) -> dict:
             n = export(params, out_dir, final=False)
             print(f"snapshot at step {step}: {n} gaussians", flush=True)
 
+    dropped = None
+    if kf.keep is not None and cfg.get("mask_prune", True):
+        # Masked keyframes (splat/movers.py): take out what only ever showed where they
+        # are masked. On seh6040_4 that was loose blobs on the floor where chairs had
+        # stood, in white, pink and red (2026-12-07).
+        vm = (lambda i: pose.viewmat(kf.viewmat[i], i).detach()) if pose is not None \
+            else (lambda i: kf.viewmat[i:i + 1])
+        try:
+            unmasked, total = seen_weight(params, kf, vm)
+            gone = never_seen(unmasked, total, float(cfg.get("mask_min_px", 4.0)),
+                              float(cfg.get("mask_min_frac", 0.05)))
+            dropped = int(gone.sum())
+            params = {k: v.detach()[~gone] for k, v in params.items()}
+            print(f"masks: {dropped} gaussians only ever seen where keyframes are masked, removed", flush=True)
+        except RuntimeError as e:
+            # Fifteen minutes of training are not thrown away for the tidy-up after them.
+            print(f"masks: prune failed ({e}); exporting as trained", flush=True)
     n = export(params, out_dir, final=True)
+    moved = None
+    if pose is not None:
+        # What the cameras turned out to be, for whatever trains on this model next
+        # (splat/refine.py): with the dataset's poses it would be fitting the smear back.
+        c2w = pose.c2w(kf.viewmat)
+        (out_dir / "keyframe_poses.json").write_text(json.dumps(c2w.cpu().numpy().round(7).tolist()))
+        t = pose.t.detach().norm(dim=1)
+        r = torch.rad2deg(pose.r.detach().norm(dim=1))
+        moved = {"median_cm": round(float(t.median()) * 100, 2), "max_cm": round(float(t.max()) * 100, 2),
+                 "median_deg": round(float(r.median()), 3), "max_deg": round(float(r.max()), 3)}
+        print(f"pose correction: median {moved['median_cm']} cm / {moved['median_deg']} deg, "
+              f"max {moved['max_cm']} cm / {moved['max_deg']} deg", flush=True)
     result = {"step": step + 1, "iters": iters, "gaussians": n,
               "psnr": round(psnr_ema or 0, 2), "elapsed_s": round(time.monotonic() - t0, 1),
               "stopped": _stop}
+    if moved:
+        result["pose_correction"] = moved
+    if dropped is not None:
+        result["mask_pruned"] = dropped
     write_progress(out_dir, {**result, "loss": round(loss_ema or 0, 5), "eta_s": 0})
     print(f"done: {n} gaussians, psnr {result['psnr']}", flush=True)
     return result
