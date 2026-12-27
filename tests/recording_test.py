@@ -297,3 +297,79 @@ def test_map_db_is_never_read_while_rtabmap_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(rec.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1))
     monkeypatch.setattr(rec, "backup_sqlite", lambda src, dst, t: "ok")   # rtabmap down
     assert rec.copy_map_db(db, tmp_path / "o2.db", "robot_0", 10) == "ok"
+
+
+def _rows():
+    def row(t, procs, cores=(50.0, 100.0)):
+        return {"t": t, "load": ["9.5", "9", "8"], "procs": procs,
+                "cpu": {"cpu": sum(cores) / len(cores), **{f"cpu{i}": c for i, c in enumerate(cores)}}}
+    ctl = lambda cpu, pid=10: {"pid": pid, "name": "controller_server", "cpu": cpu, "rss_mb": 1.0}
+    slam = {"pid": 20, "name": "rtabmap", "cpu": 90.0, "rss_mb": 1.0}
+    return [
+        {"t": 100.0, "load": ["9", "9", "8"], "procs": [], "cpu": {}},   # the first sample: no interval yet
+        row(101.0, [ctl(40.0), slam]),
+        row(102.0, [ctl(20.0), ctl(10.0, pid=11), slam]),               # two with one name add up
+        row(103.0, [slam]),                                             # unlisted counts as 0
+    ]
+
+
+def test_load_summary_means_per_name_and_totals_the_nav_path(tmp_path):
+    (tmp_path / "system.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in _rows()) + '\n{"t": 104.0, "cpu": {"cp')   # cut short
+    rows = rec.read_system(tmp_path)
+    assert [r["t"] for r in rows] == [101.0, 102.0, 103.0]
+    s = rec.load_summary(rows)
+    assert s["samples"] == 3 and s["n_cores"] == 2 and s["cores_busy"] == 1.5 and s["load1"] == 9.5
+    assert s["procs"]["controller_server"] == {"mean": pytest.approx(70 / 3, abs=0.05), "peak": 40.0}
+    assert s["procs"]["rtabmap"]["mean"] == 90.0
+    assert s["nav_path"] == s["procs"]["controller_server"]["mean"]     # SLAM is not navigation
+    assert rec.load_summary(rows, start_s=1.0)["samples"] == 2
+    assert rec.load_summary(rows, end_s=1.0)["procs"]["controller_server"]["mean"] == 35.0
+    assert rec.load_summary([])["samples"] == 0
+
+
+def test_missed_rates_counts_inside_the_window():
+    log = (
+        "[controller_server-7] [WARN] [1733580001.500000000] [robot_0.controller_server]: "
+        "Control loop missed its desired rate of 10.0000 Hz. Current loop rate is 6.1 Hz.\n"
+        "[controller_server-7] [WARN] [1733580002.500000000] [robot_0.controller_server]: "
+        "Control loop missed its desired rate of 10.0000 Hz. Current loop rate is 7.0 Hz.\n"
+        "[planner_server-8] [WARN] [1733580002.600000000] [robot_0.global_costmap.global_costmap]: "
+        "Map update loop missed its desired rate of 2.0000Hz... the loop actually took 0.9 seconds\n"
+        "[controller_server-7] [INFO] [1733580002.700000000] [robot_0.controller_server]: Reached the goal!\n"
+    )
+    assert rec.missed_rates(log) == {"robot_0.controller_server": 2,
+                                     "robot_0.global_costmap.global_costmap": 1}
+    assert rec.missed_rates(log, 1733580002.0, 1733580003.0)["robot_0.controller_server"] == 1
+    assert rec.missed_rates(log, 1733590000.0) == {}
+
+
+def test_load_prints_one_recording_and_compares_two(tmp_path, capsys):
+    for name, scale in (("before", 1.0), ("after", 0.5)):
+        d = tmp_path / name
+        d.mkdir()
+        rows = _rows()
+        for r in rows:
+            for p in r["procs"]:
+                if p["name"] == "controller_server":
+                    p["cpu"] *= scale
+        (d / "system.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        (d / "manifest.json").write_text(json.dumps({"name": name, "git": {"describe": "abc", "branch": "b"}}))
+    assert rec.main(["load", str(tmp_path / "before")]) == 0
+    out = capsys.readouterr().out
+    assert "before  2 s, 3 samples  git abc on b" in out and "*controller_server" in out
+    assert "no bringup.log" in out
+    assert rec.main(["load", str(tmp_path / "before"), str(tmp_path / "after"),
+                     "--json", str(tmp_path / "cmp.json")]) == 0
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if "controller_server" in ln)
+    a, b, d = (float(v) for v in line.split()[-3:])
+    assert (a, b) == (23.3, 11.7) and d == pytest.approx(b - a)
+    assert len(json.loads((tmp_path / "cmp.json").read_text())) == 2
+    assert rec.main(["load", str(tmp_path)]) == 2      # no system.jsonl there
+
+
+def test_the_nav_path_is_always_sampled():
+    """`load` can only total what every sample lists: each nav process must be in WATCH."""
+    for name in rec.NAV_PATH:
+        assert any(w in name for w in rec.WATCH), name

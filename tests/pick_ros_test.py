@@ -228,3 +228,105 @@ def test_magnet_io_asks_the_board():
     io = pr.MagnetIO(m)
     io.on(30); io.rearm(); io.off()
     assert io.status() == "ON" and asked == ["on", "on", "off", "status"]
+
+
+# ---- the Drop pin and the segmenter's surface query -------------------------------------------
+def _hc():
+    sys.path.insert(0, str(REPO / "scripts"))
+    import head_cam
+    return head_cam.HeadCam.load(REPO / "configs/calibration/robots/sortbots_head/sortbots_head_camera.json")
+
+
+def test_the_arm_in_the_map_doesnt_depend_on_where_the_head_is():
+    # TF's map -> camera_link is made from the live head mount (ad.live_mount); composed back
+    # through the head model, the arm's frame in the map is the same at any head angle
+    hc = _hc()
+    # the arm's frame on base_link, level, where the arm sits (arm_board.yaml arm_xy_m); the
+    # mount measured at the nav pose is then that through the head model at the nav pose
+    nav = {"head_pan": 0.0, "head_tilt": 32.0}
+    T_base_arm = np.eye(4)
+    T_base_arm[:3, 3] = (0.005, -0.146, 0.81)
+    L = np.eye(4)
+    L[:3, :3] = ad.LINK_FROM_OPTICAL
+    mount = T_base_arm @ hc.matrix(nav["head_pan"], nav["head_tilt"]) @ np.linalg.inv(L)
+    yaw = math.radians(30)
+    T_map_base = np.eye(4)
+    T_map_base[:2, :2] = [[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]]
+    T_map_base[:3, 3] = (2.0, -1.0, 0.0)
+    got = []
+    for pan, tilt in ((0.0, 32.0), (72.0, 79.0), (-30.0, 50.0)):
+        T_link = T_map_base @ ad.live_mount(mount, hc, nav, {"head_pan": pan, "head_tilt": tilt})
+        got.append(pr.arm_in_map(T_link, hc, pan, tilt))
+    assert np.allclose(got[0], got[1], atol=1e-9) and np.allclose(got[0], got[2], atol=1e-9)
+    assert np.allclose(got[0], T_map_base @ T_base_arm, atol=1e-9)
+    assert np.allclose(pr.LINK_FROM_OPTICAL, ad.LINK_FROM_OPTICAL)
+    # a pin straight back out to the map lands on itself, at the table height asked for
+    p = pr.pin_in_arm(got[0], (2.3, -0.8), -0.14)
+    back = got[0] @ np.append(p, 1.0)
+    assert np.allclose(back[:2], (2.3, -0.8), atol=1e-9) and p[2] == -0.14
+
+
+def test_tf_matrix_reads_a_transform():
+    q = types.SimpleNamespace(x=0.0, y=0.0, z=math.sin(0.25), w=math.cos(0.25))
+    tf = types.SimpleNamespace(transform=types.SimpleNamespace(
+        rotation=q, translation=types.SimpleNamespace(x=1.0, y=2.0, z=3.0)))
+    T = pr.tf_matrix(tf)
+    assert np.allclose(T[:3, 3], (1, 2, 3)) and abs(math.atan2(T[1, 0], T[0, 0]) - 0.5) < 1e-9
+
+
+class _QClock:
+    def __init__(self, on_sleep):
+        self.t, self.on_sleep = 0.0, on_sleep
+
+    def monotonic(self):
+        return self.t
+
+    def time(self):
+        return 1.8e9 + self.t
+
+    def sleep(self, dt):
+        self.t += dt
+        self.on_sleep()
+
+
+def _mask_msg(stamp, mask):
+    sec = int(stamp)
+    return types.SimpleNamespace(header=types.SimpleNamespace(stamp=types.SimpleNamespace(
+        sec=sec, nanosec=int(round((stamp - sec) * 1e9)))), height=mask.shape[0], width=mask.shape[1],
+        step=mask.shape[1], data=(mask.astype(np.uint8) * 255).tobytes())
+
+
+def test_surface_query_matches_its_answer_by_id_and_stamp():
+    import json
+    sent, plan = [], []
+    m = np.zeros((4, 6), bool)
+    m[1:3, 2:5] = True
+
+    def answer():
+        if sent and not plan:
+            qid = json.loads(sent[-1])["id"]
+            # someone else's answer first, then a mask from an older frame, then the right pair
+            q.on_result(types.SimpleNamespace(data=json.dumps({"id": "other", "n": 1, "stamp": 5.0})))
+            q.on_mask(_mask_msg(4.0, ~m))
+            q.on_result(types.SimpleNamespace(data=json.dumps({"id": qid, "n": 1, "stamp": 5.0})))
+            plan.append(1)
+        elif plan == [1]:
+            q.on_mask(_mask_msg(5.0, m))
+            plan.append(2)
+    q = pr.SurfaceQuery(sent.append, clock=_QClock(answer))
+    mask, why = q.mask("table")
+    assert json.loads(sent[0])["cls"] == "table"
+    assert why == "" and mask is not None and (mask == m).all()
+
+
+def test_surface_query_says_why_when_nothing_answers():
+    import json
+    q = pr.SurfaceQuery(lambda text: None, timeout_s=0.5, clock=_QClock(lambda: None))
+    assert q.mask("table")[0] is None and "no answer from the segmenter" in q.mask("table")[1]
+    sent = []
+
+    def none_found():
+        if sent:
+            q2.on_result(types.SimpleNamespace(data=json.dumps({"id": json.loads(sent[-1])["id"], "n": 0})))
+    q2 = pr.SurfaceQuery(sent.append, clock=_QClock(none_found))
+    assert q2.mask("table") == (None, "no table detected")

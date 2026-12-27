@@ -84,9 +84,10 @@ class SnapshotProxy:
         return bool(TOPIC_RE.match(topic or ""))
 
     def url_for(self, topic: str) -> str:
-        # safe="/": web_video_server 3.1.0 closes the connection without an answer when the
-        # topic's slashes come as %2F, so every tile got a 502 (diagnosed on the Jetson
-        # 2026-12-04). valid_topic already limits a topic to plain ROS name characters.
+        # safe="/": web_video_server 3.1.0 drops the connection (empty reply, no status) on a
+        # topic whose slashes arrive as %2F, so every proxied snapshot failed in ~3 ms with a 502
+        # (found 2026-12-04 on the support robot's camera). TOPIC_RE already limits the topic to
+        # plain ROS names, so nothing else in it needs escaping.
         q = urllib.parse.urlencode({"topic": topic, "qos_profile": "sensor_data"}, safe="/")
         return f"{self.base}/snapshot?{q}"
 

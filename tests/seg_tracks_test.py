@@ -86,6 +86,17 @@ def test_stopped_unknown_object_expires_after_ttl():
     assert live == []
 
 
+def test_class_track_needs_the_detector_not_just_blobs():
+    # Live 2026-12-08: "person" boxes on monitors, 0 detections, kept alive by blobs.
+    ts = st.TrackSet({"track_ttl_s": 10.0, "class_confirm_s": 3.0})
+    ts.update([(st.Prompt([100, 50, 140, 200], "always", "person"), [100, 50, 140, 200], {})], 0.0)
+    for i in range(1, 6):                        # only motion blobs back it from here
+        live = ts.update([(st.Prompt([100, 50, 140, 200], "motion"), [100, 50, 140, 200], {})], float(i))
+        if i <= 3:
+            assert len(live) == 1 and live[0].cls == "person", i
+    assert all(t.cls != "person" for t in live)
+
+
 def test_tracks_associate_by_overlap_and_new_ones_get_ids():
     ts = st.TrackSet()
     ts.update([(st.Prompt([0, 0, 40, 100], "always", "person"), [0, 0, 40, 100], {})], 0.0)

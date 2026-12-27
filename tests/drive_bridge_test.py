@@ -413,9 +413,15 @@ def test_the_page_starts_handeye_pick_on_a_pty_and_stops_it_with_its_own_quit(tm
 
 def test_a_pick_that_cannot_start_says_why(tmp_path):
     import drive_proxy
-    old = drive_proxy.HANDEYE, drive_proxy.HANDEYE_ARGV
+    old = drive_proxy.HANDEYE, drive_proxy.HANDEYE_ARGV, drive_proxy.PICK_REFUSAL_S, drive_proxy.ARM_BOARD_GLOB
+    # the board there: with it gone, _watch_pick swaps in the drive-only bridge within 0.5 s of the
+    # exit and pick_error goes with it, a race the state() check below lost on a slow runner
+    board = tmp_path / "usb-1a86_fake_arm_board"
+    board.write_text("")
+    drive_proxy.ARM_BOARD_GLOB = str(board)
     drive_proxy.HANDEYE = f"http://127.0.0.1:{_free_port()}"
     drive_proxy.HANDEYE_ARGV = ["bash", "-c", "echo 'arm.sh: /dev/x not found: is the board plugged in?'; exit 2"]
+    drive_proxy.PICK_REFUSAL_S = 10.0   # polled: returns when bash exits, however slow the runner
     try:
         _, cfg_path = _cfg(tmp_path)
         proxy = DriveProxy(python=sys.executable, config=cfg_path, socket_path=str(tmp_path / "d.sock"))
@@ -423,7 +429,7 @@ def test_a_pick_that_cannot_start_says_why(tmp_path):
         assert r["ok"] is False and "code 2" in r["error"] and "board plugged in" in r["error"], r
         assert "board plugged in" in proxy.state()["pick_error"]
     finally:
-        drive_proxy.HANDEYE, drive_proxy.HANDEYE_ARGV = old
+        drive_proxy.HANDEYE, drive_proxy.HANDEYE_ARGV, drive_proxy.PICK_REFUSAL_S, drive_proxy.ARM_BOARD_GLOB = old
 
 
 # --------------------------------------------------------------------------- one Start: arm or not
