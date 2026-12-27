@@ -104,9 +104,13 @@ def test_the_seam_selects_the_method():
 
 # A run with stops, replans around, bumps, notices and a mover, every default,
 # on the tree before the seam (b85effd, 2026-11-26): every event but wall,
-# wall_s and summary.
-GOLDEN = {"numpy": "2.3.5", "events": 2560,
-          "sha256": "5fa6dd9224794f8131082a7a026a89b13bebfdcb2e1c922b5a853e4851faa952"}
+# wall_s and summary. Re-recorded 2026-12-26: merging main into fleetsim (95c0b19, 2026-12-08)
+# grew the task messages (confirmed completes, the pick permit), 30 bytes each. Diffed against
+# the old tree, only net's tasks bytes and node_kinds moved; every other event is the same.
+# Checked on numpy 2.3.5 and 2.5.5 (CI's pin), the same digest on both (2026-12-26). With
+# only 2.3.5 listed, CI (2.5.5) skipped it and nobody else ran 2.3.5, so it went stale unseen.
+GOLDEN = {"numpy": ("2.3.5", "2.5.5"), "events": 2560,
+          "sha256": "d8a298f11c542dcfe3ca2e380070c21d693c2ca7c4d9245c9320e1d0c65fba2d"}
 
 
 def _golden_run():
@@ -131,7 +135,7 @@ def _golden_run():
     return s, n, h.hexdigest()
 
 
-@pytest.mark.skipif(np.__version__ != GOLDEN["numpy"], reason="golden recorded with another numpy")
+@pytest.mark.skipif(np.__version__ not in GOLDEN["numpy"], reason="golden not checked on this numpy")
 def test_stop_replan_reproduces_the_event_stream_from_before_the_seam():
     s, n, digest = _golden_run()
     assert _nav(s, "blocked") and _nav(s, "replan")  # the local layer had work to do
