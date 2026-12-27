@@ -160,7 +160,8 @@ def test_tcp_at_the_booted_pose_is_ahead_of_and_right_of_the_base(kin):
     rt, *_ = build(make_world((-7.9, 9.9, 1.5708)))
     robot = FakeRobot()
     tcp, a = rt.tcp_pose(robot)                    # all joints 0: base at the spawn, arm straight out
-    assert tcp == pytest.approx((SPAWN[0] + 0.2955, SPAWN[1] - 0.133, 0.05 + 0.856), abs=2e-3)
+    # 0.2865 ahead: the 38.1 mm TCP (arm_kin_test's zero pose); 0.2955 was the old 47.1 mm one
+    assert tcp == pytest.approx((SPAWN[0] + 0.2865, SPAWN[1] - 0.133, 0.05 + 0.856), abs=2e-3)
     assert a == pytest.approx((1, 0, 0), abs=1e-4)
 
 

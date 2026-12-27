@@ -409,12 +409,14 @@ def test_perfect_information_assigns_through_a_partition(method):
 # different random streams, so the check runs only where it was recorded.
 # Regenerate (only when a change is MEANT to alter default runs) with the
 # loop below on the old and new trees and say why in the commit.
-GOLDEN = {"numpy": "2.3.5", "events": 600,
+# Checked on numpy 2.3.5 and 2.5.5 (CI's pin), the same digest on both (2026-12-26). With
+# only 2.3.5 listed, CI (2.5.5) skipped it and nobody else ran 2.3.5, so it went stale unseen.
+GOLDEN = {"numpy": ("2.3.5", "2.5.5"), "events": 600,
           "sha256": "28d35a5ee271219ebe8a0d5fad0c518f5215ba57b336fd9139ac6ed21fa85626"}
 CORE = {"announce", "dispatch", "task", "gt", "contact"}
 
 
-@pytest.mark.skipif(np.__version__ != GOLDEN["numpy"], reason="golden recorded with another numpy")
+@pytest.mark.skipif(np.__version__ not in GOLDEN["numpy"], reason="golden not checked on this numpy")
 def test_defaults_reproduce_the_event_stream_from_before_the_dispatch_layer():
     s, _ = run(scenario())
     h, n = hashlib.sha256(), 0
