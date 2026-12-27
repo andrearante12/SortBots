@@ -529,6 +529,11 @@ def run(variant_path: Path, out_dir: Path, startup_timeout: float) -> int:
                                "vel": [round(float(vel[0]), 3), round(float(vel[1]), 3)],
                                "cov": cov,
                                "pred": [[h, *pt((x, y))] for h, x, y in (o.get("pred") or [])],
+                               # nodes/mover_predict.py's hypotheses: [t, x, y, sigma] each
+                               "modes": [{"kind": m.get("kind"), "w": m.get("w"),
+                                          "pts": [[q[0], *pt((q[1], q[2])), q[3]]
+                                                  for q in (m.get("pts") or [])]}
+                                         for m in (o.get("modes") or [])],
                                "extent_m": o.get("extent_m"), "height_m": o.get("height_m")})
             core.emit({"s": "trk", "rid": rid, "stamp": st, "tracks": tracks})
 

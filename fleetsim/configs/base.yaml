@@ -114,6 +114,33 @@ nav:
     track_s: 1.0              # what the camera saw stays a neighbour this long after it left the cone
     stall_mps: 0.05           # a chosen speed below this is a stop, booked as stop_replan's are
     resume_mps: 0.1           # stopped, drive on once the chosen speed is above this
+  #   speed_plan   stop_replan, and ahead of it the robots' speed planner
+  #                (nodes/speed_plan.py): each mover's predicted positions
+  #                over horizon_s (nodes/mover_predict.py) against the path,
+  #                and the fastest speed that is never where a mover is when
+  #                it is there: go first, slow, or stop short and wait
+  #                (and with none free, drive clear or brake).
+  speed_plan:
+    horizon_s: 4.0            # movers are predicted, and the speed planned, this far ahead
+    step_s: 0.25              # time step of a prediction
+    look_m: 4.0               # of the path ahead (0.5 m/s x horizon_s, and the braking)
+    min_speed_mps: 0.15       # slower than this is standing: stop_replan's, not planned for
+    decel_mps2: 2.0           # the planner's braking (the follower itself brakes at once)
+    lead_s: 0.6               # going first, clear a mover's line this long before it gets there
+    trail_s: 0.2              # going after, this long after it has left
+    standoff_m: 0.25          # a yield stops this far short of the first taken point of the path
+    n_sigma: 1.0              # a prediction is wider by this many sigma of its look-ahead error
+    hyst_s: 0.5               # after a yield, going again needs this much more room in time
+    yield_max_s: 6.0          # waited this long, it isn't passing: stop_replan's replan-around
+    stall_mps: 0.05           # a planned speed below this is a stop, booked as stop_replan's are
+    vel_smoothing: 0.4        # of a camera detection's velocity, scan to scan (the detector's
+                              # Kalman filter on the robots)
+    min_hits: 1               # velocity samples before a detection is planned for
+    vel_sigma0_mps: 0.5       # a new detection's velocity error, until its own samples say
+    sigma_max_m: 0.8          # a prediction's sigma grows with look-ahead up to this
+    track_s: 1.0              # a detection not seen for this long starts over
+    map_aware: true           # clip predictions at the robot's own costmap, turn at its openings
+    peers: true               # also plan for moving peers that outrank this robot (lower index)
 
 tasks:
   dwell_s: 2.0                # task_manager DWELL_SEC; per type: robots.types[].pick_s, place_s
@@ -293,6 +320,18 @@ intent:                       # path intents (fleetsim/intent.py; docs/fleetsim.
     enabled: false
     radius_m: 0.6             # the cells sent: what this robot knows this close to where they differ
     backoff_s: 5.0            # one fix per peer and tile per this long
+  # Movers the camera sees, predicted and treated as intents that outrank
+  # every robot (a mover never yields): the hold, or the space-time search,
+  # then waits short of a walker's line or routes round it, as for a peer.
+  # The prediction is nodes/mover_predict.py's cv mode on the robot's own
+  # costmap (docs/fleetsim.md "Movers as intents").
+  movers:
+    enabled: false
+    horizon_s: 4.0            # predicted this far ahead (the camera's range at walking pace)
+    step_s: 0.5               # spacing of the predicted points
+    min_speed_mps: 0.3        # slower than this is standing: the local layer's
+    vel_smoothing: 0.4        # of the detection's velocity, scan to scan
+    min_hits: 2               # velocity samples before a mover is predicted
 
 # Traffic rules on each robot's own map (fleetsim/traffic.py; docs/fleetsim.md
 # "Traffic: keep right and single-lane passages"). Off: the local layer alone.

@@ -106,18 +106,29 @@ def _setup(context):
         # The camera on the robot (configs/mono_depth.yaml mount), then the optical frame
         # (x right, y down, z forward) that csi_camera.py stamps its images in.
         m = _mount()
+        # Fixed-axis roll/pitch/yaw: pitched down first, then turned about the vertical, so a
+        # yaw of 180 is a camera looking backwards and still pitched toward the floor.
         tfs += [_tf(f"{rid}/base_link", f"{rid}/camera_link", (m["x"], m["y"], m["z"]),
-                    (0.0, math.radians(float(m["pitch_deg"])), 0.0)),
+                    (0.0, math.radians(float(m["pitch_deg"])), math.radians(float(m.get("yaw_deg", 0.0))))),
                 _tf(f"{rid}/camera_link", f"{rid}/camera_optical_frame", rpy=(-math.pi / 2, 0.0, -math.pi / 2))]
     actions = [
         _statics(rid, tfs),
         ExecuteProcess(cmd=["python3", os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
                             "--robot-id", rid, "--odom-tf"], output="screen"),
     ]
-    if mapping:
+    if camera:
+        # Estimated depth whenever there is a camera, not only when mapping: the operator view's
+        # Depth and Split tiles show it while driving too (depth_colorizer -> camera/depth_color,
+        # the worker's tile topic). 11 ms a frame on the Orin's GPU at 5 Hz; the colorizer only
+        # subscribes while a tile is watched.
         actions.append(ExecuteProcess(
             cmd=["python3", os.path.join(REPO_ROOT, "nodes", "mono_depth.py"), "--robot-id", rid],
             output="screen"))
+        actions.append(ExecuteProcess(
+            cmd=["python3", os.path.join(REPO_ROOT, "nodes", "depth_colorizer.py"), "--robot-id", rid,
+                 "--max-m", "3.0"],
+            output="screen"))
+    if mapping:
         db = os.path.expanduser(f"~/.ros/sortbots_{rid}.db")
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(REPO_ROOT, "launch", "sortbots_rtabmap_robot.launch.py")),
@@ -129,6 +140,13 @@ def _setup(context):
                 "depth_filter": "false", "wait_imu_to_init": "false", "slam_role": "all",
                 "rtabmap_args": _worker_grid_args() + MONO_GRID_ARGS,
             }.items()))
+        # The 3D view's cloud: the RTAB-Map include already relays /<id>/recon_cloud; this fuses
+        # it into /fleet/recon_cloud, the topic the operator view's 3D cloud shows, as the worker's
+        # bringup does. Without it the 3D view stayed empty while the 2D map built (2026-12-06).
+        actions.append(ExecuteProcess(
+            cmd=["python3", os.path.join(REPO_ROOT, "nodes", "recon_cloud_merge.py"), "--robot-ids", rid,
+                 "--ros-args", "-p", "use_sim_time:=false"],
+            output="screen"))
         actions.append(ExecuteProcess(
             cmd=["python3", os.path.join(REPO_ROOT, "nodes", "map_merge.py"), "--robot-ids", rid,
                  f"--keep-in={spawn[0]},{spawn[1]}", "--ros-args", "-p", "use_sim_time:=false"],

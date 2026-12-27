@@ -104,3 +104,15 @@ pred_cloud_step_s: 0.1
 pred_cloud_cell_m: 0.1
 pred_cloud_z_m: 0.5          # inside the costmap's obstacle height band
 pred_cloud_min_radius_m: 0.25
+
+# Multi-mode look-ahead. A moving track also carries `modes`: where it may be
+# over the next 4 s if it carries on (stopping at a wall), stops, or turns at
+# an opening (nodes/mover_predict.py; its own knobs are `predict:` in
+# configs/speed_planner.yaml). nodes/speed_planner.py plans the robot's speed
+# against them and simtest's `prediction` metric scores them (min_ade_m,
+# min_fde_m, miss_rate, sigma_coverage). The walls a mode stops at are this
+# frame's obstacle points on a pred_modes_cell_m grid, less the points within
+# a mover's half extent + pred_modes_clear_m of it (they are the mover).
+pred_modes: true
+pred_modes_cell_m: 0.1
+pred_modes_clear_m: 0.3

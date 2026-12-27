@@ -53,6 +53,7 @@ metrics:
     pass:
       recall: {gte: 0.3}
   - metric: prediction                # reported: the Kalman tracker's look-ahead error
+  - metric: safety                    # reported: post-encroachment time, braking, jerk
   - metric: run_stats
 
 variants:
@@ -60,6 +61,13 @@ variants:
     set: {overrides.world: person_crossing}
   - label: forklift
     set: {overrides.world: forklift_crossing}
+  # The same two with nodes/speed_planner.py capping Nav2's speed for where the
+  # mover is predicted to be (not yet run live, 2026-12-25). configs/tests/
+  # crossing_sweep.yaml moves the walker's timing and speed as well.
+  - label: person_plan
+    set: {overrides.world: person_crossing, overrides.speed_plan: true}
+  - label: forklift_plan
+    set: {overrides.world: forklift_crossing, overrides.speed_plan: true}
 
 record: [dyn, trk]
 repeats: 1

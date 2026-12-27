@@ -445,7 +445,21 @@ def _make_per_robot_actions(
                 output="screen",
             ))
 
-        nav2_args = {"robot_id": rid, "use_sim_time": use_sim_time}
+        # Speed planning against predicted movers (nodes/speed_planner.py): the
+        # controller's cmd_vel goes through it on the way to velocity_smoother.
+        # Off unless asked for: not yet run live (2026-12-25).
+        speed_plan = LaunchConfiguration("speed_plan").perform(context).lower() in ("true", "1")
+        if speed_plan and as_bool(nav2):
+            actions.append(ExecuteProcess(
+                cmd=low + [
+                    "python3", os.path.join(REPO_ROOT, "nodes", "speed_planner.py"),
+                    "--robot-id", rid,
+                    "--ros-args", "-p", ["use_sim_time:=", use_sim_time],
+                ],
+                output="screen",
+            ))
+        nav2_args = {"robot_id": rid, "use_sim_time": use_sim_time,
+                     "speed_plan": "true" if speed_plan else "false"}
         if platform == "real":
             # Slow, CPU-light, on the real obstacle cloud: configs/nav2_real.yaml says why.
             nav2_args["overlay_file"] = os.path.join(REPO_ROOT, "configs", "nav2_real.yaml")
@@ -809,6 +823,15 @@ def generate_launch_description():
             "nav2",
             default_value="true",
             description="Start the Nav2 stack (sortbots_nav2.launch.py).",
+        ),
+        DeclareLaunchArgument(
+            "speed_plan",
+            default_value="false",
+            description=(
+                "Run nodes/speed_planner.py between Nav2's controller and velocity_smoother: "
+                "it caps the commanded speed for where tracked movers are predicted to be "
+                "(yield, slow, or go first). Needs nav2 and the obstacle detector."
+            ),
         ),
         DeclareLaunchArgument(
             "webui",

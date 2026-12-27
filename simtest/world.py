@@ -29,6 +29,14 @@ different robot/actor phase every run. The world clock:
     t0 and the dashboard's actor controls send by hand.
 `start_at_s` and every path timing below are world-clock seconds.
 
+FALLING. `path.drop_m` makes a `once` actor something that FALLS: it waits
+drop_m above the floor (on a shelf) and from start_at_s comes down under
+gravity while its path carries it sideways, z = drop_m - g t^2 / 2, then
+lies where the path ends. Scripted like everything else here, not physics:
+a rigid body tumbling off a rack lands somewhere else every run, and a test
+needs the box in the same place at the same time. pose_at() carries `z`
+for such an actor and only for such an actor.
+
 Fixed paths, deliberately: an actor never reacts to a robot. That keeps every
 run of a test the same input, and it means a robot that yields correctly can
 still be walked into — the clearance metric counts contact whoever moved.
@@ -128,6 +136,8 @@ PRESETS = {
     },
 }
 FALLBACKS = ("box", "cylinder")
+GRAVITY = 9.81           # m/s^2, for path.drop_m
+MAX_DROP = 6.0           # m — the warehouse's racks top out near 6
 MAX_SPEED = 3.0          # m/s — a brisk human is ~1.4; anything faster is a typo
 MAX_COORD = 200.0        # m — the NVIDIA warehouse is ~30 x 40
 MAX_ITEMS = 64
@@ -252,7 +262,7 @@ def _shape(raw: dict, what: str, allowed) -> dict:
 def _validate_path(raw, what) -> dict:
     if not isinstance(raw, dict):
         raise WorldError(f"{what}: expected a mapping")
-    unknown = set(raw) - {"waypoints", "speed_mps", "mode", "start_at_s", "dwell_s"}
+    unknown = set(raw) - {"waypoints", "speed_mps", "mode", "start_at_s", "dwell_s", "drop_m"}
     if unknown:
         raise WorldError(f"{what}: unknown key(s) {sorted(unknown)}")
     wps = raw.get("waypoints")
@@ -268,7 +278,7 @@ def _validate_path(raw, what) -> dict:
         raise WorldError(f"{what}.mode: expected one of {list(MODES)}, got {mode!r}")
     if mode == "loop" and math.dist(pts[0], pts[-1]) < 1e-3:
         raise WorldError(f"{what}.waypoints: a loop closes itself — don't repeat the first point")
-    return {
+    out = {
         "waypoints": tuple(pts),
         "speed_mps": _num(raw.get("speed_mps", 1.0), f"{what}.speed_mps", 0.0, MAX_SPEED,
                           strict_lo=True),
@@ -276,6 +286,25 @@ def _validate_path(raw, what) -> dict:
         "start_at_s": _num(raw.get("start_at_s", 0.0), f"{what}.start_at_s", 0.0, 3600.0),
         "dwell_s": _num(raw.get("dwell_s", 0.0), f"{what}.dwell_s", 0.0, 600.0),
     }
+    # Only present when asked for, so every path that doesn't fall normalizes
+    # to exactly what it did before the key existed.
+    if raw.get("drop_m") is not None:
+        out["drop_m"] = _num(raw["drop_m"], f"{what}.drop_m", 0.0, MAX_DROP, strict_lo=True)
+        # It falls once and lies there. A fall that loops, or that waits
+        # again after start_at_s, has no time to measure the fall from.
+        if mode != "once" or out["dwell_s"] > 0:
+            raise WorldError(f"{what}.drop_m: needs mode: once and no dwell_s")
+    return out
+
+
+def drop_z(path: dict, t: float) -> float:
+    """Height above the floor at world-clock t of an actor that falls
+    (path.drop_m); 0 for one that doesn't."""
+    h = path.get("drop_m")
+    if not h:
+        return 0.0
+    rel = t - path["start_at_s"]
+    return h if rel <= 0 else max(0.0, h - 0.5 * GRAVITY * rel * rel)
 
 
 def _validate_item(raw, what, *, actor: bool) -> dict:
@@ -622,11 +651,20 @@ def cycle_s(path: dict) -> float:
 
 
 def pose_at(path: dict, t: float) -> dict:
-    """Actor pose at world-clock time t: {x, y, yaw, vx, vy, moving}.
+    """Actor pose at world-clock time t: {x, y, yaw, vx, vy, moving}, and
+    `z` (height above the floor) for an actor that falls.
 
     Before start_at_s the actor waits at its first waypoint facing the first
     leg; `once` holds the last waypoint forever after one pass.
     """
+    p = _pose_xy(path, t)
+    if "drop_m" in path:
+        p["z"] = drop_z(path, t)
+        p["moving"] = p["moving"] or 0.0 < p["z"] < path["drop_m"]
+    return p
+
+
+def _pose_xy(path: dict, t: float) -> dict:
     sched, period = _schedule(path)
     first_a, first_b = _legs(path)[0]
     yaw0 = math.atan2(first_b[1] - first_a[1], first_b[0] - first_a[0])

@@ -20,7 +20,10 @@ Pipeline (docs/architecture.md has the rationale and the tuning notes):
 
 Outputs, all stamped with the source depth image's time:
 
-    /<id>/obstacle_tracks       std_msgs/String JSON  (dashboard overlay, tests)
+    /<id>/obstacle_tracks       std_msgs/String JSON  (dashboard overlay, tests; a moving
+                                track also carries `modes`, nodes/mover_predict.py's
+                                4 s hypotheses, which nodes/speed_planner.py plans
+                                the robot's speed against)
     /<id>/obstacle_points       sensor_msgs/PointCloud2 in <id>/base_link (Nav2-ready)
     /<id>/predicted_obstacles   PointCloud2 in <id>/base_link: the swept footprints of
                                 moving tracks over the next pred_cloud_horizon_s, a
@@ -46,6 +49,8 @@ from pathlib import Path
 
 import numpy as np
 import yaml
+
+import mover_predict as MP
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "obstacle_detector.yaml"
@@ -95,6 +100,11 @@ DEFAULTS = {
     "pred_cloud_cell_m": 0.1,
     "pred_cloud_z_m": 0.5,
     "pred_cloud_min_radius_m": 0.25,
+    # Multi-mode look-ahead (nodes/mover_predict.py), what nodes/speed_planner.py
+    # plans against.
+    "pred_modes": True,
+    "pred_modes_cell_m": 0.1,
+    "pred_modes_clear_m": 0.3,
 }
 
 
@@ -535,6 +545,50 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
                     dtype=np.float32)
 
 
+def static_cells(pts_xy: np.ndarray, states: list[dict], obstacles: list[dict],
+                 cfg: dict | None = None) -> set[tuple[int, int]]:
+    """This frame's obstacle points (world frame, (N, 2)) that are NOT a
+    mover, as occupied cells grown by one cell: the map mover_predict clips
+    a prediction at. The detector has no map of its own, and the frame the
+    track came from is the only one guaranteed to agree with it about where
+    the mover is. Points within a moving track's half extent +
+    pred_modes_clear_m of it are that mover (or its cart), not a wall. One
+    cell of growth closes the gaps the depth stride leaves in a wall."""
+    c = {**DEFAULTS, **(cfg or {})}
+    pts = np.asarray(pts_xy, dtype=float).reshape(-1, 2)
+    keep = np.ones(len(pts), dtype=bool)
+    for st, o in zip(states, obstacles):
+        if st.get("moving"):
+            r = float(o.get("extent_m", 0.0)) / 2.0 + float(c["pred_modes_clear_m"])
+            keep &= np.hypot(pts[:, 0] - st["pos_w"][0], pts[:, 1] - st["pos_w"][1]) > r
+    if not keep.any():
+        return set()
+    ij = np.unique(np.floor(pts[keep] / float(c["pred_modes_cell_m"])).astype(np.int64), axis=0)
+    grown = (ij[:, None, :] + np.array([(a, b) for a in (-1, 0, 1) for b in (-1, 0, 1)])[None]
+             ).reshape(-1, 2)
+    return set(map(tuple, np.unique(grown, axis=0).tolist()))
+
+
+def mode_predictions(states: list[dict], obstacles: list[dict], pts_xy: np.ndarray,
+                     cfg: dict | None = None, predict_cfg: dict | None = None) -> None:
+    """Add `modes` to every moving track's state, in place: mover_predict's
+    hypotheses (cv to a wall, stop, turn at an opening) as
+    [{"kind", "w", "pts": [[t, x, y, sigma], ...]}] in the world frame."""
+    c = {**DEFAULTS, **(cfg or {})}
+    if not c["pred_modes"] or not any(st.get("moving") for st in states):
+        return
+    cells = static_cells(pts_xy, states, obstacles, c)
+    cell = float(c["pred_modes_cell_m"])
+
+    def blocked(x: float, y: float) -> bool:
+        return (math.floor(x / cell), math.floor(y / cell)) in cells
+    for st in states:
+        if st.get("moving") and st["hits"] >= c["track_min_hits"]:
+            st["modes"] = MP.to_json(MP.predict(st["pos_w"], st["vel"], cov=st.get("cov"),
+                                                blocked=blocked if cells else None,
+                                                cfg=predict_cfg))
+
+
 def build_payload(obstacles: list[dict], *, stamp: float, frame: str,
                   floor_z: float, width: int, height: int,
                   world_frame: str | None) -> dict:
@@ -566,6 +620,7 @@ def main(argv=None):
             cfg.update(yaml.safe_load(f) or {})
     if args.rate_hz:
         cfg["rate_hz"] = args.rate_hz
+    predict_cfg = MP.load_cfg("predict")
 
     import rclpy
     from rclpy.duration import Duration
@@ -683,6 +738,10 @@ def main(argv=None):
                 positions.append((float(w[0]), float(w[1])))
             states = self._tracker.update(
                 positions, stamp_s, [can_move(o, cfg) for o in obstacles])
+            if cfg["pred_modes"] and len(pts):
+                mode_predictions(states, obstacles,
+                                 (np.asarray(pts, np.float32)[:, :3] @ Ro.T + to)[:, :2],
+                                 cfg, predict_cfg)
             for o, s in zip(obstacles, states):
                 o.update(s)
 

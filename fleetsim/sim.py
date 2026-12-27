@@ -1010,6 +1010,9 @@ class Sim:
         r = self.robots[node - 1]
         if r.alive:
             r.on_obstacle(o, self.now)
+            # Who told whom, and where the mover was: the comms GIFs draw it.
+            self.record({"s": "notice", "rid": r.rid, "from": o["id"].split(":")[0],
+                         "x": round(o["x"], 2), "y": round(o["y"], 2)})
 
     # ---- recording ----------------------------------------------------------------
 
@@ -1092,7 +1095,11 @@ class Sim:
         # One-hop links only: routes are paths over these, and the viewer can
         # walk them. Blocked and dead links are already out of the table.
         tab = self.net.link_table()
-        self.record({"s": "links", "links": [[e["a"], e["b"], round(e["snr_db"])] for e in tab]})
+        # routes: each robot's node path to the gateway (node 0 = gateway,
+        # k + 1 = robot_k), [] when cut off. What the comms GIFs draw.
+        routes = {r.rid: self.net.route(r.node, GW) for r in self.robots}
+        self.record({"s": "links", "links": [[e["a"], e["b"], round(e["snr_db"])] for e in tab],
+                     "routes": routes})
 
     def _zones_sample(self) -> None:
         """zones.mode: the zones of the robots alive now, when that set

@@ -83,3 +83,21 @@ def test_the_real_smoother_runs_at_the_controllers_rate_inside_the_deadman():
     assert 3.0 / hz <= drive["ros"]["watchdog_s"]
     # and Nav2's own: the smoother gives up on a controller that went quiet
     assert 1.0 / hz < real["/**/velocity_smoother"]["ros__parameters"]["velocity_timeout"]
+
+
+def test_the_speed_planner_sits_between_the_controller_and_the_smoother():
+    """speed_plan:=true only renames the controller's output; nodes/speed_planner.py turns
+    cmd_vel_ctrl back into the cmd_vel_nav velocity_smoother reads, so the chain's last two
+    hops (and the off case) are what they were."""
+    src = LAUNCH.read_text()
+    assert '("cmd_vel", "cmd_vel_ctrl" if speed_plan else "cmd_vel_nav")' in src
+    assert src.count('("cmd_vel", "cmd_vel_nav")') == 1          # velocity_smoother's input
+    assert '"speed_plan",\n            default_value="false"' in src
+    node = (REPO / "nodes" / "speed_planner.py").read_text()
+    assert 'default="cmd_vel_ctrl"' in node and 'default="cmd_vel_nav"' in node
+    bringup = (REPO / "launch" / "sortbots_bringup.launch.py").read_text()
+    assert '"speed_plan": "true" if speed_plan else "false"' in bringup
+    assert 'if speed_plan and as_bool(nav2):' in bringup          # never the remap without the node
+    demo = (REPO / "scripts" / "run_demo.sh").read_text()
+    assert "speed_plan:=$SPEED_PLAN" in demo and "--speed-plan) SPEED_PLAN=true" in demo
+    assert "speed_planner.py" in demo                             # torn down with the rest

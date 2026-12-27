@@ -1,0 +1,87 @@
+# A world layout (simtest/world.py has the full schema and the rationale).
+# Coordinates are the `map` frame (see configs/worlds/person_crossing.yaml):
+# the open floor south of robot_0's aisle is x -15 .. -5.5, y -2 .. 8.5.
+#
+# Every other world asks about ONE mover at a time. Here the straight line
+# from the aisle mouth to the goal runs through five people and two AMRs on
+# crossing beats, close enough together that waiting for a gap in one is
+# standing in another's way. The beats all stay west of x = -7.6, which
+# leaves a lane down the east side (x -7.3 .. -5.6) that nobody walks: the
+# alternative route. Whether the robot takes it, threads the crowd, or
+# freezes is what the test reports.
+#
+# Actors are scripted and pass through each other; only the robot is scored
+# against them. NOT YET RUN LIVE (2026-12-26).
+
+name: crowd_floor
+title: Open floor — a crowd of people and AMRs, with a clear lane round it
+description: >
+  Four people, a worker and two AMRs mill about the middle of the open floor
+  on crossing beats, across the straight line from robot_0's aisle to a goal
+  on the far side. A lane along the east edge stays empty. The robot has to
+  get across without touching anyone: through the crowd, or round it.
+
+scenes: [nvidia]
+autostart: true
+
+actors:
+  - id: person_0
+    label: person
+    preset: person
+    path:
+      waypoints: [[-11.0, 6.2], [-7.8, 6.2]]
+      speed_mps: 1.1
+      mode: pingpong
+      dwell_s: 0.5
+  - id: person_1
+    label: person
+    preset: person
+    path:
+      waypoints: [[-7.8, 4.9], [-11.2, 4.9]]     # the other way, one row south
+      speed_mps: 0.9
+      mode: pingpong
+      start_at_s: 1.5
+      dwell_s: 0.5
+  - id: person_2
+    label: person
+    preset: person
+    path:
+      waypoints: [[-9.4, 7.0], [-9.4, 1.8]]      # north-south, through both rows
+      speed_mps: 1.0
+      mode: pingpong
+      start_at_s: 0.5
+      dwell_s: 1.0
+  - id: person_3
+    label: person
+    preset: person
+    path:
+      waypoints: [[-11.2, 2.2], [-8.0, 5.6]]     # a diagonal
+      speed_mps: 0.8
+      mode: pingpong
+      start_at_s: 2.0
+      dwell_s: 1.0
+  - id: worker_0
+    label: worker
+    preset: worker
+    path:
+      waypoints: [[-10.6, 3.6], [-8.2, 3.6], [-8.2, 2.4], [-10.6, 2.4]]
+      speed_mps: 0.7
+      mode: loop
+      start_at_s: 3.0
+  - id: amr_0
+    label: amr
+    preset: amr
+    path:
+      waypoints: [[-12.5, 1.2], [-8.4, 1.2]]     # low (0.23 m): the hard one to see close up
+      speed_mps: 0.8
+      mode: pingpong
+      dwell_s: 2.0
+  - id: amr_1
+    label: amr
+    preset: amr_tall
+    path:
+      waypoints: [[-12.0, 7.4], [-8.3, 7.4]]     # across the aisle mouth's west half
+      speed_mps: 0.6
+      mode: pingpong
+      start_at_s: 4.0
+      dwell_s: 2.0

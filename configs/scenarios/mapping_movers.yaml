@@ -33,6 +33,13 @@ run:
   teleop: false
   map: null
   world: walk_stop_walk
+  # strict: each depth frame waits for its own mask. With open, the newest mask is from an
+  # earlier frame and a 1.2 m/s walker outruns the 4 px dilation: measured live 2026-11-25
+  # (person_crossing, oracle, RTX 4070 laptop), 60% of frames with the person in view let
+  # 100s-1000s of their pixels through to RTAB-Map, and two person-shaped ghosts sat on the
+  # crossing line in /map. strict: 0 pixels in 149 frames, 0 ghosts. The sim has the CPU for
+  # it (depth_static ~4.5 Hz); the Orin did not (webui/session.py REAL_RUN_DEFAULTS).
+  seg_policy: strict
 
 overrides: [world, robots, dynamic_seg, seg_policy, recon_source, headless, chase_cam,
             render_every, lite_render]

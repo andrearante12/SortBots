@@ -1,0 +1,42 @@
+# Issue #18: comms_relay_chain, but the relay the runner depends on dies.
+# The radio is turned down to 0 dBm (radio_model.tx_dbm; the default 20 dBm
+# hears most of this floor in one or two hops), so that racks cut links the
+# way they would on a bigger floor and a chain of relays is needed to reach
+# the far corner. One robot (the `runner`, robot_1) is sent to a shelf in the
+# far north-west; the other three park along the way and only relay.
+# Rendered for the README by scripts/comms_gifs.py.
+name: comms_relay_dropout
+title: "Comms: the relay dies; cut off, then rejoins through another robot"
+description: >
+  comms_relay_chain's floor, radio and robots. At 60 s, with the runner at
+  the far shelf on a 3-hop route, its first relay (robot_3) is switched off
+  for 40 s. No other path reaches that corner, so the runner is cut off
+  (the dashed red ring) until it drives back within reach of robot_0 and
+  rejoins through it. Pass = the task still completes, with no robot run
+  into.
+seed: 1
+duration_s: 300
+robots: 4
+config:
+  map_share: {prior: truth}
+  network:
+    model: radio
+    radio: {radio_model: {tx_dbm: 0.0}}
+  robots:
+    types:
+      - {name: runner, count: 1, capabilities: [far]}
+      - {name: relay}
+  world:
+    homes: [[30.0, 21.2], [28.0, 4.0], [30.0, 35.6], [16.0, 35.6]]
+  record: {links_s: 1.0}
+tasks:
+  - {at_s: 2, pickup: shelf_6_0, dropoff: dock_5, requires: far}
+disturbances:
+  - {at_s: 60, duration_s: 40, kill: robot_3}
+stop: {until: tasks_done, settle_s: 5}
+metrics:
+  - metric: fleet_tasks
+    pass: {done_frac: {gte: 1.0}}
+  - metric: comms
+  - metric: contacts
+    pass: {contacts: {eq: 0}}

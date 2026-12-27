@@ -217,3 +217,9 @@ def test_the_recording_scenario_records_with_nothing_else_on():
     assert "--camera-fps" not in argv      # 15: 30 fps outran the SD card (2026-12-07)
     assert "--nav" not in argv and "--dynamic-seg" not in argv
     assert sc["capture"]["bag"] is True
+
+
+def test_speed_plan_is_a_sim_switch():
+    assert sm.build_argv({"speed_plan": True}, "sim") == ["--speed-plan"]
+    assert sm.build_argv({"speed_plan": False}, "sim") == []
+    assert sm.build_argv({"speed_plan": True}, "real") == []   # not wired into run_robot.sh yet
