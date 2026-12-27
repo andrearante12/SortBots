@@ -368,11 +368,12 @@ def test_defaults_reproduce_the_event_stream_from_before_traffic():
 
 
 def _without_recording_additions(e: dict) -> dict | None:
-    """The golden predates two recording-only additions that landed beside
-    this work (2026-11-26): map_learn events (fleetsim/maplearn.py) and the
-    comms monitor's per-node fields in `net` samples. Neither changes what a
-    run does, so strip them and keep the rest of the check whole."""
-    if e["s"] == "map_learn":
+    """The golden predates recording-only additions that landed beside this
+    work: map_learn events (fleetsim/maplearn.py) and the comms monitor's
+    per-node fields in `net` samples (2026-11-26), and a `notice` event per
+    delivered obstacle notice (2026-12-26, the comms test GIFs). None changes
+    what a run does, so strip them and keep the rest of the check whole."""
+    if e["s"] in ("map_learn", "notice"):
         return None
     if e["s"] == "net":
         e = {k: v for k, v in e.items() if k not in ("node_kinds", "node_load", "node_air",
