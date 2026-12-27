@@ -197,6 +197,7 @@ def generate_launch_description():
     slam_role = LaunchConfiguration("slam_role")
     keyframe_rate = LaunchConfiguration("keyframe_rate")
     keyframe_decimation = LaunchConfiguration("keyframe_decimation")
+    localize_rate = LaunchConfiguration("localize_detection_rate")
 
     def role_is(*roles):
         return PythonExpression([
@@ -249,6 +250,17 @@ def generate_launch_description():
     real_extra_args = PythonExpression([
         "'", REAL_GRID_ARGS, "' if '", camera_odometry,
         "'.lower() in ('true', '1') else ''",
+    ])
+    # ...and localizing on the real robot (2026-12-14): Rtabmap/DetectionRate back to RTAB-Map's own
+    # 1 Hz (localize_detection_rate). REAL_GRID_ARGS' 2 Hz is for laying down map nodes; a read-only
+    # map adds none, and each detection there matches the frame against every node in working
+    # memory (Mem/InitWMWithAllNodes) plus the proximity registrations: RTAB-Map was the biggest
+    # process on the Orin, ~48% of a core (the 2026-12-04 bags). Odometry (wheels + visual)
+    # carries the pose between corrections at 0.15 m/s. Last flag wins, so it overrides the 2.
+    localize_extra_args = PythonExpression([
+        "'--Rtabmap/DetectionRate ' + '", localize_rate, "' if '", camera_odometry,
+        "'.lower() in ('true', '1') and '", localization, "'.lower() in ('true', '1') and '",
+        localize_rate, "' else ''",
     ])
     # SLAM's depth: the mover-stripped depth_static, or raw camera/depth when
     # the filter isn't running (single real robot — see sortbots_bringup).
@@ -438,6 +450,14 @@ def generate_launch_description():
             ),
         ),
         DeclareLaunchArgument(
+            "localize_detection_rate",
+            default_value="1",
+            description=(
+                "camera_odometry:=true localization:=true only — Rtabmap/DetectionRate (Hz) while "
+                "localizing on a saved map; empty keeps the mapping rate (2)."
+            ),
+        ),
+        DeclareLaunchArgument(
             "rtabmap_args",
             default_value=GRID_ARGS,
             description=(
@@ -549,7 +569,8 @@ def generate_launch_description():
                 # deprecated alias (rtabmap.launch.py:47 defaults one to the
                 # other). --delete_db_on_start is a flag *inside* this string,
                 # which is why it can't be its own launch argument upstream.
-                "args":               [rtabmap_args, " ", real_extra_args, " ", delete_db_flag],
+                "args":               [rtabmap_args, " ", real_extra_args, " ", localize_extra_args, " ",
+                                       delete_db_flag],
             }.items(),
         ),
 

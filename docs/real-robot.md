@@ -243,6 +243,11 @@ whatever it says. Survey bare floor at a stage pose first. Any `#` cell next to 
 means the self box is too small. Floor cells reading `#` far out mean the height threshold
 is too low.
 
+While `gate: false`, the survey isn't run at all (`run_ungated: false`, 2026-12-14): it answers
+ok at once and saves the 15-25 s of head poses at each zone. Set `run_ungated: true` to collect
+surveys for tuning. A pick that started early, with the box seen on the way in, skips its
+survey too (`skip_early_pick`).
+
 ### Drop tasks: a package set down on a pinned table
 
 The map's **Drop** tool: click a table on the map, choose a surface class (`table`), confirm.

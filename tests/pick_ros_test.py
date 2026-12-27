@@ -172,12 +172,14 @@ def test_base_with_odometry_lost_stops_on_the_clock():
     assert clock.t < 2.3, clock.t
 
 
-def test_base_on_odometry_gives_up_at_its_cap():
+def test_base_on_odometry_that_sees_no_motion_stops_on_the_clock():
     clock = FakeClock()
     f = SlipFloor(clock, eff=0.0)           # wheels spinning, going nowhere
     base = pr.CmdVelBase(f.publish, lambda: {"state": "driving"}, threading.Event(), clock=clock, odom=f.odom)
     assert base.move_xy(0.10, 0.0, 0.05)
-    assert 5.9 < clock.t < 6.3, clock.t     # 2 x 2 s + 2 s
+    # the timed move's 2 s + 0.5 s of grace, not the 6 s cap: running on to the cap overshot over
+    # twofold when the odometry was watching something that rides along (2026-12-16)
+    assert 2.4 < clock.t < 2.8, clock.t
 
 
 def test_base_gives_up_without_wheels():

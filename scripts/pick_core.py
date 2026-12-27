@@ -65,7 +65,10 @@ HIGH_M, HOVER_M = 0.12, 0.05
 CONTACT_ABOVE_M, PRESS_BELOW_M = 0.01, 0.015
 PRESS_TORQUE, FULL_TORQUE = 350, 1000
 PICK_PITCH_DEG = -4.7
-FACE_TOP_DEG, FACE_SIDE_DEG, SIDE_MAX_YAW_DEG = 35.0, 35.0, 12.0
+# SIDE_MAX_YAW_DEG 5, not 12: the arm can't yaw the magnet, so a side face up to the limit off the
+# arm's plane was pressed square to the arm, that many degrees off flush; box 10 at 11 deg off
+# didn't hold (seh5040 demo 2026-12-14). Past it the base turns square first (the line-up).
+FACE_TOP_DEG, FACE_SIDE_DEG, SIDE_MAX_YAW_DEG = 35.0, 35.0, 5.0
 TOP_HIGH_CANDS_M, TOP_HOVER_CANDS_M = (0.12, 0.09, 0.06), (0.05, 0.03, 0.02)
 PITCH_FALLBACK_DEG = (-3, 3, -6, 6, -9, 9, -12, -15, -18, -21)
 LIFT_PRE_M, LIFT_TILT_DEG = 0.015, 15.0
@@ -164,6 +167,8 @@ ANY_MIN_R_M = 0.35
 # head search found box 10 in the basket, 16 cm out, and moved it to the other half (2026-11-29).
 BASKET_R_M = 0.12
 BASKET_UP_M = 0.12
+LOOK_FRAME_WAIT_S = 2.0   # look_in_basket: this long for a colour/depth pair
+BACK_OUT_TILT_DEG = 30.0  # the head for the back-out after a task's pick: the table, not the basket
 BASKET_CARGO_R_M = 0.20   # in_basket: a box the cargo lists, this far from the spots' line
 # basket_survey: a spot whose depth points stand up less than this is read empty (a box reads
 # well over PLACE_DEPTH_FRAC; the bare floor of the basket near 0)
@@ -382,6 +387,12 @@ SPOT_HOVER_M = 0.04
 # CLOSE_MAX_M a move and CLOSE_TRIES looks; with no look point it looks out to the arm's side.
 CLOSE_EDGE_R_M, CLOSE_TOL_M, CLOSE_MAX_M, CLOSE_TRIES, CLOSE_MPS = 0.14, 0.04, 0.40, 3, 0.06
 CLOSE_LOOK_BEARING_DEG, CLOSE_LOOK_R_M, CLOSE_LOOK_Z_M = -90.0, 0.45, 0.10
+# ...and when the segmenter sees no table where the caller said one is (a drop at a map pin: the
+# pin and its height come from the saved map's surface), the flattest top round the pin within
+# CLOSE_PIN_DZ_M of the pin's height stands in for the mask. seh5040 2026-12-14: the segmenter
+# said "no table detected" of a plainly visible white bench, the base never moved, and from 0.76 m
+# out the glossy top's depth came apart into strips with no 16 cm clear spot anywhere.
+CLOSE_PIN_DZ_M = 0.12
 # The held box's height known (configs/packages.yaml height_mm): the place comes in this far over
 # it and lowers to this far under it (a ruler reading, and the feel lets go on contact anyway),
 # instead of over the tallest package. Table B, +15 cm in the arm's frame: a 12 cm box's hover
@@ -438,12 +449,20 @@ class PickConfig:
     table_align: bool = False          # table_align before an Unload onto the taught table pose
     table_edge_cm: float = 31.0        # ...the table's near edge this far ahead of the arm's base
     table_spot_shift_cm: float = 0.0   # table_free_shift's spots either side; 0: the taught pose only
+    # unload onto the table pose: the base back this far before the box is lifted, and forward the
+    # same once it is raised, so the lift is clear of the table's edge (asked for 2026-12-16)
+    unload_back_cm: float = 0.0
     table_back_cm: float = 0.0   # not handeye's: unload onto the table pose from this far back (base), then in
     # not handeye's: [x_cm, y_cm, roll_deg, radial_mm, left_mm, up_mm] rows, each measured by touch
     # samples about that point at that roll; a top face takes the nearest row's roll and aim
     top_aims: list | None = None
     top_roll_deg: float | None = None   # not handeye's: a top face only at this wrist roll (the offsets' own)
     head: tuple = PICK_HEAD
+    # not handeye's (2026-12-14, for speed): start() ramps the head onto `head` at this speed, by
+    # distance, and settles SEARCH_SETTLE_S, instead of handeye's fixed 2 s ramp and 0.5 s settle:
+    # 2.5 s at the start of every pick, unload and drop, for the ~25 deg from the nav pose.
+    # None: handeye's (the tests that hold PickCore to handeye's writes).
+    head_ramp_dps: float | None = None
     side_aim_mm: float = 0.0   # not handeye's: a side face's target this far deeper, along its normal
     side_up_mm: float = 0.0    # not handeye's: ...and this far higher, up the face
     place_hover: bool = False  # not handeye's: release at the hover above the place pose, no descent
@@ -473,8 +492,18 @@ class PickConfig:
     align_side_pan_deg: float | None = None
     align_top_pan_deg: float | None = None   # a top face's bearing instead (None: align_face_pan_deg)
     arm_xy_m: tuple = (0.0, 0.0)        # the arm base's origin in base_link (the turn's lever arm)
-    align_max_move_m: float = 0.60      # a longer line-up move is refused: drive nearer by hand
+    # A longer line-up move is refused: drive nearer by hand. 0.90, not 0.60: task_manager stops
+    # Nav2 and picks from where it first sees the box within EARLY_PICK_M (1.0 m), and box 10
+    # seen 0.99 m off wanted 82 cm and failed the demo's first pick (seh5040, 2026-12-14). Each
+    # move is followed by a fresh look (ALIGN_MAX_MOVES), so a long one is corrected on the way.
+    align_max_move_m: float = 0.90
     align_max_back_m: float = ALIGN_MAX_BACK_M   # the backward part of one, after its turn
+    # The line-up's wheel speeds (drive_xy: the arm at rest, the magnet off, nothing held). The
+    # moves close on odometry and slow down for the last few cm (pick_ros.CmdVelBase), so the
+    # top speed mostly sets how long the middle takes: a 40 cm line-up is 8 s at handeye's 5 cm/s.
+    # The back-offs with a box held keep BASE_SPEED_MPS.
+    align_mps: float = BASE_SPEED_MPS
+    align_turn_dps: float = BASE_TURN_DPS
     # not handeye's: where Unload sets the package down. "free_spot": a free spot on the table the
     # head camera finds (surface_spot.py), the taught table pose only if it finds no table there;
     # "table_q": the taught pose always
@@ -887,6 +916,7 @@ class PickCore:
         self.head_goal = None
         self.unloading = False   # unload(): no pull-in, the table pose, no base move
         self.unload_spot = None   # unload(): the place spot the cargo says the box is in
+        self.backs_out = False    # the caller drives the base back after (do_place: no return)
         self._reported = None
         self._ik_memo = {}
         # the taught rest pose with a wrist roll that keeps the off-axis plate clear (LONG_EE_*)
@@ -2429,11 +2459,11 @@ class PickCore:
                   if turn_deg else "")
         self.say(f"LINING UP: {turned}base {dx * 100:+.0f} cm forward, {dy * 100:+.0f} cm left, then looking again",
                  1e9)
-        if turn_deg and not self.base.turn(turn_deg, BASE_TURN_DPS):
+        if turn_deg and not self.base.turn(turn_deg, self.cfg.align_turn_dps):
             st["flag"] = "ABORTED"
             self.say("ABORTED: base stopped", 1e9)
             return False
-        if not self.base.move_xy(dx, dy, BASE_SPEED_MPS):
+        if not self.base.move_xy(dx, dy, self.cfg.align_mps):
             st["flag"] = "ABORTED"
             self.say("ABORTED: base stopped", 1e9)
             return False
@@ -2485,6 +2515,19 @@ class PickCore:
         self.st["flag"] = "MOVING"
         self.publish()
         ok = bool(self.base.move(dist_m, BASE_SPEED_MPS))
+        if not ok:
+            self.st["flag"] = "ABORTED"
+            self.say("ABORTED: base stopped", 1e9)
+        return ok
+
+    def drive_timed(self, dist_m):
+        """Straight by dist_m on the clock, not the odometry: for a back-off and its return, which
+        must cancel. The head is on the basket and the raised box in its view, and both ride along:
+        odometry seeing half the motion would drive one of the two twice as far, into the table."""
+        self.st["flag"] = "MOVING"
+        self.publish()
+        ok = bool(self.base._drive(math.copysign(BASE_SPEED_MPS, dist_m), 0.0, 0.0, abs(dist_m) / BASE_SPEED_MPS))
+        log.info("base: %+.0f cm on the clock, %s", dist_m * 100, "done" if ok else "stopped")
         if not ok:
             self.st["flag"] = "ABORTED"
             self.say("ABORTED: base stopped", 1e9)
@@ -2759,14 +2802,23 @@ class PickCore:
             self._head_pre = None
         if not self.unloading and placed_spot is not None and self.cam is not None:
             # The head looks into the basket and confirms the box is there (asked for 2026-12-12)
-            seen = self.look_in_basket(q_pl)
+            seen = self.look_in_basket(q_pl, confirm=True)
             if seen is None:
                 self.say(f"placed in spot {placed_spot + 1}; the head couldn't look to confirm it", 8.0)
             elif placed_spot in seen:
                 self.say(f"placed: confirmed in spot {placed_spot + 1} of the basket", 8.0)
             else:
                 self.say(f"placed, but the basket look doesn't see a box in spot {placed_spot + 1}: check it", 1e9)
-        if backed:
+        if self.backs_out and not self.unloading and self.head_goal:
+            # Up off the basket before the caller drives: the basket moves with the robot, so the
+            # odometry saw a 17 cm strafe as 2 and a 20 cm back-off as 0, and both ran on to their
+            # time cap (2026-12-16).
+            self.move_head(0.0, BACK_OUT_TILT_DEG)
+            self.clock.sleep(0.8)   # the odometry resumes 0.6 s after the head stops (arm_driver VO_SETTLE_S)
+        # Not when the caller backs out after (arm_driver's back_out, a package task): forward 5 cm
+        # at 5 cm/s only to drive the same 5 cm back straight after was ~2 s of every task's pick
+        # (2026-12-14). The back-out counts the back-off in (MoveLog), so it ends where it would.
+        if backed and not self.backs_out:
             self.drive_base(cfg.base_back_cm / 100.0)
             st["flag"] = "HELD"
         return True
@@ -2849,6 +2901,10 @@ class PickCore:
         hr[4] = roll
         if abs(float(h[4] - roll)) > math.radians(2.0) and not self.move_to(hr, "MOVING", dps=LONG_EE_ROLL_DPS):
             return False
+        if getattr(self, "_unload_backed", 0.0):
+            back, self._unload_backed = self._unload_backed, 0.0
+            if not self.drive_timed(back):
+                return False
         across, f = self._line(self.arm_q(), np.array([tool[0], tool[1], z_c]), axis, roll, (4.0, 8.0, 15.0))
         log.info("unload: up %.0f cm, wrist tilted %.0f deg, raised to %.0f cm, turned to %+.0f deg, across %.0f%% "
                  "of the way at %.0f cm", UNLOAD_UP_M * 100, UNLOAD_TILT_DEG,
@@ -3016,6 +3072,11 @@ class PickCore:
         log.info("table spots: frame head %s (aimed %.0f/%.0f), %d points, heights %s cm, %d in the window",
                  [round(float(x)) for x in fr["head_deg"]], aim[0], aim[1], len(P),
                  np.round(np.percentile(P[:, 2], [5, 50, 95]) * 100, 1) if len(P) else [], len(win))
+        if len(win) == 0 and len(P) >= 1000 and not self._table_used:
+            # Plenty seen and none of it table where the box would land: the robot isn't at the
+            # table. It went on to place there, over the floor, on "the next is +0 cm" (2026-12-16).
+            log.info("table spots: no table where the box would land")
+            return None
         if len(win) < 100:
             return by_memory(f"{len(win)} table points in view")
         # the table: the commonest 1 cm of height in that window (its biggest flat surface). The
@@ -3049,11 +3110,12 @@ class PickCore:
             return by_memory("every spot unseen")
         return free
 
-    def look_in_basket(self, q_pl):
+    def look_in_basket(self, q_pl, confirm=False):
         """Not handeye's (place_look): with the package lifted, the arm is out over the pick, clear
         of the basket: turn the head onto the place pose and read every marker there. The
         place_spots_cm indices with a marker within PLACE_TAKEN_R_M of them (at basket height), or
-        None if the head couldn't get there. The head goes back where it was."""
+        None if the head couldn't get there. The head goes back where it was. The cargo record's
+        spots count as taken as well, except with confirm (after a place: only what is seen)."""
         kin, mm, cfg = self.kin, self.hc.magnet_m, self.cfg
         tool = kin.tool_point(q_pl, mm)
         back = (self.head_goal["head_pan"], self.head_goal["head_tilt"])
@@ -3064,7 +3126,14 @@ class PickCore:
             hp = self.head_now()
             T = self.hc.matrix(hp["head_pan"], hp["head_tilt"])
             pts = [(T @ np.append(e["centre"], 1.0))[:3] for e in ents if e.get("centre") is not None]
-            fr = self.cam.latest() if self.cam is not None else None
+            # latest() is None while no colour/depth pair is close enough in time (a loaded Jetson):
+            # one such moment was read as an empty basket (2026-12-16). Waited for instead.
+            fr, until = None, self.clock.monotonic() + LOOK_FRAME_WAIT_S
+            while self.cam is not None:
+                fr = self.cam.latest()
+                if fr is not None or self.abort.is_set() or self.clock.monotonic() > until:
+                    break
+                self.clock.sleep(0.05)
         finally:
             # Back where it was: the next box of a run is locked from there, straight away. Left on
             # the basket to save a second, the next box was "seen in 0/20 frames" from either
@@ -3080,6 +3149,15 @@ class PickCore:
         for k, (frac, top) in enumerate(deep or ()):
             if (frac is not None and frac > PLACE_DEPTH_FRAC) or (top is not None and top > PLACE_DEPTH_TOP_M):
                 taken.add(k)
+        # The record has a say too, not only the eyes: seeing nothing is not seeing it empty. With
+        # no frame and no marker, box 6 was put on top of box 10, which the record had in spot 1
+        # (2026-12-16); the depth reads a lying box as "0% up" as well. The box in hand doesn't count.
+        listed = {e["spot"] for e in _CARGO if e["spot"] is not None and e["id"] != self.marker_id}
+        if listed - taken:
+            log.info("place: spot(s) %s taken by the cargo record, not seen by the look",
+                     ", ".join(str(k + 1) for k in sorted(listed - taken)))
+        if not confirm:
+            taken |= listed
         log.info("place: looked in the basket: %d marker sightings; depth %s; spot(s) %s taken", len(pts),
                  "none" if deep is None else ", ".join(
                      f"spot {k + 1} {'no points' if f is None else f'{f:.0%} up, top {t * 100:+.1f} cm'}"
@@ -3318,6 +3396,7 @@ class PickCore:
             b = math.radians(CLOSE_LOOK_BEARING_DEG)
             look = np.array([head_cam.PAN_AXIS_X_M + CLOSE_LOOK_R_M * math.cos(b),
                              CLOSE_LOOK_R_M * math.sin(b), CLOSE_LOOK_Z_M])
+        pinned = look is not None      # the caller knows where the table is: its height too
         look = np.asarray(look, float)
         moved = False
         for k in range(CLOSE_TRIES):
@@ -3331,12 +3410,24 @@ class PickCore:
             depth, K, head = fr
             T = self.hc.matrix(*head)
             m, why = self.seg.mask(cls)
+            sf = None
             if m is None or np.asarray(m).shape != depth.shape or not np.any(m):
                 log.info("close-in: no %s from the segmenter (%s)", cls, why if m is None else "empty mask")
-                return "closed" if moved else "unseen"
-            sf, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface, mask=m)
-            if sf is None or not sf.get("level", True):
-                log.info("close-in: the %s mask holds no level top (%s)", cls, why)
+            else:
+                sf, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface, mask=m)
+                if sf is None or not sf.get("level", True):
+                    log.info("close-in: the %s mask holds no level top (%s)", cls, why)
+                    sf = None
+            if sf is None and pinned:
+                flat, why = surface_spot.find_surface(depth, K, T, near=look[:2], cfg=self.cfg.surface)
+                if flat is not None and flat.get("level", True) and abs(float(flat["z"]) - float(look[2])) <= CLOSE_PIN_DZ_M:
+                    log.info("close-in: the flattest top by the pin instead (%+.0f cm, the pin %+.0f cm)",
+                             flat["z"] * 100, look[2] * 100)
+                    sf = flat
+                else:
+                    log.info("close-in: no level top by the pin either (%s)", why if flat is None else
+                             f"top {flat['z'] * 100:+.0f} cm, the pin {look[2] * 100:+.0f} cm")
+            if sf is None:
                 return "closed" if moved else "unseen"
             ii, jj = np.nonzero(sf["surface"])
             if not len(ii):
@@ -3359,6 +3450,9 @@ class PickCore:
                 self.st["flag"] = "ABORTED"
                 return "aborted"
             moved = True
+            cx = getattr(self, "_closed_xy", None)
+            if cx is not None:
+                cx[0] += float(u[0] * step); cx[1] += float(u[1] * step)
             look = look - [u[0] * step, u[1] * step, 0.0]   # the same table, from where the base is now
         return "closed"
 
@@ -3962,18 +4056,24 @@ class PickCore:
     def start(self, head=None, ramp_s=2.0):
         """cmd_pick's start-up (1494-1498): the head held and ramped to `head` (default cfg.head;
         handeye hold_head_at, no snap of the mast camera), then the press joints back to full
-        torque (a crashed press can leave the RAM limit low)."""
+        torque (a crashed press can leave the RAM limit low). cfg.head_ramp_dps: ramp_s by
+        distance instead."""
         pan, tilt = self.cfg.head if head is None else head
         lim = self.head_lim
         goal = {"head_pan": min(lim["head_pan"][1], max(lim["head_pan"][0], pan)),
                 "head_tilt": min(lim["head_tilt"][1], max(lim["head_tilt"][0], tilt))}
         self.io.hold(HEAD)
         start = self.head_now()
+        settle = 0.5
+        if self.cfg.head_ramp_dps:
+            # by distance at the head search's own speed, and its settle (head_ramp_dps)
+            ramp_s = max(0.2, max(abs(goal[m] - start[m]) for m in goal) / self.cfg.head_ramp_dps)
+            settle = SEARCH_SETTLE_S
         n = max(1, int(ramp_s / 0.05))
         for k in range(1, n + 1):
             self.io.write({m: start[m] + (goal[m] - start[m]) * k / n for m in goal})
             self.clock.sleep(0.05)
-        self.clock.sleep(0.5)
+        self.clock.sleep(settle)
         self.head_goal = self.head_now()
         for j in PRESS_JOINTS:
             self.io.set_torque_limit(j, FULL_TORQUE)
@@ -4183,6 +4283,21 @@ class PickCore:
                 f"{err:.0f} mm from where the camera puts the circle")
 
     def unload(self, marker_id=None, look=None, want=None, cls=None):
+        """_unload, then back out of any close-in: the drop at B closed in to 11 cm off the
+        table and the next leg's Nav2 saw "collision ahead" there until it gave up (2026-12-14).
+        The pick backs out the same way (arm_driver back_out). Placed or not, it goes back."""
+        self._closed_xy = [0.0, 0.0]
+        try:
+            return self._unload(marker_id, look, want, cls)
+        finally:
+            dx, dy = self._closed_xy
+            if math.hypot(dx, dy) > 0.02 and self.base is not None and not self.abort.is_set():
+                self.say(f"backing out the {math.hypot(dx, dy) * 100:.0f} cm it closed in on the table", 8.0)
+                if not self.base.move_xy(-dx, -dy, CLOSE_MPS):
+                    log.warning("close-in back-out stopped short")
+            self._closed_xy = [0.0, 0.0]
+
+    def _unload(self, marker_id=None, look=None, want=None, cls=None):
         """The operator view's Unload: the package the place pose left in the body, out onto the
         table. The head aimed at the place pose's magnet spot, then the pick's own lock, plan and
         press (no pull-in), then the taught table pose with the base where it is. No table pose:
@@ -4246,8 +4361,8 @@ class PickCore:
                 return "aborted" if self.abort.is_set() else "failed"
             dy = self.table_free_shift()
             if dy is None:
-                self.say(f"NOT unloading: the table is taken here and {cfg.table_spot_shift_cm:.0f} cm either side: "
-                         "move the robot along the table, or clear it", 20.0)
+                self.say(f"NOT unloading: no free table here or {cfg.table_spot_shift_cm:.0f} cm either side: "
+                         "move the robot closer or along the table, or clear it", 20.0)
                 return "failed"
             st["table_dy"] = 0.0
             if dy:
@@ -4287,11 +4402,26 @@ class PickCore:
                          "table pose", 8.0)
             elif got == "none":
                 self.say("no table seen: unloading onto the taught table pose", 8.0)
+        self._unload_backed = 0.0
+        if not drop and cfg.unload_target == "table_q" and cfg.unload_back_cm and getattr(self.base, "_drive", None):
+            # Lifted where it stood, the box caught the table's edge and came off the magnet
+            # (2026-12-16): back first, unload_carry comes forward again with the box raised.
+            log.info("unload: base back %.0f cm, so the box clears the table on the way up", cfg.unload_back_cm)
+            if not self.drive_timed(-cfg.unload_back_cm / 100.0):
+                return "aborted" if self.abort.is_set() else "failed"
+            self._unload_backed = cfg.unload_back_cm / 100.0
         self.unloading = True
         try:
             result = self._chain(unload=True)
         finally:
             self.unloading = False
+        if self._unload_backed and st["state"] != "holding" and not self.abort.is_set():
+            # nothing picked: back to where it stood, so the next Unload starts there
+            back, self._unload_backed = self._unload_backed, 0.0
+            self.drive_timed(back)
+        if result == "placed" and self.still_in_basket():
+            self.say(f"NOT unloaded: box {self.marker_id} is still in the basket", 1e9)
+            return "failed"
         if result in ("placed", "picked"):
             cargo_remove(self.marker_id)
         if self.abort.is_set():
@@ -4299,6 +4429,17 @@ class PickCore:
         if result == "picked" and st["table_q"] is None:
             self.say("holding it: drive the arm over the table with the pad, then Save table", 1e9)
         return result
+
+    def still_in_basket(self):
+        """After an unload: the box's marker seen in the basket. The board's "on" is no proof of a
+        hold: box 10 came off against the table's edge and the arm set nothing down, "placed"
+        (2026-12-16). False when it isn't seen: no proof either way."""
+        if self.cam is None or self.st.get("place_q") is None:
+            return False
+        pb = self.kin.tool_point(self.st["place_q"], self.hc.magnet_m)
+        if not self.move_head(*self.aim_head_at(np.array([pb[0], pb[1], pb[2] - 0.05]))):
+            return False
+        return any(self.in_basket(e) for e in self.entries((self.marker_id,), n=5, timeout=2.0, give_up_s=1.5))
 
     def unload_all(self, most=4):
         """Unload every box the cargo lists, the last one in first (a stacked box is on top); with

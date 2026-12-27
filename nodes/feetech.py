@@ -44,6 +44,9 @@ LOCK = (55, 1)
 PRESENT_POSITION = (56, 2)
 PRESENT_SPEED = (58, 2)    # steps/s, sign-magnitude on bit 15 like Goal_Velocity
 PRESENT_VOLTAGE = (62, 1)  # 0.1 V
+PRESENT_LOAD = (60, 2)     # 0.1 % of max torque, sign on bit 10
+PRESENT_TEMPERATURE = (63, 1)  # deg C
+PRESENT_CURRENT = (69, 2)  # 6.5 mA a step
 MAX_ACCELERATION = (85, 1)
 
 STS3215_MODEL = 777

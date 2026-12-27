@@ -3,7 +3,8 @@
 the arm and the pick's line-up moves go to work there. The maths is nodes/zone_grid.py.
 
     task_manager --[[/<id>/zone_survey_cmd: JSON]]--> this node
-        {"cmd": "survey", "task_id", "zone": name, "kind": "pick" | "drop"}
+        {"cmd": "survey", "task_id", "zone": name, "kind": "pick" | "drop", "early": bool}
+        (answered ok at once, nothing moved, when skip_reason says so)
         {"cmd": "cancel"}
     this node    --[[/<id>/head_cmd: JointState]]--> arm_driver (sim: Isaac)
     this node    --[[/<id>/zone_survey_result: JSON]]--> task_manager
@@ -68,7 +69,22 @@ SURVEY_DEFAULTS = {
     "cloud_voxel_m": 0.01,
     "cloud_max_points": 200000,
     "gate": True,
+    # With the gate off the verdict changes nothing, and a pick survey cost the task ~15-25 s of
+    # head poses each zone, twice a task (2026-12-14): run_ungated false answers ok at once
+    # instead. skip_early_pick: a pick that task_manager started early, the box seen ahead on the
+    # way in, isn't surveyed either (the pick's own head search and lock take over from there).
+    "run_ungated": True,
+    "skip_early_pick": False,
 }
+
+
+def skip_reason(cfg: dict, cmd: dict) -> str | None:
+    """Why a survey command is answered ok without looking, or None to run it."""
+    if not cfg["gate"] and not cfg["run_ungated"]:
+        return "the gate is off (zone_survey.yaml run_ungated: false)"
+    if cmd.get("kind") == "pick" and cmd.get("early") and cfg["skip_early_pick"]:
+        return "the box was seen on the way in (skip_early_pick)"
+    return None
 
 
 def load_config(path: Path) -> tuple[dict, dict]:
@@ -354,6 +370,15 @@ def main(argv=None) -> int:
                 self.finish(False, "replaced by a new survey")
             if self.restore:
                 self._release()
+            why = skip_reason(cfg, cmd)
+            if why:
+                # nothing moved: no mapping pause, no head poses, no nav-mode request
+                body = {"task_id": cmd.get("task_id"), "zone": cmd.get("zone"), "kind": cmd["kind"],
+                        "ok": True, "note": f"skipped: {why}", "verdict": None, "elapsed_s": 0.0}
+                self.get_logger().info(f"survey {cmd['kind']} zone {cmd.get('zone')!r} skipped: {why}")
+                self.status({"state": "skipped", **body})
+                self.result_pub.publish(String(data=json.dumps(body, default=str)))
+                return
             if self.map_pause.service_is_ready():
                 self.map_pause.call_async(Empty.Request())
                 self.mapping_paused = True

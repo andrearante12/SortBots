@@ -325,6 +325,23 @@
   .cam .drive .lvl[hidden] { display: none; }
   .cam .drive .lvl.sel { background: rgba(255,255,255,.9); color: #15191e; }
   @media (pointer: coarse) { .cam .drive { grid-template-columns: repeat(3, 36px); } .cam .drive button { width: 36px; height: 32px; font-size: .9rem; } }
+  /* The Wheels button spans the pad's row; its panel sits beside the pad (operator.js wireWheels). */
+  .cam .drive .wheelsbtn { grid-column: 1 / -1; width: auto; }
+  .wheelspop { position: fixed; z-index: 50; display: grid; gap: 4px; padding: 8px 10px; border-radius: 8px; width: 360px;
+               background: rgba(10,12,16,.92); color: #e6ebf0; font: .72rem system-ui, sans-serif; box-shadow: 0 6px 20px rgba(0,0,0,.35);
+               touch-action: none; user-select: none; -webkit-user-select: none; }
+  .wheelspop[hidden] { display: none; }
+  .wheelspop .wh { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+  .wheelspop .wh label { display: flex; gap: 4px; align-items: center; }
+  .wheelspop .wh input { width: 90px; }
+  .wheelspop .wr { display: grid; grid-template-columns: 62px 28px 28px 1fr; gap: 4px; align-items: center; }
+  .wheelspop .wr.bad .wv { color: #ff8a80; }
+  .wheelspop .wn i { opacity: .6; font-style: normal; }
+  .wheelspop .wv { font-variant-numeric: tabular-nums; }
+  .wheelspop button { width: 28px; height: 24px; padding: 0; border: 1px solid rgba(255,255,255,.28); border-radius: 5px;
+                      background: rgba(10,12,16,.65); color: #e6ebf0; font-size: .72rem; touch-action: none; }
+  .wheelspop button.held { background: rgba(255,255,255,.9); color: #15191e; }
+  .wheelspop .wnote { opacity: .7; }
   /* The pick's phase and note in Arm mode (operator.js syncPickLine), under the mode switch. */
   .cam .pickline { position: absolute; top: 36px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 24px);
                    display: flex; gap: 8px; align-items: baseline; padding: 4px 10px; border-radius: 6px;
@@ -1304,6 +1321,7 @@
         <label id="drop3d-voxel-l" title="Cube size. Bigger than the model was built at: redrawn at once. Smaller: needs a rebuild, press Build (finer table edges, about 4 times the cubes for half the size; far surfaces go speckled once a cube is smaller than the depth camera's error, a few cm at 3 to 5 m)">Voxel <input type="range" id="drop3d-voxel" min="1" max="8" step="0.5" value="4"> <span id="drop3d-voxel-v">4 cm</span></label>
         <button type="button" class="btn small" id="drop3d-build" title="Build a reconstruction of this saved map on the worker (about a minute, no GPU)">Build</button>
         <span class="sep" aria-hidden="true"></span>
+        <button type="button" class="btn small" id="drop3d-bots" aria-pressed="true" title="The robot drawn at each waypoint, standing as it will park. Off: only the arrow on the floor and the name (kept in this browser)">Robots</button>
         <button type="button" class="btn small" id="drop3d-wp" aria-pressed="false" title="Add a waypoint: click the floor where the robot should stand, drag to set its heading, then pick a nearby surface for it to place on">+ Waypoint</button>
         <button type="button" class="btn small" id="drop3d-pose" hidden aria-pressed="false" title="Set pose (real robot): tell a lost robot where it is. Press the floor where it really stands and drag the way it faces, or click the waypoint it is parked on">Set pose</button>
         <span id="drop3d-status"></span>

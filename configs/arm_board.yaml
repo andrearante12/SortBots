@@ -80,6 +80,15 @@ pick:
   # 10 cm, where the camera can't see): 10 refused an 11 cm back-off next to a chair, and backing
   # up is wanted (2026-11-28). An ultrasonic sensor on the back is planned to watch behind.
   align_max_back_m: 0.60
+  # The line-up's wheel speeds: 8 cm/s and 25 deg/s, not handeye's 5 and 20 (2026-12-14, for
+  # speed; Nav2 drives this base at 15 cm/s and turns it at 29 deg/s). Closed on odometry, slowing
+  # for the last few cm, and followed by a fresh look. UNTRIED on the robot: back to 0.05 / 20 if
+  # the line-ups land worse (the "base: move ... asked; odometry: ..." log lines say how far off).
+  align_mps: 0.08
+  align_turn_dps: 25.0
+  # start() ramps the head to the pick pose at the head search's 60 deg/s, not over a fixed 2 s
+  # plus 0.5 s settle (2026-12-14): ~0.7 s instead of 2.5 at the start of every pick and unload.
+  head_ramp_dps: 60.0
   arm_xy_m: [0.005, -0.146]
   # Side-face magnet pitch (pick_core's model terms; + leans the magnet's face down). -18 was
   # jogged flush on 2026-11-28 with the old magnet and the old arm offsets; after the off-axis
@@ -156,6 +165,7 @@ pick:
   # (samples 73, 78, 79: real magnet 13 out, 8 left, 12 low), spot 2 at -175 (74, 75: 16 in, 12 right,
   # 15 low). The -175 offset alone missed a box in spot 1.
   top_aims: [[16.7, 5.2, -32.0, -13.0, -8.0, 12.0], [15.7, 20.2, -175.0, 16.0, 12.0, 15.0]]
+  unload_back_cm: 20   # Unload: back, lift the box clear of the table's edge, forward again, place (2026-12-16)
   table_back_cm: 0.0   # no back-off: the box crosses high (plate ~29 cm up) and every base move risked the taught pose; 10 put boxes on the floor with the align (2026-12-12)
   table_spot_shift_cm: 15.0   # Unload: the head picks a free spot here or this far either side, the base strafes there first (2026-12-12)
   table_align: false   # Unload: square up to the table and bring its edge table_edge_cm ahead first (2026-12-12)

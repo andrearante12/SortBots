@@ -43,6 +43,13 @@ cloud_max_points: 200000
 # unseen: the arm at rest in the view, or the head-to-camera offset at steep tilt, unchecked)
 # and 3 cells against the body. Back to true once those are understood.
 gate: false
+# ...and while it gates nothing, it isn't run (2026-12-14): 6-7 head poses at each zone, twice
+# a package task, for a verdict the task ignored (the head sweep before every pick). The node
+# answers ok at once. true runs it anyway, gate or not: to collect surveys for tuning the gate.
+run_ungated: false
+# A pick task_manager started early (the box seen within 1 m on the way in) skips its survey:
+# the pick's own head search finds the box from there. Revisit if the gate goes back on.
+skip_early_pick: true
 
 # -- nodes/zone_grid.py --------------------------------------------------------------------------
 stride: 4

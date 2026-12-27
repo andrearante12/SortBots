@@ -279,7 +279,8 @@ class Task:
     def __init__(self, kind: str, stops: list[Waypoint | None], task_id: str | None = None,
                  carrying: bool = False, package: str | None = None,
                  place: dict | None = None, cargo: dict | None = None,
-                 marker: int | None = None, survey: bool = True, drop: dict | None = None):
+                 marker: int | None = None, survey: bool = True, drop: dict | None = None,
+                 keep: bool = False, stay: bool = False):
         self.task_id = task_id or uuid.uuid4().hex[:8]
         # a drop task: {x, y, cls}, the pin in the map; its one leg is filled in at the start
         self.drop = drop if kind == "drop" else None
@@ -304,6 +305,16 @@ class Task:
         # from the others in view (configs/packages.yaml); and whether to survey each zone.
         self.marker = marker
         self.survey = survey
+        # Real robot, no dropoff: the box stays in the basket and the task is done once it is
+        # there, for a run that loads several boxes before any drop (two picks at A, then drop
+        # tasks at B and C, 2026-12-14). Without it a dropoff of None unloads where it picked.
+        self.keep = keep and kind == "pickup" and stops[1] is None
+        # ...and stay: no back-out after it, the robot stays at the table for the next pick, a
+        # pickup of null (no Nav2 leg) for the box beside it; that one backs out for both.
+        self.stay = stay and self.keep
+        # the pick started early, Nav2 stopped where the box came into view (_on_package_seen):
+        # the zone survey is told, and may skip the look round (configs/zone_survey.yaml)
+        self.early = False
         self.first_try: float | None = None   # monotonic; see NAV_STARTUP_GRACE_SEC
 
     def summary(self) -> dict:
@@ -318,7 +329,9 @@ class Task:
                 "pickup": name(self.stops[0]), "dropoff": name(self.stops[1]),
                 **({"carrying": True} if self.carrying else {}),
                 **({"package": self.package} if self.package else {}),
-                **({"marker": self.marker} if self.marker is not None else {})}
+                **({"marker": self.marker} if self.marker is not None else {}),
+                **({"keep": True} if self.keep else {}),
+                **({"stay": True} if self.stay else {})}
 
     def first_leg_needs_nav(self) -> bool:
         """Does popping this task need Nav2? Not when it starts with a pick that has no
@@ -581,7 +594,8 @@ class TaskManager(Node):
                 return
         task = Task(kind, stops, task_id=task_id, carrying=bool(payload.get("carrying", False)),
                     package=package or None, place=place, cargo=cargo,
-                    marker=marker, survey=survey)
+                    marker=marker, survey=survey, keep=bool(self.real and payload.get("keep", False)),
+                    stay=bool(self.real and payload.get("stay", False)))
         task.await_pick = bool(payload.get("await_pick", False))
         self.queue.append(task)
         self.get_logger().info(
@@ -764,6 +778,7 @@ class TaskManager(Node):
             if self._nav_goal_handle is not None:
                 self._nav_goal_handle.cancel_goal_async()
             self._nav_goal_handle = None
+            task.early = True
             # Through the fleet's pick permit like any arrival: going straight
             # to _arrived skipped AWAIT_PICK (merge of main into fleetsim).
             self._arrive_at_pickup(task)
@@ -934,7 +949,8 @@ class TaskManager(Node):
         self._survey = {"deadline": time.monotonic() + SURVEY_TIMEOUT_SEC, "kind": kind, "then": then}
         self._set_state("PICKING" if kind == "pick" else "PLACING")
         self._send(self.survey_pub, {"cmd": "survey", "task_id": task.task_id, "kind": kind,
-                                     "zone": leg.name if leg is not None else "here"})
+                                     "zone": leg.name if leg is not None else "here",
+                                     **({"early": True} if kind == "pick" and task.early else {})})
 
     def _on_survey_result(self, msg: String) -> None:
         try:
@@ -980,7 +996,7 @@ class TaskManager(Node):
             # return_to_start: back out to where Nav2 parked it once the box is in the basket, so
             # the next leg doesn't start against the table (arm_driver.retreat_move)
             self._send_pick_request({"cmd": "auto", "id": task.marker, "task_id": task.task_id,
-                                     "return_to_start": True})
+                                     "return_to_start": True, **({"stay": True} if task.stay else {})})
         else:
             self._send_pick_request({"cmd": "attach", "package": task.package,
                                      "task_id": task.task_id, **task.cargo})
@@ -1072,7 +1088,9 @@ class TaskManager(Node):
                 def on():
                     if task is not self.current_task:
                         return
-                    if task.stops[1] is None:
+                    if task.keep:
+                        self._end_task("DONE")
+                    elif task.stops[1] is None:
                         self._arrived("drop")
                     else:
                         self._start_nav(task.stops[1], next_state="NAV_TO_DROPOFF")

@@ -125,6 +125,13 @@ class ReconCloudMergeNode(Node):
         self._published_since_tick = False
         self._prev_n = -1
         self._prev_contributors: tuple[str, ...] = ()
+        # What the last fuse was made from (_tick): an input count and the anchors. Fused every
+        # publish_period_s whether or not anything changed or anyone looked, this was a 200k-point
+        # voxel merge every 2 s on the Orin through every drive (2026-12-14); the relay's
+        # keepalive re-sends the same cloud every 5 s, which re-decoded it each time too.
+        self._inputs = 0
+        self._fused_key = None
+        self._last_in: dict = {}   # rid (or ("empty", rid)) -> the last message's stamp and size
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -155,6 +162,12 @@ class ReconCloudMergeNode(Node):
         def _cb(msg: PointCloud2):
             if msg.is_bigendian:
                 return
+            # the relay's keepalive: the cloud already held, sent again
+            key = (msg.header.stamp.sec, msg.header.stamp.nanosec, msg.width, msg.row_step)
+            if msg.width and self._last_in.get(rid) == key and rid in self._clouds:
+                return
+            self._last_in[rid] = key
+            self._inputs += 1
             if msg.width == 0:
                 # recon_cloud_relay's "map cleared" marker: forget this robot's
                 # cloud and, once nothing is left, tell the dashboard to clear
@@ -185,6 +198,11 @@ class ReconCloudMergeNode(Node):
         def _cb(msg: PointCloud2):
             if msg.is_bigendian:
                 return
+            key = ("empty", msg.header.stamp.sec, msg.header.stamp.nanosec, msg.width, msg.row_step)
+            if msg.width and self._last_in.get(("empty", rid)) == key and rid in self._empty:
+                return
+            self._last_in[("empty", rid)] = key
+            self._inputs += 1
             if msg.width == 0:
                 self._empty.pop(rid, None)
                 return
@@ -206,8 +224,13 @@ class ReconCloudMergeNode(Node):
         return (t.x, t.y, t.z, q.x, q.y, q.z, q.w)
 
     def _tick(self):
+        # Only for a reader (the operator view's 3D cloud, a bag, simtest's probe). The first tick
+        # after one subscribes fuses what arrived meanwhile; the keepalive covers the rest.
+        if self.pub.get_subscription_count() == 0:
+            return
         sources = []
         contributors = []
+        anchors = []
         for rid in self.robot_ids:
             cloud = self._clouds.get(rid)
             if cloud is None:
@@ -218,9 +241,14 @@ class ReconCloudMergeNode(Node):
             xyz, rgb = cloud
             sources.append((xyz, rgb, self._empty.get(rid), xf))
             contributors.append(rid)
+            anchors.append((rid, tuple(round(v, 4) for v in xf)))
 
         if not sources:
             return
+        key = (self._inputs, tuple(anchors))
+        if key == self._fused_key:
+            return   # nothing new since the last fuse
+        self._fused_key = key
 
         erased = 0
         if self.cfg["clear_with_free"]:
@@ -257,6 +285,8 @@ class ReconCloudMergeNode(Node):
             )
 
     def _keepalive(self):
+        if self.pub.get_subscription_count() == 0:
+            return
         if self._published_since_tick:
             self._published_since_tick = False
             return

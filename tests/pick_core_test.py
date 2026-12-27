@@ -1606,12 +1606,13 @@ def test_without_align_base_a_turned_side_face_is_refused_in_place():
 
 
 def test_align_base_drives_up_to_its_limit_and_no_further():
-    # 30 cm refused a 44 cm move the robot needed (2026-11-28): the limit is 60
+    # 30 cm refused a 44 cm move the robot needed (2026-11-28); 60 refused the 82 cm a box seen
+    # 0.99 m off wanted (seh5040, 2026-12-14): the limit is 90
     far = np.array([0.40, -0.60, 0.196])     # ~70 cm out: a ~45 cm drive
     core, world, mag, reports = _aligning_core(far, 0.0, align_base=True)
     assert core.auto_pick(10) == "placed", reports[-3:]
     assert np.linalg.norm(world.moves[0]) > 0.40
-    farther = np.array([0.55, -0.75, 0.196])  # a ~70 cm drive
+    farther = np.array([0.75, -0.95, 0.196])  # a ~100 cm drive
     core, world, mag, reports = _aligning_core(farther, 0.0, align_base=True)
     assert core.auto_pick(10) == "failed" and world.moves == [] and not mag.coil
     assert any("drive the robot nearer" in note for _, note in reports)
