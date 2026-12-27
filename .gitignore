@@ -62,6 +62,12 @@ commsim/ws/log/
 # commit; only build.py --arm and the whole-arm tests need it.
 hardware/magnet_effector/reference/SO101_Assembly.step
 
+# KiCad per-user state (hardware/magnet_pcb): view settings, locks, autosave backups
+*.kicad_prl
+*.lck
+*-backups/
+fp-info-cache
+
 # dynamic_segment weights and engines: fetched/exported/built per machine by
 # scripts/dynamic_seg_models.sh, never committed (an .engine only runs on the
 # GPU and TensorRT version that built it).

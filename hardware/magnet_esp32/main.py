@@ -5,13 +5,15 @@
 #   status         -> "state on|off"
 #   ping           -> "pong" (resets the heartbeat timer; see HEARTBEAT_S)
 #
-# Every reply is one line starting "ok" or "err". D26 drives the S8050/IRLZ44N through a
-# 1k resistor; the transistor's base has a 10k pulldown so a reset or boot leaves the
-# magnet off. Rationale for the limits below:
+# Every reply is one line starting "ok" or "err". D26 drives an IRLZ44N gate through
+# 220 ohm; the gate has a 10k pulldown so a reset or boot (D26 floating) leaves the
+# magnet off. Circuit: docs/magnet.md, board: hardware/magnet_pcb. Rationale for the
+# limits below:
 #
-# MAX_ON_S caps how long one `on` can hold. The coil is ~14 ohm (0.36 A, 1.8 W at 5 V) and
-# the S8050 does not saturate fully at a 3.3 V pin, so it dissipates real heat; a cap turns
-# "forgot to send off" into a bounded event instead of a cooked transistor.
+# MAX_ON_S caps how long one `on` can hold. The coil is ~14 ohm (0.36 A, 1.8 W at 5 V)
+# and dissipates that continuously while held. The cap dates from the S8050, which didn't
+# saturate from a 3.3 V pin and cooked; the IRLZ44N runs cool, but a cap still turns
+# "forgot to send off" into a bounded event instead of a hot coil.
 #
 # HEARTBEAT_S = 0 disables the watchdog. Set it to e.g. 5 to drop the magnet when the Jetson
 # stops talking; that also DROPS a held package, so it is a deliberate choice, not a default.

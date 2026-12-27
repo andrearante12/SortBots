@@ -16,10 +16,31 @@ Runs in the `lerobot` env (pyserial). Firmware: `hardware/magnet_esp32/main.py`.
 
 ## Circuit
 
-ESP32 D26 → 1 kΩ → S8050 base (10 kΩ base→emitter pulldown); magnet between +5 V and the
-collector; 1N400x flyback diode across the magnet, stripe on the +5 V side; emitter, supply −
-and ESP32 GND joined. Coil measures 14 Ω (0.36 A). An IRLZ44N (gate via 220 Ω) is the
-better switch than the S8050, which does not saturate from a 3.3 V pin at this current.
+ESP32 D26 → 220 Ω → IRLZ44N gate (10 kΩ gate→source pulldown, so the magnet stays off while
+D26 floats through reset and boot); magnet between +5 V and the drain; 1N400x flyback diode
+across the magnet, stripe on the +5 V side; source, supply − and ESP32 GND joined. Coil
+measures 14 Ω (0.36 A). The IRLZ44N replaced an S8050, which didn't saturate from a 3.3 V
+pin at this current and ran hot.
+
+## PCB
+
+`hardware/magnet_pcb/` is that circuit on one 70 × 50 mm, 2-layer board, so the dev board and
+the hand wiring go away: an ESP32-WROOM-32E, a CH340C USB-serial chip wired with the DevKit's
+DTR/RTS auto-reset (so `scripts/magnet.py` and `mpremote` behave exactly as above, including the
+reset on port open), an AMS1117-3.3, and the IRLZ44N stage with an "ON" LED. Two screw terminals:
+**5V IN** (powers the magnet and, through a diode, the logic) and **MAGNET**. Bridge solder
+jumper **JP1** to run the magnet from USB instead. J4 (JST-XH) takes the effector's seat
+microswitch on D27 with a 10 kΩ pullup; the firmware doesn't read it yet.
+
+Nothing in the board is drawn by hand: `design.py` lists every part, net and position, and
+`build.sh` regenerates the schematic, autoroutes with Freerouting, pours ground, runs ERC and DRC
+(with schematic parity), and writes Gerbers, BOM, placement and renders to `build/`. It needs
+KiCad 10 as a flatpak (`flatpak install --user flathub org.kicad.KiCad`) and java. Edit
+`design.py`, re-run, then open `magnet_driver.kicad_pro` in KiCad to look. A hand edit in KiCad
+is lost on the next `build.sh`, unless you use `--no-route`, which keeps the committed routing.
+
+Not yet built or tested. The firmware is unchanged (still D26), but the USB-serial chip is now a
+CH340C, not the dev board's CP2102, so the port may come up as a different `/dev/ttyUSB*`.
 
 ## Things that cost time
 
