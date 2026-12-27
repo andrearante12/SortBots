@@ -51,6 +51,7 @@ metrics:
   - metric: reaction
   - metric: detection
   - metric: prediction                # reported: the Kalman tracker's look-ahead error
+  - metric: safety                    # reported: post-encroachment time, braking, jerk
   - metric: run_stats
 
 variants:
@@ -58,6 +59,11 @@ variants:
     set: {overrides.world: person_head_on}
   - label: amr
     set: {overrides.world: amr_head_on}
+  # With the speed planner. Head-on it has no free speed and says `brake`: this
+  # variant is here to show it does not make the pass WORSE (a stop where Nav2
+  # alone would have gone round), not that it helps. Not yet run live.
+  - label: person_plan
+    set: {overrides.world: person_head_on, overrides.speed_plan: true}
 
 record: [dyn, trk]
 repeats: 1

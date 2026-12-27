@@ -1933,7 +1933,8 @@ class _WorldRuntime:
         for actor in self.world["actors"]:
             p = self._actor_pose(actor)
             t_op, r_op = self.actor_ops[actor["id"]]
-            t_op.Set(Gf.Vec3d(p["x"], p["y"], 0.0))
+            # z: an actor that falls (path.drop_m), 0 for everything else.
+            t_op.Set(Gf.Vec3d(p["x"], p["y"], p.get("z", 0.0)))
             r_op.Set(Gf.Vec3f(0.0, 0.0, math.degrees(p["yaw"])))
             walker = WALKERS.get(actor["id"])
             if walker is not None:

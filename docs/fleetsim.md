@@ -178,6 +178,15 @@ uses one core).
 | `map_sharing` | A pallet blocks an aisle; does sharing save the others finding it? | **on:** 0 stale cells, mean delivery 98 s · **off:** 147 stale cells, 107 s |
 | `partition_heal` | 4 of 10 robots cut off for 60 s | all delivered, 0 duplicates |
 | `walkers` | #18: walkers stepping out of rack aisles | robot-driven contacts 0–1 per run; **notices made no measurable difference** (seeds 1–4) |
+| `comms_relay_chain` | #18: radio at 0 dBm; can a robot in the far corner reach the gateway through three parked relays? | yes: 3 hops at the far shelf, reach never below 1.0, task done |
+| `comms_relay_dropout` | the same, and its first relay dies for 40 s | the runner is cut off (no other path to that corner) until it drives back within reach of robot_0, then rejoins; task done |
+| `comms_blind_corner` | #18: a parked robot sees a walker round a corner the runner can't; does its notice stop the runner? | **on:** stops on the notice, 0.71 m clearance · **off** (`--set obstacle_share.enabled=false`): 2 driven contacts, FAIL. Tuned timing: most timings come out the same either way, as on `walkers` |
+
+The README's comms test grid is these three, the notice-off run, `partition_heal` and a
+24-robot `fleet_scale`, drawn top-down from their recorded events:
+`/usr/bin/python3 scripts/comms_gifs.py` (about a minute, CPU only; `--no-run` re-renders).
+Radio runs record each robot's route to the gateway in the `links` event (`routes`), and
+every delivered obstacle notice is a `notice` event (who warned whom, and where).
 | `fleet_scale` | 50 robots, radio, neighbour-only Status | 108/140 done, 9× real time; **fails** its criteria (finding 4) |
 | `fleet_scale` + `--set status.recipients=all --set status.hz=5 --set status.session_liveness=false` | the same with today's fleet-wide Status | **0/140 done**: `/fleet/tasks` delivery 0.01 %, mean load 324 % |
 | the same + `--set network.capacity=unlimited` | is that the radio, or the protocol? | 117/140 done, every kind delivered >99 %, offered load 265 % mean / 511 % peak: the radio. **2 duplicates** with near-perfect delivery, so not only the radio |
@@ -2252,7 +2261,8 @@ One switch (2026-11-26, `fleetsim/local/`; item A7 in
 that decides each step what a robot does about what is near it.
 `stop_replan` (the default) is the layer the robots always had in fleetsim,
 moved out of `robot.py` unchanged. `orca` is Optimal Reciprocal Collision
-Avoidance. The global planner, the path follower, the intent and passage
+Avoidance. `speed_plan` (2026-12-25) predicts movers and picks a speed along
+the path; it has its own section, "Speed planning for movers". The global planner, the path follower, the intent and passage
 holds and the contact model stay where they were. With the default, a run
 is bit-identical to one from before the seam: the `events.jsonl.gz` of
 `delivery_smoke`, `walkers` and 600 s of `bench_dead_end` at 5 robots were
@@ -2499,6 +2509,90 @@ more than by method. Wall time on the final code, side by side, seed 1:
   in one step, would be the next refinements.
 - The operator view's run form doesn't offer `nav.local`
   (`webui/fleetsim_runner.py`, `SETTABLE`). It is terminal-only for now.
+
+## Speed planning for movers (2026-12-25): built, off by default
+
+`nav.local: speed_plan` (`fleetsim/local/speed_plan.py`) is the third local layer, and
+the only one that is the robots' own code: it calls `nodes/mover_predict.py` and
+`nodes/speed_plan.py`, the same two modules `nodes/speed_planner.py` runs on a robot
+([architecture](architecture.md), "Speed planning for movers"). fleetsim is where that
+planner was developed and is the only place it has run so far.
+
+`stop_replan` stays the floor: whatever is on the path ahead right now is handled as it
+always was (`StopReplan.stopped`). Above it, each step, the layer takes what the camera
+sees moving (walkers, and peers with a lower index when `nav.speed_plan.peers`),
+predicts each a few ways (keep going, stop, turn where the robot's OWN map shows an
+opening) and picks a speed for the next 4 s of the path: `go`, a lower cap (`slow`), a
+stop short of the mover's line (`yield`), `clear` (drive on, because that leaves more
+room than braking) or `brake`. A cap reaches the follower as `Decision(DRIVE, speed=v)`.
+A yield longer than `yield_max_s` falls back to stop_replan's wait and replan-around.
+
+Velocities come from `Tracks` (`fleetsim/local/__init__.py`): the camera's two-scan
+velocity is noisy enough (a walker at (-0.85, 0.85) m/s read as (-0.23, 0.69) one scan
+and (-1.27, 1.37) the next) that planning on it raw dithered between slow, brake and go.
+`Tracks` smooths it and turns the scatter into the prediction's sigma.
+
+```bash
+/usr/bin/python3 -m fleetsim run walkers --set nav.local=speed_plan
+/usr/bin/python3 -m fleetsim bench speed_plan --jobs 4
+```
+
+**Movers as intents** (`intent.movers.enabled`, needs `intent.enabled`): a walker the
+camera sees is also written into the robot's own intent table as a path nothing
+outranks, so the hold and the space-time planner treat it like a peer that will not
+give way. Local only: it is not broadcast.
+
+### Measured
+
+**One robot, one walker, 22 crossings** (walker at 1.2 and 2.0 m/s, start moved over
+11 offsets so it reaches the robot's path from before the robot to well after). Runs in
+which they touched:
+
+| layer | runs with contact |
+|---|---|
+| `stop_replan` | 6 / 22 |
+| `orca` | 4 / 22 |
+| `speed_plan` | 3 / 22 |
+| `stop_replan` + mover intents (hold) | 6 / 22 |
+| `stop_replan` + mover intents (space-time) | 5 / 22 |
+| `speed_plan` + mover intents (space-time) | 3 / 22 |
+
+The three that remain are late sightings: the walker enters the camera's cone about 3 m
+out with the robot already at or on their line, and no speed is free. In one of them
+`stop_replan` passes clean by not reacting at all, where `speed_plan` slows and is
+walked into. `lead_s` 0.3 to 1.0 made no difference, `n_sigma: 0.5` and `min_hits: 2`
+each made it 4. Mover intents add nothing measurable on top, which is why they are off:
+by the time a walker is seen it is too close for a re-plan of the route to matter.
+`test_speed_plan_is_walked_into_less_often_across_crossing_times` keeps a six-crossing
+version of this.
+
+**A working fleet: no gain.** `walkers`, 12 robots, seeds 1-3 (`fleetsim bench
+speed_plan --only 'walkers_r12_*'`, the three variants below; mean ± sd):
+
+| | `stop_replan` | `speed_plan` | `speed_plan` + mover intents (space-time) |
+|---|---|---|---|
+| contacts.actor | 11.7 ± 1.5 | 11.0 ± 5.2 | 11.7 ± 4.0 |
+| contacts.driven | 0 | 0.67 ± 0.58 | 0 |
+| clearance.near_s | 62.9 ± 11.4 | 60.1 ± 10.2 | 75.4 ± 12.3 |
+| fleet_tasks.per_hour | 170 ± 27 | 155 ± 18 | 159 ± 20 |
+| nav.blocked | 264 ± 58 | 493 ± 60 | 438 ± 41 |
+| utilisation.lost_actor_s | 52.8 ± 19.0 | 69.6 ± 9.2 | 73.3 ± 13.0 |
+
+Contacts are the same within the spread between seeds, and the planner costs stops
+(nearly twice as many) and, within noise, about a tenth of the throughput. `contacts.driven` is
+no longer zero (two in three runs, where `stop_replan` has none), and both were traced:
+neither is a choice the planner made. In each the walker came from outside the camera's
+87 degree cone the whole way in (seed 1, robot_7, t = 559: from behind its shoulder
+after a turn, bearing over 100 degrees; seed 2, robot_6, t = 148: from the side at 58
+to 83 degrees while the robot drove up the aisle at full speed), so the planner had no
+mover to plan for and followed its path, exactly as `stop_replan` would have. The
+contact is logged both `by: actor` and `by: robot` because the robot was moving when
+they met. The same is true of most contacts in `walkers`: the walkers pace along the
+rack aisles the robots work in and never yield, and they arrive from the side or walk
+into a robot stopped in its lane, where no speed along the path helps. What would help
+is seeing them: a wider or second camera, or the peers' obstacle notices carrying a
+velocity so they can be predicted too. The rest of the suite
+(`bench_walkers`, 5 robots, `orca`, the hold variant) has not been run.
 
 ## First benchmark (2026-11-27)
 

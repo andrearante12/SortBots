@@ -482,6 +482,10 @@ class RadioNetwork(Network):
         np.fill_diagonal(D, 0.0)
         np.fill_diagonal(P, 1.0)
         np.fill_diagonal(H, 0.0)
+        # NX[i, j]: the first hop on i's route to j (-1: none), carried through
+        # Floyd-Warshall so a viewer draws the route the model chose, not one
+        # it re-derives from the link table (2026-12-26, the comms test GIFs).
+        NX = np.where(np.isfinite(D), np.arange(n)[None, :], -1)
         # Floyd-Warshall on route cost, carrying the chosen path's aggregates.
         for k in range(n):
             via = D[:, k:k + 1] + D[k:k + 1, :]
@@ -493,9 +497,23 @@ class RadioNetwork(Network):
             AF = np.where(better, AF[:, k:k + 1] + AF[k:k + 1, :], AF)
             AB = np.where(better, AB[:, k:k + 1] + AB[k:k + 1, :], AB)
             H = np.where(better, H[:, k:k + 1] + H[k:k + 1, :], H)
+            NX = np.where(better, NX[:, k:k + 1], NX)
+        self.nxt = NX
         self.reach = np.isfinite(D)
         self.p, self.air_f, self.air_b, self.hops = P, AF, AB, H
         self.lat0 = H * PROC_S
+
+    def route(self, src: int, dst: int) -> list[int]:
+        """The nodes on src's current route to dst, both ends included;
+        [] when dst is out of reach."""
+        if src == dst:
+            return [src]
+        if not self.reach[src, dst]:
+            return []
+        out = [src]
+        while out[-1] != dst and len(out) <= self.n:
+            out.append(int(self.nxt[out[-1], dst]))
+        return out if out[-1] == dst else []
 
     def link_table(self) -> list[dict]:
         """Usable one-hop links (for a viewer or a test), SNR rounded."""

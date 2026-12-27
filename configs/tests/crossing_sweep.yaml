@@ -1,0 +1,82 @@
+# A test case (simtest/spec.py has the schema; docs/testing.md the how-to).
+
+# In detail (the description below is what the Tests tab shows):
+#
+#   crossing_yield's drive (out of the aisle onto the open floor, across a
+#   walker's beat), repeated with the walker's timing and speed moved, each
+#   with Nav2 as it is (the predicted-footprint costmap layer) and with the
+#   speed planner in front of it (`speed_plan`, nodes/speed_planner.py:
+#   yield, slow, or go first for where the walker is predicted to be).
+#
+#   Why a sweep: a pingpong walker and a robot meet at one phase of the
+#   walker's beat per world, and crossing_yield on person_crossing is ONE
+#   phase. Passing it says the robot handled that meeting. The five worlds
+#   here are the base one, the beat shifted by a quarter, a half and three
+#   quarters, and the walker at 0.7 and 1.8 m/s: together they say where the
+#   failure boundary is, and whether a change moved it or just moved the one
+#   meeting it was tuned on.
+#
+#   Pass, per variant = no contact, the goal reached. Reported, and what to
+#   compare between a `nav2` variant and its `plan` twin (scripts/simtest.py
+#   report A B): safety.min_pet_s and pet_first (how much time there was
+#   between the two on the same floor, and who went first), reaction's
+#   time_to_slow and min_ttc, goals' time and detour, safety's braking and
+#   jerk (a yield that is a panic stop is not yet a good yield), and
+#   prediction's min_fde_m / miss_rate / sigma_coverage for the modes the
+#   planner planned on.
+#
+#   NOT YET RUN LIVE (written 2026-12-25 with the GPU busy). Expect the first
+#   runs to be about the node's plumbing and the tuning in
+#   configs/speed_planner.yaml, not about these criteria.
+
+name: crossing_sweep
+title: A walker crosses the route at five timings and speeds — with and without the speed planner
+section: Obstacle avoidance
+description: crossing_yield repeated with the walker's phase and speed moved, each run with Nav2 alone and with the speed planner, to find where yielding fails and not only whether one meeting went well.
+
+scenario: moving_obstacles_mapped
+overrides:
+  world: person_crossing
+
+warmup_s: 5
+
+goals:
+  - robot: robot_0
+    pose: [-8.0, 3.0, -1.5708]   # out on the open floor, facing south (crossing_yield's goal)
+    timeout_s: 120
+
+stop:
+  sim_s: 150
+  until: [goals_done]
+  settle_s: 3
+
+metrics:
+  - metric: clearance
+    pass:
+      contacts: {eq: 0}
+  - metric: goals
+    pass:
+      success_rate: {gte: 1.0}
+  - metric: safety
+  - metric: reaction
+  - metric: detection
+  - metric: prediction
+  - metric: run_stats
+
+variants:
+  - {label: base_nav2,  set: {overrides.world: person_crossing}}
+  - {label: base_plan,  set: {overrides.world: person_crossing, overrides.speed_plan: true}}
+  - {label: p25_nav2,   set: {overrides.world: person_crossing_p25}}
+  - {label: p25_plan,   set: {overrides.world: person_crossing_p25, overrides.speed_plan: true}}
+  - {label: p50_nav2,   set: {overrides.world: person_crossing_p50}}
+  - {label: p50_plan,   set: {overrides.world: person_crossing_p50, overrides.speed_plan: true}}
+  - {label: p75_nav2,   set: {overrides.world: person_crossing_p75}}
+  - {label: p75_plan,   set: {overrides.world: person_crossing_p75, overrides.speed_plan: true}}
+  - {label: slow_nav2,  set: {overrides.world: person_crossing_slow}}
+  - {label: slow_plan,  set: {overrides.world: person_crossing_slow, overrides.speed_plan: true}}
+  - {label: fast_nav2,  set: {overrides.world: person_crossing_fast}}
+  - {label: fast_plan,  set: {overrides.world: person_crossing_fast, overrides.speed_plan: true}}
+
+record: [dyn, trk]
+repeats: 1
+pass_rate: 1.0

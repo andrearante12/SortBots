@@ -70,10 +70,16 @@ class StopReplan:
         return None
 
     def decide(self, dt: float, now: float) -> Decision:
-        r, nav = self.r, self.nav
         blk = self.blocking(now)
         if blk is None:
             return FOLLOW
+        return self.stopped(blk, now)
+
+    def stopped(self, blk: tuple, now: float) -> Decision:
+        """What a robot stopped for `blk` (x, y, radius, kind, ident) does:
+        wait, replan around it, or give the leg up. speed_plan.py ends its
+        own waits here too."""
+        r, nav = self.r, self.nav
         since = now if r.blocked_since is None else r.blocked_since
         if now - since >= float(nav["block_fail_s"]):
             return Decision(GIVE_UP, by=blk[3])

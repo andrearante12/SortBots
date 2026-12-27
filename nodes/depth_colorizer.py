@@ -58,6 +58,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot-id", default="robot_0")
     parser.add_argument("--rate-hz", type=float, default=DEFAULTS["rate_hz"])
+    # The far end of the colour scale. The support robot's estimated depth stops at 3 m
+    # (configs/mono_depth.yaml); spreading it over the D435's 4.5 m wasted the blue end.
+    parser.add_argument("--max-m", type=float, default=DEFAULTS["max_m"])
     args = parser.parse_args(argv)
 
     import rclpy
@@ -113,7 +116,7 @@ def main(argv=None):
             if depth is None:
                 return
             self._last = now
-            img = colorize_depth(depth)
+            img = colorize_depth(depth, max_m=args.max_m)
             out = Image()
             out.header = msg.header
             out.height, out.width = img.shape[:2]

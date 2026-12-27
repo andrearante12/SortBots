@@ -1,0 +1,36 @@
+# A world layout (simtest/world.py has the full schema and the rationale).
+# Coordinates are the `map` frame (see configs/worlds/person_crossing.yaml).
+#
+# forklift_crossing is a forklift that goes by. This one arrives and STAYS:
+# the costmap has to take a parked 3.5 m vehicle as the new shape of the
+# floor and the planner has to find the way round it, with the robot already
+# committed to the gap it has just closed.
+#
+# NOT YET RUN LIVE (2026-12-26). The 1.6 m it leaves on the east side is
+# measured from the rack line at x ~ -6; check it against the real rack end
+# on the first run (the Sim view, or clearance_props) before reading a
+# failure as the robot's.
+
+name: forklift_block
+title: Aisle mouth — a forklift pulls in and parks across it
+description: >
+  A forklift drives in from the west along y = 7.9 and stops across the
+  mouth of robot_0's aisle a few seconds after the robot sets off south,
+  covering the west 2.4 m of the 4 m opening and the straight line to the
+  goal. It never moves again. The robot has to stop or slow for it coming
+  in, then get out through the 1.6 m left on the east side.
+
+scenes: [nvidia]
+autostart: true
+
+actors:
+  - id: forklift_0
+    label: forklift
+    preset: forklift
+    path:
+      # Parked centre x = -9.35: the 3.5 m body covers x -11.1 .. -7.6.
+      waypoints: [[-13.5, 7.9], [-9.35, 7.9]]
+      speed_mps: 1.5
+      mode: once          # ...and stays
+      start_at_s: 1.0     # parked at 3.8 s, the robot ~3 m up the aisle
+      dwell_s: 0.0

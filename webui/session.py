@@ -399,6 +399,9 @@ RUN_FLAGS = {
     # issue #62). On by default; false is the control arm of the tests that
     # measure what sharing buys (configs/tests/blind_corner_share.yaml).
     "share_tracks": _switch("--no-share-tracks", when=False),
+    # nodes/speed_planner.py: cap Nav2's speed for where tracked movers are
+    # predicted to be. Off emits no flag.
+    "speed_plan": _switch("--speed-plan", when=True),
 }
 
 RUN_DEFAULTS = {
@@ -423,6 +426,7 @@ RUN_DEFAULTS = {
     "seg_policy": "open",
     "recon_source": "cloud_map",
     "share_tracks": True,
+    "speed_plan": False,
 }
 
 

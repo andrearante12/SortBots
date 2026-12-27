@@ -1,0 +1,52 @@
+# Issue #18: one robot sees an obstacle around a corner that another robot,
+# about to drive into it, can't. A walker paces in and out of the east half
+# of aisle 3, across the middle cross-aisle. The runner (robot_0) drives up
+# that cross-aisle from the apron, and the rack row's corner hides the walker
+# from it until it is at the crossing. The watcher (robot_1), parked in the
+# west half of aisle 3, looks straight down the aisle at the crossing, so its
+# camera track goes out as an obstacle notice and the runner's local layer
+# stops for it before its own camera can see round the corner. With notices
+# off the walker steps out onto the runner (seed 1: 0.77 m clearance on,
+# a contact off):
+#   /usr/bin/python3 -m fleetsim run comms_blind_corner --set obstacle_share.enabled=false
+# The timing (start_at_s) is tuned so the walker reaches the crossing as the
+# runner does; most other timings give the same result either way, which is
+# docs/fleetsim.md's "notices made no measurable difference" on `walkers`.
+# Rendered for the README by scripts/comms_gifs.py.
+name: comms_blind_corner
+title: "Comms: a peer's warning about a walker round a blind corner"
+description: >
+  Two robots, ideal network. The runner drives from the apron up the middle
+  cross-aisle to a shelf in aisle 5; a walker paces out of the east half of
+  aisle 3 into its path at 1.2 m/s, behind the rack corner. The watcher,
+  parked in aisle 3 facing the crossing, sees the walker and tells the
+  runner. Pass = no contact and the task completes.
+seed: 1
+duration_s: 200
+robots: 2
+config:
+  map_share: {prior: truth}
+  # A parked robot's camera still runs at 30 Hz; idle_hz only saves sim time.
+  # At the default 1 Hz the watcher's notice is a second stale.
+  sensing: {idle_hz: 5.0}
+  robots:
+    types:
+      - {name: runner, count: 1, capabilities: [go]}
+      - {name: watcher}
+  world:
+    homes: [[30.0, 4.0], [26.0, 20.4]]
+tasks:
+  - {at_s: 1, pickup: shelf_5_4, dropoff: dock_6, requires: go}
+actors:
+  - {id: walker, shape: cylinder, radius: 0.25, height: 1.75,
+     path: {waypoints: [[37.0, 20.4], [28.6, 20.4]], speed_mps: 1.2, mode: pingpong, dwell_s: 1,
+            start_at_s: 28}}
+stop: {until: tasks_done, settle_s: 5}
+metrics:
+  - metric: contacts
+    pass: {contacts: {eq: 0}}
+  - metric: clearance
+  - metric: fleet_tasks
+    pass: {done_frac: {gte: 1.0}}
+  - metric: nav
+  - metric: comms

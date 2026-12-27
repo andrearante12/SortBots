@@ -143,6 +143,17 @@ Sharing is on by default in the sim; `run_demo.sh --no-share-tracks` (scenario o
 map alignment between them yet. Scored by `blind_corner_share` (`docs/testing.md`); its
 cost on the mesh is in `docs/commsim.md`.
 
+**Where a mover might go (2026-12-25).** One straight line is a poor claim about a person
+four seconds out, so a moving track also carries `modes`: a few weighted futures from
+`nodes/mover_predict.py` (numpy only, shared with fleetsim). `cv` keeps going, `stop`
+brakes to a stand, `turn_left` / `turn_right` appear where the static points around the
+track show an opening to that side, and a `cv` that would walk into a wall is cut there
+and loses weight. Each point has a `sigma` that grows from the Kalman covariance. The
+static points are the detector's own floor-removed cloud minus the tracks' footprints
+(`static_cells`), so no map is needed. Tuning: `configs/speed_planner.yaml` `predict:`.
+The simtest `prediction` metric (v2) scores them: `min_fde_m`, `miss_rate`,
+`sigma_coverage`.
+
 Sim topics live under `/<id>/`: `camera/{rgb,depth,camera_info}`, `imu`, `odom`,
 `cmd_vel`. TF frames are prefixed (`robot_0/base_link`) on the shared `/tf`.
 
@@ -152,6 +163,26 @@ Sim topics live under `/<id>/`: `camera/{rgb,depth,camera_info}`, `imu`, `odom`,
   `sortbots_nav2.launch.py`): MPPI with a `DiffDrive` motion model so the forward
   camera faces the direction of travel, a reactive BT, and `collision_monitor` as
   the last-resort stop. The base is holonomic, but Nav2 never commands strafing.
+- **Speed planning for movers** (`nodes/speed_planner.py`, off unless `speed_plan` is
+  set; **not yet run live**, 2026-12-25). Nav2 decides the path; this decides how fast
+  to drive it given where the movers are predicted to be, the path/speed split a
+  self-driving stack makes. With it on, the controller publishes `cmd_vel_ctrl` and the
+  node republishes it as `cmd_vel_nav`, scaled down to a cap, so the chain is
+  controller → **speed planner** → velocity_smoother → collision_monitor → wheels and
+  the collision monitor stays the last word. Each 10 Hz tick it takes the plan ahead of
+  the robot and the tracks' `modes`, and `nodes/speed_plan.py` tries speed profiles in
+  order: `go` (full speed), `slow` (a lower cap that lets the mover clear first),
+  `yield` (stop short of their line until they are past), and when none is free,
+  `clear` (keep driving: it leaves a bigger gap than braking would) or `brake`. A
+  profile is free when the robot's body and each mode's body, grown by `n_sigma`, never
+  overlap, with `lead_s` to spare if the robot goes first and `trail_s` if it goes
+  second. It only ever lowers speed, never steers, and fails open: no plan, no pose or
+  stale tracks and Nav2's command passes through. A yield longer than `yield_max_s`
+  hands the mover back to Nav2 for `yield_cool_s`, so something that never moves on
+  gets driven around instead of waited for. `/<id>/speed_plan` is its status (JSON:
+  action, cap, blocker). Tuning: `configs/speed_planner.yaml`. It is wired for the sim
+  (`run_demo.sh --speed-plan`, the `speed_plan` scenario override on
+  `moving_obstacles_mapped`), not yet for `run_robot.sh`.
 - **Two namespacing traps:** the costmap's `map_topic` must be absolute, and
   `behavior_server` needs `local_frame: robot_0/odom` set explicitly. With that
   unset, every recovery aborts instantly and a wedged robot can never free itself.

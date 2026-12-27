@@ -1,0 +1,70 @@
+# Speed planning against predicted movers: the mover predictor
+# (nodes/mover_predict.py, run inside nodes/obstacle_detector.py), the planner
+# (nodes/speed_plan.py) and the node that runs it on the Nav2 stack
+# (nodes/speed_planner.py). docs/architecture.md "Speed planning" has the
+# design; docs/testing.md the tests that judge it.
+#
+# NOT YET RUN LIVE (2026-12-25): every number below is from the offline tests
+# and fleetsim (nav.local: speed_plan), where the robot brakes at once and the
+# tracks are noise-free. Expect lead_s, n_sigma and decel to want tuning on
+# the first crossing_yield runs.
+
+# ---- predict: where a tracked mover may go ---------------------------------
+predict:
+  horizon_s: 4.0            # a walker at 1.2 m/s covers 4.8 m: the camera's range. Past
+                            # this a constant-velocity guess is mostly wrong (people turn)
+  step_s: 0.25              # sample spacing; a walker moves 0.3 m per sample, under the
+                            # 0.65 m a prediction takes of the path either side
+  min_speed_mps: 0.15       # slower than this is standing: one mode, where it is
+  stop_decel_mps2: 1.0      # the `stop` mode's braking (a walker stops in ~0.7 m)
+  # Mode weights, before normalising. PRIORS, hand-set, not learned: sim movers
+  # follow scripts. The planner takes every mode above plan.min_mode_w as an
+  # obstacle, so these only matter to the metric and to that floor.
+  w_cv: 0.6
+  w_stop: 0.2
+  w_turn: 0.1               # each side
+  wall_cv_factor: 0.5       # cv that ends at a wall inside the horizon: it will do something else
+  pos_sigma_m: 0.1          # a track with no covariance (fleetsim, a notice)
+  vel_sigma_mps: 0.15       # look-ahead error grows by this per second (heading + speed)
+  sigma_max_m: 0.6          # ... up to this: 4 s out would otherwise reserve a whole aisle
+  junction_open_m: 2.0      # a side is "open" if free this far: more than an aisle's
+                            # half width (1.2 m), so walking down an aisle is not a junction
+  junction_probe_m: 0.2
+  junction_from_m: 0.4      # start probing past the mover's own body
+  wall_probe_m: 0.1         # checked along each step: a wall is one depth cell thick
+
+# ---- plan: the speed along the path ----------------------------------------
+plan:
+  v_max: 0.5                # the controller's own top speed (nav2_params.yaml vx_max)
+  accel: 0.5                # what the base really does, not the controller's limit:
+  decel: 0.6                #   1.26 m of braking from 0.43 m/s was measured live
+                            #   (docs/testing.md, 2026-11-06), so 0.6 is optimistic. TUNE.
+  body_r: 0.35              # the robot's footprint radius
+  margin_m: 0.15            # air between the two bodies
+  n_sigma: 1.0              # a prediction is wider by this many sigma
+  look_m: 4.0               # of the path ahead
+  ds_m: 0.1
+  dt_s: 0.1
+  horizon_s: 4.0            # = predict.horizon_s
+  lead_s: 0.8               # going first: clear the mover's line this long before it arrives
+  trail_s: 0.3              # going after: this long after it has left
+  standoff_m: 0.3           # a yield stops this far short of the first taken point
+  caps: [0.75, 0.5, 0.25]   # the slower speeds tried, as fractions of v_max, fastest first
+  min_mode_w: 0.05          # modes lighter than this are not planned for
+  stop_step_m: 0.2          # ... or, if that isn't free, this much nearer each try, down to
+                            #   stopping as soon as it can
+  clear_gap_m: 0.05         # nothing free: drive on only if that leaves this much more gap
+                            #   between the bodies than braking would
+  hyst_s: 0.5               # after a yield, going again needs this much more room in time
+
+# ---- node: nodes/speed_planner.py ------------------------------------------
+node:
+  rate_hz: 10.0             # the plan is made again this often (steady clock)
+  track_ttl_s: 0.6          # tracks older than this are not planned against (sim time)
+  path_ttl_s: 5.0           # no fresh plan for this long: pass cmd_vel through untouched
+  min_cap_mps: 0.03         # a cap under this is sent as a stop
+  yield_max_s: 8.0          # stopped this long for one mover: let Nav2 have it (it is not
+                            # passing; the costmap, the replan and the collision monitor take over)
+  yield_cool_s: 4.0         # ... and don't yield to it again for this long
+  ramp_mps2: 1.0            # the cap rises no faster than this after a stop (it falls at once)
+  min_radius_m: 0.25        # a track's radius is half its extent, at least this (a leg, a pole)

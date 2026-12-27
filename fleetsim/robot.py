@@ -43,7 +43,9 @@ from __future__ import annotations
 import json
 import math
 import random
+import sys
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 
@@ -55,6 +57,9 @@ from .belief import Belief
 from .planner import INF, OCC, UNKNOWN, Costmap, path_length
 from .sensing import Sensor
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "nodes"))
+import mover_predict as MP  # noqa: E402
+
 ACTIVE = {"NAV_TO_PICKUP", "AWAIT_PICK", "PICKING", "NAV_TO_DROPOFF", "PLACING"}
 # Space-time planning (fleetsim/spacetime.py): conflicts are checked this far
 # into intent.spacetime.window_s (Robot._meets), and a robot more than SYNC_S
@@ -62,6 +67,12 @@ ACTIVE = {"NAV_TO_PICKUP", "AWAIT_PICK", "PICKING", "NAV_TO_DROPOFF", "PLACING"}
 CHECK_FRAC = 0.75
 SYNC_S = 0.75
 CHECK_SLACK_M = 0.2  # ...and counts a peer this much closer than sep_m (Robot._check_m)
+
+
+def _who(j: int) -> str:
+    """An intent's owner, for an event: a peer, or (below 0) a mover the
+    robot predicted itself (`Robot._mover_intents`)."""
+    return f"robot_{j}" if j >= 0 else f"actor_{-1 - j}"
 
 
 def wrap(a: float) -> float:
@@ -183,6 +194,10 @@ class Robot:
         self._ctg = None                      # spacetime.CostToGo for this goal and costmap
         # intent map check (intent.map_check)
         self.mcfg = ic["map_check"] if ic["enabled"] and ic["map_check"]["enabled"] else None
+        # movers predicted as intents (`_mover_intents`)
+        self.mvcfg = ic["movers"] if ic["enabled"] and ic["movers"]["enabled"] else None
+        if self.mvcfg is not None:
+            self.mv_tracks = LOCAL.Tracks(self.mvcfg["vel_smoothing"], 0.5, 1.0)
         self.fix_wait: dict = {}              # (peer k, tile) -> when a fix may go again
         # the announced shape: thinned by what it moves when either is on
         self._max_dev = float(ic["spacetime"]["max_dev_m"]) \
@@ -459,7 +474,7 @@ class Robot:
             self._end_hold(now)
             self.hold = {"peer": want, "since": now}
             self.counters["yields"] += 1
-            self.sim.record({"s": "nav", "rid": self.rid, "event": "yield", "to": f"robot_{want}"})
+            self.sim.record({"s": "nav", "rid": self.rid, "event": "yield", "to": _who(want)})
             self._intent_dirty = True  # we stand still now: say so
 
     def _end_hold(self, now: float) -> None:
@@ -858,7 +873,7 @@ class Robot:
             j = self.hold["peer"]
             self.yield_cool[j] = now + float(self.icfg["yield_max_s"])
             self.sim.record({"s": "nav", "rid": self.rid, "event": "yield_timeout",
-                             "to": f"robot_{j}"})
+                             "to": _who(j)})
             self._end_hold(now)
         if now >= self.next_intent_check:
             self._check_intents(now)
@@ -1066,7 +1081,7 @@ class Robot:
         if d.act == LOCAL.DRIVE:
             self.end_stop(now)
             if d.vel is None:
-                self._follow(dt)
+                self._follow(dt, d.speed)
             else:
                 self._track(dt, d.vel)
             return
@@ -1095,8 +1110,9 @@ class Robot:
         self.blocked_since = self.blocked_by = None
         self.local.reset()
 
-    def _follow(self, dt: float) -> None:
-        """The path follower: drive the smoothed path exactly."""
+    def _follow(self, dt: float, cap: float | None = None) -> None:
+        """The path follower: drive the smoothed path exactly, no faster
+        than `cap` when the local layer gave one (Decision.speed)."""
         # Heading: turn toward the current segment; drive only when roughly
         # facing it (rotate in place at a sharp corner, as a diff drive does).
         a, b = (self.x, self.y), self.path[self.seg + 1]
@@ -1107,6 +1123,8 @@ class Robot:
         err = wrap(want - self.yaw)
         left = path_length([a] + self.path[self.seg + 1:])
         v_cap = min(self.vmax, math.sqrt(2 * self.accel * left))
+        if cap is not None:
+            v_cap = min(v_cap, cap)
         target = 0.0 if abs(err) > math.radians(30) else v_cap * math.cos(err)
         self.v = min(target, self.v + self.accel * dt) if target > self.v else target
         step = self.v * dt
@@ -1228,8 +1246,38 @@ class Robot:
             self._det_prev[(kind, ident)] = (x, y, now)
             out.append((kind, ident, x, y, now, vx, vy))
         self.dets = out
+        if self.mvcfg is not None:
+            self._mover_intents(now)
         if sim.cfg["obstacle_share"]["enabled"]:
             self._share_movers(now)
+
+    def _mover_intents(self, now: float) -> None:
+        """Movers the camera sees, as intents: where each will be over
+        intent.movers.horizon_s if it keeps its (smoothed) velocity, stopping
+        at this robot's own costmap's walls (nodes/mover_predict.py's cv
+        mode), under a priority nothing outranks: a mover never yields
+        (simtest/world.py). The hold and the space-time search then treat it
+        as they treat a peer that outranks this robot, so the robot waits
+        short of a walker's line, or takes the other aisle, seconds before
+        the local layer would have stopped it on that line. Keyed below 0
+        (-1 - actor index), re-made on every scan it is seen in, and aged
+        out by intent.ttl_s like any intent."""
+        c = self.mvcfg
+        self.mv_tracks.update(self.dets, now)
+        for kind, ident, x, y, _t, _vx, _vy in self.dets:
+            if kind != "actor":
+                continue  # peers announce their own
+            tr = self.mv_tracks.get(kind, ident, int(c["min_hits"]))
+            if tr is None or math.hypot(tr[0], tr[1]) < float(c["min_speed_mps"]):
+                continue
+            cv = MP.predict((x, y), tr[:2], blocked=self.cost.lethal_xy,
+                            cfg={"horizon_s": float(c["horizon_s"]), "step_s": float(c["step_s"])})[0]
+            rel = [[round(float(px), 2), round(float(py), 2), round(float(t), 2)]
+                   for (px, py), t in zip(cv["xy"], cv["t"])]
+            p = np.array(rel, dtype=float)
+            p[:, 2] += now
+            self.intents[-1 - ident] = {"prio": (-1, 0, ident), "pts": p, "at": now, "end": False,
+                                        "msg": {"pts": rel}}
 
     def _share_movers(self, now: float) -> None:
         """Movers the camera sees that are NOT a peer this robot knows from

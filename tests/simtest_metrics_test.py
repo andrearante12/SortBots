@@ -797,3 +797,95 @@ def test_recon_events_round_trip():
     ev = _recon(1.0, _block(0, 0.3, 0, 0.3, 0, 0.3))
     back = events.decode(events.encode(ev))
     assert np.array_equal(back["cloud"].ijk, ev["cloud"].ijk) and back["cloud"].voxel == 0.1
+
+
+# -- prediction v2: modes -------------------------------------------------------------
+
+MODE_H = (1.0, 2.0)
+
+
+def _mode(a, kind, w, off=(0.0, 0.0), speed=1.0, sigma=0.3):
+    return {"kind": kind, "w": w,
+            "pts": [[h, a["x"] + a["vx"] * h * speed + off[0], a["y"] + a["vy"] * h * speed + off[1],
+                     sigma] for h in MODE_H]}
+
+
+def _moded_track(t, modes_fn):
+    tr = _true_track(t)
+    tr["modes"] = modes_fn(world.pose_at(WORLD["actors"][0]["path"], t))
+    return tr
+
+
+def test_prediction_v1_values_stand_and_modes_are_none_without_modes():
+    v, _ = _run_prediction(lambda t: [_true_track(t)])
+    assert v["ade_m"] == 0.0 and v["mode_frames"] == 0
+    assert v["min_ade_m"] is None and v["miss_rate"] is None and v["sigma_coverage"] is None
+
+
+def test_prediction_scores_the_best_mode_not_the_heaviest():
+    # The heavy mode says the walker stops; the light one is exactly right.
+    v, n = _run_prediction(lambda t: [_moded_track(t, lambda a: [
+        _mode(a, "stop", 0.8, speed=0.0), _mode(a, "cv", 0.2)])])
+    assert v["mode_frames"] == n and v["modes_mean"] == 2.0 and v["modes_horizon_s"] == 2.0
+    assert v["min_ade_m"] == 0.0 and v["min_fde_m"] == 0.0 and v["miss_rate"] == 0.0
+    assert v["top_fde_m"] == pytest.approx(2.0, abs=1e-3)  # 1 m/s for 2 s, not predicted
+    assert v["sigma_coverage"] == 1.0
+
+
+def test_prediction_counts_a_miss_and_sigma_that_is_too_narrow():
+    # Every mode ends 1.5 m off: a miss; 0.3 m of sigma covers none of it at 2 sigma...
+    v, _ = _run_prediction(lambda t: [_moded_track(t, lambda a: [
+        _mode(a, "cv", 1.0, off=(0.0, 1.5))])])
+    assert v["min_fde_m"] == pytest.approx(1.5, abs=1e-3) and v["miss_rate"] == 1.0
+    assert v["sigma_coverage"] == 0.0
+    # ...and all of it when the predictor owns up to 0.8 m.
+    v, _ = _run_prediction(lambda t: [_moded_track(t, lambda a: [
+        _mode(a, "cv", 1.0, off=(0.0, 1.5), sigma=0.8)])])
+    assert v["sigma_coverage"] == 1.0
+    v, _ = _run_prediction(lambda t: [_moded_track(t, lambda a: [
+        _mode(a, "cv", 1.0, off=(0.0, 1.5))])], miss_m=2.0)
+    assert v["miss_rate"] == 0.0
+
+
+# -- safety: post-encroachment time and comfort ------------------------------------------
+
+def _run_safety(robot_at, t0=0.0, t1=8.0, **params):
+    """The walker passes (0, 0) at t = 4 (x = -4 + t on y = 0); the robot is where robot_at(t) says."""
+    ms = metrics.MetricSet(metrics.validate_list([{"metric": "safety", "params": params}]), ctx())
+    t = t0
+    while t <= t1 + 1e-9:
+        x, y = robot_at(round(t, 2))
+        ms.feed(gt(round(t, 2), robot=(x, y, math.pi / 2)))
+        t += 0.1
+    return ms.score()["metrics"][0]["values"]
+
+
+def test_safety_pet_is_the_time_between_one_leaving_and_the_other_arriving():
+    # The robot drives north at 0.5 m/s up x = 0 and is at the walker's line (y = 0) at t = 2:
+    # two seconds ahead of the walker. Reach = 0.32 + 0.25 + 0.1.
+    v = _run_safety(lambda t: (0.0, -1.0 + 0.5 * t))
+    assert v["pet_first"] == "robot" and v["encroached_pairs"] == 1
+    assert v["pet_robot"] == "robot_0" and v["pet_actor"] == "w"
+    assert 0.3 < v["min_pet_s"] < 1.6          # the two discs' edges, not the centres' 2 s
+    # Parked 3 m short of the line until the walker is by, then across: the actor was first.
+    v = _run_safety(lambda t: (0.0, -3.0 if t < 5.5 else -3.0 + 2.0 * (t - 5.5)))
+    assert v["pet_first"] == "actor" and v["min_pet_s"] > 1.0
+    # On the line when the walker gets there: no time between them at all.
+    assert _run_safety(lambda t: (0.0, 0.0))["min_pet_s"] == 0.0
+
+
+def test_safety_never_on_the_same_floor_has_no_pet_and_a_far_lap_is_not_a_crossing():
+    v = _run_safety(lambda t: (0.0, -3.0))
+    assert v["min_pet_s"] is None and v["pet_first"] is None and v["encroached_pairs"] == 0
+    # There at t = 0 and never again; the walker arrives at t = 4: outside a 2 s window.
+    v = _run_safety(lambda t: (0.0, 0.0 if t < 0.3 else -3.0), window_s=2.0)
+    assert v["min_pet_s"] is None
+
+
+def test_safety_comfort_reads_a_hard_stop_as_braking_and_jerk():
+    smooth = _run_safety(lambda t: (0.0, -3.0 + 0.2 * t))
+    assert smooth["max_decel_mps2"] < 0.05 and smooth["max_jerk_mps3"] < 0.1
+    # 0.5 m/s, then stopped dead at t = 4.
+    hard = _run_safety(lambda t: (5.0, -3.0 + 0.5 * min(t, 4.0)))
+    assert hard["max_decel_mps2"] > 0.5 and hard["max_jerk_mps3"] > smooth["max_jerk_mps3"] + 1.0
+    assert hard["samples"] == 81

@@ -46,7 +46,8 @@ STREAMS = {
            "{rid, pts: [[x, y], ...]}",
     "trk": "/<rid>/obstacle_tracks in the map frame, <=5 Hz: {rid, stamp, tracks: "
            "[{id, moving, hits, pos: [x, y], vel: [vx, vy], cov: [sxx, sxy, syy], "
-           "pred: [[h_s, x, y], ...], extent_m, height_m}]}",
+           "pred: [[h_s, x, y], ...], modes: [{kind, w, pts: [[h_s, x, y, sigma], ...]}], "
+           "extent_m, height_m}]}",
     "recon": "/fleet/recon_cloud (the fused 3D reconstruction, map frame), throttled "
              "(every 10 sim-s, plus the last), as occupied 0.1 m voxels: {cloud: VoxelCloud}",
     "detect": "/<rid>/packages (nodes/package_detector.py), throttled to 2 Hz, map frame: "
