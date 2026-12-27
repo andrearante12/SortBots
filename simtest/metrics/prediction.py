@@ -20,6 +20,22 @@ ground truth, frame by frame:
     actor and every other robot (peers really do move);
   * FRAGMENTATION is how many extra track ids one actor collected per
     episode of continuous visibility.
+
+v2 (2026-12-25) also scores a track's `modes`, nodes/mover_predict.py's
+hypotheses (carry on, stop, turn at an opening), the way multi-modal
+predictors are scored: against the BEST mode, because a predictor that says
+"straight on or stopping" was right if the mover did either.
+  * min_ade_m / min_fde_m: the mean and the final error of the mode whose
+    mean error is lowest, averaged over frames;
+  * miss_rate: the share of frames in which even that mode ended more than
+    miss_m from the truth;
+  * top_fde_m: the final error of the heaviest mode, i.e. what the weights
+    are worth (equal to min_fde_m when the heaviest mode is the best one);
+  * sigma_coverage: the share of the best mode's points whose error is
+    within sigma_k of the sigma they carry. The speed planner widens a
+    prediction by its sigma, so coverage well under ~0.9 at sigma_k = 2
+    says the planner is trusting predictions more than they deserve.
+All None for a tracker that publishes no modes; v1 values are unchanged.
 """
 from __future__ import annotations
 
@@ -33,7 +49,7 @@ from . import Metric, MetricError, register
 @register
 class Prediction(Metric):
     name = "prediction"
-    version = 1
+    version = 2
     streams = {"trk", "gt"}
     summary = "Tracker association, velocity and look-ahead error vs analytic ground truth."
     params = {
@@ -45,6 +61,8 @@ class Prediction(Metric):
         "match_m": (float, 0.6, "track-to-actor-centre distance that counts as the same thing"),
         "peer_m": (float, 0.8, "a moving track this close to another robot's true pose is that robot"),
         "gap_s": (float, 1.0, "visibility gap that ends an episode"),
+        "miss_m": (float, 1.0, "a frame whose best mode ends further than this from the truth is a miss"),
+        "sigma_k": (float, 2.0, "sigma_coverage counts points within this many sigma"),
     }
     values = {
         "frames": "obstacle_tracks messages scored (robot-frames)",
@@ -64,6 +82,14 @@ class Prediction(Metric):
         "episodes": "visibility episodes",
         "false_moving_frames": "frames with a moving track far from every moving actor and robot",
         "false_moving_rate": "false_moving_frames / frames",
+        "mode_frames": "frames in which the associated, moving actor's track carried modes",
+        "modes_mean": "modes per such frame",
+        "modes_horizon_s": "the last horizon the modes reach",
+        "min_ade_m": "mean error of the best mode (lowest mean error), averaged over frames",
+        "min_fde_m": "that mode's error at the last horizon",
+        "top_fde_m": "the heaviest mode's error at the last horizon",
+        "miss_rate": "share of mode frames whose best mode ends more than miss_m off",
+        "sigma_coverage": "share of the best mode's points within sigma_k of their sigma",
     }
 
     def __init__(self, ctx, **params):
@@ -82,6 +108,15 @@ class Prediction(Metric):
         self.fde: list[float] = []
         self.cv_fde: list[float] = []
         self.horizon = None
+        self.mode_frames = 0
+        self.mode_n = 0
+        self.mode_horizon = None
+        self.min_ade: list[float] = []
+        self.min_fde: list[float] = []
+        self.top_fde: list[float] = []
+        self.misses = 0
+        self.sig_in = 0
+        self.sig_n = 0
         self.false_moving = 0
         self.episodes: dict[tuple, dict] = {}
         self.n_episodes = 0
@@ -173,6 +208,7 @@ class Prediction(Metric):
                         self.cv_fde.append(math.hypot(
                             ap["x"] + ap["vx"] * h - truth["x"],
                             ap["y"] + ap["vy"] * h - truth["y"]))
+                self._score_modes(best.get("modes") or [], a, wt)
         for other, op in self.gt["robots"].items():
             if other != rid:
                 moving_truth.append((op["x"], op["y"], self.p["peer_m"]))
@@ -182,6 +218,34 @@ class Prediction(Metric):
                     for tr in tracks)
         if stray:
             self.false_moving += 1
+
+    def _score_modes(self, modes, actor, wt):
+        errs = []   # per mode: (mean error, [errors], [sigmas], weight)
+        for m in modes:
+            pts = m.get("pts") or []
+            if not pts:
+                continue
+            e = []
+            for h, px, py, *_ in pts:
+                truth = wl.pose_at(actor["path"], wt + h)
+                e.append(math.hypot(px - truth["x"], py - truth["y"]))
+            errs.append((sum(e) / len(e), e, [q[3] if len(q) > 3 else None for q in pts],
+                         m.get("w") or 0.0))
+            self.mode_horizon = pts[-1][0]
+        if not errs:
+            return
+        self.mode_frames += 1
+        self.mode_n += len(errs)
+        best = min(errs, key=lambda x: x[0])
+        self.min_ade.append(best[0])
+        self.min_fde.append(best[1][-1])
+        self.top_fde.append(max(errs, key=lambda x: x[3])[1][-1])
+        if best[1][-1] > self.p["miss_m"]:
+            self.misses += 1
+        for e, sg in zip(best[1], best[2]):
+            if sg is not None:
+                self.sig_n += 1
+                self.sig_in += e <= self.p["sigma_k"] * sg
 
     def result(self):
         for key in list(self.episodes):
@@ -209,4 +273,12 @@ class Prediction(Metric):
             "episodes": self.n_episodes,
             "false_moving_frames": self.false_moving,
             "false_moving_rate": round(self.false_moving / self.frames, 3) if self.frames else None,
+            "mode_frames": self.mode_frames,
+            "modes_mean": round(self.mode_n / self.mode_frames, 2) if self.mode_frames else None,
+            "modes_horizon_s": self.mode_horizon,
+            "min_ade_m": mean(self.min_ade),
+            "min_fde_m": mean(self.min_fde),
+            "top_fde_m": mean(self.top_fde),
+            "miss_rate": round(self.misses / self.mode_frames, 3) if self.mode_frames else None,
+            "sigma_coverage": round(self.sig_in / self.sig_n, 3) if self.sig_n else None,
         }

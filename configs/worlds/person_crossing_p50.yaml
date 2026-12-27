@@ -1,0 +1,29 @@
+# A world layout (simtest/world.py has the full schema and the rationale).
+# configs/worlds/person_crossing.yaml with one thing changed, for the
+# crossing_sweep test: the walker starts 5 s later (half the beat).
+# A robot meets a pingpong walker at whatever phase of their beat its own
+# timing happens to give, so ONE world tests one phase, and a planner tuned
+# on it can pass by luck. The sweep moves the phase and the speed; keep the
+# rest of this file identical to person_crossing.yaml so a difference between
+# two variants is the walker and nothing else.
+
+name: person_crossing_p50
+title: Aisle mouth — a person crossing, half a beat later
+description: >
+  person_crossing with the walker setting off 5 s later: half their 10.3 s
+  beat, so where the base world has them crossing left to right in front of
+  the robot, here they come back the other way.
+
+scenes: [nvidia]
+autostart: true
+
+actors:
+  - id: person_0
+    label: person
+    preset: person
+    path:
+      waypoints: [[-11.0, 6.5], [-6.0, 6.5]]
+      speed_mps: 1.2
+      mode: pingpong
+      start_at_s: 5.0
+      dwell_s: 1.0

@@ -53,7 +53,17 @@ metrics:
     pass:
       recall: {gte: 0.3}
   - metric: prediction                # reported: the Kalman tracker's look-ahead error
+  - metric: safety                    # reported: post-encroachment time, braking, jerk
   - metric: run_stats
+
+variants:
+  - label: nav2
+    set: {overrides.world: person_step_out}
+  # With the speed planner. The person is hidden until they step out, so there
+  # is nothing to predict until it is late: the planner's `clear`/`brake` case.
+  # Not yet run live (2026-12-25).
+  - label: plan
+    set: {overrides.world: person_step_out, overrides.speed_plan: true}
 
 record: [dyn, trk]
 repeats: 1

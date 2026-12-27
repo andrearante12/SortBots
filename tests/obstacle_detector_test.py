@@ -379,3 +379,45 @@ def test_payload_carries_prediction_fields():
     p = od.build_payload([s], stamp=1.0, frame="robot_0/base_link", floor_z=0.0,
                          width=848, height=480, world_frame="robot_0/odom")
     assert p["obstacles"][0]["pred"][0][0] == 0.5
+
+
+# -- multi-mode look-ahead (mover_predict) ------------------------------------------
+
+
+def _walker_state(pos=(0.0, 0.0), vel=(1.0, 0.0), moving=True, hits=10):
+    return {"track_id": 1, "pos_w": list(pos), "vel": list(vel), "cov": [0.01, 0.0, 0.01],
+            "moving": moving, "hits": hits}
+
+
+def test_static_cells_drops_the_movers_own_points_and_grows_the_rest():
+    wall = np.array([[2.0, y] for y in np.arange(-1.0, 1.0, 0.1)])
+    body = np.array([[0.05, 0.0], [-0.1, 0.1], [0.3, -0.2]])
+    cells = od.static_cells(np.vstack([wall, body]), [_walker_state()], [{"extent_m": 0.5}])
+    assert (20, 0) in cells and (19, 0) in cells and (21, 0) in cells   # the wall, grown a cell
+    assert (0, 0) not in cells and (3, -2) not in cells                 # the walker itself
+    assert od.static_cells(body, [_walker_state()], [{"extent_m": 0.5}]) == set()
+
+
+def test_moving_tracks_get_modes_that_stop_at_the_wall_they_can_see():
+    wall = np.array([[2.0, y] for y in np.arange(-3.0, 3.0, 0.1)])
+    walker, shelf = _walker_state(), _walker_state(pos=(2.0, 0.0), vel=(0.0, 0.0), moving=False)
+    states = [walker, shelf]
+    od.mode_predictions(states, [{"extent_m": 0.5}, {"extent_m": 6.0}], wall)
+    assert "modes" not in shelf
+    kinds = [m["kind"] for m in walker["modes"]]
+    assert kinds[:2] == ["cv", "stop"] and "turn_left" in kinds and "turn_right" in kinds
+    cv = walker["modes"][0]
+    assert cv["pts"][-1][0] == 4.0 and len(cv["pts"][0]) == 4
+    assert max(p[1] for p in cv["pts"]) < 2.0          # not through the wall
+    assert abs(sum(m["w"] for m in walker["modes"]) - 1.0) < 0.01
+
+
+def test_modes_can_be_switched_off_and_wait_for_enough_hits():
+    st = _walker_state()
+    od.mode_predictions([st], [{"extent_m": 0.5}], np.zeros((0, 2)), {"pred_modes": False})
+    assert "modes" not in st
+    new = _walker_state(hits=2)
+    od.mode_predictions([new], [{"extent_m": 0.5}], np.zeros((0, 2)))
+    assert "modes" not in new
+    od.mode_predictions([st], [{"extent_m": 0.5}], np.zeros((0, 2)))
+    assert [m["kind"] for m in st["modes"]] == ["cv", "stop"]   # no points: no walls, no openings
