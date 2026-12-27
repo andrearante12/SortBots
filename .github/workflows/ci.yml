@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a PR cancels that PR's run still in flight: only the latest
+# commit's result can gate the merge. Pushes to main each keep their own run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   offline:
     # Fast, ROS-free, GPU-free checks only: pure-python node logic +
@@ -13,7 +19,20 @@ jobs:
     runs-on: ubuntu-24.04   # native Python 3.12, matches the dev machine
     steps:
       - uses: actions/checkout@v4
-        # XLeRobot submodule is Isaac-track only; skip it for speed.
+        # The XLeRobot submodule is mostly Isaac assets; skip it for speed.
+
+      - name: XLeRobot URDF only
+        # arm_kin parses this one file. Without it the arm IK, planner, magnet
+        # runtime and head tests all skip, so they ran nowhere (2026-12-25).
+        # 2 MB / ~7 s at the commit the submodule pins, vs the whole repo.
+        run: |
+          sha=$(git ls-tree HEAD third_party/XLeRobot | awk '{print $3}')
+          rmdir third_party/XLeRobot 2>/dev/null || true
+          git clone -q --filter=blob:none --no-checkout \
+            https://github.com/Vector-Wangel/XLeRobot.git third_party/XLeRobot
+          git -C third_party/XLeRobot sparse-checkout set --no-cone \
+            /simulation/Maniskill/assets/xlerobot/xlerobot.urdf
+          git -C third_party/XLeRobot checkout -q "$sha"
 
       - uses: actions/setup-python@v5
         with:

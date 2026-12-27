@@ -34,8 +34,9 @@ CFG = ft.load_config()
 
 
 class Bus:
-    def __init__(self, robots: dict, no_bid=(), status_hz=5.0, **cfg):
+    def __init__(self, robots: dict, no_bid=(), status_hz=5.0, copies=1, **cfg):
         cfg = {**CFG, **cfg}
+        self.copies = copies  # deliveries per publish: >1 = the bridge route leak
         self.params = Params.from_config(cfg)
         self.t = 0.0
         self.gw = ft.FleetTasks(None, self.params, WAYPOINTS, gateway=True, cfg=cfg)
@@ -49,6 +50,7 @@ class Bus:
         self._next_status = 0.0
         self.dispatched: dict[str, list] = {rid: [] for rid in robots}
         self.cancelled: dict[str, list] = {rid: [] for rid in robots}
+        self.picks: dict[str, list] = {rid: [] for rid in robots}
         self.log: list = []
         self.down: set = set()
 
@@ -56,7 +58,7 @@ class Bus:
         n = ft.FleetTasks(rid, self.params, WAYPOINTS, cfg=CFG, now=self.t)
         n.set_pose(pose, self.t)
         self.nodes[rid] = n
-        self.dispatched[rid], self.cancelled[rid] = [], []
+        self.dispatched[rid], self.cancelled[rid], self.picks[rid] = [], [], []
         return n
 
     def _pump(self):
@@ -70,11 +72,14 @@ class Bus:
                         for other_name, other in self.nodes.items():
                             if name in self.down or other_name in self.down:
                                 continue
-                            other.on_wire(val, self.t)
+                            for _ in range(self.copies):
+                                other.on_wire(val, self.t)
                     elif kind == "dispatch":
                         self.dispatched[name].append(val)
                     elif kind == "cancel":
                         self.cancelled[name].append(val)
+                    elif kind == "pick":
+                        self.picks[name].append(val)
                     elif kind == "log":
                         self.log.append((name, val))
 
@@ -141,7 +146,8 @@ def test_closest_robot_wins_and_only_it_gets_dispatched():
     bus.run(3.0)
     assert bus.board(tid)["owner"] == "robot_1"
     assert bus.dispatched["robot_1"] == [
-        {"task_id": f"fleet-{tid}", "pickup": "shelf_a", "dropoff": "zone_a"}]
+        {"task_id": f"fleet-{tid}", "pickup": "shelf_a", "dropoff": "zone_a",
+         "await_pick": True}]  # confirmed picks (configs/fleet_tasks.yaml)
     assert bus.dispatched["robot_0"] == []
 
 
@@ -558,3 +564,317 @@ def test_waypoints_can_be_a_loader_read_on_every_request():
     assert gw.request("shelf_a", "new_pin", 0.0) is None
     live["new_pin"] = Waypoint({"name": "new_pin", "x": 1.0, "y": 1.0})
     assert gw.request("shelf_a", "new_pin", 0.1) is not None
+
+
+# ---- confirmed picks and completes (commsim protocol.py, 2026-11-17)
+
+def _won_by_robot_0():
+    bus = Bus({"robot_0": near(0.5), "robot_1": near(4.0)})
+    bus.run(1.0)
+    tid = bus.request()
+    bus.run(3.0)
+    assert bus.board(tid)["owner"] == "robot_0"
+    assert bus.dispatched["robot_0"][-1]["await_pick"] is True
+    return bus, tid
+
+
+def test_the_pick_waits_at_the_shelf_for_the_majority():
+    bus, tid = _won_by_robot_0()
+    bus.report("robot_0", tid, "AWAIT_PICK")
+    bus.run(0.2)
+    assert bus.picks["robot_0"] == [f"fleet-{tid}"]
+    assert bus.board(tid)["committed"]  # the gateway already holds it committed
+
+
+def test_no_pick_permit_while_cut_off_and_the_task_moves_on():
+    bus, tid = _won_by_robot_0()
+    bus.down.add("robot_0")
+    bus.report("robot_0", tid, "AWAIT_PICK")
+    bus.run(30.0)
+    assert bus.picks["robot_0"] == []
+    assert f"fleet-{tid}" in bus.cancelled["robot_0"]  # gave it up at its lease
+    assert bus.board(tid)["owner"] == "robot_1"  # the majority re-auctioned it
+
+
+def test_a_completion_lost_to_a_cut_off_owner_reaches_the_gateway():
+    bus, tid = _won_by_robot_0()
+    bus.report("robot_0", tid, "AWAIT_PICK")
+    bus.run(0.2)
+    bus.report("robot_0", tid, "PICKING")
+    bus.report("robot_0", tid, "NAV_TO_DROPOFF")
+    bus.run(1.0)
+    bus.down.add("robot_0")
+    bus.report("robot_0", tid, "DONE")  # lost
+    bus.run(20.0)
+    assert bus.board(tid)["state"] != "done"
+    bus.down.discard("robot_0")
+    bus.run(3.0)
+    assert bus.board(tid)["state"] == "done"
+    assert bus.dispatched["robot_1"] == []  # nobody was sent to the empty shelf
+
+
+# ---- robot types: capabilities and service times (fleetsim A6, 2026-11-26)
+
+def _typed(bus, rid, caps=(), service=None, speed=None):
+    n = bus.nodes[rid]
+    n.capabilities = frozenset(caps)
+    n.service = service
+    if speed is not None:
+        n.speed = speed
+    return n
+
+
+def _bidders(bus, tid):
+    """Who bid on tid, as the winner's window saw it (the gateway keeps no bids)."""
+    owner = bus.board(tid)["owner"]
+    return {ft.robot_name(k) for k in bus.nodes[owner].alloc.tasks[tid].bids}
+
+
+def test_a_task_that_needs_a_capability_goes_to_the_robot_that_has_it():
+    bus = Bus({"robot_0": near(0.5), "robot_1": near(6.0)})
+    _typed(bus, "robot_1", caps=("heavy",))
+    bus.run(1.0)
+    tid = bus.gw.request("shelf_a", "zone_a", bus.t, requires="heavy")
+    bus._pump()
+    bus.run(3.0)
+    assert bus.board(tid)["owner"] == "robot_1"
+    assert bus.board(tid)["requires"] == ["heavy"]
+    assert _bidders(bus, tid) == {"robot_1"}  # robot_0, beside the shelf, never bid
+    assert bus.dispatched["robot_0"] == []
+    assert bus.nodes["robot_0"].alloc.tasks[tid].owner == ft.robot_num("robot_1")
+
+
+def test_nobody_without_the_capability_bids_in_a_rebid_round_either():
+    # The heavy robot fails the task: it is released and re-auctioned while
+    # that robot backs off. Every rebid round passes robot_0 by.
+    bus = Bus({"robot_0": near(0.5), "robot_1": near(6.0)}, failed_backoff_s=10.0)
+    _typed(bus, "robot_1", caps=("heavy",))
+    bus.run(1.0)
+    tid = bus.gw.request("shelf_a", "zone_a", bus.t, requires=["heavy"])
+    bus._pump()
+    bus.run(3.0)
+    bus.report("robot_1", tid, "FAILED")
+    bus.run(5.0)
+    assert bus.board(tid)["owner"] is None and bus.dispatched["robot_0"] == []
+    bus.run(10.0)
+    assert bus.board(tid)["owner"] == "robot_1" and len(bus.dispatched["robot_1"]) == 2
+
+
+def test_a_task_open_to_anyone_is_announced_exactly_as_before():
+    # No `requires` key on the wire unless the task has one, so a node that
+    # predates the field and one that knows it see the same messages.
+    bus = Bus({"robot_0": near(0.5)})
+    bus.run(1.0)
+    bus.gw.request("shelf_a", "zone_a", bus.t)
+    sent = [ft.decode(v)[1] for k, v in bus.gw.drain() if k == "publish"]
+    ann = next(m for m in sent if m["type"] == "TaskAnnounce")
+    assert set(ann) == {"type", "task_id", "pickup", "dropoff", "pickup_station",
+                        "dropoff_station", "mid", "boot"}  # mid/boot: RecentIds
+    bus.gw.request("shelf_b", "zone_b", bus.t, requires="heavy")
+    sent = [ft.decode(v)[1] for k, v in bus.gw.drain() if k == "publish"]
+    assert next(m for m in sent if m["type"] == "TaskAnnounce")["requires"] == ["heavy"]
+
+
+def test_a_node_that_predates_requires_still_takes_the_announce():
+    # commsim's allocator (the DES, and any robot without this change) reads
+    # only the fields it knows; the extra one is ignored, not an error.
+    from commsim.core.protocol import Allocator, deliver
+    a = Allocator(1, Params(), cost_fn=lambda pk, dp=None, st=None: (1.0, 1.0, 2.0))
+    assert deliver(a, 0, {"type": "TaskAnnounce", "task_id": 7, "pickup": (0.0, 0.0),
+                          "dropoff": (1.0, 0.0), "requires": ["heavy"]}, 0.0)
+    assert a.tasks[7].bids == {1: 1.0}
+
+
+def test_a_malformed_requirement_gets_no_bid_and_a_request_with_one_is_refused():
+    bus = Bus({"robot_0": near(0.5)})
+    bus.run(1.0)
+    assert bus.gw.request("shelf_a", "zone_a", bus.t, requires=[3]) is None
+    n = bus.nodes["robot_0"]
+    n.on_message(0, {"type": "TaskAnnounce", "task_id": 99, "pickup": shelf_a(),
+                     "dropoff": shelf_a(), "pickup_station": "shelf_a",
+                     "dropoff_station": "zone_a", "requires": {"x": 1}}, bus.t)
+    assert n.alloc.tasks[99].bids == {}
+    assert any("malformed requires" in text for kind, text in n.drain() if kind == "log")
+
+
+def test_with_service_times_a_bid_is_the_whole_delivery_at_the_robots_own_pace():
+    zone = (WAYPOINTS["zone_a"].x, WAYPOINTS["zone_a"].y)
+    n = ft.FleetTasks("robot_0", Params(), WAYPOINTS,
+                      cfg={**CFG, "speed_mps": 0.8, "capabilities": ["heavy"],
+                           "service_s": {"pick": 6.0, "place": 4.0}})
+    assert n.capabilities == {"heavy"} and n.service == (6.0, 4.0)
+    n.set_pose(near(4.0), 0.0)
+    d, leg = 4.0, math.dist(shelf_a(), zone)
+    whole = (d + leg) / 0.8 + 10.0
+    assert all(math.isclose(a, b) for a, b in zip(n._cost(shelf_a(), zone), (whole, 4.0, whole)))
+    plain = ft.FleetTasks("robot_1", Params(), WAYPOINTS, cfg=CFG)
+    plain.set_pose(near(4.0), 0.0)
+    assert all(math.isclose(a, b) for a, b in zip(plain._cost(shelf_a(), zone),
+                                                  (d / 0.5, 4.0, (d + leg) / 0.5)))
+
+
+def test_a_faster_robot_a_little_further_away_wins_when_bids_price_the_delivery():
+    bus = Bus({"robot_0": near(1.0), "robot_1": near(1.6)})
+    _typed(bus, "robot_0", service=(2.0, 2.0), speed=0.5)
+    _typed(bus, "robot_1", service=(2.0, 2.0), speed=1.0)
+    bus.run(1.0)
+    tid = bus.request()
+    bus.run(3.0)
+    assert bus.board(tid)["owner"] == "robot_1"
+    # The same two robots with slow hands on the fast one: it loses again.
+    bus = Bus({"robot_0": near(1.0), "robot_1": near(1.6)})
+    _typed(bus, "robot_0", service=(2.0, 2.0), speed=0.5)
+    _typed(bus, "robot_1", service=(9.0, 9.0), speed=1.0)
+    bus.run(1.0)
+    tid = bus.request()
+    bus.run(3.0)
+    assert bus.board(tid)["owner"] == "robot_0"
+
+
+def test_duplicate_task_messages_are_dropped():
+    n = ft.FleetTasks("robot_0", Params(), WAYPOINTS, cfg=CFG)
+    raw = ft.encode(2, {"type": "Claim", "task_id": 5, "cost": 1.0}, mid=7, boot="aa")
+    n.on_wire(raw, 0.0)
+    n.on_wire(raw, 0.0)
+    n.on_wire(raw, 0.0)
+    assert n.duplicates == 2
+
+
+def test_restarted_sender_is_not_a_duplicate():
+    n = ft.FleetTasks("robot_0", Params(), WAYPOINTS, cfg=CFG)
+    n.on_wire(ft.encode(2, {"type": "Claim", "task_id": 5, "cost": 1.0}, mid=0, boot="aa"), 0.0)
+    # same counter value, new process: a different boot id
+    n.on_wire(ft.encode(2, {"type": "Claim", "task_id": 6, "cost": 1.0}, mid=0, boot="bb"), 0.0)
+    assert n.duplicates == 0
+
+
+def test_messages_without_ids_still_pass():
+    n = ft.FleetTasks("robot_0", Params(), WAYPOINTS, cfg=CFG)
+    raw = ft.encode(2, {"type": "Claim", "task_id": 5, "cost": 1.0})
+    n.on_wire(raw, 0.0)
+    n.on_wire(raw, 0.0)
+    assert n.duplicates == 0
+
+
+def test_recent_ids_forget_old_entries():
+    r = ft.RecentIds(depth=4)
+    for mid in range(6):
+        assert not r.seen(1, "aa", mid)
+    assert r.seen(1, "aa", 5)
+    assert not r.seen(1, "aa", 0)   # aged out: too old to still be in flight
+
+
+def test_auction_is_the_same_when_every_message_arrives_three_times():
+    # zenoh-bridge-ros2dds 1.6+ route leak: each message delivered N times
+    results = []
+    for copies in (1, 3):
+        bus = Bus({"robot_0": near(1.0), "robot_1": near(5.0)}, copies=copies)
+        bus.run(1.0)
+        tid = bus.request()
+        bus.run(3.0)
+        # Compare against each bus's own id, not the raw ids: they are seeded
+        # from the wall clock (0.1 s ticks), so the two buses' ids differ
+        # whenever their requests straddle a tick (flaked CI 2026-12-22).
+        mine = f"{ft.TASK_PREFIX}{tid}"
+        results.append((bus.gw.alloc.tasks[tid].owner,
+                        [d["task_id"] == mine for d in bus.dispatched["robot_0"]],
+                        [d["task_id"] == mine for d in bus.dispatched["robot_1"]]))
+        if copies == 3:
+            assert sum(n.duplicates for n in bus.nodes.values()) > 0
+    assert results[0] == results[1]
+
+
+def _restart_gateway(bus, state_file, down_s=3.0):
+    bus.down.add("gateway")
+    bus.run(down_s)
+    bus.gw = bus.nodes["gateway"] = ft.FleetTasks(
+        None, bus.params, WAYPOINTS, gateway=True, cfg=CFG, now=bus.t, state_file=state_file)
+    bus.down.discard("gateway")
+
+
+def test_restarted_gateway_restores_its_tasks_and_can_re_announce_them(tmp_path):
+    """Live 2026-11-13: after a gateway restart the board learned the task
+    back from the owner's lease beacon, ids only. When the owner then lost the
+    lease the task flipped open/bidding at the gateway forever and was never
+    run again: nobody knew its pickup to re-announce it."""
+    state = tmp_path / "gw.json"
+    bus = Bus({"robot_0": near(1.0)})
+    bus.gw = bus.nodes["gateway"] = ft.FleetTasks(None, bus.params, WAYPOINTS, gateway=True,
+                                                  cfg=CFG, state_file=state)
+    bus.run(1.0)
+    tid = bus.request()
+    bus.run(3.0)
+    assert json.loads(state.read_text())["tasks"][0]["owner"] == ft.robot_num("robot_0")
+    _restart_gateway(bus, state)
+    bus.run(3.0)
+    row = bus.board(tid)
+    assert (row["pickup"], row["state"], row["owner"]) == ("shelf_a", "claimed", "robot_0")
+    bus.down.add("robot_0")  # owner cut off long enough to stop on lease_lost
+    bus.run(20.0)
+    assert bus.cancelled["robot_0"] == [f"fleet-{tid}"]
+    bus.down.discard("robot_0")
+    bus.run(10.0)
+    assert len(bus.dispatched["robot_0"]) == 2  # re-announced, won again
+    assert bus.board(tid)["owner"] == "robot_0"
+
+
+def test_task_finished_while_the_gateway_was_down_is_closed_on_its_board(tmp_path):
+    state = tmp_path / "gw.json"
+    bus = Bus({"robot_0": near(1.0)})
+    bus.gw = bus.nodes["gateway"] = ft.FleetTasks(None, bus.params, WAYPOINTS, gateway=True,
+                                                  cfg=CFG, state_file=state)
+    bus.run(1.0)
+    tid = bus.request()
+    bus.run(3.0)
+    bus.down.add("gateway")
+    bus.report("robot_0", tid, "DONE")  # the gateway never hears the Complete
+    _restart_gateway(bus, state)
+    assert bus.board(tid)["state"] == "claimed"  # what the file said
+    bus.run(25.0)  # lease runs out at the gateway, it re-announces, robot_0 answers
+    assert bus.board(tid)["state"] == "done"
+    assert len(bus.dispatched["robot_0"]) == 1  # not run twice
+
+
+def test_gateway_state_older_than_retention_is_not_restored(tmp_path):
+    state = tmp_path / "gw.json"
+    state.write_text(json.dumps({"saved_wall": 0.0, "next_id": 5, "tasks": [
+        {"task_id": 5, "pickup": "shelf_a", "dropoff": "zone_a",
+         "xy": [[-4.5, 5.2], [-4.5, 3.3]], "owner": None, "owner_cost": None}]}))
+    gw = ft.FleetTasks(None, Params(), WAYPOINTS, gateway=True, cfg=CFG, state_file=state)
+    assert gw.alloc.tasks == {}
+    assert any("NOT restored" in str(v) for _, v in gw.drain())
+
+
+def test_sim_gateway_without_a_state_file_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bus = Bus({"robot_0": near(1.0)})
+    bus.run(1.0)
+    bus.request()
+    bus.run(3.0)
+    assert list(tmp_path.iterdir()) == []
+
+
+
+def test_quorum_is_the_deployed_fleet_not_the_config(tmp_path):
+    # 3 robots + gateway with the config's 3 left in place: one peer made a
+    # "majority", so both halves of a 2|2 split could own one task.
+    fleet = F.load_config(REPO / "commsim" / "configs" / "base.yaml")
+    fleet["fleet"]["robots"] = 3
+    F.generate(fleet, tmp_path)
+    p = Params.from_config(CFG)
+    assert p.quorum_nodes == 3
+    checked, line = ft.fleet_quorum(p, bundle=tmp_path / "robot_1")
+    assert p.quorum_nodes == 4 and not checked and "not the config's 3" in line
+    p = Params.from_config(CFG)
+    ft.fleet_quorum(p, bundle=tmp_path / "gateway")
+    assert p.quorum_nodes == 4
+    p = Params.from_config(CFG)
+    ft.fleet_quorum(p, bundle=tmp_path / "robot_1", fleet_nodes=7)
+    assert p.quorum_nodes == 7  # the sim bringup's roster wins
+    p = Params.from_config(CFG)
+    assert ft.fleet_quorum(p, fleet_nodes=3) == (True, "quorum_nodes 3 from --fleet-nodes")
+    p = Params.from_config(CFG)
+    checked, line = ft.fleet_quorum(p)  # nothing to check against: kept, and said so
+    assert p.quorum_nodes == 3 and not checked and "SORTBOTS_FLEET_BUNDLE" in line
+    off = Params.from_config({"protocol": {**CFG["protocol"], "quorum_nodes": 0}})
+    assert ft.fleet_quorum(off, fleet_nodes=5) is None and off.quorum_nodes == 0

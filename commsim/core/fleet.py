@@ -24,6 +24,11 @@ from pathlib import Path
 import yaml
 
 BAND_INDEX = {"g24": 1, "g5": 2}
+# nodes/fleet_radio.py / fleet_tasks.py topic names (commsim stays importable
+# without nodes/; tests/fleet_bridge_test.py keeps them equal).
+STATUS_TOPIC = "/fleet/status"
+TASKS_TOPIC = "/fleet/tasks"
+INTENT_TOPIC = "/fleet/intent"
 
 
 def deep_merge(base: dict, over: dict) -> dict:
@@ -40,7 +45,7 @@ def load_config(*paths: str | Path) -> dict:
     """Merge YAML layers left to right (base, variant, layout, scenario, sweep)."""
     cfg: dict = {}
     for p in paths:
-        with open(p) as f:
+        with open(p, encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
         if not isinstance(raw, dict):
             raise ValueError(f"{p}: expected a mapping")
@@ -107,20 +112,46 @@ def zenoh_router_config(node: Node, fleet: list[Node], cfg: dict) -> dict:
     }
 
 
-def ros_bridge_config(node: Node, fleet: list[Node], cfg: dict) -> dict:
+def udp_topics(cfg: dict) -> list[str]:
+    """Fleet topics nodes/fleet_udp.py carries on real hardware; the zenoh
+    bridge carries the rest. One split, so a topic is never on both (every
+    peer would get it twice) or on neither."""
+    rb = cfg.get("hardware", {}).get("ros_bridge", {})
+    udp = set()
+    if cfg.get("protocol", {}).get("status_transport", "tcp") == "udp":
+        udp.add(STATUS_TOPIC)
+    if rb.get("tasks_transport", "tcp") == "udp":
+        udp |= {TASKS_TOPIC, INTENT_TOPIC}
+    return [t for t in rb.get("topics", []) if t in udp]
+
+
+def ros_bridge_config(node: Node, fleet: list[Node], cfg: dict) -> dict | None:
     """zenoh-bridge-ros2dds config for one real host: the zenohd router config
     above (same endpoints, lease, scouting) plus the ROS side, which exposes
     only the fleet topics. Without an allow list the bridge forwards every
-    topic it discovers, cameras included (check_bridge_config refuses that)."""
+    topic it discovers, cameras included (check_bridge_config refuses that).
+    None when nodes/fleet_udp.py carries every fleet topic: no bridge runs."""
     rb = cfg.get("hardware", {}).get("ros_bridge", {})
+    udp = udp_topics(cfg)
+    topics = [t for t in rb.get("topics", []) if t not in udp]
+    if not topics:
+        return None
     # Anchored: the bridge matches allow entries as regexes, and an
     # unanchored "/fleet/status" would also pass "/fleet/status_debug".
-    allow = ["^" + re.escape(t) + "$" for t in rb.get("topics", [])]
+    allow = ["^" + re.escape(t) + "$" for t in topics]
     conf = zenoh_router_config(node, fleet, cfg)
     # Fleet address only: nothing on the host speaks zenoh to the bridge (the
     # ROS side is DDS over loopback), so the localhost listener zenohd keeps
     # for rmw_zenoh nodes would just be one more open port.
     conf["listen"]["endpoints"] = [f"tcp/{node.ip}:{int(cfg['fleet'].get('zenoh_port', 7447))}"]
+    # Re-dial the lower-id peer forever with a capped backoff. 2026-11-11: the
+    # robot's session to the gateway dropped at 03:26:54 UTC (mesh link fine
+    # the whole time) and never came back; both bridges logged "Remote ROS 2
+    # bridge left" and nothing crossed until the robot's bridge was restarted.
+    if conf["connect"]["endpoints"]:
+        conf["connect"]["exit_on_failure"] = False
+        conf["connect"]["retry"] = {"period_init_ms": 1000, "period_max_ms": 4000,
+                                    "period_increase_factor": 2}
     conf["plugins"] = {"ros2dds": {
         "domain": int(rb.get("domain", {}).get("gateway" if node.is_gateway else "robot", 0)),
         "ros_automatic_discovery_range": "LOCALHOST",
@@ -149,14 +180,16 @@ def zenoh_override(conf: dict) -> str:
     ])
 
 
-def status_udp_config(node: Node, fleet: list[Node], cfg: dict) -> dict:
-    """UDP Status endpoint for one machine. Bound to the MESH address only —
-    never 0.0.0.0, which would also accept packets on an operator laptop's
-    campus Wi-Fi interface. Recipients: every peer (V2-style). Neighbor-only
-    recipient selection over UDP needs a subscription mechanism (open item)."""
+def fleet_udp_config(node: Node, fleet: list[Node], cfg: dict) -> dict:
+    """nodes/fleet_udp.py endpoint for one machine. Bound to the MESH address
+    only — never 0.0.0.0, which would also accept packets on an operator
+    laptop's campus Wi-Fi interface. Recipients: every peer (V2-style).
+    Neighbor-only recipient selection over UDP needs a subscription mechanism
+    (open item). `topics` empty = the bridge carries everything, no relay."""
     port = int(cfg["protocol"].get("status_udp_port", 7450))
     return {"bind": f"{node.ip}:{port}",
-            "peers": [f"{p.ip}:{port}" for p in fleet if p != node]}
+            "peers": [f"{p.ip}:{port}" for p in fleet if p != node],
+            "topics": udp_topics(cfg)}
 
 
 def cyclone_config_xml(node: Node, fleet: list[Node]) -> str:
@@ -179,20 +212,27 @@ def cyclone_config_xml(node: Node, fleet: list[Node]) -> str:
 """
 
 
+def write_lf(path: Path, text: str) -> None:
+    """Bundle files land on Linux hosts and OpenWrt: LF + UTF-8 even when
+    generated on Windows, whose defaults (CRLF, cp1252) break `sh` (2026-11-09)."""
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
 def generate(cfg: dict, out: Path) -> list[Node]:
     fleet = build_fleet(cfg)
     out.mkdir(parents=True, exist_ok=True)
     for node in fleet:
         d = out / node.name
         d.mkdir(exist_ok=True)
-        (d / "zenohd.json5").write_text(
-            json.dumps(zenoh_router_config(node, fleet, cfg), indent=2) + "\n")
-        (d / "cyclonedds.xml").write_text(cyclone_config_xml(node, fleet))
-        (d / "status_udp.json").write_text(
-            json.dumps(status_udp_config(node, fleet, cfg), indent=2) + "\n")
-        (d / "zenoh_override.txt").write_text(
-            zenoh_override(zenoh_router_config(node, fleet, cfg)) + "\n")
-    (out / "fleet.json").write_text(json.dumps(
+        write_lf(d / "zenohd.json5",
+                 json.dumps(zenoh_router_config(node, fleet, cfg), indent=2) + "\n")
+        write_lf(d / "cyclonedds.xml", cyclone_config_xml(node, fleet))
+        (d / "status_udp.json").unlink(missing_ok=True)  # fleet_udp.json's old name
+        write_lf(d / "fleet_udp.json",
+                 json.dumps(fleet_udp_config(node, fleet, cfg), indent=2) + "\n")
+        write_lf(d / "zenoh_override.txt",
+                 zenoh_override(zenoh_router_config(node, fleet, cfg)) + "\n")
+    write_lf(out / "fleet.json", json.dumps(
         [{"robot_id": n.robot_id, "name": n.name, "ip": n.ip,
           "is_gateway": n.is_gateway, "macs": n.macs} for n in fleet], indent=2) + "\n")
     return fleet
@@ -241,15 +281,15 @@ def check_bridge_config(conf: dict, subnet: str) -> list[str]:
     return bad
 
 
-def check_status_udp_config(conf: dict, subnet: str) -> list[str]:
+def check_fleet_udp_config(conf: dict, subnet: str) -> list[str]:
     net = ipaddress.ip_network(subnet)
     bad = []
     for label, ep in [("bind", conf["bind"])] + [("peer", e) for e in conf["peers"]]:
         addr = ipaddress.ip_address(ep.rsplit(":", 1)[0])
         if addr.is_unspecified:
-            bad.append(f"status udp {label} {ep} binds every interface (incl. campus Wi-Fi)")
+            bad.append(f"fleet udp {label} {ep} binds every interface (incl. campus Wi-Fi)")
         elif addr not in net:
-            bad.append(f"status udp {label} {ep} is outside fleet subnet {net}")
+            bad.append(f"fleet udp {label} {ep} is outside fleet subnet {net}")
     return bad
 
 
@@ -262,8 +302,15 @@ def check_dir(out: Path, subnet: str) -> list[str]:
         bad += [f"{f}: {v}" for v in check_zenoh_config(json.loads(f.read_text()), subnet)]
     for f in sorted(out.glob("*/bridge.json5")):
         bad += [f"{f}: {v}" for v in check_bridge_config(json.loads(f.read_text()), subnet)]
-    for f in sorted(out.glob("*/status_udp.json")):
-        bad += [f"{f}: {v}" for v in check_status_udp_config(json.loads(f.read_text()), subnet)]
+    for f in sorted(out.glob("*/fleet_udp.json")):
+        conf = json.loads(f.read_text())
+        bad += [f"{f}: {v}" for v in check_fleet_udp_config(conf, subnet)]
+        b = f.parent / "bridge.json5"
+        ros = json.loads(b.read_text()).get("plugins", {}).get("ros2dds", {}) if b.exists() else {}
+        bridged = ros.get("allow", {}).get("publishers", [])
+        for t in conf.get("topics", []):
+            if "^" + re.escape(t) + "$" in bridged:
+                bad.append(f"{f}: {t} is carried by both fleet_udp and the bridge")
     return bad
 
 

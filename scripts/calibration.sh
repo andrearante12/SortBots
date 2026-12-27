@@ -24,6 +24,7 @@ FILES=(
   so_follower/sortbots_arm.json              # lerobot-calibrate: arm servo ranges and zeros
   so_follower/sortbots_arm_kin_offsets.json  # handeye solve: arm joint offsets
   so_follower/sortbots_arm_stops.json        # arm.sh limits: measured end stops
+  so_follower/sortbots_tool.json             # handeye tool: the off-axis magnet effector
   sortbots_head/sortbots_head.json           # head.py calibrate: pan/tilt servos
   sortbots_head/sortbots_head_camera.json    # handeye solve: the D435 on the head, to the arm
   sortbots_head/handeye_samples.json         # the touch samples that fit came from

@@ -34,14 +34,14 @@ def test_fk_at_zero(kin):
     t = kin.fk([0, 0, 0, 0, 0])
     assert t[:3, 3] == pytest.approx((0.248, -0.133, 0.856), abs=1e-3)
     pos, a = kin.tcp([0, 0, 0, 0, 0])
-    assert pos == pytest.approx((0.2955, -0.133, 0.856), abs=1e-3)   # 47.1 mm beyond Fixed_Jaw
+    assert pos == pytest.approx((0.2865, -0.133, 0.856), abs=1e-3)   # 38.1 mm beyond Fixed_Jaw
     # the URDF's rpy values are 1.5708, not pi/2, so a few micro-radians of slop
     assert a == pytest.approx((1, 0, 0), abs=1e-4)
 
 
 def test_rotation_swings_the_arm_about_the_shoulder(kin):
     pos, a = kin.tcp([math.pi / 2, 0, 0, 0, 0])
-    assert pos == pytest.approx((-0.090, -0.518, 0.856), abs=2e-3)
+    assert pos == pytest.approx((-0.090, -0.509, 0.856), abs=2e-3)   # 38.1 mm TCP (was -0.518 at 47.1)
     assert a == pytest.approx((0, -1, 0), abs=1e-4)
 
 
@@ -149,9 +149,11 @@ def test_plan_reach_for_every_pick_world_plate_height(kin, world_z):
 
 
 def test_a_low_plate_is_reached_by_tilting_the_magnet_down(kin):
-    # 0.72 m plate centre (a 0.66 m deck): below what a level approach reaches at
-    # nominal dock, so it only works with the magnet pointing down onto the plate
-    plan = arm_kin.plan_reach(kin, *_docked_plate(0.72))
+    # 0.74 m plate centre (a 0.68 m deck): below what a level approach reaches at
+    # nominal dock, so it only works with the magnet pointing down onto the plate.
+    # Was 0.72 at the 47.1 mm TCP; at 38.1 mm (d002cbb) 0.72 is out of reach and
+    # 0.73 is the lowest that plans (-20 deg). 0.74 (-14 deg) keeps a cm of margin.
+    plan = arm_kin.plan_reach(kin, *_docked_plate(0.74))
     assert plan is not None and plan["elevation_deg"] < 0
     assert plan["angle_deg"] <= magnet.CAPTURE_DEG - arm_kin.ANGLE_MARGIN_DEG
 

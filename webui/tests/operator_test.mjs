@@ -14,7 +14,7 @@
  * It NEVER starts a sim. Zero npm dependencies, same as the other tests: node's
  * WebSocket and fetch drive the Chrome DevTools Protocol directly.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,15 +38,23 @@ const SCREENSHOT_DIR = args.includes('--screenshot')
 const ROSLIB_STUB = `
 window.__topics = {}; window.__published = []; window.__ops = []; window.__services = [];
 window.__emit = (name, msg) => (window.__topics[name] || []).forEach((cb) => cb(msg));
+// The fleet hub: which rosbridge each connection, subscription and publish went to.
+window.__rosUrls = []; window.__subsVia = []; window.__topicsVia = {};
+window.__emitVia = (url, name, msg) => (window.__topicsVia[url + '|' + name] || []).forEach((cb) => cb(msg));
+try { const h = sessionStorage.getItem('__hubTest'); if (h) window.__sortbotsHub = JSON.parse(h); } catch (e) { /* no storage */ }
 window.__noAutoOpen = true; // the card checks below open and close them by hand
 window.ROSLIB = {
-  Ros: function () { this.on = () => {}; this.connect = () => {}; this.close = () => {};
-                     this.callOnConnection = (op) => window.__ops.push(op); },
+  Ros: function (o) { this.url = o && o.url; window.__rosUrls.push(this.url);
+                      (window.__rosByUrl = window.__rosByUrl || {})[this.url] = this; this.__h = {};
+                      this.on = (ev, cb) => { this.__h[ev] = cb; }; this.connect = () => {}; this.close = () => {};
+                      this.callOnConnection = (op) => window.__ops.push({ ...op, via: this.url }); },
   Topic: function (o) { this.name = o.name;
     let mine = null;
-    this.subscribe = (cb) => { mine = cb; (window.__topics[o.name] = window.__topics[o.name] || []).push(cb); };
+    const via = o.ros && o.ros.url;
+    this.subscribe = (cb) => { mine = cb; (window.__topics[o.name] = window.__topics[o.name] || []).push(cb);
+      window.__subsVia.push(via + '|' + o.name); (window.__topicsVia[via + '|' + o.name] = window.__topicsVia[via + '|' + o.name] || []).push(cb); };
     this.unsubscribe = () => { if (mine && window.__topics[o.name]) window.__topics[o.name] = window.__topics[o.name].filter((x) => x !== mine); }; this.advertise = () => {};
-    this.publish = (m) => window.__published.push({ topic: o.name, msg: m }); },
+    this.publish = (m) => window.__published.push({ topic: o.name, msg: m, via }); },
   Message: function (d) { Object.assign(this, d); },
   Service: function (o) { this.callService = (req) => window.__services.push({ name: o.name, req }); },
   ServiceRequest: function (d) { Object.assign(this, d); },
@@ -56,6 +64,8 @@ window.ROSLIB = {
 window.__navWps = [];
 window.__testPosts = []; window.__testResults = []; window.__sessionPosts = [];
 window.__testRun = { running: false, name: null, exit: null, elapsed_s: null, log: '', offset: 0 };
+window.__editPosts = []; window.__editNoControl = false; window.__editSave503 = false;
+window.__fleetPosts = []; window.__fleetRun = { running: false, name: null, exit: null, verdict: null, dir: null, elapsed_s: null, log: '' };
 window.__fakeSession = null; window.__fakeRobots = null;
 const realFetch = window.fetch.bind(window);
 window.fetch = (url, opts) => {
@@ -68,7 +78,30 @@ window.fetch = (url, opts) => {
   if (u.startsWith('/api/session') && !u.startsWith('/api/session/') && window.__fakeSession) return json(window.__fakeSession);
   if (u.startsWith('/api/version') && window.__fakeVersion) return json(window.__fakeVersion);
   if (u.startsWith('/api/consoles') && window.__fakeConsoles) return json(window.__fakeConsoles);
+  // The Drop tool's surface classes: serve.py's real answer unless a check sets one.
+  if (u.startsWith('/api/surface_classes') && window.__fakeSurfaces) return json(window.__fakeSurfaces);
   if (u.startsWith('/api/robots') && window.__fakeRobots) return json({ default: window.__fakeRobots[0], robots: window.__fakeRobots });
+  // The Boxes popover: an in-memory registry, never the real serve.py (it would rewrite the
+  // committed configs/packages.yaml). Refuses a marker used twice the way box_registry does.
+  if (u.startsWith('/api/packages')) {
+    if (!window.__pkgs) window.__pkgs = [{ id: 10, label: 'white', right_mm: 35.68, above_mm: 47.93, locators: [0] },
+      { id: 4, label: 'brown', right_mm: 30.95, above_mm: 44.04, locators: [7, 5] }, { id: 6, label: '', right_mm: 35.68, above_mm: 47.93, locators: [] }];
+    if (opts && opts.method === 'POST') {
+      const b = JSON.parse(opts.body); (window.__pkgPosts = window.__pkgPosts || []).push(b);
+      if (b.op === 'delete') window.__pkgs = window.__pkgs.filter((x) => x.id !== b.id);
+      else {
+        const old = b.was === undefined ? b.box.id : b.was;
+        const used = window.__pkgs.filter((x) => x.id !== old).flatMap((x) => [x.id, ...x.locators]);
+        const clash = [b.box.id, ...b.box.locators].find((i) => used.includes(i));
+        if (clash !== undefined) return Promise.resolve(new Response(JSON.stringify({ error: 'marker ' + clash + ' is used twice' }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
+        const k = window.__pkgs.findIndex((x) => x.id === old);
+        if (k >= 0) window.__pkgs[k] = b.box; else window.__pkgs.push(b.box);
+      }
+    }
+    return json({ boxes: window.__pkgs, problem: null });
+  }
+  // Power off: record, never touch the real serve.py (it would write data/poweroff.request).
+  if (u.startsWith('/api/robot/poweroff')) { (window.__powerPosts = window.__powerPosts || []).push(u); return json({ ok: true }); }
   // Stop all's dialog: record, never stop anything real.
   if ((u.startsWith('/api/session/stop') || u.startsWith('/api/session/finish')) && opts && opts.method === 'POST') {
     window.__sessionPosts.push({ url: u, body: JSON.parse(opts.body || '{}') });
@@ -86,6 +119,24 @@ window.fetch = (url, opts) => {
   if (u.startsWith('/api/tests/cancel')) { window.__testRun = { ...window.__testRun, running: false, exit: 130 }; return json(window.__testRun); }
   if (u.startsWith('/api/tests/results')) return json({ results: window.__testResults });
   if (u.startsWith('/api/tests/report')) return json({ markdown: '# crossing_yield\\nrecall 0.12' });
+  // Fleet sim launches: likewise never a real run. /api/fleetsim/scenarios is real.
+  if (u.startsWith('/api/fleetsim/launch')) {
+    if (opts && opts.method === 'POST') {
+      const body = JSON.parse(opts.body); window.__fleetPosts.push(body);
+      window.__fleetRun = { running: true, name: body.name, exit: null, verdict: null, dir: 'fixture_run', elapsed_s: 65, log: 'fleetsim started\\n' };
+    }
+    return json(window.__fleetRun);
+  }
+  if (u.startsWith('/api/fleetsim/cancel')) { window.__fleetRun = { ...window.__fleetRun, running: false, exit: 130, verdict: 'STOPPED' }; return json(window.__fleetRun); }
+  // The scenario editor's save: recorded, then the real serve.py writes it, into the temp
+  // copy of fleetsim/scenarios/ it was started with. __editNoControl plays a console
+  // without --control (the list says so, the save route answers 503 as serve.py does).
+  if (u.startsWith('/api/fleetsim/editor/save')) {
+    window.__editPosts.push(JSON.parse(opts.body));
+    if (window.__editNoControl || window.__editSave503) return Promise.resolve(new Response(JSON.stringify({ error: 'fleet sim runs need the sim dashboard console (scripts/run_console.sh) — or run them from a terminal: python3 -m fleetsim run NAME' }), { status: 503, headers: { 'Content-Type': 'application/json' } }));
+    return realFetch(url, opts);
+  }
+  if (u === '/api/fleetsim/editor' && window.__editNoControl) return realFetch(url, opts).then((r) => r.json()).then((b) => json({ ...b, control: false }));
   // The Drive view (operator_drive.js): a fake bridge, seeded from sessionStorage before
   // a load because the page asks /api/drive as it loads. Never the real serve.py --drive.
   if (u.startsWith('/api/drive')) {
@@ -199,9 +250,36 @@ const tf = (parent, child, x, y, yaw = 0) => ({ transforms: [{
 
 async function main() {
   const sessionsDir = tmpDir('sortbots-sessions-');
+  // A real fleetsim run for the replay, recorded into a temp dir serve.py reads
+  // instead of data/fleetsim/. Small and short: six robots, 80 sim-s, the
+  // partition_heal split starting at 60 s so a cut is on the timeline.
+  const fleetDir = tmpDir('sortbots-fleetsim-');
+  const fs1 = spawnSync('/usr/bin/python3', ['-m', 'fleetsim', 'run', 'partition_heal', '--robots', '6', '--duration', '80',
+    '--set', 'record.belief_maps=[robot_0]', '--set', 'record.belief_map_s=5',
+    '--set', 'zones.mode=idle', '--set', 'intent.enabled=true', '--out', path.join(fleetDir, 'fixture_run'), '--quiet'],
+    { cwd: REPO_ROOT, encoding: 'utf8', timeout: 180000 });
+  check('replay: the fleetsim fixture run was recorded', fs.existsSync(path.join(fleetDir, 'fixture_run', 'summary.json')), (fs1.stderr || '').slice(-300));
+  // And a real `fleetsim bench` into data/fleetsim/bench/'s layout, for the Tests tab's
+  // bench groups and the comms monitor on a radio: six robots, 60 sim-s, spatial
+  // contention, map sharing on; `busy` adds 94 % background load with capacity
+  // unlimited, so its channel runs past the 95 % cap.
+  const suiteDir = tmpDir('sortbots-suite-');
+  fs.writeFileSync(path.join(suiteDir, 'monitor.yaml'), [
+    'name: monitor', 'description: the operator test\'s bench',
+    'scenarios:', '  - {scenario: delivery_smoke, robots: [6], duration_s: 60, set: {network.model: radio, network.radio.contention: spatial, map_share.prior: none}}',
+    'seeds: [1]', 'variants:', '  radio: {}', '  busy: {network.capacity: unlimited, network.radio.background_load: 0.94}',
+    'headline: fleet_tasks.per_hour', ''].join('\n'));
+  const BENCH = '20261126T000000Z_monitor';
+  const fs2 = spawnSync('/usr/bin/python3', ['-m', 'fleetsim', 'bench', path.join(suiteDir, 'monitor.yaml'), '--out', path.join(fleetDir, 'bench', BENCH), '--jobs', '2'],
+    { cwd: REPO_ROOT, encoding: 'utf8', timeout: 180000 });
+  check('monitor: the fleetsim bench fixture was recorded', ['radio', 'busy'].every((v) => fs.existsSync(path.join(fleetDir, 'bench', BENCH, `delivery_smoke_r6_s1_${v}`, 'events.jsonl.gz'))), (fs2.stdout || '').slice(-300) + (fs2.stderr || '').slice(-300));
+  // The scenario editor saves for real, so serve.py gets a copy of fleetsim/scenarios/.
+  const scnDir = tmpDir('sortbots-scenarios-');
+  for (const f of fs.readdirSync(path.join(REPO_ROOT, 'fleetsim', 'scenarios')).filter((f) => f.endsWith('.yaml')))
+    fs.copyFileSync(path.join(REPO_ROOT, 'fleetsim', 'scenarios', f), path.join(scnDir, f));
   spawnTracked('python3', [path.join(WEBUI_DIR, 'serve.py'), '--control', '--platform', 'sim',
                            '--port', String(PORT), '--host', '127.0.0.1'],
-               { cwd: REPO_ROOT, env: { ...process.env, SORTBOTS_SESSIONS_DIR: sessionsDir,
+               { cwd: REPO_ROOT, env: { ...process.env, SORTBOTS_SESSIONS_DIR: sessionsDir, FLEETSIM_RESULTS_DIR: fleetDir, FLEETSIM_SCENARIOS_DIR: scnDir,
                  // The gateway pin is saved by the real serve.py: never into data/.
                  SORTBOTS_COMMS_GATEWAY: path.join(sessionsDir, 'comms_gateway.json') } });
   // Read the body, not just .ok: an unread response left undici's parser paused, and once the page
@@ -226,6 +304,13 @@ async function main() {
   }, { what: 'headless chrome' });
 
   const pageErrors = [];
+  const snapshotUrls = []; // every camera frame the page asked for
+  // Frames go through serve.py's /api/snapshot (same origin), never web_video_server's
+  // :8080 straight from the browser: 3.1.0 deadlocks with ~4 in flight (2026-11-28).
+  const snapshotsViaServe = (topic) => {
+    const mine = snapshotUrls.filter((u) => new URL(u).searchParams.get('topic') === topic);
+    return mine.length > 0 && mine.every((u) => { const x = new URL(u); return x.port === String(PORT) && x.pathname === '/api/snapshot'; });
+  };
   const page = cdp(target.webSocketDebuggerUrl, (m, cdpApi) => {
     if (m.method === 'Runtime.exceptionThrown') {
       const d = m.params.exceptionDetails; pageErrors.push(d.exception?.description || d.text); return;
@@ -242,6 +327,7 @@ async function main() {
         responseHeaders: [{ name: 'Content-Type', value: 'image/png' }],
         body: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' });
     }
+    if (request.url.includes('/snapshot')) snapshotUrls.push(request.url);
     if (request.url.includes('/snapshot') || request.url.includes('fonts.googleapis')) {
       return cdpApi.send('Fetch.failRequest', { requestId, errorReason: 'Failed' });
     }
@@ -356,6 +442,7 @@ async function main() {
     const panes = JSON.parse(await page.eval(`JSON.stringify([...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].map((p) => ({ w: p.offsetWidth, msg: p.textContent })))`));
     check(`${vp.label}: split shows the camera and the depth`, panes.length === 2 && panes.every((p) => p.w > 0), JSON.stringify(panes));
     check(`${vp.label}: split streams both feeds`, /camera/.test(panes[0].msg) && /depth/.test(panes[1].msg), JSON.stringify(panes));
+    check(`${vp.label}: split polls both feeds through serve.py`, snapshotsViaServe(`/${r0}/camera/rgb`) && snapshotsViaServe(`/${r0}/camera/depth_color`), JSON.stringify(snapshotUrls.slice(-4)));
     check(`${vp.label}: split stacks them vertically`, await page.eval(`(() => { const p = [...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')]; return p[0].offsetLeft === p[1].offsetLeft && p[0].offsetTop < p[1].offsetTop; })()`));
     await emit('/sim/world', { data: JSON.stringify({ world: 't', title: 't', props: [], actors: [], marks: [], packages: [{ id: 'pkg_0', label: 'b', size: [0.1, 0.1, 0.1], color: [0.7, 0.6, 0.4], magnet_face: '+x', z: 0, marker: 0 }] }) });
     await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'dock', target: [-6.5, 11.49, 1.0] }) });
@@ -381,10 +468,95 @@ async function main() {
     await page.eval(`(() => { const s = document.querySelector('${headSel} [data-head="tilt"]'); s.value = '0.8'; s.dispatchEvent(new Event('input', { bubbles: true })); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     const headCmd = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/head_cmd').at(-1) || null)`));
     check(`${vp.label}: moving a slider commands the head`, !!headCmd && headCmd.msg.name[1] === 'head_tilt_joint' && headCmd.msg.position[1] === 0.8 && headCmd.msg.position[0] === 0.1, JSON.stringify(headCmd));
-    // Unload / Save table (2026-11-20): the arm pad's reverse of Pick, one pick_request each.
-    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
-    const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
-    check(`${vp.label}: Unload and Save table send their pick requests`, JSON.stringify(pickReqs) === '["unload","save_table"]', JSON.stringify(pickReqs));
+    // Unload / Save table (2026-11-20): the arm pad's reverse of Pick. Unload opens a menu
+    // (2026-11-29); with no cargo listed it offers "any box", the old one-shot Unload.
+    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); [...el.querySelectorAll('.umenu button')].find((b) => /Any box/.test(b.textContent)).click(); el.querySelector('[data-arm-act="save_table"]').click(); })()`);
+    const pickReqs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: Unload (any box) and Save table send their pick requests`, JSON.stringify(pickReqs) === '[{"cmd":"unload"},{"cmd":"save_table"}]', JSON.stringify(pickReqs));
+    // The cargo (2026-11-29): what the magnet holds and what's in the basket, on the robot's row
+    // and over the picture; Unload lists every box, all of them, or forgets the basket.
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'HOLDING', note: 'holding', held: 6,
+      cargo: [{ id: 4, spot: 0, where: 'right' }, { id: 10, spot: 1, where: 'left' }] }) });
+    await sleep(150);
+    check(`${vp.label}: the robot's row says what it carries`,
+          /holding box 6 · basket: box 4 \(right\), box 10 \(left\)/.test(await $text(`#fleet .robot[data-id="${r0}"] .l3`)), await $text(`#fleet .robot[data-id="${r0}"] .l3`));
+    const umenu = async () => JSON.parse(await page.eval(`JSON.stringify((() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; el.querySelector('[data-arm-act="unload"]').click(); const m = el.querySelector('.umenu'); return { open: !m.hidden, items: [...m.querySelectorAll('button')].map((b) => b.textContent) }; })())`));
+    const um = await umenu();
+    check(`${vp.label}: Unload lists all, each box (last in first), any box and forget`,
+          um.open && JSON.stringify(um.items) === '["All 2","Box 10 · left","Box 4 · right","Any box","Forget basket"]', JSON.stringify(um));
+    await page.eval(`window.__published.length = 0; (() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'Box 4 · right').click(); })()`);
+    await umenu();
+    await page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'All 2').click(); })()`);
+    await umenu();
+    await page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; [...el.querySelectorAll('.umenu button')].find((b) => b.textContent === 'Forget basket').click(); })()`);
+    const unl = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: one box, all, and forget send their requests`,
+          JSON.stringify(unl) === '[{"cmd":"unload","id":4},{"cmd":"unload","all":true},{"cmd":"cargo_clear"}]', JSON.stringify(unl));
+    check(`${vp.label}: the menu closes after a choice`, await page.eval(`window.__operator.cams.get(${JSON.stringify(r0)}).el.querySelector('.umenu').hidden`));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'IDLE', note: 'ready', held: null, cargo: [] }) });
+    await sleep(150);
+    check(`${vp.label}: an empty robot shows no cargo line`, !(await page.eval(`!!document.querySelector('#fleet .robot[data-id="${r0}"] .l3')`)));
+    // Hand-eye samples (2026-11-29): Look, then Touch only once a look worked; the node's words
+    // (the touch's error in mm) show in the menu.
+    const he = (q) => page.eval(`(() => { const el = window.__operator.cams.get(${JSON.stringify(r0)}).el; ${q} })()`);
+    const heReqs = async () => JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r0}/pick_request').map((x) => JSON.parse(x.msg.data).cmd))`));
+    check(`${vp.label}: the ⋯ menu has Look and Touch, Touch off until a look`, await he(`return !!el.querySelector('.armmore [data-arm-act="sample_look"]') && el.querySelector('.armmore [data-arm-act="sample_touch"]').disabled;`));
+    await page.eval(`window.__published.length = 0`);
+    await he(`el.querySelector('[data-arm-act="sample_look"]').click();`);
+    check(`${vp.label}: Look sends sample_look`, JSON.stringify(await heReqs()) === '["sample_look"]', JSON.stringify(await heReqs()));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'STARTING', busy: true, note: 'pick and place' }) });
+    check(`${vp.label}: Touch stays off while the look runs`, await he(`return el.querySelector('[data-arm-act="sample_touch"]').disabled;`));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'FAILED', busy: false, result: 'failed', note: 'marker 3 seen in 4/10 frames: move the arm out of the way' }) });
+    check(`${vp.label}: a failed look keeps Touch off and says why`, await he(`const o = el.querySelector('.heout'); return el.querySelector('[data-arm-act="sample_touch"]').disabled && !o.hidden && o.textContent.includes('4/10 frames') && o.dataset.tone === 'bad';`));
+    await he(`el.querySelector('[data-arm-act="sample_look"]').click();`);
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'SAVED', busy: false, result: 'saved', note: 'LOOKED at marker 3. Put the magnet flat on the circle, then touch' }) });
+    check(`${vp.label}: a good look enables Touch`, await he(`return !el.querySelector('[data-arm-act="sample_touch"]').disabled && /LOOKED at marker 3/.test(el.querySelector('.heout').textContent);`));
+    await page.eval(`window.__published.length = 0`);
+    await he(`el.querySelector('[data-arm-act="sample_touch"]').click();`);
+    check(`${vp.label}: Touch sends sample_touch`, JSON.stringify(await heReqs()) === '["sample_touch"]', JSON.stringify(await heReqs()));
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'FAILED', busy: false, result: 'failed', note: 'the head moved 2.3 deg since the look: look again' }) });
+    check(`${vp.label}: a refused touch keeps the look (Touch stays on)`, await he(`return !el.querySelector('[data-arm-act="sample_touch"]').disabled && /head moved/.test(el.querySelector('.heout').textContent);`));
+    await he(`el.querySelector('[data-arm-act="sample_touch"]').click();`);
+    await emit(`/${r0}/pick_status`, { data: JSON.stringify({ phase: 'SAVED', busy: false, result: 'saved', note: 'sample 4 taken (marker 3): the current model puts the magnet 6.2 mm from where the camera puts the circle' }) });
+    check(`${vp.label}: a taken sample shows its error and turns Touch off`, await he(`const o = el.querySelector('.heout'); return el.querySelector('[data-arm-act="sample_touch"]').disabled && o.textContent.includes('6.2 mm') && o.dataset.tone === 'ok';`));
+    // Boxes (2026-11-29): the ⋯ menu's registry editor, on the faked /api/packages. A box is
+    // entered as the operator measures it, mm right / above of the magnet centre.
+    await page.eval(`window.__pkgs = undefined; window.__pkgPosts = []`);
+    await he(`el.querySelector('[data-arm-act="boxes"]').click();`);
+    await sleep(150);
+    const boxRows = () => page.eval(`[...document.querySelectorAll('#boxes-list li[data-box]')].map((l) => l.textContent.replace(/EditDelete(\\?)?$/, '')).join(' | ')`);
+    const boxesText = () => page.eval(`document.querySelector('#boxes-msg').textContent`);
+    const pkgPosts = async () => JSON.parse(await page.eval(`JSON.stringify(window.__pkgPosts)`));
+    check(`${vp.label}: Boxes in the ⋯ menu opens the list from /api/packages`, await visible('#boxes-pop') && /box 10white35\.68 R · 47\.93 up · loc 0 \| box 4brown30\.95 R · 44\.04 up · loc 7, 5 \| box 6/.test(await boxRows()), await boxRows());
+    const fill = (v) => page.eval(`(() => { const f = document.querySelector('#boxes-form').elements; for (const [k, x] of Object.entries(${JSON.stringify(v)})) f[k].value = x; document.querySelector('#boxes-form').requestSubmit(); })()`);
+    await fill({ id: '60', label: '', right_mm: '1', above_mm: '1', locators: '' });
+    await sleep(50);
+    check(`${vp.label}: a bad marker id is refused inline, nothing posted`, /0-49/.test(await boxesText()) && (await pkgPosts()).length === 0 && await page.eval(`document.querySelector('#boxes-form [name="id"]').getAttribute('aria-invalid') === 'true'`), await boxesText());
+    await fill({ id: '12', label: 'red', right_mm: '30.5', above_mm: '-2', locators: '13, 14' });
+    await sleep(150);
+    const added = (await pkgPosts()).at(-1);
+    check(`${vp.label}: Add box posts the box in mm`, JSON.stringify(added) === JSON.stringify({ op: 'upsert', box: { id: 12, label: 'red', right_mm: 30.5, above_mm: -2, locators: [13, 14] } }), JSON.stringify(added));
+    check(`${vp.label}: the new box is listed and the form cleared`, /box 12red30\.5 R · -2 up · loc 13, 14/.test(await boxRows()) && /added/.test(await boxesText()) && await page.eval(`document.querySelector('#boxes-form [name="id"]').value === ''`), await boxRows());
+    await fill({ id: '15', label: '', right_mm: '1', above_mm: '1', locators: '0' });
+    await sleep(150);
+    check(`${vp.label}: serve.py's refusal (a marker used twice) shows inline`, /marker 0 is used twice/.test(await boxesText()) && await page.eval(`document.querySelector('#boxes-msg').classList.contains('bad')`), await boxesText());
+    await page.eval(`document.querySelector('#boxes-list li[data-box="12"] [data-box-edit]').click()`);
+    await sleep(50);
+    check(`${vp.label}: Edit fills the form and keeps the popover open`, await visible('#boxes-pop') && await page.eval(`(() => { const f = document.querySelector('#boxes-form').elements; return f.id.value === '12' && f.right_mm.value === '30.5' && f.locators.value === '13, 14' && document.querySelector('#boxes-save').textContent === 'Save box 12'; })()`));
+    await fill({ id: '20', right_mm: '31' });
+    await sleep(150);
+    const edited = (await pkgPosts()).at(-1);
+    check(`${vp.label}: saving an edit names the box it was`, edited.was === 12 && edited.box.id === 20 && edited.box.right_mm === 31 && /box 20red31 R/.test(await boxRows()), JSON.stringify(edited));
+    const nPosts = (await pkgPosts()).length;
+    await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').click()`);
+    await sleep(50);
+    check(`${vp.label}: Delete asks for a second click first`, (await pkgPosts()).length === nPosts && await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').textContent === 'Delete?'`));
+    await page.eval(`document.querySelector('#boxes-list li[data-box="20"] [data-box-del]').click()`);
+    await sleep(150);
+    check(`${vp.label}: the second click deletes it`, JSON.stringify((await pkgPosts()).at(-1)) === '{"op":"delete","id":20}' && !/box 20/.test(await boxRows()), await boxRows());
+    await shot(`${vp.label}-boxes`);
+    await page.eval(`document.body.click()`);
+    check(`${vp.label}: a click outside closes Boxes`, !(await visible('#boxes-pop')));
     await click(`#fleet .robot[data-id="${r0}"] [data-cam-mode="depth"]`);
     await sleep(100);
     check(`${vp.label}: leaving split shows one picture again`, (await page.eval(`[...document.querySelectorAll('#fleet .robot[data-id="${r0}"] .cam .pic')].filter((p) => p.offsetWidth).length`)) === 1);
@@ -524,6 +696,12 @@ async function main() {
     check(`${vp.label}: the Costmap layer subscribes to the local costmap`, (await subs()) > 0);
     await click('#map-layers [data-layer="costmap"]');
     check(`${vp.label}: ... and lets go of it when switched off`, (await subs()) === 0);
+    const gTopic = `/${r0}/global_costmap/costmap`, gsubs = () => page.eval(`(window.__topics[${JSON.stringify(gTopic)}] || []).length`);
+    check(`${vp.label}: the whole-map costmap isn't fetched while its layer is off`, (await gsubs()) === 0);
+    await click('#map-layers [data-layer="gcostmap"]');
+    check(`${vp.label}: the Whole map layer subscribes to the global costmap`, (await gsubs()) > 0);
+    await click('#map-layers [data-layer="gcostmap"]');
+    check(`${vp.label}: ... and lets go of it when switched off`, (await gsubs()) === 0);
 
     // That wait also outlasted ONLINE_TTL_MS for both robots; a live one keeps sending /tf.
     await emit('/tf', tf('map', `${r0}/base_link`, -3, 2, 0.5));
@@ -551,8 +729,14 @@ async function main() {
     check(`${vp.label}: a parked test stays off the list`, !cards.includes('pick_orientations'), cards.join(','));
     const secOf = (name) => page.eval(`document.querySelector('#tp-list .tp-test[data-name="${name}"]').closest('.tp-sec').dataset.section`);
     check(`${vp.label}: tests sit under their sections`, (await secOf('pick_block')) === 'Pick and place' && (await secOf('crossing_yield')) === 'Obstacle avoidance', await secOf('pick_block'));
-    check(`${vp.label}: only obstacle avoidance and pick and place are listed`,
-      (await page.eval(`[...document.querySelectorAll('#tp-list .tp-sec')].map((x) => x.dataset.section).join()`)) === 'Obstacle avoidance,Pick and place');
+    // Every section that has an unparked test on disk, and no other: was a fixed pair until the
+    // Mapping tests landed (2026-11-20) and the hardcoded list went stale.
+    const sectionsOnDisk = [...new Set(fs.readdirSync(path.join(REPO_ROOT, 'configs', 'tests')).filter((f) => f.endsWith('.yaml'))
+      .map((f) => fs.readFileSync(path.join(REPO_ROOT, 'configs', 'tests', f), 'utf8'))
+      .filter((y) => !/^parked: true/m.test(y)).map((y) => (y.match(/^section:\s*(.+?)\s*$/m) || [])[1]).filter(Boolean))].sort();
+    const sectionsShown = (await page.eval(`[...document.querySelectorAll('#tp-list .tp-sec')].map((x) => x.dataset.section).join('|')`)).split('|');
+    check(`${vp.label}: each section with an unparked test is listed, and only those`,
+      JSON.stringify([...sectionsShown].sort()) === JSON.stringify(sectionsOnDisk), `${sectionsShown} vs ${sectionsOnDisk}`);
     check(`${vp.label}: no triangle glyphs in the list`, !/[▶▼]/.test(await $text('#tp-list')));
     check(`${vp.label}: a test is runnable here`,
       await page.eval(`(() => { const c = document.querySelector('#tp-list .tp-test[data-name="pick_block"] [data-run]'); return !!c && !c.disabled; })()`));
@@ -765,6 +949,12 @@ async function main() {
       await page.eval(`['tools', 'coverage', 'test-chip'].every((id) => document.getElementById(id).closest('header'))`));
 
     // -- tasks --------------------------------------------------------------------------------------
+    // A dispatch carries each leg as the waypoint's pose, not its name (f1a46c7): the robot's
+    // own waypoint file doesn't hold the hub's waypoints. Coordinates come from the map clicks
+    // above, so they're compared loosely.
+    const WP_POSE = { A: { x: 1, y: 1, yaw: 0 }, B: { x: -5, y: -5, yaw: Math.PI / 2 } };
+    const isLeg = (leg, name) => !!leg && typeof leg === 'object' && leg.name === name &&
+      ['x', 'y', 'yaw'].every((k) => Math.abs(leg[k] - WP_POSE[name][k]) < 1e-3);
     // A and B are both still placed here (deletion is exercised after the demo
     // fan-out below, which needs both waypoints to resolve its task pairs).
     await page.eval(`document.getElementById('newtask').open = true; document.querySelector('#nt-kind [data-k="pick"]').click()`);
@@ -774,7 +964,7 @@ async function main() {
     const pub = JSON.parse(await page.eval(`JSON.stringify(window.__published)`));
     const disp = pub.find((p) => p.topic === `/${r1}/dispatch_task`);
     const payload = disp && JSON.parse(disp.msg.data);
-    check(`${vp.label}: adding a task dispatches it to the chosen robot`, !!payload && payload.pickup === pick && payload.dropoff === drop && !!payload.task_id, JSON.stringify(payload));
+    check(`${vp.label}: adding a task dispatches it to the chosen robot`, !!payload && isLeg(payload.pickup, pick) && isLeg(payload.dropoff, drop) && !!payload.task_id, JSON.stringify(payload));
     check(`${vp.label}: the new task waits in the list`, /waiting/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 80));
     await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: payload.task_id, state: 'NAV_TO_PICKUP', queue_depth: 0 }) });
     await sleep(200);
@@ -785,6 +975,26 @@ async function main() {
     await sleep(200);
     check(`${vp.label}: DONE finishes the task`, /done/.test(await $text('#tasks')));
     await shot(`${vp.label}-fleet`);
+
+    // A package task (2026-11-29): a Box makes the dispatch carry its marker; the row shows the
+    // box, the step under way, and a failure's couple of words with the reason as its tooltip.
+    await page.eval(`document.getElementById('newtask').open = false; document.getElementById('newtask').open = true`);
+    await sleep(200);
+    const boxOpts = await page.eval(`[...document.querySelectorAll('#nt-box option')].map((o) => o.value).join(',')`);
+    check(`${vp.label}: the Box menu lists the registry's boxes`, boxOpts === ',10,4,6', boxOpts);
+    await page.eval(`document.getElementById('nt-who').value = ${JSON.stringify(r1)}; document.getElementById('nt-from').value = ${JSON.stringify(pick)}; document.getElementById('nt-to').value = ${JSON.stringify(drop)}; document.getElementById('nt-box').value = '10'`);
+    await page.eval(`window.__published.length = 0; document.getElementById('task-form').requestSubmit()`);
+    const pkgDisp = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/dispatch_task').map((x) => JSON.parse(x.msg.data)))`));
+    check(`${vp.label}: a task with a box dispatches its marker`, pkgDisp.length === 1 && pkgDisp[0].marker === 10 && isLeg(pkgDisp[0].pickup, pick) && isLeg(pkgDisp[0].dropoff, drop), JSON.stringify(pkgDisp));
+    const pid = pkgDisp[0] && pkgDisp[0].task_id;
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: pid, state: 'PICKING', step: 'survey', queue_depth: 0, task: { task_id: pid, kind: 'pickup', pickup: pick, dropoff: drop, package: '10', marker: 10 } }) });
+    await sleep(200);
+    check(`${vp.label}: a package task's row shows its box and step`, /box 10/.test(await $text('#tasks')) && /surveying/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 160));
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: pid, state: 'FAILED', step: 'survey', brief: 'goal blocked', reason: 'nav to the pick-up aborted (error 206)', queue_depth: 0, task: { task_id: pid, kind: 'pickup', pickup: pick, dropoff: drop, marker: 10 } }) });
+    await sleep(200);
+    const failRow = await page.eval(`(() => { const r = [...document.querySelectorAll('#tasks .tk')].find((x) => /box 10/.test(x.textContent)); const t2 = r && r.querySelector('.t2'); return t2 ? t2.textContent + '|' + t2.title : ''; })()`);
+    check(`${vp.label}: a failed task says why in a couple of words`, failRow === 'goal blocked|nav to the pick-up aborted (error 206)', failRow);
+    await page.eval(`document.getElementById('nt-box').value = ''`);
 
     // -- demo ----------------------------------------------------------------------------------------------
     // configs/demo_tasks.yaml (served live by serve.py) is one list, queued all at once so
@@ -837,7 +1047,7 @@ async function main() {
     const moves = JSON.parse(await page.eval(`JSON.stringify(window.__published)`)).filter((x) => /\/dispatch_task$/.test(x.topic));
     const mp = moves.map((x) => JSON.parse(x.msg.data));
     check(`${vp.label}: a route queues one goto per stop, in order, on one robot`,
-          mp.length === 2 && mp[0].goto === 'B' && mp[1].goto === 'A' && moves.every((x) => x.topic === `/${r1}/dispatch_task`) && mp.every((x) => x.task_id), JSON.stringify(mp));
+          mp.length === 2 && isLeg(mp[0].goto, 'B') && isLeg(mp[1].goto, 'A') && moves.every((x) => x.topic === `/${r1}/dispatch_task`) && mp.every((x) => x.task_id), JSON.stringify(mp));
     check(`${vp.label}: queueing clears the route`, (await page.eval(`document.querySelectorAll('#mv-stops li:not(.empty)').length`)) === 0);
     check(`${vp.label}: queued moves are listed`, /Go to B/.test(await $text('#tasks')) && /Go to A/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 120));
 
@@ -858,6 +1068,56 @@ async function main() {
     await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: null, state: 'IDLE', queue_depth: 0, queue: [], rejected: { task_id: 'ext1', reason: "unknown waypoint 'Z'" } }) });
     await sleep(200);
     check(`${vp.label}: a rejected task is marked failed`, await page.eval(`window.__operator.tasks.find((t) => t.id === 'ext1').state === 'FAILED'`));
+
+    // -- Drop tool (2026-11-28): set the carried package down on a table clicked on the map ------
+    const realSurf = await (await fetch(`http://127.0.0.1:${PORT}/api/surface_classes`)).json();
+    check(`${vp.label}: serve.py lists the segmenter's surface classes`, Array.isArray(realSurf.classes) && realSurf.classes.includes('table'), JSON.stringify(realSurf));
+    await page.eval(`window.__operator.select(${JSON.stringify(r1)}); window.__fakeSurfaces = { classes: ['table', 'shelf'] }`);
+    await click('#tools [data-t="drop"]'); await sleep(200);
+    check(`${vp.label}: Drop is a map tool`, await page.eval(`window.__operator.tool === 'drop' && document.querySelector('#tools [data-t="drop"]').classList.contains('active')`));
+    await mapPointer(1.5, -3);
+    const dropOpts = await page.eval(`[...document.querySelectorAll('#drop-cls option')].map((o) => o.value).join(',')`);
+    check(`${vp.label}: clicking the map opens the drop confirm`, await visible('#drop-pop'), JSON.stringify(await page.eval(`window.__operator.dropAt`)));
+    check(`${vp.label}: ... its classes come from /api/surface_classes`, dropOpts === 'table,shelf', dropOpts);
+    check(`${vp.label}: ... two classes are a choice, so the row shows`, !(await page.eval(`document.getElementById('drop-cls').closest('label').hidden`)));
+    check(`${vp.label}: ... and it sends nothing before the confirm`, !(await page.eval(`JSON.stringify(window.__published)`)).includes('"drop"'));
+    await shot(`${vp.label}-drop-confirm`);
+    await page.eval(`window.__published.length = 0; document.getElementById('drop-cls').value = 'shelf'`);
+    await click('#drop-go'); await sleep(150);
+    const dropPub = JSON.parse(await page.eval(`JSON.stringify(window.__published)`)).filter((x) => /\/dispatch_task$/.test(x.topic));
+    const dp = dropPub[0] && JSON.parse(dropPub[0].msg.data);
+    check(`${vp.label}: Drop publishes {task_id, drop: {x, y, cls}} on the robot's dispatch_task`,
+          dropPub.length === 1 && dropPub[0].topic === `/${r1}/dispatch_task` && typeof dp.task_id === 'string' && dp.task_id.length > 0 &&
+          Math.abs(dp.drop.x - 1.5) < 0.1 && Math.abs(dp.drop.y + 3) < 0.1 && dp.drop.cls === 'shelf' &&
+          JSON.stringify(Object.keys(dp).sort()) === '["drop","task_id"]' && JSON.stringify(Object.keys(dp.drop).sort()) === '["cls","x","y"]', JSON.stringify(dp));
+    check(`${vp.label}: ... the confirm closes, back to Drive (one package, one drop)`, !(await visible('#drop-pop')) && (await page.eval(`window.__operator.dropAt`)) === null
+          && (await page.eval(`window.__operator.tool`)) === 'select');
+    check(`${vp.label}: ... and the drop is listed with its surface`, /Drop on shelf \(1\.5, -3\.0\)/.test(await $text('#tasks')), (await $text('#tasks')).slice(0, 160));
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: dp.task_id, state: 'NAV_TO_DROPOFF', queue_depth: 0,
+      task: { task_id: dp.task_id, kind: 'drop', drop: dp.drop }, queue: [] }) });
+    await sleep(200);
+    const dropRow = await page.eval(`document.querySelector('#fleet .robot[data-id="${r1}"] .l2').textContent`);
+    check(`${vp.label}: task_manager's drop summary reads sensibly on the robot row`, /Drop on shelf/.test(dropRow), dropRow);
+    await emit(`/${r1}/task_status`, { data: JSON.stringify({ task_id: dp.task_id, state: 'DONE', queue_depth: 0, queue: [] }) });
+    await sleep(200);
+    check(`${vp.label}: ... and finishes like any task`, await page.eval(`window.__operator.tasks.find((t) => t.id === ${JSON.stringify(dp.task_id)}).state === 'DONE'`));
+    // Esc closes the confirm, then the mode; the button toggles it off; an empty answer falls back to table.
+    await page.eval(`window.__fakeSurfaces = { classes: [] }`);
+    await click('#tools [data-t="drop"]'); await sleep(250);
+    check(`${vp.label}: an empty class list falls back to table`, (await page.eval(`[...document.querySelectorAll('#drop-cls option')].map((o) => o.value).join(',')`)) === 'table');
+    check(`${vp.label}: one class is no choice, so its row is hidden`, await page.eval(`document.getElementById('drop-cls').closest('label').hidden`));
+    await mapPointer(1.5, -3);
+    const esc = () => page.eval(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await esc(); await sleep(100);
+    check(`${vp.label}: Esc closes the drop confirm, keeping the tool`, !(await visible('#drop-pop')) && (await page.eval(`window.__operator.tool`)) === 'drop');
+    await esc(); await sleep(100);
+    check(`${vp.label}: ... and a second Esc leaves Drop`, (await page.eval(`window.__operator.tool`)) === 'select');
+    await click('#tools [data-t="drop"]'); await sleep(100);
+    check(`${vp.label}: the button turns Drop on`, (await page.eval(`window.__operator.tool`)) === 'drop');
+    await click('#tools [data-t="drop"]'); await sleep(100);
+    check(`${vp.label}: clicking Drop again cancels the mode`, (await page.eval(`window.__operator.tool`)) === 'select');
+    check(`${vp.label}: Drop never sent a nav goal of its own`, !(await page.eval(`window.__ops.some((o) => o.op === 'send_action_goal' && JSON.stringify(o.args).includes('1.5'))`)));
+    await page.eval(`window.__fakeSurfaces = null`);
 
     // -- fleet auction board ------------------------------------------------------------------------
     // nodes/fleet_tasks.py --gateway's /fleet/task_board: liveness by the fleet's own
@@ -1149,7 +1409,9 @@ async function main() {
   await emit('/tf', tf('map', `${r0}/base_link`, -3, 2, 0.5));
   check('comms: the toggle survives a reload', (await page.eval(`document.getElementById('comms-toggle').getAttribute('aria-checked')`)) === 'true' && (await vz()).on);
   await click('#view [data-v="3d"]'); await sleep(200);
-  check('comms: the 3D view turns the overlay off', !(await vz()).on && !(await visible('#comms-toggle')));
+  // #comms-sec, not #comms-toggle: off the map the section is hidden, and visible() looks at the
+  // element alone, so the switch inside still counted as shown (since the move to the task bar).
+  check('comms: the 3D view turns the overlay off', !(await vz()).on && !(await visible('#comms-sec')));
   await click('#view [data-v="2d"]'); await sleep(200);
   check('comms: back to 2D brings it back', (await vz()).on);
   await click('#comms-toggle'); await sleep(300);
@@ -1200,8 +1462,9 @@ async function main() {
   await page.eval(`window.__published.length = 0`);
   await click('#view [data-v="sim"]'); await sleep(300);
   check('sim view: opening it shows the sim picture instead of the map',
-        (await visible('#simview')) && !(await visible('#map')) && !(await visible('#comms-toggle')) && !(await visible('#tools')));
+        (await visible('#simview')) && !(await visible('#map')) && !(await visible('#comms-sec')) && !(await visible('#tools')));
   check('sim view: opening it asks Isaac to render', JSON.stringify(await beats()) === '[true]', JSON.stringify(await beats()));
+  check('sim view: polls the render through serve.py', snapshotsViaServe('/sim/view/rgb'), JSON.stringify(snapshotUrls.slice(-2)));
   check('sim view: says it is waiting for the first frame', /Starting the sim camera/.test(await $text('#simview .msg')), await $text('#simview .msg'));
   await sleep(2300);
   check('sim view: keeps asking while open (a heartbeat, so a closed tab stops costing)', (await beats()).filter((b) => b).length >= 2, JSON.stringify(await beats()));
@@ -1273,6 +1536,12 @@ async function main() {
   await sleep(300);
   check('drive: and nothing more is sent once stopped', (await twists()).length === n);
   check('drive: the pad never opens or closes the card', await page.eval(`window.__operator.open.has(${JSON.stringify(r1)})`));
+  // A robot's own speed levels (base_status speed_levels, 2026-12-06): its pad's buttons name them.
+  await page.eval(`window.__emit('/${r1}/base_status', { data: JSON.stringify({ state: 'idle', speed_levels: [[0.2, 45], [0.5, 90], [0.8, 120]] }) })`);
+  await sleep(150);
+  check('drive: the L3 button names the robot\'s own top speed from base_status', await page.eval(
+    `document.querySelector('#fleet .robot[data-id="${r1}"] .drive [data-drive-level="2"]').title.includes('0.8 m/s')`),
+    await page.eval(`document.querySelector('#fleet .robot[data-id="${r1}"] .drive [data-drive-level="2"]').title`));
   await page.eval(`window.__published.length = 0`);
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w' })); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))`);
   await sleep(150);
@@ -1295,11 +1564,37 @@ async function main() {
   await page.eval(`window.__published.length = 0; window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown' }))`);
   await sleep(250);
   const armJogs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)))`));
-  check('arm keys: Up + Page Down jog the hand away and down, re-sent while held', armJogs.length >= 2 && armJogs.every((m) => m.jog && m.jog.out === 1 && m.jog.up === -1), JSON.stringify(armJogs.slice(0, 2)));
+  // The first jog goes out on the Up keydown itself, before Page Down lands: every message moves
+  // the hand away, and the held pair (away and down) is what gets re-sent.
+  const awayDown = armJogs.filter((m) => m.jog && m.jog.up === -1);
+  check('arm keys: Up + Page Down jog the hand away and down, re-sent while held',
+    armJogs.every((m) => m.jog && m.jog.out === 1) && awayDown.length >= 2 && awayDown.every((m) => m.jog.out === 1),
+    JSON.stringify(armJogs.slice(0, 3)));
   check('arm keys: and never drive the base', (await twists()).length === 0, JSON.stringify(await twists()));
   await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowUp' })); window.dispatchEvent(new KeyboardEvent('keyup', { key: 'PageDown' }))`); await sleep(150);
   const armLast = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)).at(-1) || null)`));
   check('arm keys: letting go stops the arm', !!armLast && armLast.stop === true, JSON.stringify(armLast));
+  // Wrist roll (2026-12-08): the off-axis magnet makes roll matter, so the pad sends it. A held
+  // button and the comma key both jog it; letting go stops.
+  const rollBtn = `window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('[data-jog="roll"][data-dir="1"]')`;
+  // A synthetic pointer has no capture to take: stub it, as the handler only needs it on real touches.
+  await page.eval(`(() => { const b = ${rollBtn}; b.setPointerCapture = () => {}; window.__published.length = 0; b.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 7, bubbles: true })); })()`); await sleep(200);
+  await page.eval(`${rollBtn}.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7, bubbles: true }))`); await sleep(100);
+  const rollJogs = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)))`));
+  check('arm pad: the roll button jogs wrist_roll, then stops',
+    rollJogs.some((m) => m.jog && m.jog.roll === 1 && m.jog.wf === 0) && rollJogs.at(-1).stop === true, JSON.stringify(rollJogs.slice(0, 2)));
+  await page.eval(`window.__published.length = 0; window.dispatchEvent(new KeyboardEvent('keydown', { key: '.' }))`); await sleep(150);
+  await page.eval(`window.dispatchEvent(new KeyboardEvent('keyup', { key: '.' }))`); await sleep(100);
+  const rollKeys = JSON.parse(await page.eval(`JSON.stringify(window.__published.filter((x) => x.topic === '/${r1}/arm_cmd').map((x) => JSON.parse(x.msg.data)))`));
+  check('arm keys: period rolls the wrist the other way', rollKeys.some((m) => m.jog && m.jog.roll === -1), JSON.stringify(rollKeys.slice(0, 2)));
+  // The packages a pick sees, one chip each with what it's doing with it (2026-11-28).
+  await emit(`/${r1}/pick_status`, { data: JSON.stringify({ phase: 'HELD', busy: true, note: 'marker 4 in view',
+    boxes: [{ id: 4, state: 'picking' }, { id: 10, state: 'next' }] }) }); await sleep(150);
+  const chips = JSON.parse(await page.eval(`JSON.stringify([...window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelectorAll('.pickline .pboxes em')].map((e) => [e.textContent, e.dataset.st]))`));
+  check('pick: the boxes it sees are listed with what it is doing with each',
+    JSON.stringify(chips) === JSON.stringify([['box 4 · picking', 'picking'], ['box 10 · next', 'next']]), JSON.stringify(chips));
+  await emit(`/${r1}/pick_status`, { data: JSON.stringify({ phase: 'IDLE', note: 'ready' }) }); await sleep(150);
+  check('pick: no boxes, no chips', await page.eval(`window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('.pickline .pboxes').hidden`));
   await page.eval(`window.__operator.cams.get(${JSON.stringify(r1)}).el.querySelector('[data-padmode="drive"]').click()`);
   await shot('drive-pad');
   await page.eval(`window.__operator.select(null)`);
@@ -1320,6 +1615,7 @@ async function main() {
   console.log('\n--- platform chip ---');
   await waitFor(async () => /\S/.test(await $text('#platform-label')), { what: 'the platform chip', tries: 20 });
   check('platform: the header says SIM on a sim console', (await visible('#platform-chip')) && (await $text('#platform-label')) === 'SIM');
+  check('power: no Power off on a sim console', await page.eval(`document.getElementById('power-box').hidden`));
   await page.eval(`window.__fakeConsoles = { platform: 'real', consoles: [
     { name: 'Jetson', url: location.origin + '/', platform: 'real' },
     { name: 'Workstation', url: 'http://workstation.example:8081/', platform: 'sim' }] }; window.__operator.loadConsoles()`);
@@ -1332,8 +1628,26 @@ async function main() {
           const here = document.querySelector('#platform-list .console.here'), links = [...document.querySelectorAll('#platform-list a.console')];
           return here && /this page/.test(here.textContent) && links.length === 1 && links[0].href === 'http://workstation.example:8081/' && document.getElementById('platform-none').hidden;
         })()`));
+  check('power: the robot\'s console offers Power off', await visible('#power-off'));
+  await page.eval(`document.getElementById('power-off').click()`); await sleep(100);
+  check('power: the first click only asks', await page.eval(`!window.__powerPosts && /Click again/.test(document.getElementById('power-off').textContent) && !document.getElementById('platform-pop').hidden`));
+  await page.eval(`document.getElementById('power-off').click()`); await sleep(200);
+  check('power: the second click asks the host to power off, and says when to cut the battery',
+        await page.eval(`(window.__powerPosts || []).length === 1 && /fan stops/.test(document.getElementById('power-msg').textContent) && document.getElementById('power-off').disabled`));
   await page.eval(`document.body.click()`); await sleep(100);
   check('platform: a click elsewhere closes the menu', !(await visible('#platform-pop')));
+  // Two real robots: Workers, then Support, then the sims, whatever order the file lists them in.
+  await page.eval(`window.__fakeConsoles = { platform: 'real', consoles: [
+    { name: 'Workstation', url: 'http://workstation.example:8081/', platform: 'sim' },
+    { name: 'UGV', url: 'http://ugv.example:8081/', platform: 'real', role: 'support' },
+    { name: 'Jetson', url: location.origin + '/', platform: 'real', role: 'worker' }] }; window.__operator.loadConsoles()`);
+  await sleep(200);
+  check('platform: real consoles grouped Workers / Support, then Simulation', await page.eval(`(() => {
+    const items = [...document.querySelectorAll('#platform-list > li')].map((li) =>
+      li.classList.contains('group') ? '#' + li.textContent : li.querySelector('.name').textContent.replace(' (this page)', ''));
+    const ugv = document.querySelector('#platform-list a.console[href="http://ugv.example:8081/"]');
+    return items.join('|') === '#Workers|Jetson|#Support|UGV|#Simulation|Workstation' && ugv && ugv.dataset.role === 'support';
+  })()`));
   await page.eval(`window.__fakeConsoles = null; window.__operator.loadConsoles()`); await sleep(200);
 
   // -- the real base's status: say why the pad doesn't move it --------------------------------------
@@ -1523,6 +1837,424 @@ async function main() {
   await click('#view [data-v="2d"]'); await sleep(200);
   check('3d: back to 2D restores the map and tools', await visible('#map') && await visible('#tools') && !(await visible('#cloud')));
 
+  // -- running a fleet sim (operator_fleetsim.js) ------------------------------------------------
+  console.log('\n--- fleet sim launch ---');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await page.eval(`localStorage.clear()`); await load();
+  await page.eval(`window.sortbotsTests.openTests()`);
+  await waitFor(async () => (await page.eval(`!document.getElementById('fr-run').disabled`)), { what: 'the fleet sim form', tries: 40 });
+  const scnFiles = fs.readdirSync(path.join(REPO_ROOT, 'fleetsim', 'scenarios')).filter((f) => f.endsWith('.yaml')).length;
+  check('fleet launch: the form lists every scenario', (await page.eval(`document.querySelectorAll('#fr-scenario option').length`)) === scnFiles);
+  await page.eval(`(() => { const s = document.getElementById('fr-scenario'); s.value = 'fleet_scale'; s.dispatchEvent(new Event('change')); })()`);
+  check("fleet launch: picking a scenario fills in its own numbers",
+    (await page.eval(`[document.getElementById('fr-robots').value, document.getElementById('fr-duration').value, document.getElementById('fr-seed').value].join()`)) === '50,900,1');
+  check('fleet launch: an override says what the scenario would do', /scenario default \(all\)/.test(await $text('#fr-sets [data-set="record.belief_maps"]')), await $text('#fr-sets [data-set="record.belief_maps"]'));
+  check('fleet launch: nothing shows a run before there is one', !(await visible('#fr-status')));
+  await page.eval(`(() => {
+    document.getElementById('fr-robots').value = '20'; document.getElementById('fr-duration').value = '600';
+    document.querySelector('[data-set="map_share.prior"]').value = 'none';
+    document.querySelector('[data-set="record.belief_maps"]').value = '[robot_0]';
+    document.getElementById('fr-form').requestSubmit();
+  })()`);
+  await waitFor(async () => (await page.eval(`/running/.test(document.getElementById('fr-state').textContent)`)), { what: 'the run line', tries: 20 });
+  const fleetPost = JSON.parse(await page.eval(`JSON.stringify(window.__fleetPosts)`));
+  check('fleet launch: Run posts the same settings as the terminal command',
+    JSON.stringify(fleetPost) === JSON.stringify([{ name: 'fleet_scale', robots: 20, duration: 600, seed: 1, sets: { 'map_share.prior': 'none', 'record.belief_maps': '[robot_0]' } }]), JSON.stringify(fleetPost));
+  check('fleet launch: it stays on the panel, with a clock and Stop', (await visible('#tests-pane')) && /running · 1:05/.test(await $text('#fr-state')) && (await visible('#fr-stop')) && !(await visible('#fr-replay')));
+  check('fleet launch: Run is off while one runs', await page.eval(`document.getElementById('fr-run').disabled`));
+  await sleep(1300);
+  check('fleet launch: the log follows the run', /fleetsim started/.test(await $text('#fr-log')), await $text('#fr-log'));
+  await shot('fleet-launch-running');
+  await page.eval(`window.__fleetRun = { ...window.__fleetRun, running: false, exit: 1, verdict: 'FAIL', log: 'verdict: FAIL\\n' }`);
+  await waitFor(async () => (await visible('#fr-verdict')), { what: 'the verdict', tries: 20 });
+  check('fleet launch: a finished run shows its verdict and score', (await $text('#fr-verdict')) === 'FAIL' && /verdict: FAIL/.test(await $text('#fr-log')) && !(await visible('#fr-stop')));
+  await shot('fleet-launch-finished');
+  await page.eval(`window.__fleetRun = { ...window.__fleetRun, running: false, exit: 1, verdict: 'CRASHED', log: '' }`);
+  await waitFor(async () => (await $text('#fr-verdict')) === 'CRASHED', { what: 'the crash verdict', tries: 20 });
+  check('fleet launch: a crash is not reported as a failed test', /crashed before it could be scored/.test(await $text('#fr-state')), await $text('#fr-state'));
+  check('fleet launch: Run comes back', !(await page.eval(`document.getElementById('fr-run').disabled`)));
+  await click('#fr-replay');
+  await waitFor(async () => (await page.eval(`window.sortbotsReplay.state().loaded`)), { what: 'the replay', tries: 40 });
+  check('fleet launch: Replay opens that run and closes the panel', (await visible('#replay')) && (await page.eval(`document.getElementById('session').hidden`)));
+
+  // -- fleet replay (operator_replay.js) --------------------------------------------------------
+  // The fixture run recorded at the top, through the real serve.py and fleetsim/replay.py.
+  console.log('\n--- fleet replay ---');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await page.eval(`localStorage.clear()`); await load();
+  const rp = async () => JSON.parse(await page.eval(`JSON.stringify((({ toPx, ...s }) => s)(window.sortbotsReplay.state()))`));
+  check('replay: closed until a run is opened', !(await visible('#replay')));
+  await page.eval(`window.sortbotsTests.openTests()`);
+  await waitFor(async () => (await page.eval(`!!document.querySelector('#tp-fleet-list [data-dir="fixture_run"] [data-replay]:not([disabled])')`)), { what: 'the fleet run list', tries: 40 });
+  check('replay: the Tests tab lists recorded fleet runs, replayable', /Partition heal/.test(await $text('#tp-fleet-list')) && /6 robots/.test(await $text('#tp-fleet-list')), await $text('#tp-fleet-list'));
+  await click('#tp-fleet-list [data-dir="fixture_run"] [data-replay]');
+  await waitFor(async () => (await rp()).loaded, { what: 'the replay to load', tries: 40 });
+  check('replay: Replay closes the panel and covers the stage', (await visible('#replay')) && (await page.eval(`document.getElementById('session').hidden`)));
+  check('replay: the bar names the run', (await $text('#rp-name')) === 'Partition heal' && /6 robots · ideal · seed 1/.test(await $text('#rp-meta')), await $text('#rp-meta'));
+  check('replay: the floor is drawn', await page.eval(`(() => { const c = document.getElementById('rp-map'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; const seen = new Set(); for (let i = 0; i < d.length; i += 4 * 97) seen.add(d[i] + ',' + d[i + 1] + ',' + d[i + 2]); return seen.size >= 3; })()`));
+  check('replay: a shareable link', /^#replay=fixture_run$/.test(await page.eval(`location.hash`)), await page.eval(`location.hash`));
+  await page.eval(`window.sortbotsReplay.seek(30)`); await sleep(150);
+  check('replay: before the split nobody is cut off', (await rp()).cut.length === 0, JSON.stringify((await rp()).cut));
+  await page.eval(`window.sortbotsReplay.seek(70)`); await sleep(150);
+  check('replay: during the partition robots 0-3 are cut off from the gateway', JSON.stringify((await rp()).cut) === '[0,1,2,3]', JSON.stringify((await rp()).cut));
+  check('replay: the info panel shows the board at that moment', /Task board/.test(await $text('#rp-info')) && /alive/.test(await $text('#rp-info')), await $text('#rp-info'));
+  // Pick robot 0 off the floor with a real click.
+  const [qx, qy] = await page.eval(`(() => { const r = document.getElementById('rp-map').getBoundingClientRect(), s = window.sortbotsReplay.state(); window.sortbotsReplay.select(0); const p = s.toPx(...window.sortbotsReplay.state().pose); window.sortbotsReplay.select(-1); return [r.left + p[0], r.top + p[1]]; })()`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: qx, y: qy, button: 'left', clickCount: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: qx, y: qy, button: 'left', clickCount: 1 });
+  await sleep(200);
+  check('replay: clicking a robot selects it', (await rp()).sel === 0 && (await page.eval(`document.getElementById('rp-sel').value`)) === '0');
+  await waitFor(async () => (await rp()).own, { what: 'robot 0\'s own map to decode', tries: 20 });
+  check('replay: a robot with a recorded map shows its own map', (await rp()).own && /own map/.test(await $text('#rp-info')), await $text('#rp-info'));
+  await click('#rp-own'); await sleep(150);
+  check('replay: Own map off goes back to the true floor', !(await rp()).own);
+  // The fixture runs with zones.mode idle and path intents (recorded on each change).
+  await waitFor(async () => (await rp()).zones > 0, { what: 'the zones to decode', tries: 20 });
+  check('replay: Zones draws an idle spot per live robot', (await rp()).zones === 6 && !(await page.eval(`document.getElementById('rp-zones').disabled`)), JSON.stringify((await rp()).zones));
+  await click('#rp-zones'); await sleep(150);
+  check('replay: Zones off hides them', (await rp()).zones === 0);
+  await click('#rp-zones'); await sleep(150);
+  await page.eval(`window.sortbotsReplay.seek(8)`); await sleep(150);
+  check('replay: Intents draws the robots moving with an intent ahead', (await rp()).intents > 0 && !(await page.eval(`document.getElementById('rp-intents').disabled`)), JSON.stringify((await rp()).intents));
+  await click('#rp-intents'); await sleep(150);
+  check('replay: Intents off hides them', (await rp()).intents === 0);
+  await click('#rp-intents'); await sleep(150);
+  await page.eval(`window.sortbotsReplay.select(1)`); await sleep(150);
+  check('replay: a robot without one says how to record it', /record\.belief_maps/.test(await $text('#rp-info')), await $text('#rp-info'));
+  await page.eval(`window.sortbotsReplay.select(-1); window.sortbotsReplay.seek(10)`);
+  const t0 = (await rp()).T;
+  await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ']', text: ']' }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ']' }); await sleep(100);
+  // It lands 1 s before the next trouble mark, so the mark sits just ahead.
+  const t1 = (await rp()).T;
+  const landed = await page.eval(`(() => { const T = ${t1}; return window.sortbotsReplay.marks().some((m) => Math.abs(m[0] - (T + 1)) < 0.06); })()`);
+  check('replay: ] jumps to the next event', t1 > t0 && landed, `${t0} -> ${t1}`);
+  await page.eval(`window.sortbotsReplay.seek(10)`);
+  await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', text: ' ' }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space' });
+  await sleep(600);
+  const playing = await rp();
+  check('replay: Space plays, at the chosen speed', playing.playing && playing.T > 11 && playing.T < 18, JSON.stringify({ T: playing.T, speed: playing.speed }));
+  check('replay: the clock follows', /^0:1\d \/ 1:20$/.test(await $text('#rp-clock')), await $text('#rp-clock'));
+  await page.eval(`window.sortbotsReplay.play(false)`);
+  await shot('replay');
+  await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape' }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape' }); await sleep(150);
+  check('replay: Esc closes it and drops the link', !(await visible('#replay')) && (await page.eval(`location.hash`)) === '');
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${PORT}/operator.html#replay=fixture_run` });
+  await waitFor(async () => (await page.eval(`!!window.sortbotsReplay && window.sortbotsReplay.state().loaded`)), { what: 'a replay from its link', tries: 40 });
+  check('replay: the link opens straight into the run', await visible('#replay'));
+  await page.eval(`window.sortbotsReplay.open('no_such_run')`); await sleep(400);
+  check('replay: a missing run says so', (await visible('#rp-msg')) && /no fleetsim run 'no_such_run'/.test(await $text('#rp-msg')), await $text('#rp-msg'));
+  await click('#rp-x');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await page.eval(`window.sortbotsReplay.open('fixture_run')`);
+  await waitFor(async () => (await rp()).loaded, { what: 'the replay on a phone', tries: 40 });
+  await sleep(200);
+  check('replay: on a phone nothing scrolls sideways and the info panel starts closed', await page.eval(`document.documentElement.scrollWidth <= innerWidth`) && !(await visible('#rp-info')));
+  await shot('replay-phone');
+  await click('#rp-x');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+
+  // -- comms traffic monitor (operator_replay.js) ------------------------------------------------
+  // The ideal fixture run first (no load: traffic only), then the bench's radio runs.
+  console.log('\n--- comms traffic monitor ---');
+  const monState = async () => (await rp()).mon;
+  await page.eval(`window.sortbotsReplay.open('fixture_run')`);
+  await waitFor(async () => (await rp()).loaded, { what: 'the replay for the monitor', tries: 40 });
+  check('monitor: closed until asked for', !(await visible('#rp-mon')) && (await monState()) === null);
+  await click('#rp-mon-toggle'); await sleep(250);
+  let ms = await monState();
+  check('monitor: Traffic shows it, under the floor and over the timeline', (await visible('#rp-mon')) && ms !== null
+        && (await page.eval(`document.getElementById('rp-mon-toggle').getAttribute('aria-pressed')`)) === 'true'
+        && (await page.eval(`document.getElementById('rp-mon').getBoundingClientRect().bottom <= document.getElementById('rp-time').getBoundingClientRect().top`)));
+  check('monitor: an ideal network has traffic but no load chart', !(await visible('#rm-load-row')) && /ideal network: no airtime/.test(await $text('#rm-model'))
+        && ms.kindMax > 0 && /status/.test(await $text('#rm-kind-leg')) && /tasks/.test(await $text('#rm-kind-leg')), await $text('#rm-model'));
+  check('monitor: Airtime is not offered without airtime', !(await visible('#rm-measure [data-m="air"]')));
+  // The x axis is the scrubber's: the cursor sits over the same time on both.
+  const axis = await page.eval(`(() => { const k = document.getElementById('rm-kind').getBoundingClientRect(), t = document.getElementById('rp-ticks').getBoundingClientRect(); return [k.left, t.left, t.right]; })()`);
+  await page.eval(`window.sortbotsReplay.seek(30)`); await sleep(200);
+  const at30 = await monState();
+  await page.eval(`window.sortbotsReplay.seek(70)`); await sleep(200);
+  const at70 = await monState();
+  const expectX = (t) => axis[1] - axis[0] + (t / 80) * (axis[2] - axis[1]);
+  check('monitor: the charts follow the clock, on the scrubber\'s own axis', at30.T === 30 && at70.T === 70 && Math.abs(at30.cursorX - expectX(30)) < 2 && Math.abs(at70.cursorX - expectX(70)) < 2
+        && /0:30/.test(at30.legend['kind-h']) && /1:10/.test(at70.legend['kind-h']), JSON.stringify([at30.cursorX, at70.cursorX, expectX(30), expectX(70), at70.legend['kind-h']]));
+  check('monitor: the legend is the traffic at that moment', /^[\d.]+k?$/.test(at70.legend['k:status']) && at70.legend['k:status'] !== '–', JSON.stringify(at70.legend));
+  // Hover reads a sample; a press seeks to it.
+  const kr = await page.eval(`(() => { const r = document.getElementById('rm-kind').getBoundingClientRect(); return [r.left, r.top, r.height]; })()`);
+  const xAt = (t) => kr[0] + expectX(t);
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: xAt(20), y: kr[1] + kr[2] / 2 }); await sleep(200);
+  ms = await monState();
+  check('monitor: hovering a chart shows every series at that second', (await visible('#rm-tip')) && ms.hover && Math.abs(ms.hover.t - 20) <= 1 && /0:19–0:20/.test(ms.tip) && /status/.test(ms.tip) && /delivered/.test(ms.tip), ms.tip);
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: xAt(45), y: kr[1] + kr[2] / 2, button: 'left', clickCount: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: xAt(45), y: kr[1] + kr[2] / 2, button: 'left', clickCount: 1 }); await sleep(200);
+  check('monitor: pressing a chart seeks there', Math.abs((await rp()).T - 45) < 1, String((await rp()).T));
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }); await sleep(150);
+  check('monitor: the tooltip leaves with the pointer', !(await visible('#rm-tip')));
+  await click('#rm-measure [data-m="lost"]'); await sleep(150);
+  check('monitor: Lost plots copies lost per kind', (await monState()).measure === 'lost' && /Copies lost per s/.test(await $text('#rm-kind-leg')));
+  await click('#rm-measure [data-m="kbs"]'); await sleep(150);
+  check('monitor: kB/s plots bytes offered', (await monState()).measure === 'kbs' && /Offered kB\/s/.test(await $text('#rm-kind-leg')));
+  await click('#rm-kind-leg [data-kind="status"]'); await sleep(150);
+  check('monitor: a kind can be hidden from its legend', (await page.eval(`document.querySelector('#rm-kind-leg [data-kind="status"]').getAttribute('aria-pressed')`)) === 'false');
+  await click('#rm-kind-leg [data-kind="status"]'); await click('#rm-measure [data-m="sent"]'); await sleep(150);
+  await page.eval(`window.sortbotsReplay.select(1)`); await sleep(200);
+  check('monitor: the info panel has the selected robot\'s own traffic', /Its traffic/.test(await $text('#rp-info')) && /out kB\/s/.test(await $text('#rp-info')) && /status/.test(await $text('#rp-info')), await $text('#rp-info'));
+  await page.eval(`window.sortbotsReplay.select(-1)`);
+  await click('#rm-x'); await sleep(150);
+  check('monitor: x hides it', !(await visible('#rp-mon')) && (await monState()) === null);
+  await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 't', text: 't' }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 't' }); await sleep(150);
+  check('monitor: T brings it back', await visible('#rp-mon'));
+  await click('#rp-x');
+
+  // Benchmarks in the Tests tab: grouped, closed, their runs fetched when opened.
+  await page.eval(`window.sortbotsTests.openTests(); window.sortbotsReplay.refreshRuns()`);
+  await waitFor(async () => (await page.eval(`!!document.querySelector('#tp-fleet-list details.fs-bench[data-bench="${BENCH}"]')`)), { what: 'the bench group', tries: 40 });
+  check('bench runs: listed as a closed group under the runs', /Benchmarks/.test(await $text('#tp-fleet-list')) && /Monitor/.test(await $text(`#tp-fleet-list details.fs-bench`))
+        && /2 runs/.test(await $text('#tp-fleet-list details.fs-bench summary')) && !(await page.eval(`document.querySelector('#tp-fleet-list details.fs-bench').open`))
+        && !(await page.eval(`!!document.querySelector('#tp-fleet-list [data-dir^="bench/"]')`)), await $text('#tp-fleet-list details.fs-bench'));
+  await page.eval(`document.querySelector('#tp-fleet-list details.fs-bench summary').click()`);
+  await waitFor(async () => (await page.eval(`document.querySelectorAll('#tp-fleet-list [data-dir^="bench/"] [data-replay]:not([disabled])').length`)) === 2, { what: 'the bench\'s runs', tries: 40 });
+  check('bench runs: opening the group lists its runs with their variants', /radio · seed 1 · 6 robots/.test(await $text('#tp-fleet-list details.fs-bench')) && /busy · seed 1/.test(await $text('#tp-fleet-list details.fs-bench')), await $text('#tp-fleet-list details.fs-bench'));
+  await page.eval(`window.sortbotsReplay.refreshRuns()`); await sleep(400);
+  check('bench runs: the group stays open across a refresh', await page.eval(`document.querySelector('#tp-fleet-list details.fs-bench').open && document.querySelectorAll('#tp-fleet-list [data-dir^="bench/"]').length === 2`));
+  await click(`#tp-fleet-list [data-dir="bench/${BENCH}/delivery_smoke_r6_s1_radio"] [data-replay]`);
+  await waitFor(async () => (await rp()).loaded, { what: 'a bench run to load', tries: 40 });
+  check('bench runs: one replays like any run, and its link names it', /6 robots · radio · seed 1 · bench monitor/.test(await $text('#rp-meta'))
+        && (await page.eval(`decodeURIComponent(location.hash)`)) === `#replay=bench/${BENCH}/delivery_smoke_r6_s1_radio`, await $text('#rp-meta'));
+  // On the radio: load over time, each robot's, and on the floor.
+  // T left it up, and it stays up from run to run (remembered, like the measure).
+  await page.eval(`window.sortbotsReplay.seek(40)`); await sleep(250);
+  ms = await monState();
+  check('monitor: it stays up for the next run opened', ms !== null && (await visible('#rp-mon')));
+  check('monitor: a radio run charts channel load with the 95 % cap', (await visible('#rm-load-row')) && ms.loadMax >= 1 && /spatial contention/.test(await $text('#rm-model'))
+        && /\d+ %/.test(ms.legend.max) && /\d+ %/.test(ms.legend.mean) && (await visible('#rm-measure [data-m="air"]')), JSON.stringify(ms.legend));
+  await page.eval(`window.sortbotsReplay.select(2)`); await sleep(200);
+  ms = await monState();
+  check('monitor: the selected robot\'s own load joins the chart', /\d+ %/.test(ms.legend.robot) && /Robot 2/.test(await $text('#rm-load-leg')) && /its own airtime/.test(await $text('#rp-info')), JSON.stringify(ms.legend));
+  await click('#rm-measure [data-m="air"]'); await sleep(150);
+  check('monitor: Airtime plots each kind\'s share of the channel, batman\'s OGMs too', (await monState()).measure === 'air' && /batman OGM/.test(await $text('#rm-kind-leg')) && (await monState()).kindMax > 0);
+  await click('#rm-measure [data-m="sent"]');
+  check('monitor: Load is offered on a radio run, off until ticked', !(await page.eval(`document.getElementById('rp-load').disabled`)) && !(await page.eval(`document.getElementById('rp-load').checked`)) && (await rp()).loadLinks.length === 0);
+  await click('#rp-load'); await sleep(250);
+  const stopRgb = await page.eval(`(() => { const d = document.createElement('div'); d.style.color = getComputedStyle(document.documentElement).getPropertyValue('--stop'); document.body.append(d); const c = getComputedStyle(d).color; d.remove(); return c; })()`);
+  let st = await rp();
+  const loadNow = await page.eval(`(() => { const r = window.sortbotsReplay.state(); return r.loadNode; })()`);
+  check('monitor: Load colours each link by the busier of its ends', st.loadLinks.length > 0 && st.loadLinks.every(([, , f, c]) => f < 0.95 && /^rgb\(/.test(c)) && (await visible('#rp-load-leg')) && loadNow != null,
+        JSON.stringify(st.loadLinks.slice(0, 3)));
+  // The busy variant: every channel past the cap, the excess shaded, links red.
+  await page.eval(`window.sortbotsReplay.open('bench/${BENCH}/delivery_smoke_r6_s1_busy')`);
+  await waitFor(async () => (await rp()).loaded, { what: 'the busy bench run', tries: 40 });
+  await page.eval(`window.sortbotsReplay.seek(40); window.sortbotsReplay.load(true)`); await sleep(300);
+  st = await rp(); ms = st.mon;
+  const red = (c) => { const d = /^rgb\((\d+), (\d+), (\d+)/.exec(stopRgb), m = /^#(..)(..)(..)$/.exec(c); return !!d && !!m && [1, 2, 3].every((k) => parseInt(m[k], 16) === Number(d[k])); };
+  check('monitor: past the cap is shaded and counted, and the links go red', ms.overSamples > 10 && /capacity unlimited/.test(await $text('#rm-model')) && /^\d+ s$/.test(ms.legend.over) && ms.legend.over !== '0 s'
+        && st.loadLinks.length > 0 && st.loadLinks.every(([, , f, c]) => f >= 0.95 && red(c)), JSON.stringify({ over: ms.legend.over, n: ms.overSamples, links: st.loadLinks.slice(0, 2), stopRgb }));
+  check('monitor: the info panel flags load past the cap', /peak load/.test(await $text('#rp-info')) && await page.eval(`!!document.querySelector('#rp-info .bad')`));
+  await shot('replay-monitor');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }); await sleep(400);
+  check('monitor: on a phone it stacks its legends, takes the info panel\'s place, and nothing scrolls sideways',
+        (await visible('#rp-mon')) && (await page.eval(`document.getElementById('rp-mon').classList.contains('stack')`)) && !(await visible('#rp-info'))
+        && (await page.eval(`document.documentElement.scrollWidth <= innerWidth`)));
+  await shot('replay-monitor-phone');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await page.eval(`window.sortbotsReplay.monitor(false); window.sortbotsReplay.load(false)`);
+  await click('#rp-x');
+  await page.eval(`localStorage.clear()`);
+
+  // -- fleet sim scenario editor (operator_fleetedit.js) ----------------------------------------
+  // The real serve.py and fleetsim/preview.py build every floor; saves land in scnDir.
+  console.log('\n--- scenario editor ---');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await page.eval(`localStorage.clear()`); await load();
+  const fe = async () => JSON.parse(await page.eval(`JSON.stringify((({ toPx, wp, ...s }) => s)(window.sortbotsFleetEdit.state()))`));
+  const feSettled = (what, pred = () => true) => waitFor(async () => { const s = await fe(); return s.open && !s.checking && s.ok !== null && pred(s); }, { what, tries: 60, delay: 150 });
+  const fePx = (x, y) => page.eval(`(() => { const r = document.getElementById('fe-map').getBoundingClientRect(), p = window.sortbotsFleetEdit.state().toPx(${x}, ${y}); return [r.left + p[0], r.top + p[1]]; })()`);
+  const feWp = async (name) => JSON.parse(await page.eval(`JSON.stringify(window.sortbotsFleetEdit.state().wp(${JSON.stringify(name)}))`));
+  const feClick = async (x, y) => {
+    const [a, b] = await fePx(x, y);
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a, y: b });
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a, y: b, button: 'left', buttons: 1, clickCount: 1 });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: a, y: b, button: 'left', clickCount: 1 });
+    await sleep(80);
+  };
+  const feClickWp = async (name) => { const p = await feWp(name); await feClick(p[0], p[1]); };
+  const feDrag = async (x0, y0, x1, y1) => {
+    const [a, b] = await fePx(x0, y0), [c, d] = await fePx(x1, y1);
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a, y: b, button: 'left', buttons: 1, clickCount: 1 });
+    for (let k = 1; k <= 5; k++) await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a + (c - a) * k / 5, y: b + (d - b) * k / 5, button: 'left', buttons: 1 });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c, y: d, button: 'left', clickCount: 1 });
+    await sleep(80);
+  };
+  const feType = (bind, value) => page.eval(`(() => { const el = document.querySelector('#fe-form [data-bind="${bind}"]'); el.focus(); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  const feHas = (sel) => page.eval(`!!document.querySelector(${JSON.stringify(sel)})`);
+  // A real click on a field: focus events wait for the window to have focus, and a click gives it focus.
+  const feClickEl = async (sel) => {
+    const [a, b] = await page.eval(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); el.scrollIntoView({ block: 'center' }); const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a, y: b, button: 'left', buttons: 1, clickCount: 1 });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: a, y: b, button: 'left', clickCount: 1 });
+    await sleep(80);
+  };
+
+  await page.eval(`window.sortbotsTests.openTests()`);
+  await waitFor(async () => (await page.eval(`document.querySelectorAll('#fe-list .fs-run').length`)) === scnFiles, { what: 'the scenario list', tries: 40 });
+  check('editor: the Tests tab lists every scenario with its title and description',
+    /Eight robots, a dozen deliveries/.test(await $text('#fe-list')) && /Twelve fixed/.test(await page.eval(`document.querySelector('#fe-list [data-name="delivery_smoke"]').title`)), (await $text('#fe-list')).slice(0, 120));
+  await page.eval(`document.getElementById('fe-list').scrollIntoView()`); await shot('editor-list');
+  check('editor: each scenario can be edited, or a new one started from it', (await page.eval(`document.querySelectorAll('#fe-list [data-fe-edit]').length`)) === scnFiles && (await page.eval(`document.querySelectorAll('#fe-list [data-fe-new]').length`)) === scnFiles);
+
+  // Without --control: the editor reads and checks, but can't save.
+  await page.eval(`window.__editNoControl = true`);
+  await page.eval(`window.sortbotsFleetEdit.refreshList()`); await sleep(300);
+  await click('#fe-list [data-name="delivery_smoke"] [data-fe-edit]');
+  await feSettled('delivery_smoke in the editor', (s) => s.name === 'delivery_smoke');
+  check('editor: Edit closes the panel and covers the floor below the header', (await visible('#fleetedit')) && (await page.eval(`document.getElementById('session').hidden`))
+    && (await page.eval(`document.getElementById('fleetedit').getBoundingClientRect().top >= document.querySelector('header').getBoundingClientRect().bottom - 1`)));
+  check('editor: without the sim console, Save, Save as and Run are off and it says why',
+    (await page.eval(`['fe-save', 'fe-saveas', 'fe-run'].every((id) => document.getElementById(id).disabled)`)) && /saving needs the sim console/.test(await $text('#fe-err')), await $text('#fe-err'));
+  await page.eval(`window.__editNoControl = false; window.__editSave503 = true`);
+  await page.eval(`window.sortbotsFleetEdit.refreshList()`); await sleep(300);
+  await page.eval(`window.sortbotsFleetEdit.open('delivery_smoke')`); await feSettled('delivery_smoke again', (s) => s.name === 'delivery_smoke');
+  await feType('title', 'Changed while the console is read-only');
+  await click('#fe-save'); await sleep(400);
+  check('editor: a save the server refuses (no --control) says so and writes nothing',
+    /Not saved: fleet sim runs need the sim dashboard console/.test(await $text('#fe-err')) && fs.readFileSync(path.join(scnDir, 'delivery_smoke.yaml'), 'utf8') === fs.readFileSync(path.join(REPO_ROOT, 'fleetsim/scenarios/delivery_smoke.yaml'), 'utf8'), await $text('#fe-err'));
+  await page.eval(`window.__editSave503 = false; window.__editPosts = []`);
+
+  // map_sharing: open it, then edit it on its floor.
+  await page.eval(`window.sortbotsFleetEdit.refreshList()`); await sleep(300);
+  await page.eval(`window.sortbotsFleetEdit.open('map_sharing')`);
+  await feSettled('map_sharing in the editor', (s) => s.floor && s.name === 'map_sharing');
+  let st0 = await fe();
+  check('editor: it opens with the file\'s fields and a valid check', st0.ok === true && st0.name === 'map_sharing' && !st0.unsaved && st0.doc.tasks.length === 6 && st0.doc.disturbances.length === 1
+    && (await page.eval(`document.querySelector('#fe-form [data-bind="name"]').value`)) === 'map_sharing' && /^Edit map_sharing$/.test(await $text('#fe-heading')), JSON.stringify(st0).slice(0, 200));
+  const feColours = () => page.eval(`(() => { const c = document.getElementById('fe-map'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; const seen = new Set(); for (let i = 0; i < d.length; i += 4 * 97) seen.add(d[i] + ',' + d[i + 1] + ',' + d[i + 2]); return seen.size; })()`);
+  await waitFor(async () => (await feColours()) >= 4, { what: 'the floor drawn', tries: 20, delay: 100 }).catch(() => {});
+  check('editor: the floor is drawn from the scenario, with its waypoints', st0.waypoints > 50 && (await feColours()) >= 4, String(await feColours()));
+  check('editor: the header comment is shown, and which comments a change would drop', /^Does sharing map patches/.test(await page.eval(`document.querySelector('#fe-form [data-bind="header"]').value`))
+    && /kept only in sections you leave unchanged/.test(await $text('#fe-cmt-note')) && !(await feHas('#fe-cmts li.lost')));
+  await shot('editor-open');
+
+  // A task's pickup and dropoff picked on the floor.
+  await feClickEl('#fe-form [data-bind="tasks.0.pickup"]');
+  check('editor: a pickup field armed for the floor says so', (await fe()).armed === 'tasks.0.pickup' && /Click a waypoint to fill in task 1's pickup/.test(await $text('#fe-hint')), `${(await fe()).armed} | ${await $text('#fe-hint')}`);
+  await feClickWp('shelf_2_1');
+  check('editor: clicking a waypoint fills the pickup and moves on to the dropoff', (await fe()).doc.tasks[0].pickup === 'shelf_2_1' && (await fe()).armed === 'tasks.0.dropoff', JSON.stringify((await fe()).doc.tasks[0]));
+  await feClickWp('dock_9');
+  st0 = await fe();
+  check('editor: ... and then the dropoff', st0.doc.tasks[0].dropoff === 'dock_9' && st0.unsaved && !st0.armed, JSON.stringify(st0.doc.tasks[0]));
+  check('editor: the changed section\'s comment is now marked as dropped on save', /tasks: a minute apart.*dropped on save/.test(await $text('#fe-cmts')), await $text('#fe-cmts'));
+
+  // A blockage drawn on the floor, at the timeline's time.
+  await page.eval(`window.sortbotsFleetEdit.seek(30)`);
+  await click('#fe-tools [data-tool="block"]');
+  await feDrag(10, 20, 12, 22);
+  st0 = await fe();
+  const blk = st0.doc.disturbances[1];
+  check('editor: dragging with the Blockage tool adds a blockage at the timeline\'s time', blk && blk.at_s === 30 && blk.blockage.rect.every((v, k) => Math.abs(v - [10, 20, 12, 22][k]) < 0.2), JSON.stringify(blk));
+  check('editor: ... listed under Disturbances and selected', (await page.eval(`document.querySelectorAll('#fe-form [data-sec="dist"] .fe-item').length`)) === 2 && JSON.stringify(st0.sel) === '{"kind":"dist","i":1}');
+
+  // Its bar on the timeline: dragged 60 s later, the form follows.
+  const [bx, by, bw] = await page.eval(`(() => { const r = document.getElementById('fe-ticks').getBoundingClientRect(); return [r.left + r.width * 30 / 1200 + 12, r.top + 12 + 9 + 3.5, r.width]; })()`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: bx, y: by, button: 'left', buttons: 1, clickCount: 1 });
+  for (let k = 1; k <= 4; k++) await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: bx + bw * 60 / 1200 * k / 4, y: by, button: 'left', buttons: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: bx + bw * 60 / 1200, y: by, button: 'left', clickCount: 1 });
+  await sleep(100);
+  const dragged = (await fe()).doc.disturbances[1].at_s;
+  check('editor: dragging a disturbance\'s bar on the timeline moves it, and its field', Math.abs(dragged - 90) <= 2 && (await page.eval(`document.querySelector('#fe-form [data-bind="dist.1.at_s"]').value`)) === String(dragged), String(dragged));
+  await feType('dist.1.at_s', '30');
+
+  // A partition added from the form, then turned into another kind.
+  await page.eval(`(() => { const k = document.querySelector('#fe-form [data-bind="_newkind"]'); k.value = 'partition'; })()`);
+  await click('#fe-form [data-add="dist"]');
+  await feType('dist.2.v.0', '0-2');
+  st0 = await fe();
+  check('editor: a partition group can be written as a range', JSON.stringify(st0.doc.disturbances[2]) === '{"at_s":30,"partition":[["robot_0","robot_1","robot_2"],"rest"]}', JSON.stringify(st0.doc.disturbances[2]));
+  await page.eval(`(() => { const k = document.querySelector('#fe-form [data-bind="dist.2.kind"]'); k.value = 'kill'; k.dispatchEvent(new Event('input', { bubbles: true })); k.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  check('editor: changing a disturbance\'s kind gives it that kind\'s fields', JSON.stringify((await fe()).doc.disturbances[2]) === '{"at_s":30,"kill":"robot_0"}' && (await feHas('#fe-form [data-bind="dist.2.fresh"]')), JSON.stringify((await fe()).doc.disturbances[2]));
+  await click('#fe-form [data-del="dist.2"]');
+
+  // Tasks tool: pickup, dropoff, a new task.
+  await click('#fe-tools [data-tool="task"]');
+  await feClickWp('shelf_3_3');
+  check('editor: the Tasks tool remembers the pickup', (await fe()).pending === 'shelf_3_3' && /now click the dropoff/.test(await $text('#fe-hint')));
+  await feClickWp('dock_4');
+  st0 = await fe();
+  check('editor: ... and the dropoff makes a task', st0.doc.tasks.length === 7 && st0.doc.tasks[6].pickup === 'shelf_3_3' && st0.doc.tasks[6].dropoff === 'dock_4' && st0.pending === null, JSON.stringify(st0.doc.tasks[6]));
+  await page.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`); await sleep(100);
+  check('editor: Esc puts the tool down, not the editor', (await fe()).tool === 'pan' && (await fe()).open);
+  await feSettled('the edited scenario', (s) => s.ok === true);
+  await shot('editor-edited');
+
+  // Errors come back from the server, on the field they are about.
+  await feType('tasks.1.pickup', 'shelf_99_9');
+  await feSettled('the bad pickup', (s) => s.ok === false);
+  check('editor: an unknown waypoint is an error on that field', (await page.eval(`document.querySelector('#fe-form [data-bind="tasks.1.pickup"]').classList.contains('bad')`))
+    && /tasks\[1\]\.pickup.*no waypoint 'shelf_99_9'/.test(await $text('#fe-err')) && /1 ERROR/.test(await $text('#fe-state')), await $text('#fe-err'));
+  await feType('tasks.1.pickup', 'shelf_1_3');
+  await click('#fe-form [data-add="cfg"]');
+  const ci = await page.eval(`document.querySelectorAll('#fe-form [data-sec="config"] .fe-row.kv').length - 1`);
+  await feType(`cfg.${ci}.key`, 'status.hzz'); await feType(`cfg.${ci}.text`, '3');
+  await feSettled('the bad setting', (s) => s.ok === false && s.where === 'config.status.hzz');
+  check('editor: a setting base.yaml doesn\'t have is refused by the server, on its row', /no such setting/.test((await fe()).error)
+    && (await page.eval(`document.querySelector('#fe-form [data-bind="cfg.${ci}.key"]').classList.contains('bad')`)), (await fe()).error);
+  await feType(`cfg.${ci}.key`, 'status.hz');
+  await feSettled('a good setting', (s) => s.ok === true);
+  check('editor: a YAML value typed into a row reaches the server as YAML', JSON.stringify((await fe()).doc.config.status) === '{"hz":{"$yaml":"3"}}', JSON.stringify((await fe()).doc.config));
+  await click(`#fe-form [data-del="cfg.${ci}"]`);
+  await feSettled('the setting removed', (s) => s.ok === true && !s.doc.config.status);
+
+  // Save: the body, and the file it wrote.
+  const shaRx = /^[0-9a-f]{64}$/;
+  await click('#fe-save');
+  await waitFor(async () => /Saved fleetsim\/scenarios\/map_sharing\.yaml/.test(await $text('#fe-err')), { what: 'the save', tries: 40, delay: 150 });
+  const posted = JSON.parse(await page.eval(`JSON.stringify(window.__editPosts)`));
+  const pb = posted[posted.length - 1];
+  check('editor: Save posts the scenario, its header and the sha it was opened at',
+    posted.length === 1 && pb.scenario.name === 'map_sharing' && pb.overwrite === true && shaRx.test(pb.base_sha) && /^Does sharing map patches/.test(pb.header)
+    && pb.scenario.tasks[0].pickup === 'shelf_2_1' && pb.scenario.tasks[0].dropoff === 'dock_9' && pb.scenario.tasks.length === 7 && pb.scenario.disturbances[1].at_s === 30
+    && JSON.stringify(pb.scenario.config) === '{"map_share":{"prior":"truth","recipients":"all"}}', JSON.stringify(pb).slice(0, 300));
+  const feSaved = fs.readFileSync(path.join(scnDir, 'map_sharing.yaml'), 'utf8');
+  check('editor: the file keeps its header and untouched sections, comments and all', feSaved.startsWith('# Does sharing map patches') && feSaved.includes("    # Every robot ends up with the fleet's newest view")
+    && feSaved.includes('  - {at_s: 5, pickup: shelf_2_1, dropoff: dock_9}') && !feSaved.includes('tasks:  # a minute apart'), feSaved.slice(0, 200));
+  check('editor: saved, it is no longer marked unsaved', !(await fe()).unsaved && /^Edit map_sharing$/.test(await $text('#fe-heading')) && /comment in changed sections dropped/.test(await $text('#fe-err')));
+
+  // Save as: a new file; the original stays.
+  await click('#fe-saveas');
+  await page.eval(`(() => { const el = document.getElementById('fe-asname'); el.value = 'map_sharing_edge'; el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()`);
+  await waitFor(async () => fs.existsSync(path.join(scnDir, 'map_sharing_edge.yaml')), { what: 'save as', tries: 40, delay: 150 });
+  check('editor: Save as writes a new file under the new name', /^name: map_sharing_edge$/m.test(fs.readFileSync(path.join(scnDir, 'map_sharing_edge.yaml'), 'utf8'))
+    && fs.readFileSync(path.join(scnDir, 'map_sharing.yaml'), 'utf8') === feSaved && /^Edit map_sharing_edge$/.test(await $text('#fe-heading')));
+  const asPost = JSON.parse(await page.eval(`JSON.stringify(window.__editPosts.at(-1))`));
+  check('editor: ... posted as a new file, from the one it was opened as', asPost.overwrite === false && asPost.base_sha === null && asPost.source === 'map_sharing', JSON.stringify({ ...asPost, scenario: undefined }));
+
+  // Run: hands the saved scenario to Run a fleet sim.
+  await click('#fe-run');
+  await waitFor(async () => (await page.eval(`document.getElementById('fr-scenario').value`)) === 'map_sharing_edge', { what: 'the run form', tries: 40 });
+  check('editor: Run closes the editor and picks it in Run a fleet sim', !(await visible('#fleetedit')) && (await visible('#tests-pane')) && (await page.eval(`document.activeElement.id`)) === 'fr-run');
+  check('editor: the new scenario is in the list too', /map_sharing_edge/.test(await $text('#fe-list')));
+
+  // New from: a copy under a free name, with a mover drawn on its floor.
+  await click('#fe-list [data-name="walkers"] [data-fe-new]');
+  await feSettled('new from walkers', (s) => s.floor && s.name === 'walkers_2');
+  st0 = await fe();
+  check('editor: New from starts unsaved, under a free name, with the original\'s movers', st0.name === 'walkers_2' && st0.unsaved && st0.doc.actors.length === 4 && /^New walkers_2/.test(await $text('#fe-heading')), st0.name);
+  check('editor: ... and keeps the original\'s comments where nothing changed', /metrics: First cut/.test(await $text('#fe-cmts')) && !(await feHas('#fe-cmts li.lost')), await $text('#fe-cmts'));
+  await click('#fe-tools [data-tool="mover"]');
+  for (const [x, y] of [[40, 16], [46, 16], [46, 22]]) await feClick(x, y);
+  check('editor: the Mover tool counts the points clicked', /3 so far/.test(await $text('#fe-hint')), await $text('#fe-hint'));
+  await page.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`); await sleep(100);
+  st0 = await fe();
+  const feMv = st0.doc.actors[4];
+  check('editor: Enter ends the path: a new mover walking it, under a free id', feMv && feMv.id === 'walker_6' && feMv.path.waypoints.length === 3 && Math.abs(feMv.path.waypoints[1][0] - 46) < 0.2 && st0.tool === 'pan', JSON.stringify(feMv));
+  await feSettled('the new mover', (s) => s.ok === true);
+  check('editor: nothing in the form scrolls sideways', await page.eval(`(() => { const f = document.getElementById('fe-form'); return f.scrollWidth <= f.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth; })()`));
+  await page.eval(`document.documentElement.dataset.theme = 'dark'`); await sleep(150);
+  check('editor: it follows the dark theme', (await page.eval(`getComputedStyle(document.getElementById('fe-panel')).backgroundColor`)) === 'rgb(23, 27, 32)');
+  await shot('editor-new-dark');
+  await page.eval(`delete document.documentElement.dataset.theme`);
+  await page.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`); await sleep(150);
+  check('editor: Esc closes it (after asking, since it is unsaved)', !(await visible('#fleetedit')));
+  check('editor: closing unsaved wrote nothing', !fs.existsSync(path.join(scnDir, 'walkers_2.yaml')));
+
   // -- Drive view: the real base + D435 over serve.py --drive (operator_drive.js) -------------
   console.log('\n--- drive view ---');
   await page.eval(`localStorage.clear(); sessionStorage.removeItem('__fakeDrive')`); await load();
@@ -1663,6 +2395,49 @@ async function main() {
   await page.eval(`window.__emit('/map', ${JSON.stringify(grid(60, 40, 0.5, -10, -10))})`);
   await click('#empty-go'); await sleep(700); await shot('dark-session-panel');
   await emulate('no-override');
+
+  // -- the fleet hub: one page, one rosbridge per robot (serve.py --hub, webui/hub.py) ------------
+  console.log('\n--- fleet hub ---');
+  const W0 = 'ws://worker.test:9090', U1 = 'ws://ugv.test:9090';
+  await page.eval(`sessionStorage.setItem('__hubTest', JSON.stringify({ robots: [
+    { id: 'robot_0', role: 'worker', name: 'Jetson', console: 'http://worker.test:8081', rosbridge: '${W0}' },
+    { id: 'robot_1', role: 'support', name: 'UGV', console: 'http://ugv.test:8081', rosbridge: '${U1}' }] }))`);
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${PORT}/operator.html` }); await sleep(1500);
+  check('hub: one rosbridge per robot, none to the page\'s own host',
+        await page.eval(`JSON.stringify(window.__rosUrls) === JSON.stringify(['${W0}', '${U1}'])`), await page.eval(`JSON.stringify(window.__rosUrls)`));
+  check('hub: each robot\'s topics go to its own rosbridge only', await page.eval(`(() => {
+    const s = new Set(window.__subsVia);
+    return s.has('${U1}|/robot_1/base_status') && !s.has('${W0}|/robot_1/base_status')
+        && s.has('${W0}|/robot_0/base_status') && !s.has('${U1}|/robot_0/base_status');
+  })()`));
+  check('hub: global topics come in from every robot', await page.eval(`(() => {
+    const s = new Set(window.__subsVia);
+    return ['/tf', '/tf_static', '/map_anchors', '/map'].every((t) => s.has('${W0}|' + t) && s.has('${U1}|' + t));
+  })()`));
+  await page.eval(`window.__emitVia('${U1}', '/map', ${JSON.stringify(grid(20, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: another robot\'s /map is not drawn over the first robot\'s', await page.eval(`!window.__operator.lastMap`));
+  await page.eval(`window.__emitVia('${W0}', '/map', ${JSON.stringify(grid(30, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: with nothing selected, the first robot\'s /map is drawn', await page.eval(`(window.__operator.lastMap || {}).info?.width === 30`));
+  await page.eval(`window.__operator.select('robot_1')`); await sleep(100);
+  await page.eval(`window.__emitVia('${U1}', '/map', ${JSON.stringify(grid(20, 20, 0.5, 0, 0))})`); await sleep(100);
+  check('hub: selecting a robot draws its /map', await page.eval(`(window.__operator.lastMap || {}).info?.width === 20`));
+  await page.eval(`window.__published.length = 0; window.__operator.select(null)`);
+  // Connected, no robot stack (2026-12-08): worker2's rosbridge answered while its run had failed
+  // for want of a D435. Its card is greyed with its console's reason, not "Offline".
+  await page.eval(`window.__fakeSession = { state: 'failed', phase: 'failed', phase_label: 'failed', session_id: 's1', scenario: 'real_map_fresh',
+    error: 'run_robot.sh exited 1 — see the log above', reason: 'no RealSense D435 (8086:0b07) on USB' }`);
+  await page.eval(`window.__rosByUrl['${W0}'].__h.connection()`);
+  await sleep(5600);   // the hub polls each robot's console every 5 s
+  const card0 = `document.querySelector('#fleet .robot[data-id="robot_0"]')`;
+  check('hub: a connected robot with no stack is greyed, not offline', await page.eval(`(() => { const c = ${card0};
+    return !!c && c.classList.contains('standby') && !c.classList.contains('offline') && c.querySelector('.tag').textContent === 'connected'; })()`),
+        await page.eval(`(${card0} || {}).className`));
+  check('hub: its card says why, from its console', await page.eval(`((${card0} || document).querySelector('.standby-note') || {}).textContent === 'no RealSense D435 (8086:0b07) on USB'`),
+        await page.eval(`((${card0} || document).querySelector('.standby-note') || {}).textContent`));
+  await page.eval(`window.__rosByUrl['${W0}'].__h.close()`); await sleep(100);
+  check('hub: its link dropping makes it offline again', await page.eval(`(${card0} || { classList: { contains: () => false } }).classList.contains('offline')`));
+  await page.eval(`window.__fakeSession = null`);
+  await page.eval(`sessionStorage.removeItem('__hubTest')`);
 
   check('no uncaught page errors', pageErrors.length === 0, pageErrors.join('; '));
   page.close();

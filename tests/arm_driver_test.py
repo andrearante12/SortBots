@@ -507,3 +507,64 @@ def test_live_mount_is_the_measured_mount_at_the_nav_pose_and_follows_the_head()
     for T in (up, down, side):                                      # rigid, and stays on the head
         assert np.allclose(T[:3, :3] @ T[:3, :3].T, np.eye(3), atol=1e-9)
         assert np.linalg.norm(T[:3, 3] - mount[:3, 3]) < 0.15
+
+
+@pytest.mark.parametrize("action,result,want", [
+    ("auto", "placed", "picked"),      # in the basket: the task's pick is done
+    ("auto", "picked", "failed"),      # left holding it on the magnet: not carried like that
+    ("auto", "aborted", "failed"),
+    ("auto", "failed", "failed"),
+    ("unload", "placed", "placed"),    # on the table: the task's place is done
+    ("unload", "picked", "failed"),
+    ("rest", "rest", "failed"),
+])
+def test_task_result_maps_pick_core_onto_the_task_words(action, result, want):
+    assert ad.task_result(action, result) == want
+
+
+def test_package_sightings_take_a_box_or_its_locators():
+    found = {10: {"depth_pt": [0.0, 0.0, 1.0], "size_px": 14.0}, 0: {"pnp_pt": [0.1, 0.0, 1.2], "size_px": 9.0},
+             7: {"depth_pt": [0, 0, 1.0]}, 33: {"depth_pt": [0, 0, 1.0]}}
+    got = ad.package_sightings(found, {10}, {0: 10, 7: 4})
+    assert sorted((b, m) for b, m, _, _ in got) == [(10, 0), (10, 10)]
+
+
+def test_marker_in_base_puts_a_point_ahead_of_a_level_camera_ahead_of_the_robot():
+    T = [[1, 0, 0, -0.12], [0, 1, 0, 0], [0, 0, 1, 1.17], [0, 0, 0, 1]]
+    x, y, z = ad.marker_in_base([0.0, 0.0, 2.0], T)              # 2 m along the optical axis
+    assert (round(x, 3), round(y, 3), round(z, 3)) == (1.88, 0.0, 1.17)
+    x, y, z = ad.marker_in_base([0.5, 0.0, 2.0], T)              # right in the image = -y
+    assert y == -0.5
+
+
+def test_the_back_out_undoes_the_commanded_line_ups_not_odometry():
+    # 2026-12-07: the line-ups (turn 54 left, -10/-13 cm, turn 62 right, -5/+12 cm, +4/-12 cm)
+    # moved the base ~25 cm, but odometry said 81 cm and the back-out drove that far.
+    class Base:
+        def move_xy(self, dx, dy, speed):
+            return True
+
+        def turn(self, deg, dps):
+            return True
+    b = ad.MoveLog(Base())
+    b.turn(54, 20); b.move_xy(-0.10, -0.13, 0.05); b.turn(-62, 20); b.move_xy(-0.05, 0.12, 0.05); b.move_xy(0.04, -0.12, 0.05)
+    dx, dy, turn = ad.retreat_move((0.0, 0.0, 0.0), b.pose)
+    assert math.hypot(dx, dy) < 0.3
+    assert turn == pytest.approx(8.0, abs=0.01)
+    # undoing it lands back on the start
+    b.move_xy(dx, dy, 0.08); b.turn(turn, 20)
+    assert b.pose[0] == pytest.approx(0.0, abs=1e-9) and b.pose[1] == pytest.approx(0.0, abs=1e-9)
+    assert math.degrees(b.pose[2]) % 360 == pytest.approx(0.0, abs=1e-6)
+
+
+def test_the_final_approach_turns_first_then_drives_onto_the_waypoint():
+    # 2026-12-07: Nav2 left the robot 0.51 m short of B and 33 deg off; B faces +y (92 deg)
+    b = (-2.264, 0.321, math.radians(92))
+    turn, dx, dy = ad.approach_move(b, (-2.18, -0.19, math.radians(125)))
+    assert turn == pytest.approx(-33, abs=0.5)
+    # in B's own frame: half a metre forward, a few cm to the left
+    assert dx == pytest.approx(0.51, abs=0.02) and dy == pytest.approx(0.07, abs=0.02)
+    assert ad.approach_move(b, (b[0], b[1] - 0.02, b[2])) is None   # close enough already
+    # a heading-"any" waypoint keeps the robot's heading
+    turn, dx, dy = ad.approach_move((1.0, 0.0, None), (0.0, 0.0, 0.0))
+    assert turn == 0.0 and dx == pytest.approx(1.0) and dy == pytest.approx(0.0)

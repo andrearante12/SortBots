@@ -34,7 +34,7 @@ def _listed():
 
 def test_every_listed_file_is_in_the_repo_and_parses():
     files = _listed()
-    assert len(files) == 9
+    assert len(files) == 10
     for f in files:
         data = json.loads((SNAPSHOT / f).read_text())
         assert data, f
@@ -48,9 +48,9 @@ def test_install_on_a_fresh_machine_puts_every_file_where_the_tools_look(tmp_pat
     out = _run("install", tmp_path)
     for f in _listed():
         assert (tmp_path / "robots" / f).read_bytes() == (SNAPSHOT / f).read_bytes()
-    assert out.count("installed") == 9
+    assert out.count("installed") == 10
     assert "already up to date" in _run("install", tmp_path)
-    assert _run("status", tmp_path).count("same") == 9
+    assert _run("status", tmp_path).count("same") == 10
 
 
 def test_install_keeps_a_differing_old_file(tmp_path):

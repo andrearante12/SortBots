@@ -1,0 +1,33 @@
+# Real-robot scenario — see configs/scenarios/explore_fresh.yaml for the file
+# format and real_nav.yaml for why tasks need a saved map. real_nav plus the
+# gateway: the same robot stack (localize + Nav2 + task_manager, whose fleet_tasks
+# bids in the auction), with the tasks coming from the gateway laptop instead of
+# this robot's own Tasks pane. Rebuilt on real_nav 2026-11-28: the first version
+# (fleet_tasks without Nav2) won tasks it could never drive.
+name: real_fleet_demo
+
+title: Real robot — fleet link + task auction, driven (with the gateway)
+description: >
+  The robot side of the one robot + gateway demo (docs/commsim.md, "Demo").
+  Start the mesh relay first (scripts/jetson.sh bridge start BUNDLE), load a
+  saved map that has waypoints, then copy this robot's data/nav_waypoints.json
+  to the gateway laptop and start it there (scripts/gateway.sh start BUNDLE).
+  The laptop's operator view shows this robot alive; a task sent to "Any robot"
+  is won here and driven by Nav2 (slow, 0.15 m/s). Wait for RTAB-Map to
+  localize before requesting. Keep the E-STOP in reach.
+
+platform: real
+status: ready
+
+run:
+  robot_id: robot_0
+  localize: true
+  resume: false
+  map: null              # null = the working DB; the Map dropdown sets this
+  nav: true
+  waypoints: map
+
+overrides: [map]
+
+capture:
+  bag: false

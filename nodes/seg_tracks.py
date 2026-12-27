@@ -40,6 +40,13 @@ DEFAULTS = {
     "dedupe_iou": 0.5,
     "max_prompts": 8,
     "track_ttl_s": 10.0,
+    # A track with a class (person, box, ...) must be re-found by the DETECTOR this often, not
+    # only backed by blobs. Live on the robot (2026-12-08) the page read "0 detected, 12
+    # tracked": "person" boxes on monitors and the back wall, kept alive for minutes by motion
+    # and map-conflict blobs, which fire all over the background while the base drives and the
+    # map is fresh. The masks deleted static structure from SLAM's depth. A real person moving
+    # still gets masked without this track: their blob becomes its own class-agnostic prompt.
+    "class_confirm_s": 3.0,
     # A SAM mask must mostly lie inside the box that prompted it, and must not
     # cover most of the image: a box prompt on a person leaning on a shelf can
     # come back as the whole shelf, and that would delete the shelf from SLAM.
@@ -47,6 +54,9 @@ DEFAULTS = {
     "box_margin_px": 16,
     "mask_frac_max": 0.4,
 }
+
+# The prompt reasons that mean the detector saw the object this frame.
+DETECTOR_REASONS = ("always", "if_moving")
 
 # Lower sorts first when prompts compete for max_prompts.
 PRIORITY = {"always": 0, "track": 1, "if_moving": 2, "motion": 3, "conflict": 3}
@@ -74,6 +84,7 @@ class Track:
     center_odom: list[float] | None = None
     hits: int = 1
     history: list[str] = field(default_factory=list)
+    det_s: float | None = None        # last time the detector backed it (DETECTOR_REASONS)
 
 
 def iou(a, b) -> float:
@@ -166,9 +177,17 @@ class TrackSet:
         self._next = 1
 
     def prune(self, now: float) -> list[Track]:
-        """Drop tracks unsupported for longer than track_ttl_s. Called before
-        prompting too, or an expired track would be re-prompted one last time."""
-        self.tracks = [t for t in self.tracks if now - t.support_s <= self.c["track_ttl_s"]]
+        """Drop tracks unsupported for longer than track_ttl_s, and tracks with a class the
+        detector hasn't re-found for class_confirm_s. Called before prompting too, or an
+        expired track would be re-prompted one last time."""
+        def alive(t: Track) -> bool:
+            if now - t.support_s > self.c["track_ttl_s"]:
+                return False
+            if t.cls:
+                seen = t.det_s if t.det_s is not None else t.first_s
+                return now - seen <= self.c["class_confirm_s"]
+            return True
+        self.tracks = [t for t in self.tracks if alive(t)]
         return self.tracks
 
     def update(self, results: list[tuple[Prompt, list[float], dict]], now: float) -> list[Track]:
@@ -194,6 +213,8 @@ class TrackSet:
                 continue
             if track is None:
                 track = Track(self._next, list(box), prompt.cls, prompt.reason, now, now)
+                if prompt.reason in DETECTOR_REASONS:
+                    track.det_s = now
                 self._next += 1
                 self.tracks.append(track)
             else:
@@ -204,6 +225,8 @@ class TrackSet:
                 if prompt.reason != "track":
                     track.support_s = now
                     track.reason = prompt.reason
+                if prompt.reason in DETECTOR_REASONS:
+                    track.det_s = now
             track.depth_m = extra.get("depth_m", track.depth_m)
             track.center_odom = extra.get("center_odom", track.center_odom)
             used.add(track.id)

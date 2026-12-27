@@ -34,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       sqlite3 \
       procps \
       usbutils \
+      iproute2 \
       curl \
       unzip \
       ca-certificates \
@@ -42,10 +43,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # zenoh-bridge-ros2dds: carries /fleet/* (and nothing else) between this
 # robot's local DDS and the mesh — scripts/fleet_bridge.sh, run here via
 # `scripts/jetson.sh bridge`. In the image, not on the host, because the
-# binary needs glibc 2.38 and JetPack 6 has 2.35. Version and checksum match
-# scripts/fleet_bridge.sh.
-ARG ZENOH_BRIDGE_VERSION=1.10.1
-ARG ZENOH_BRIDGE_SHA256=fdb64d942d4b6beccbe9b1f8a359a01a2fca95a023c27535bf97b233603fad5f
+# 1.10.1 binary needed glibc 2.38 and JetPack 6 has 2.35. Version and checksum
+# match scripts/fleet_bridge.sh, which says why it is 1.5.1 (a route leak that
+# duplicates fleet messages in 1.6+). iproute2 above is for fleet_bridge.sh,
+# which checks with `ip route` that this host has its fleet address before
+# binding to it (the image had no `ip`, 2026-11-12).
+ARG ZENOH_BRIDGE_VERSION=1.5.1
+ARG ZENOH_BRIDGE_SHA256=9bced19b07ea902c72ae403f2ab7221bb12f6378fb9fce4de4c9018f0cb78cdb
 RUN zip=zenoh-plugin-ros2dds-${ZENOH_BRIDGE_VERSION}-aarch64-unknown-linux-gnu-standalone.zip \
     && curl -fsSL -o /tmp/$zip \
        https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/download/${ZENOH_BRIDGE_VERSION}/$zip \

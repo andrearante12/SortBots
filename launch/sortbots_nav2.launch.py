@@ -61,6 +61,12 @@ LIFECYCLE_NODES = [
 ]
 
 
+def managed_nodes(smoother: bool) -> list:
+    """LIFECYCLE_NODES for this run, in order. Without smoother_server when it isn't
+    started: lifecycle_manager aborts the whole bringup at the first node it can't reach."""
+    return [n for n in LIFECYCLE_NODES if smoother or n != "smoother_server"]
+
+
 def _substitute_robot_0(node, robot_id: str):
     if isinstance(node, dict):
         return {k: _substitute_robot_0(v, robot_id) for k, v in node.items()}
@@ -119,6 +125,7 @@ def _make_nav2_group(context, use_sim_time, params_file, overlay_file):
     # drive pad lagged until it did. And no depth_to_cloud: only the sim publishes its input.
     prefix = LaunchConfiguration("node_prefix").perform(context) or None
     depth_to_cloud = LaunchConfiguration("depth_to_cloud").perform(context).lower() in ("true", "1")
+    smoother = LaunchConfiguration("smoother").perform(context).lower() in ("true", "1")
     rewritten_params = _rewrite_robot_0(params_file.perform(context), robot_id,
                                         overlay_file.perform(context))
     # The launch's use_sim_time, over nav2_params.yaml's `use_sim_time: true` (written for
@@ -189,14 +196,19 @@ def _make_nav2_group(context, use_sim_time, params_file, overlay_file):
                 output="screen",
                 parameters=params,
             ),
-            Node(
+            # Nothing calls smoother_server: neither behavior tree has a SmoothPath node
+            # (ours, configs/bt/navigate_to_pose_reactive.xml, and Jazzy's default
+            # navigate_through_poses tree) and no node or page sends smooth_path. Up, it
+            # still holds a copy of the global costmap at its publish rate and decodes
+            # /tf. smoother:=false leaves it out (the real robot, 2026-12-07).
+            *([Node(
                 prefix=prefix,
                 package="nav2_smoother",
                 executable="smoother_server",
                 name="smoother_server",
                 output="screen",
                 parameters=params,
-            ),
+            )] if smoother else []),
             Node(
                 prefix=prefix,
                 package="nav2_behaviors",
@@ -252,7 +264,7 @@ def _make_nav2_group(context, use_sim_time, params_file, overlay_file):
                 parameters=[{
                     "use_sim_time": use_sim_time,
                     "autostart": True,
-                    "node_names": LIFECYCLE_NODES,
+                    "node_names": managed_nodes(smoother),
                 }],
             ),
         ])]
@@ -294,6 +306,11 @@ def generate_launch_description():
             "depth_to_cloud",
             default_value="true",
             description="The sim's depth_static -> PointCloud2 container; false on the real robot.",
+        ),
+        DeclareLaunchArgument(
+            "smoother",
+            default_value="true",
+            description="Start smoother_server. Nothing uses it; false on the real robot to save its CPU.",
         ),
         DeclareLaunchArgument(
             "overlay_file",

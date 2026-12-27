@@ -136,8 +136,8 @@ def _make_per_robot_actions(
     if perception not in ("camera", "oracle"):
         raise ValueError(f"perception:={perception!r} — expected camera or oracle")
     dynamic_seg = dynamic_seg_cfg.perform(context)
-    if dynamic_seg not in ("off", "model", "oracle"):
-        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model or oracle")
+    if dynamic_seg not in ("off", "model", "oracle", "query"):
+        raise ValueError(f"dynamic_seg:={dynamic_seg!r} — expected off, model, oracle or query")
     seg_policy = seg_policy_cfg.perform(context)
     if seg_policy not in ("open", "strict"):
         raise ValueError(f"seg_policy:={seg_policy!r} — expected open or strict")
@@ -150,11 +150,26 @@ def _make_per_robot_actions(
     if head_tf not in ("static", "live"):
         raise ValueError(f"head_tf:={head_tf!r} — expected static or live")
     fleet_radio = context.launch_configurations.get("fleet_radio", "false")
+    # Real only: what tracks the camera (sortbots_rtabmap_robot.launch.py's odometry).
+    odometry = context.launch_configurations.get("odometry", "rtabmap")
+    if odometry not in ("rtabmap", "cuvslam"):
+        raise ValueError(f"odometry:={odometry!r} — expected rtabmap or cuvslam")
     raw = robot_ids_cfg.perform(context).strip()
     robot_ids = [r.strip() for r in raw.split(",") if r.strip()] if raw else [primary_robot_id]
     platform = platform_cfg.perform(context)
     if platform not in ("sim", "real"):
         raise ValueError(f"platform:={platform!r} — expected sim or real")
+    # lean (real only): a mapping run's CPU goes to SLAM. The Orin ran at 448% of 600% with every
+    # core near 78% and the GPU idle (2026-12-08, 60 s profile), and a starved stack costs SLAM
+    # frames: the late obstacle cloud stopped the base and Nav2 restarted its own servers mid-
+    # explore. Kept at full quality: the camera, odometry, RTAB-Map, base_driver (the wheel
+    # guess) and arm_driver (the head's live TF), plus Nav2, obstacle_cloud and the explorer
+    # when nav is on. Dropped: what only draws on the page (depth colours, keypoints, obstacle
+    # boxes, the 3D cloud) and the task stack (run_robot.sh --lean passes task_manager:=false).
+    lean = platform == "real" and context.launch_configurations.get("lean", "false").lower() in ("true", "1")
+    # The mover filter in front of RTAB-Map (see the per-robot block): every sim, and a real
+    # robot only with the segmenter masking movers.
+    depth_filter_on = platform != "real" or dynamic_seg in ("model", "oracle")
     if dynamic_seg == "oracle" and platform == "real":
         raise ValueError("dynamic_seg:=oracle is the simulator's ground truth; "
                          "use model on platform:=real")
@@ -211,7 +226,8 @@ def _make_per_robot_actions(
         if platform == "real":
             actions.append(IncludeLaunchDescription(
                 _include("sortbots_realsense.launch.py"),
-                launch_arguments={"robot_id": rid, "head_tf": head_tf}.items(),
+                launch_arguments={"robot_id": rid, "head_tf": head_tf,
+                                  "camera_fps": context.launch_configurations.get("camera_fps", "")}.items(),
             ))
 
         # On the real robot the dashboard extras and the obstacle tracker run at nice 10 (as
@@ -222,8 +238,8 @@ def _make_per_robot_actions(
         # Dashboard camera tiles: a colourised depth view (any platform, it
         # only needs camera/depth) and, on real hardware, RTAB-Map's tracked
         # keypoints as JSON for the canvas overlay (sim never runs
-        # rgbd_odometry, so there is no odom_info to reduce).
-        actions.append(ExecuteProcess(
+        # rgbd_odometry, so there is no odom_info to reduce). Page-only: not in a lean run.
+        if not lean: actions.append(ExecuteProcess(
             cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "depth_colorizer.py"),
@@ -233,7 +249,7 @@ def _make_per_robot_actions(
         ))
         # Both platforms: RTAB-Map's keypoints on real hardware, an ORB stand-in
         # on camera/rgb in sim (no odom_info there). On demand either way.
-        actions.append(ExecuteProcess(
+        if not lean: actions.append(ExecuteProcess(
             cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "feature_overlay.py"),
@@ -246,8 +262,10 @@ def _make_per_robot_actions(
         # differencing: clusters in base_link plus a `moving` flag from odom
         # tracks (docs/architecture.md). Every platform — it reads raw
         # camera/depth, so it doesn't depend on the depth filter below, and the
-        # sensors view draws its boxes over the head camera.
-        actions.append(ExecuteProcess(
+        # sensors view draws its boxes over the head camera. On the real robot only the page
+        # and the mover filter read it (Nav2's obstacles are obstacle_cloud's, nav2_real.yaml),
+        # so a lean run, whose filter is off without dynamic_seg, skips it.
+        if not (lean and not depth_filter_on): actions.append(ExecuteProcess(
             cmd=low + [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "obstacle_detector.py"),
@@ -274,13 +292,19 @@ def _make_per_robot_actions(
         # drive pad (and later Nav2) drive both platforms. Real only: Isaac drives the sim's
         # wheels itself. It opens the wheel board only while commands arrive, so the Robot
         # view's drive bridge can still have it the rest of the time (nodes/base_driver.py).
+        # With Nav2 on, the base is driving itself, so its wheel odometry becomes
+        # rgbd_odometry's motion guess (the TF <id>/wheel_odom -> base_link; see
+        # base_driver.py and sortbots_rtabmap_robot.launch.py's wheel_odometry). Without it
+        # the pose was visual odometry alone, 0.3-0.9 s late (Nav2 overshot its turns) and
+        # lost whenever the head looked at bare floor (Jetson 2026-11-29).
+        wheel_odom = platform == "real" and as_bool(nav2)
         if platform == "real":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "base_driver.py"),
                     "--robot-id", rid,
-                ],
+                ] + (["--odom-tf"] if wheel_odom else []),
                 output="screen",
             ))
         # The arm's board: the pan/tilt head on /<id>/head_cmd (the camera tile's sliders),
@@ -299,7 +323,9 @@ def _make_per_robot_actions(
         # in front of the robot NOW, independent of odometry and SLAM (and of
         # where SLAM runs). Real robot only for now — sim's Nav2 reads the
         # dynamic_obstacle_filter's clouds below.
-        if platform == "real":
+        # Nav2's costmaps and collision monitor are its only readers, so a lean run without
+        # nav skips it.
+        if platform == "real" and not (lean and not as_bool(nav2)):
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
@@ -320,14 +346,16 @@ def _make_per_robot_actions(
         # frame (measured 2026-10-02) — SLAM reads raw camera/depth instead.
         # People and carts are the reason to pay that on hardware: with
         # dynamic_seg the filter is what keeps them out of the map.
-        depth_filter = platform != "real" or dynamic_seg != "off"
+        # query: the segmenter only answers the place's surface queries, masks no movers, so no
+        # filter on hardware for it (2026-12-07)
+        depth_filter = depth_filter_on
         if depth_filter:
             filter_cmd = [
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "dynamic_obstacle_filter.py"),
                 "--robot-id", rid,
             ]
-            if dynamic_seg != "off":
+            if dynamic_seg in ("model", "oracle"):
                 filter_cmd += ["--dynamic-seg", "--map-conflict", "--seg-policy", seg_policy]
             actions.append(ExecuteProcess(cmd=filter_cmd, output="screen"))
         # Open-vocab detector + SAM over the motion/conflict prompts →
@@ -338,8 +366,8 @@ def _make_per_robot_actions(
                     "python3",
                     os.path.join(REPO_ROOT, "nodes", "dynamic_segment.py"),
                     "--robot-id", rid, "--platform", platform,
-                    "--mode", dynamic_seg,
-                ],
+                    "--mode", "model" if dynamic_seg == "query" else dynamic_seg,
+                ] + (["--query-only"] if dynamic_seg == "query" else []),
                 output="screen",
             ))
 
@@ -352,6 +380,8 @@ def _make_per_robot_actions(
             rtabmap_args["camera_odometry"] = "true"
             rtabmap_args["wait_imu_to_init"] = "false"
             rtabmap_args["slam_role"] = slam_role
+            rtabmap_args["wheel_odometry"] = "true" if wheel_odom else "false"
+            rtabmap_args["odometry"] = odometry
         # Map-lifecycle overrides (localization / an explicit --map path /
         # delete_db_on_start) are a single-robot concept today — see module
         # docstring; every OTHER robot in a multi-robot robot_ids list falls
@@ -418,17 +448,29 @@ def _make_per_robot_actions(
             nav2_args["overlay_file"] = os.path.join(REPO_ROOT, "configs", "nav2_real.yaml")
             nav2_args["node_prefix"] = "nice -n 10"
             nav2_args["depth_to_cloud"] = "false"
+            # No smoother_server: nothing calls it (sortbots_nav2.launch.py says where that
+            # was checked), and idle it still cost the Orin a costmap copy and a /tf decode.
+            nav2_args["smoother"] = "false"
         actions.append(IncludeLaunchDescription(
             _include("sortbots_nav2.launch.py"),
             launch_arguments=nav2_args.items(),
             condition=IfCondition(nav2),
         ))
 
+        # fleet_tasks:="" follows task_manager: the sim, and the real robot under
+        # run_robot.sh --nav. Without --nav the real robot runs no task_manager,
+        # which also kept it out of the auction: alive on the gateway's board,
+        # never bidding (2026-11-14). run_robot.sh --fleet-tasks starts it anyway.
+        fleet_flag = context.launch_configurations.get("fleet_tasks", "")
+        fleet_cond = IfCondition(fleet_flag) if fleet_flag else IfCondition(task_manager)
+
         # Mesh status broadcaster (self-reported pose — peers must not TF-eavesdrop). Its readers
         # (fleet_tasks' liveness, explorer keepouts, the depth filter's peer mask) are all about
         # OTHER robots, so a lone real robot skips it: ~15% of an Orin core, mostly its Python TF
-        # listener (2026-11-20). fleet_radio:=true (run_robot.sh --fleet) when it has peers.
-        if platform != "real" or fleet_radio == "true":
+        # listener (2026-11-20). fleet_radio:=true (run_robot.sh --fleet) when it has peers, and
+        # an explicit fleet_tasks:=true brings it too: the gateway's board counts a robot alive
+        # by its /fleet/status heartbeat, so an auction bidder without one would read as dead.
+        if platform != "real" or fleet_radio == "true" or fleet_flag == "true":
             actions.append(ExecuteProcess(
                 cmd=[
                     "python3",
@@ -442,11 +484,29 @@ def _make_per_robot_actions(
             cmd=[
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "task_manager.py"),
-                "--robot-id", rid,
+                # the platform picks the waypoint set AND the package task's shape (the real
+                # pick's marker + Unload, or the sim's magnet_pick): never left to the env alone
+                "--robot-id", rid, "--platform", platform,
             ],
             output="screen",
             condition=IfCondition(task_manager),
         ))
+
+        # The zone survey: task_manager's look round a pick or drop zone, head tilted down,
+        # before the real pick's own base moves go to work there (nodes/zone_survey.py). Real
+        # only for now: it hands the head back by asking arm_driver for nav mode, and the sim
+        # has no arm_driver, so its head would stay down. task_manager skips the survey when
+        # this isn't running. Idle it is one 5 Hz head_state subscription.
+        if platform == "real":
+            actions.append(ExecuteProcess(
+                cmd=[
+                    "python3",
+                    os.path.join(REPO_ROOT, "nodes", "zone_survey.py"),
+                    "--robot-id", rid,
+                ],
+                output="screen",
+                condition=IfCondition(task_manager),
+            ))
 
         # Fleet auction (commsim's allocator): wins tasks for this robot and
         # hands them to task_manager as `fleet-<id>`. Every robot bids: tasks
@@ -458,9 +518,13 @@ def _make_per_robot_actions(
                 "python3",
                 os.path.join(REPO_ROOT, "nodes", "fleet_tasks.py"),
                 "--robot-id", rid, "--platform", platform,
+                # The quorum is the whole fleet: every robot here plus the
+                # gateway. A real robot's launch holds only itself, so it
+                # reads its bundle instead (SORTBOTS_FLEET_BUNDLE).
+                *([] if platform == "real" else ["--fleet-nodes", str(len(robot_ids) + 1)]),
             ],
             output="screen",
-            condition=IfCondition(task_manager),
+            condition=fleet_cond,
         ))
 
         # The other half of a PACKAGE task (task_manager.py): it publishes pick_request
@@ -533,7 +597,7 @@ def _make_per_robot_actions(
     if platform != "real":
         actions.append(ExecuteProcess(
             cmd=["python3", os.path.join(REPO_ROOT, "nodes", "fleet_tasks.py"), "--gateway",
-                 "--platform", platform],
+                 "--platform", platform, "--fleet-nodes", str(len(robot_ids) + 1)],
             output="screen",
             condition=IfCondition(task_manager),
         ))
@@ -553,6 +617,9 @@ def _make_per_robot_actions(
             # startup, leaving every costmap without a map (2026-10-25).
             "--keep-in=" + ";".join(
                 f"{x},{y}" for x, y, _ in (_spawn_pose(scene, rid) for rid in robot_ids)),
+            # An unchanged /map less often on the Orin (configs/map_merge_real.yaml).
+            *(["--overlay", os.path.join(REPO_ROOT, "configs", "map_merge_real.yaml")]
+              if platform == "real" else []),
             # Required, not cosmetic: this node rebroadcasts a TF edge onto
             # /tf (see its own _tick()), so its clock must agree with the
             # rest of the sim-time-stamped tree — see nodes/map_merge.py's
@@ -562,8 +629,9 @@ def _make_per_robot_actions(
         output="screen",
     ))
     # Same anchors, 3D: fuse /<rid>/recon_cloud -> /fleet/recon_cloud for the
-    # dashboard (collaborative fusion, not collaborative SLAM).
-    actions.append(ExecuteProcess(
+    # dashboard (collaborative fusion, not collaborative SLAM). Page-only: not in a lean run
+    # (splats and the drop model read the saved RTAB-Map db, not this).
+    if not lean: actions.append(ExecuteProcess(
         cmd=[
             "python3",
             os.path.join(REPO_ROOT, "nodes", "recon_cloud_merge.py"),
@@ -637,7 +705,7 @@ def generate_launch_description():
             default_value="off",
             description=(
                 "Keep people and other movers out of the map with segment masks "
-                "(nodes/dynamic_segment.py): `off`, `model` (open-vocab detector + "
+                "(nodes/dynamic_segment.py): `off`, `query` (only the place's table queries), `model` (open-vocab detector + "
                 "SAM over the depth filter's motion and map-conflict prompts), or "
                 "`oracle` (the simulator's instance segmentation of its actors; sim "
                 "only, separates the depth-filter half from the model). Anything but "
@@ -754,6 +822,14 @@ def generate_launch_description():
             ),
         ),
         DeclareLaunchArgument(
+            "fleet_tasks",
+            default_value="",
+            description=(
+                "Start each robot's nodes/fleet_tasks.py (the auction) on its "
+                "own: true/false. Empty = follow task_manager."
+            ),
+        ),
+        DeclareLaunchArgument(
             "scripted_pick",
             default_value="true",
             description=(
@@ -795,6 +871,32 @@ def generate_launch_description():
                 "which is read-only and never grows the map. Ignored when "
                 "localization:=true (never deletes what you're localizing "
                 "against — see sortbots_rtabmap_robot.launch.py)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "odometry",
+            default_value="rtabmap",
+            description=(
+                "platform:=real only — rtabmap: rgbd_odometry on the CPU. cuvslam: "
+                "nodes/gpu_odometry.py, tracked on the Jetson's GPU by "
+                "scripts/cuvslam_server.py on the host (scripts/jetson.sh vo start)."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "lean",
+            default_value="false",
+            description=(
+                "platform:=real only — true: the CPU goes to SLAM. Skips the page-only nodes "
+                "(depth colours, keypoints, obstacle boxes, the 3D cloud merge) and "
+                "obstacle_cloud when nav2 is off; run_robot.sh --lean also turns task_manager off."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "camera_fps",
+            default_value="",
+            description=(
+                "platform:=real only — the D435's frame rate for this run (6, 15 or 30); "
+                "empty keeps configs/sensors/d435_real.yaml's (15)."
             ),
         ),
         DeclareLaunchArgument(

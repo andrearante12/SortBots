@@ -101,12 +101,16 @@ def test_sweep_scripts_pin_what_they_compare():
     assert 'RUN="' in final and "spec_original.yaml" in final.split('RUN="', 1)[1].split('"', 1)[0]
 
 
-def test_status_udp_bound_to_mesh_ip_and_checked(tmp_path):
+def test_fleet_udp_bound_to_mesh_ip_and_checked(tmp_path):
     c = cfg(robots=2)
+    (tmp_path / "robot_1").mkdir()
+    (tmp_path / "robot_1" / "status_udp.json").write_text("{}")  # the old name
     F.generate(c, tmp_path)
-    u = json.loads((tmp_path / "robot_1" / "status_udp.json").read_text())
+    assert not (tmp_path / "robot_1" / "status_udp.json").exists()
+    u = json.loads((tmp_path / "robot_1" / "fleet_udp.json").read_text())
     assert u["bind"] == "10.42.0.2:7450"
     assert sorted(u["peers"]) == ["10.42.0.1:7450", "10.42.0.3:7450"]
+    assert u["topics"] == F.udp_topics(c)
     assert F.check_dir(tmp_path, c["fleet"]["subnet"]) == []
     assert any("every interface" in v for v in
-               F.check_status_udp_config({"bind": "0.0.0.0:7450", "peers": []}, "10.42.0.0/24"))
+               F.check_fleet_udp_config({"bind": "0.0.0.0:7450", "peers": []}, "10.42.0.0/24"))
