@@ -99,6 +99,34 @@ map:
   rate_cap_kbps: 100            # placeholder, per robot
   full_refresh_s: 60.0          # placeholder
 
+# Moving-obstacle tracks shared between robots (nodes/track_share.py,
+# /fleet/tracks; issue #62). This is the budget: a robot sends at most hz
+# snapshots a second of at most max_tracks tracks, and only while it has a
+# moving track to report (duty is the modelled fraction of time it does).
+# Sizes are the JSON nodes/fleet_radio.py encode_tracks produces, measured
+# 2026-12-06 (tests/track_share_test.py keeps them honest): 66 B of envelope
+# plus 135 B a track, so a full snapshot is 1146 B, inside one mesh MTU.
+# hz and max_tracks must match configs/track_share.yaml (share_hz,
+# max_tracks; commsim/tests/des_test.py).
+#
+# What it costs (DES, HW variant, n=10, link_loss + degraded, 3 seeds,
+# 2026-12-06). At the typical load below: ~10 % of airtime, busy_g24
+# 0.20 -> 0.20, ctl_p95 unchanged (15 ms), tracks delivered 97-99 % with a
+# p95 of 15 ms, both scenarios pass. At the cap (every robot, a full
+# snapshot, every tick): 45 % of airtime, busy_g24 0.33-0.38, status
+# delivery 0.92 under link_loss, which fails. Message SIZE is not the lever
+# (3 tracks instead of 8 still takes 30 %): the cost is one unicast per
+# peer per snapshot, the same n^2 that caps Status. Halving hz is what
+# brings the cap back inside (4 tracks at 1 Hz: 21 %, passes). Fine for
+# the fleets we have; past ~10 robots, lower hz or share by region first.
+fleet_tracks:
+  hz: 2.0
+  max_tracks: 8
+  envelope_bytes: 66
+  track_bytes: 135
+  tracks_per_msg: 2             # placeholder: what a typical snapshot carries
+  duty: 0.3                     # placeholder: share of time a robot sees a mover
+
 background:
   busy_share: {g24: 0.0, g5: 0.0}   # swept 0 / 0.15 / 0.30
   congested_g24: false
@@ -137,7 +165,7 @@ hardware:
   # nodes/fleet_udp.py (status_transport / tasks_transport udp) or over
   # zenoh-bridge-ros2dds with the listen/connect/lease the emulation measured.
   ros_bridge:
-    topics: [/fleet/status, /fleet/intent, /fleet/tasks]
+    topics: [/fleet/status, /fleet/intent, /fleet/tasks, /fleet/tracks]
     # /fleet/tasks and /fleet/intent. "udp" (2026-11-13): reliable, ordered
     # UDP in nodes/fleet_udp.py, so no zenoh bridge runs at all. On the
     # bridge (1.5.1) gateway -> robot /fleet/tasks stopped for good after the

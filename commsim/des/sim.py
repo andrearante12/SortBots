@@ -63,8 +63,9 @@ VARIANTS = {
     # HW: what the robots run today (2026-11-13), not a design. fleet_udp sends
     # every fleet message to every peer: Status at fleet_radio's 5 Hz to every
     # robot and the gateway, bids fleet-wide, JSON sizes measured on the
-    # routers (HW_SIZES). No map, obstacle or link-health traffic crosses the
-    # mesh yet. Status is liveness only: leases renew by LeaseBeacon alone
+    # routers (HW_SIZES). No map or link-health traffic crosses the mesh yet;
+    # obstacles do as ObstacleTracks (nodes/track_share.py, cfg fleet_tracks),
+    # best effort like Status. Status is liveness only: leases renew by LeaseBeacon alone
     # (nodes/fleet_tasks.py on_peer_status).
     "HW": dict(mesh=True, bands=["g24", "g5"], split=False, neighbor=False, hw=True),
 }
@@ -239,6 +240,9 @@ def _airtime_label(f) -> str:
         return "tcp_ack"
     if f.kind == "udata":
         return "udata:" + f.msg["type"]
+    if f.kind == "udp" and f.msg is not None and f.msg["type"] == "ObstacleTracks":
+        # apart from Status, so the budget in cfg fleet_tracks can be read off
+        return "udp:ObstacleTracks"
     return f.kind
 
 
@@ -739,6 +743,13 @@ class Sim:
         self.hops = []
         self.st_sent = defaultdict(int)
         self.st_recv = defaultdict(int)
+        # Shared obstacle tracks (HW): sent/received in the window and the
+        # delivery latency.
+        self.trk = [0, 0]
+        self.trk_lat = []
+        # Its own stream: drawing these from self.rng would shift every other
+        # random choice and make runs before and after incomparable.
+        self.trk_rng = random.Random(seed * 104729 + 62)
         self.auction = []
         self.map_lags = []
         self.stale = [0, 0]
@@ -1147,11 +1158,28 @@ class Sim:
             else:
                 self.flows[(pub_id, d)].send(msg)
 
+    def tracks_tick(self, r):
+        """One /fleet/tracks snapshot from r to every peer, for the `duty`
+        share of ticks on which it has a moving track to report."""
+        ft = self.cfg["fleet_tracks"]
+        if not r.alive or self.trk_rng.random() >= float(ft["duty"]):
+            return
+        size = int(ft["envelope_bytes"]) + int(ft["tracks_per_msg"]) * int(ft["track_bytes"])
+        dsts = [d for d in self.all_robots(r.id) if self.nodes[d].alive]
+        if self.in_window(self.now):
+            self.trk[0] += len(dsts)
+        self.publish(r.id, "ObstacleTracks", size, dsts, reliable=False)
+
     def deliver(self, dst, msg, hops, via_bcast=False):
         r = self.nodes[dst]
         if not r.alive:
             return
         typ, src, now = msg["type"], msg["src"], self.now
+        if typ == "ObstacleTracks":
+            if self.in_window(msg["t0"]):
+                self.trk[1] += 1
+                self.trk_lat.append(now - msg["t0"])
+            return
         if self.in_window(msg["t0"]):
             if typ in CONTROL:
                 self.lat[typ].append(now - msg["t0"])
@@ -1588,7 +1616,11 @@ class Sim:
             self.every(1 / self.status_hz, lambda r=r: self.status_tick(r),
                        rng.uniform(0, 1 / self.status_hz))
             if self.hw:
-                continue  # no map, obstacle or link-health traffic on the mesh yet
+                ft = self.cfg.get("fleet_tracks") or {}
+                if float(ft.get("hz", 0)) > 0 and float(ft.get("duty", 0)) > 0:
+                    self.every(1 / float(ft["hz"]), lambda r=r: self.tracks_tick(r),
+                               self.trk_rng.uniform(0, 1 / float(ft["hz"])))
+                continue  # no map or link-health traffic on the mesh yet
             self.every(1.0, lambda r=r: self.publish(r.id, "LinkHealth", 50, [GW], reliable=False),
                        rng.uniform(0, 1))
             self.at(rng.uniform(0, 5), self.map_tick, r)
@@ -1660,6 +1692,9 @@ class Sim:
             "claims": len(self.claim_costs),
             "tasks_done": sum(1 for t in self.tasks.values() if t["done"]),
             "gw_view_max_s": self.gw_view[0], "gw_view_violations": self.gw_view[1],
+            "tracks_sent": self.trk[0],
+            "tracks_delivery": self.trk[1] / self.trk[0] if self.trk[0] else math.nan,
+            "tracks_p95_ms": pct(self.trk_lat, 95) * 1e3,
         }
         for b in ("g24", "g5"):
             res[f"busy_{b}"] = self.ch[b].busy_acc / span if b in self.ch else math.nan

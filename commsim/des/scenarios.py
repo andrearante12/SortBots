@@ -264,6 +264,11 @@ def run_one(spec):
         "auction_p95_s": res["auction_p95_s"], "auction_max_s": res["auction_max_s"],
         "session_drops": res["session_drops"],
         **{k: res[k] for k in ("udp_resent", "udp_expired", "udp_skipped", "udp_dup")},
+        # Shared obstacle tracks (cfg fleet_tracks): what the fault did to
+        # them, and what they cost everything else.
+        **{k: res[k] for k in ("tracks_sent", "tracks_delivery", "tracks_p95_ms",
+                               "status_delivery", "busy_g24", "busy_g5")},
+        "tracks_airtime": res["airtime_share"].get("udp:ObstacleTracks", 0.0),
         "gw_view_violations": res["gw_view_violations"], "gw_view_max_s": res["gw_view_max_s"],
     }
     vt = ctx.get("victim_tasks") or []

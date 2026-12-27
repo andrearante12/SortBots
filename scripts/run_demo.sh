@@ -140,6 +140,7 @@ PIPELINE_PATTERNS=(rtabmap_slam rtabmap_viz rtabmap_util point_cloud_xyzrgb rviz
                    map_merge.py static_transform_publisher \
                    fleet_radio.py fleet_tasks.py dynamic_obstacle_filter.py dynamic_segment.py recon_cloud_merge.py \
                    depth_colorizer.py feature_overlay.py obstacle_detector.py package_detector.py \
+                   track_share.py \
                    speed_planner.py \
                    map_handoff.py sortbots_bringup.launch.py mem_guard.py \
                    "spawn_warehouse.py")
@@ -228,7 +229,7 @@ CHASE_CAM_ARGS=""
 # --half-res-cams is for large fleets: see spawn_warehouse.py --help.
 RENDER_ARGS=""
 LOCALIZE=false; RESUME=false; MAP_DB=""; EXPLORE=false; WORLD_ARGS=""; PERCEPTION="camera"
-DYNAMIC_SEG="off"; SEG_POLICY="open"; RECON_SOURCE="cloud_map"; SPEED_PLAN=false
+DYNAMIC_SEG="off"; SEG_POLICY="open"; RECON_SOURCE="cloud_map"; SHARE_TRACKS=true; SPEED_PLAN=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --robot-id) ROBOT_ID="$2"; shift 2;;
@@ -258,6 +259,9 @@ while [[ $# -gt 0 ]]; do
                 DYNAMIC_SEG="$2"; shift 2;;
     --seg-policy) [[ "$2" =~ ^(open|strict)$ ]] || { echo "[run_demo] --seg-policy is open or strict, not: $2"; exit 2; }
                 SEG_POLICY="$2"; shift 2;;
+    # Robots stop telling each other about the movers they see
+    # (nodes/track_share.py): the control arm for the sharing tests.
+    --no-share-tracks) SHARE_TRACKS=false; shift;;
     # nodes/speed_planner.py between Nav2's controller and velocity_smoother:
     # yield, slow or go first for where tracked movers are predicted to be.
     --speed-plan) SPEED_PLAN=true; shift;;
@@ -423,7 +427,7 @@ setsid "$ROS_BASH" -c "source '$ROS_SETUP'; \
        localization:=$LOCALIZE database_path:='$MAP_DB' \
        delete_db_on_start:=$DELETE_DB_ON_START shared_map:=$SHARED_MAP \
        explore:=true explore_autostart:=$EXPLORE perception:=$PERCEPTION \
-       dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE \
+       dynamic_seg:=$DYNAMIC_SEG seg_policy:=$SEG_POLICY recon_source:=$RECON_SOURCE share_tracks:=$SHARE_TRACKS \
        speed_plan:=$SPEED_PLAN" \
   >"$BRINGUP_LOG" 2>&1 &
 BRINGUP_PID=$!  # setsid execs, as for SIM_PID; ros_bash.sh stays up as long as the launch does

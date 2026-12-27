@@ -229,7 +229,7 @@
         # peer/person blobs from nodes/dynamic_obstacle_filter.py. Splitting
         # them keeps SLAM from painting robots into /map while Nav2 still
         # sees movers with aggressive clearing on the dynamic source.
-        observation_sources: depth_scan dynamic_scan predicted_scan
+        observation_sources: depth_scan dynamic_scan predicted_scan shared_scan
         depth_scan:
           topic: /robot_0/camera/depth_static/points
           data_type: "PointCloud2"
@@ -277,6 +277,29 @@
           max_obstacle_height: 1.5
           min_obstacle_height: 0.05
           obstacle_max_range: 4.0
+          raytrace_max_range: 5.0
+          observation_persistence: 0.0
+          expected_update_rate: 0.0
+        # Movers a PEER has seen and this robot may not have (issue #62):
+        # nodes/track_share.py turns the tracks on /fleet/tracks into the same
+        # kind of swept footprint, aged by the sender's Kalman covariance and
+        # dropped by the node itself once nobody knows where the mover is
+        # (configs/track_share.yaml ttl_s, max_sigma_m). Same contract as
+        # predicted_scan: base_link, a cloud every tick, EMPTY when no shared
+        # track is live, marking only. A lost message leaves the last tracks
+        # ageing in the node, never an early clear. The whole 6 m window is in
+        # range (4.5 m covers its corners): the point is the mover that isn't
+        # in view. Bias only; depth_static and the collision monitor are
+        # still what stops the robot. Off with run_demo.sh --no-share-tracks
+        # (the node then isn't started and the source sees nothing).
+        shared_scan:
+          topic: /robot_0/shared_obstacles
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          max_obstacle_height: 1.5
+          min_obstacle_height: 0.05
+          obstacle_max_range: 4.5
           raytrace_max_range: 5.0
           observation_persistence: 0.0
           expected_update_rate: 0.0

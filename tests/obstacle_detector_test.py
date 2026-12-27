@@ -6,6 +6,7 @@ the node runs on camera/depth.
 """
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -375,11 +376,142 @@ def test_predicted_cloud_sweeps_moving_tracks_and_is_empty_otherwise():
 def test_payload_carries_prediction_fields():
     tr = od.Tracker()
     s = tr.update([(1.0, 0.0)], 0.0)[0]
-    assert set(s) >= {"track_id", "pos_w", "vel", "speed_mps", "cov", "pred", "moving", "hits"}
+    assert set(s) >= {"track_id", "pos_w", "vel", "speed_mps", "cov", "pred", "moving", "hits",
+                      "pred_cov", "cov4", "confirmed"}
     p = od.build_payload([s], stamp=1.0, frame="robot_0/base_link", floor_z=0.0,
                          width=848, height=480, world_frame="robot_0/odom")
     assert p["obstacles"][0]["pred"][0][0] == 0.5
+    assert p["coasted"] == []
 
+
+# -- what sharing needs: prediction covariance, coasting (2026-12-06) ---------------
+
+def _walker(tr, n=12, dt=0.1, v=1.0):
+    s = None
+    for k in range(n):
+        s = tr.update([(2.0, 1.0 - v * k * dt)], k * dt)[0]
+    return s, (n - 1) * dt
+
+
+def test_pred_cov_is_the_filter_propagation_and_grows_with_horizon():
+    tr = od.Tracker()
+    s, _ = _walker(tr)
+    assert s["confirmed"] and len(s["cov4"]) == 10
+    P = od.untri4(s["cov4"])
+    assert np.allclose(P, P.T) and np.all(np.linalg.eigvalsh(P) > 0)
+    assert s["cov4"][0] == s["cov"][0] and s["cov4"][4] == s["cov"][2]
+    x = np.array(s["pos_w"] + s["vel"])
+    last = s["cov"][0]
+    for h, (pxx, pxy, pyy) in zip(od.DEFAULTS["pred_horizons_s"], s["pred_cov"]):
+        _, Ph = od.cv_predict(x, P, h, od.DEFAULTS["kf_accel_sigma"])
+        assert pxx == pytest.approx(Ph[0, 0], abs=2e-3)
+        assert pyy == pytest.approx(Ph[1, 1], abs=2e-3)
+        assert pxx > last
+        last = pxx
+    # 1 m/s^2 of unknown acceleration over 1.5 s is over a metre of sigma
+    assert math.sqrt(s["pred_cov"][-1][0]) > 1.0
+
+
+def test_new_track_is_not_confirmed():
+    tr = od.Tracker()
+    assert not tr.update([(1.0, 0.0)], 0.0)[0]["confirmed"]
+
+
+def test_unseen_mover_coasts_with_growing_covariance_then_expires():
+    tr = od.Tracker()
+    s, t = _walker(tr)
+    assert tr.coasted(t) == []                      # seen this frame
+    # the walker steps out of view: frames with no detection at all
+    assert tr.update([], t + 0.1) == []
+    c1 = tr.coasted(t + 0.1)
+    assert len(c1) == 1 and c1[0]["track_id"] == s["track_id"] and c1[0]["coasting"]
+    assert c1[0]["pos_w"][1] == pytest.approx(s["pos_w"][1] - 0.1, abs=0.03)
+    assert c1[0]["age_s"] == pytest.approx(0.1)
+    tr.update([], t + 0.6)
+    c2 = tr.coasted(t + 0.6)
+    assert c2[0]["pos_w"][1] == pytest.approx(s["pos_w"][1] - 0.6, abs=0.1)
+    assert c2[0]["cov"][0] > c1[0]["cov"][0] > s["cov"][0]
+    # past track_max_age_s the track is gone, and so is the coast
+    tr.update([], t + 1.2)
+    assert tr.coasted(t + 1.2) == []
+
+
+def test_static_and_unconfirmed_tracks_do_not_coast():
+    tr = od.Tracker()
+    for k in range(8):
+        tr.update([(2.0, 1.0)], k * 0.1)            # a shelf: confirmed, not moving
+    tr.update([], 0.8)
+    assert tr.coasted(0.8) == []
+    tr = od.Tracker()
+    for k in range(3):
+        tr.update([(2.0, 1.0 - k * 0.1)], k * 0.1)  # moving, but only 3 hits
+    tr.update([], 0.3)
+    assert tr.coasted(0.3) == []
+
+
+def test_coast_s_shortens_the_coast():
+    tr = od.Tracker({"coast_s": 0.3})
+    _, t = _walker(tr)
+    tr.update([], t + 0.2)
+    assert len(tr.coasted(t + 0.2)) == 1
+    tr.update([], t + 0.5)
+    assert tr.coasted(t + 0.5) == []
+
+
+# --- yield_speed: stop short of a crossing mover's lane ---------------------
+
+def test_yield_caps_speed_for_a_mover_about_to_cross_ahead():
+    # A walker 1.5 m ahead and 2.5 m to the right, heading left across the path.
+    cap = od.yield_speed([(1.5, -2.5, 0.0, 1.1, 0.25)])
+    assert cap is not None and cap < 0.5
+    # The lane's near edge is at x = 1.5 - (0.25 + 0.32 + 0.25); the cap is the
+    # speed the robot can stop from before the standoff.
+    room = 1.5 - 0.82 - 0.15
+    assert cap == pytest.approx(math.sqrt(2 * 0.2 * room), abs=1e-6)
+    # Farther back there is room to stop from cruise: no cap yet.
+    assert od.yield_speed([(2.5, -2.5, 0.0, 1.1, 0.25)]) is None
+
+
+def test_yield_cap_tightens_to_a_creep_at_the_lane_edge():
+    far = od.yield_speed([(1.5, -2.0, 0.0, 1.1, 0.25)])
+    near = od.yield_speed([(1.2, -2.0, 0.0, 1.1, 0.25)])
+    at_edge = od.yield_speed([(0.9, -2.0, 0.0, 1.1, 0.25)])
+    assert far > near > at_edge
+    assert at_edge == pytest.approx(od.DEFAULTS["yield_creep_mps"])
+
+
+def test_yield_ignores_movers_that_are_no_crossing_threat():
+    assert od.yield_speed([]) is None
+    # Walking away: already past the robot's path.
+    assert od.yield_speed([(2.0, 1.5, 0.0, 1.1, 0.25)]) is None
+    # Too far along its line to be here inside the horizon.
+    assert od.yield_speed([(2.0, -8.0, 0.0, 1.1, 0.25)]) is None
+    # A lane beyond the lookahead.
+    assert od.yield_speed([(6.0, -2.0, 0.0, 1.1, 0.25)]) is None
+    # Head-on and being followed: not a crossing.
+    assert od.yield_speed([(3.0, 0.1, -1.1, 0.0, 0.25)]) is None
+    assert od.yield_speed([(3.0, 0.1, 1.1, 0.2, 0.25)]) is None
+    # Not moving.
+    assert od.yield_speed([(2.0, -2.5, 0.0, 0.1, 0.25)]) is None
+
+
+def test_yield_does_not_stop_a_robot_that_is_already_in_the_lane():
+    # The lane spans x in (-0.32, 1.32): stopping now would park on the line.
+    assert od.yield_speed([(0.5, -2.0, 0.0, 1.1, 0.25)]) is None
+
+
+def test_yield_lets_the_robot_through_when_it_clears_well_before_the_mover():
+    # Slow mover a long way down its line: the robot is out the far side first.
+    assert od.yield_speed([(0.9, -3.4, 0.0, 0.3, 0.25)], {"yield_horizon_s": 12.0}) is None
+    # The same mover close by is a threat.
+    assert od.yield_speed([(0.9, -1.5, 0.0, 0.3, 0.25)], {"yield_horizon_s": 12.0}) is not None
+
+
+def test_yield_lane_width_is_capped_for_a_long_vehicle():
+    # A forklift cluster 3 m long: the lane uses yield_max_radius_m, not 1.5 m.
+    cap = od.yield_speed([(2.0, -3.0, 0.0, 2.0, 1.5)])
+    room = 2.0 - (0.9 + 0.32 + 0.25) - 0.15
+    assert cap == pytest.approx(math.sqrt(2 * 0.2 * room), abs=1e-6)
 
 # -- multi-mode look-ahead (mover_predict) ------------------------------------------
 

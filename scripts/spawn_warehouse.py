@@ -761,6 +761,14 @@ SIM_VIEW_CONFIG = REPO_ROOT / "configs" / "sim_view.yaml"
 # pull it clear because the NVIDIA warehouse racks have no colliders. The robot stands in
 # free aisle space, so a camera almost straight above it is in the aisle too.
 SIM_VIEW_FOLLOW_BACK_M, SIM_VIEW_FOLLOW_UP_M, SIM_VIEW_FOLLOW_AHEAD_M = 1.2, 5.0, 0.8
+# Floor markers in the Sim view (_WorldRuntime._update_markers): kind -> (how many,
+# radius m, colour). Dots: one per MARKER_DOT_S of predicted path. A shared track's disc
+# is person-sized, so it reads as "something is here" behind whatever hides it.
+MARKERS = {"pred": (36, 0.07, (1.0, 0.72, 0.0)), "shared": (6, 0.40, (0.95, 0.10, 0.75))}
+MARKER_DOT_S, MARKER_THICK_M, MARKER_PARKED_Z = 0.25, 0.02, -5.0
+# Wall clock: a track message older than this is no longer drawn. Tracks arrive at
+# ~3 Hz of wall time at a typical real-time factor, so this is a few missed messages.
+MARKER_STALE_S = 2.0
 
 
 def _look_at(eye, target):
@@ -1159,7 +1167,10 @@ def _strip_physics(stage, root_path: str) -> int:
             UsdPhysics.RigidBodyAPI(prim).CreateRigidBodyEnabledAttr(False)
             touched += 1
         if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
-            UsdPhysics.ArticulationRootAPI(prim).CreateArticulationEnabledAttr(False)
+            # UsdPhysics.ArticulationRootAPI has no enabled attribute (the call
+            # here raised AttributeError and Isaac never started: amr_head_on,
+            # 2026-12-12), so the root is removed instead.
+            prim.RemoveAPI(UsdPhysics.ArticulationRootAPI)
             touched += 1
         if prim.IsA(UsdPhysics.Joint):
             UsdPhysics.Joint(prim).CreateJointEnabledAttr(False)
@@ -1399,6 +1410,23 @@ def _label_actor(prim, actor_id: str) -> None:
             emit(f"  world actor {actor_id}: no semantic label ({exc})")
 
 
+def _measured(stage, path: str) -> str:
+    """What a spawned asset really measures, for the run log: an asset's own
+    geometry is opaque to the world file, so its `footprint`/`height` are
+    typed by hand, and stacking one prop on another (`z:`) needs the true
+    height of the one below. World-aligned box, metres, as placed and scaled."""
+    try:
+        from pxr import Usd, UsdGeom
+
+        box = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_]) \
+            .ComputeWorldBound(stage.GetPrimAtPath(path)).ComputeAlignedRange()
+        lo, hi = box.GetMin(), box.GetMax()
+        return (f", measures {hi[0] - lo[0]:.2f} x {hi[1] - lo[1]:.2f} x {hi[2] - lo[2]:.2f} m, "
+                f"z {lo[2]:.2f}..{hi[2]:.2f}")
+    except Exception as exc:  # noqa: BLE001 - a log line must never stop a spawn
+        return f" (not measured: {exc})"
+
+
 def _spawn_world(stage, w: dict) -> tuple[dict, dict]:
     """Author a world's props, actors and packages.
 
@@ -1443,7 +1471,7 @@ def _spawn_world(stage, w: dict) -> tuple[dict, dict]:
             else:
                 if not prop["collider"]:
                     _strip_physics(stage, path)
-                emit(f"  world prop {prop['id']}: {prop['ref']} at ({x}, {y})")
+                emit(f"  world prop {prop['id']}: {prop['ref']} at ({x}, {y}){_measured(stage, path)}")
                 continue
         xf = UsdGeom.Xform.Define(stage, path)
         xf.ClearXformOpOrder()
@@ -1553,6 +1581,14 @@ class _WorldRuntime:
         self.spawn = spawn_positions
         self.running = bool(w and w["autostart"])
         self.wt = 0.0                 # world clock, seconds
+        # An actor with `gives_way` runs on its own copy of the world clock,
+        # which stands still while a robot is in its way (simtest/world.py
+        # blocked_by): that is what makes it wait and then carry on along the
+        # same path. `blocked` is refreshed from the true poses in tick().
+        self.view_chase = None      # (back, up, ahead) for the follow camera, see _on_view
+        self.chase_yaw = None
+        self.held: dict[str, float] = {}      # actor id -> seconds spent waiting
+        self.blocked: set[str] = set()
         self.last_sim = None
         self.pending: list[str] = []
         self.magnet_rt = None   # scripts/_magnet_runtime.MagnetRuntime, set by main() when there are packages
@@ -1578,6 +1614,16 @@ class _WorldRuntime:
         self.view_dirty = False
         if sim_view:
             self.node.create_subscription(String, "/sim/view_cmd", self._on_view, 10)
+        # Floor markers for the Sim view (see _update_markers): {kind: {robot: (wall, msg)}}.
+        self.marker_msgs: dict = {"pred": {}, "shared": {}}
+        self.marker_ops = None      # {"pred": [translate ops], "shared": [...]}, built on first use
+        self.markers_shown = False
+        if sim_view:
+            for rid in spawn_positions:
+                for kind, topic in (("pred", "obstacle_tracks"), ("shared", "shared_tracks")):
+                    self.node.create_subscription(
+                        String, f"/{rid}/{topic}",
+                        lambda m, k=kind, r=rid: self._on_marker_msg(k, r, m), 1)
         self.world_msg = String(data=json.dumps(self._describe()))
         self.world_pub.publish(self.world_msg)
         self.world_sent_at = time.monotonic()
@@ -1688,6 +1734,12 @@ class _WorldRuntime:
                     self.view_dirty = True
             if "follow" in d:
                 self.view_follow = str(d["follow"]) if d["follow"] else None
+            if "chase" in d:
+                # [back, up, ahead] metres for the follow camera; null = the
+                # near-overhead default. A chase camera sits low behind the
+                # robot and looks past it at what it is driving towards.
+                c = d["chase"]
+                self.view_chase = tuple(float(v) for v in c) if c and len(c) == 3 else None
         except (TypeError, ValueError) as exc:
             emit(f"  bad /sim/view_cmd {msg.data!r}: {exc}")
 
@@ -1702,6 +1754,100 @@ class _WorldRuntime:
         self.view_dirty = True
         emit(f"  sim view {'on' if want else 'off'}")
 
+    def _on_marker_msg(self, kind: str, rid: str, msg) -> None:
+        try:
+            self.marker_msgs[kind][rid] = (time.monotonic(), self._json.loads(msg.data))
+        except ValueError:
+            pass
+
+    def _build_markers(self) -> dict:
+        import omni.usd
+        from pxr import Gf, UsdGeom
+
+        from build_warehouse import _author_cylinder, _bind, _make_color_material
+
+        stage = omni.usd.get_context().get_stage()
+        for scope in (WORLD_ROOT, f"{WORLD_ROOT}/Looks", f"{WORLD_ROOT}/markers"):
+            UsdGeom.Scope.Define(stage, scope)
+        ops = {}
+        for kind, (count, radius, rgb) in MARKERS.items():
+            mat = _make_color_material(stage, f"{WORLD_ROOT}/Looks/marker_{kind}", rgb)
+            ops[kind] = []
+            for i in range(count):
+                path = f"{WORLD_ROOT}/markers/{kind}_{i}"
+                xf = UsdGeom.Xform.Define(stage, path)
+                xf.ClearXformOpOrder()
+                op = xf.AddTranslateOp()
+                op.Set(Gf.Vec3d(0.0, 0.0, MARKER_PARKED_Z))
+                _bind(_author_cylinder(stage, f"{path}/geom", radius, MARKER_THICK_M,
+                                       (0.0, 0.0, MARKER_THICK_M / 2.0), collider=False), mat)
+                ops[kind].append(op)
+        emit(f"  sim view markers: {', '.join(f'{len(v)} {k}' for k, v in ops.items())}")
+        return ops
+
+    def _update_markers(self) -> None:
+        """What the robots BELIEVE, drawn on the floor while the Sim view is watched: a
+        trail of dots along each moving track's predicted path (the tracker's own
+        constant-velocity prediction, /<id>/obstacle_tracks), and a disc where a robot
+        has been TOLD an obstacle is by a peer (/<id>/shared_tracks, issue #62). Both
+        are otherwise invisible in a clip: the robot just slows, with nothing in frame
+        to say why. Drawn from the live topics, so a clip shows what was computed, not
+        what the world file scripted.
+
+        Only while watched, and parked under the floor otherwise, so an unrecorded run
+        never has them in a robot's own camera. Flat (2 cm), so even while watched they
+        sit inside the depth pipeline's floor band and are not obstacles.
+
+        Frames: a track is in <id>/odom, whose origin is the robot's spawn pose with no
+        rotation (the base is three world-frame joints from there), so adding the spawn
+        xy puts it in the world; shared tracks are in `map`, which IS the world frame
+        (see _teleport)."""
+        if not self.view_on:
+            if self.markers_shown:
+                from pxr import Gf
+
+                for ops in self.marker_ops.values():
+                    for op in ops:
+                        op.Set(Gf.Vec3d(0.0, 0.0, MARKER_PARKED_Z))
+                self.markers_shown = False
+            return
+        from pxr import Gf
+
+        if self.marker_ops is None:
+            self.marker_ops = self._build_markers()
+        now = time.monotonic()
+        pts: dict = {"pred": [], "shared": []}
+        for rid, (at, d) in self.marker_msgs["pred"].items():
+            if now - at > MARKER_STALE_S or rid not in self.spawn:
+                continue
+            sx, sy = self.spawn[rid][:2]
+            for ob in d.get("obstacles") or []:
+                if not (ob.get("moving") and ob.get("confirmed", True)):
+                    continue
+                try:
+                    (px, py), (vx, vy) = ob["pos_w"], ob["vel"]
+                    horizon = float(ob["pred"][-1][0])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                n = max(1, int(round(horizon / MARKER_DOT_S)))
+                pts["pred"] += [(sx + px + vx * MARKER_DOT_S * k, sy + py + vy * MARKER_DOT_S * k)
+                                for k in range(1, n + 1)]
+        for rid, (at, d) in self.marker_msgs["shared"].items():
+            if now - at > MARKER_STALE_S:
+                continue
+            for tr in d.get("tracks") or []:
+                try:
+                    pts["shared"].append((float(tr["p"][0]), float(tr["p"][1])))
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+        for kind, ops in self.marker_ops.items():
+            for i, op in enumerate(ops):
+                if i < len(pts[kind]):
+                    op.Set(Gf.Vec3d(pts[kind][i][0], pts[kind][i][1], 0.0))
+                else:
+                    op.Set(Gf.Vec3d(0.0, 0.0, MARKER_PARKED_Z))
+        self.markers_shown = True
+
     def _steer_view(self, robots: dict | None) -> None:
         """Every physics step while the Sim view is watched: take camera moves straight
         away (the 10 Hz ground-truth tick is ~3 Hz of wall time at this RTF, which a
@@ -1715,9 +1861,20 @@ class _WorldRuntime:
             q = robots[self.view_follow][0].get_joint_positions()
             sx, sy = self.spawn[self.view_follow][:2]
             x, y, yaw = sx + float(q[0]), sy + float(q[1]), float(q[2])
+            back, up, ahead = self.view_chase or (
+                SIM_VIEW_FOLLOW_BACK_M, SIM_VIEW_FOLLOW_UP_M, SIM_VIEW_FOLLOW_AHEAD_M)
+            target_z = 0.0
+            if self.view_chase:
+                # A low camera swings with every wiggle of the robot's heading:
+                # ease the heading it rides on (about 0.5 s at 60 steps/s).
+                if self.chase_yaw is None:
+                    self.chase_yaw = yaw
+                self.chase_yaw += 0.03 * math.atan2(math.sin(yaw - self.chase_yaw),
+                                                    math.cos(yaw - self.chase_yaw))
+                yaw, target_z = self.chase_yaw, 0.4
             c, s = math.cos(yaw), math.sin(yaw)
-            self.view_eye = (x - SIM_VIEW_FOLLOW_BACK_M * c, y - SIM_VIEW_FOLLOW_BACK_M * s, SIM_VIEW_FOLLOW_UP_M)
-            self.view_target = (x + SIM_VIEW_FOLLOW_AHEAD_M * c, y + SIM_VIEW_FOLLOW_AHEAD_M * s, 0.0)
+            self.view_eye = (x - back * c, y - back * s, up)
+            self.view_target = (x + ahead * c, y + ahead * s, target_z)
             self.view_dirty = True
         if not self.view_dirty:
             return
@@ -1733,6 +1890,8 @@ class _WorldRuntime:
     def _apply(self, cmd: str) -> None:
         if cmd in ("reset", "restart"):
             self.wt = 0.0
+            self.held.clear()
+            self.blocked.clear()
             self.running = cmd == "restart"
         elif cmd == "start":
             self.running = True
@@ -1740,12 +1899,25 @@ class _WorldRuntime:
             self.running = False
         emit(f"  world clock: {cmd} -> wt={self.wt:.2f} running={self.running}")
 
+    def _actor_pose(self, actor: dict) -> dict:
+        """Where the actor is now: its path at the world clock, less the time
+        it has spent waiting for a robot; standing still while it waits."""
+        from simtest import world as wl
+
+        p = wl.pose_at(actor["path"], self.wt - self.held.get(actor["id"], 0.0))
+        if actor["id"] in self.blocked:
+            p = {**p, "vx": 0.0, "vy": 0.0, "moving": False}
+        return p
+
     def step(self, sim_t: float, robots: dict | None = None) -> None:
         """Every physics step: advance the clock, move the actors, steer the Sim view."""
         if self.view_on:
             self._steer_view(robots)
         if self.running and self.last_sim is not None:
-            self.wt += max(0.0, sim_t - self.last_sim)
+            dt = max(0.0, sim_t - self.last_sim)
+            self.wt += dt
+            for aid in self.blocked:
+                self.held[aid] = self.held.get(aid, 0.0) + dt
         self.last_sim = sim_t
         if self.magnet_rt is not None and robots:
             self.magnet_rt.step(robots)
@@ -1759,7 +1931,7 @@ class _WorldRuntime:
         walk_dt = max(0.0, self.wt - self.walk_wt)
         self.walk_wt = self.wt
         for actor in self.world["actors"]:
-            p = wl.pose_at(actor["path"], self.wt)
+            p = self._actor_pose(actor)
             t_op, r_op = self.actor_ops[actor["id"]]
             # z: an actor that falls (path.drop_m), 0 for everything else.
             t_op.Set(Gf.Vec3d(p["x"], p["y"], p.get("z", 0.0)))
@@ -1781,6 +1953,7 @@ class _WorldRuntime:
             self._teleport(self.teleports.pop(0), robots)
         if self.view_attr:
             self._view()
+            self._update_markers()
         out = {"t": round(sim_t, 4), "wt": round(self.wt, 4), "running": self.running,
                "world": self.world["name"] if self.world else None,
                "robots": {}, "actors": {}}
@@ -1809,7 +1982,13 @@ class _WorldRuntime:
             from simtest import world as wl
 
             for actor in self.world["actors"]:
-                p = wl.pose_at(actor["path"], self.wt)
+                if actor["gives_way"]:
+                    free = wl.pose_at(actor["path"], self.wt - self.held.get(actor["id"], 0.0))
+                    if wl.blocked_by(actor, free, out["robots"].values()):
+                        self.blocked.add(actor["id"])
+                    else:
+                        self.blocked.discard(actor["id"])
+                p = self._actor_pose(actor)
                 out["actors"][actor["id"]] = {k: (round(v, 4) if isinstance(v, float) else v)
                                               for k, v in p.items()}
             if self.world["packages"]:

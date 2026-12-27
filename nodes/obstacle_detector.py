@@ -77,7 +77,6 @@ DEFAULTS = {
     "track_gate_m": 0.6,
     "track_max_age_s": 1.0,
     "track_min_hits": 5,
-    "velocity_smoothing": 0.4,
     "moving_speed_mps": 0.25,
     "max_moving_extent_m": 1.5,
     "edge_margin_px": 8,
@@ -93,6 +92,9 @@ DEFAULTS = {
     "kf_meas_sigma_m": 0.1,
     "kf_init_vel_sigma": 1.5,
     "kf_gate_chi2": 9.21,
+    # How long a moving track that has dropped out of view is still reported
+    # (under `coasted`), predict-only. None = track_max_age_s.
+    "coast_s": None,
     "pred_horizons_s": [0.5, 1.0, 1.5],
     "predict_cloud": True,
     "pred_cloud_horizon_s": 1.5,
@@ -100,6 +102,21 @@ DEFAULTS = {
     "pred_cloud_cell_m": 0.1,
     "pred_cloud_z_m": 0.5,
     "pred_cloud_min_radius_m": 0.25,
+    # yield_speed(): stop short of a crossing mover's lane.
+    "yield_enabled": True,
+    "yield_horizon_s": 4.0,
+    "yield_lookahead_m": 3.5,
+    "yield_min_cross_deg": 35.0,
+    "yield_robot_radius_m": 0.32,
+    "yield_max_radius_m": 0.9,
+    "yield_margin_m": 0.25,
+    "yield_standoff_m": 0.15,
+    "yield_gap_s": 1.0,
+    "yield_accel_s": 0.5,
+    "yield_cruise_mps": 0.5,
+    "yield_decel_mps2": 0.2,
+    "yield_creep_mps": 0.02,
+    "yield_hold_s": 1.0,
     # Multi-mode look-ahead (nodes/mover_predict.py), what nodes/speed_planner.py
     # plans against.
     "pred_modes": True,
@@ -359,6 +376,35 @@ def can_move(o: dict, cfg: dict | None = None) -> bool:
             and z_extent >= c["min_moving_z_extent_m"])
 
 
+def cv_predict(x: np.ndarray, P: np.ndarray, dt: float, accel_sigma: float
+               ) -> tuple[np.ndarray, np.ndarray]:
+    """(x, P) of a constant-velocity state [x, y, vx, vy] propagated dt ahead
+    with white acceleration noise of accel_sigma. Shared with
+    nodes/track_share.py, which ages a peer's track with the same model the
+    peer's own filter used."""
+    F = np.eye(4)
+    F[0, 2] = F[1, 3] = dt
+    q = float(accel_sigma) ** 2
+    d4, d3, d2 = dt ** 4 / 4.0, dt ** 3 / 2.0, dt ** 2
+    Q = q * np.array([[d4, 0, d3, 0], [0, d4, 0, d3], [d3, 0, d2, 0], [0, d3, 0, d2]])
+    return F @ x, F @ P @ F.T + Q
+
+
+def tri4(P: np.ndarray) -> list[float]:
+    """Upper triangle of a 4x4 covariance, row-major (10 numbers)."""
+    return [round(float(P[i, j]), 4) for i in range(4) for j in range(i, 4)]
+
+
+def untri4(v) -> np.ndarray:
+    P = np.zeros((4, 4))
+    k = 0
+    for i in range(4):
+        for j in range(i, 4):
+            P[i, j] = P[j, i] = float(v[k])
+            k += 1
+    return P
+
+
 class Tracker:
     """Constant-velocity Kalman tracks on obstacle centroids in a world-fixed frame.
 
@@ -408,12 +454,7 @@ class Tracker:
     def _predict(self, tr: dict, dt: float) -> tuple[np.ndarray, np.ndarray]:
         """(x, P) propagated dt ahead under constant velocity with white
         acceleration noise of kf_accel_sigma."""
-        F = np.eye(4)
-        F[0, 2] = F[1, 3] = dt
-        q = float(self.cfg["kf_accel_sigma"]) ** 2
-        d4, d3, d2 = dt ** 4 / 4.0, dt ** 3 / 2.0, dt ** 2
-        Q = q * np.array([[d4, 0, d3, 0], [0, d4, 0, d3], [d3, 0, d2, 0], [0, d3, 0, d2]])
-        return F @ tr["x"], F @ tr["P"] @ F.T + Q
+        return cv_predict(tr["x"], tr["P"], dt, self.cfg["kf_accel_sigma"])
 
     def _state(self, tid: int, tr: dict, movable: bool) -> dict:
         c = self.cfg
@@ -422,6 +463,15 @@ class Tracker:
         moving = (movable and tr["hits"] >= c["track_min_hits"]
                   and speed >= c["moving_speed_mps"])
         P = tr["P"]
+        # The uncertainty of each look-ahead point: the same propagation the
+        # filter runs between frames, so it grows with the horizon. Peers
+        # that receive this track (nodes/track_share.py) size their costmap
+        # marks from it.
+        pred_cov = []
+        for h in c["pred_horizons_s"]:
+            _, Ph = cv_predict(x, P, float(h), c["kf_accel_sigma"])
+            pred_cov.append([round(float(Ph[0, 0]), 4), round(float(Ph[0, 1]), 4),
+                             round(float(Ph[1, 1]), 4)])
         return {"track_id": tid,
                 "pos_w": [round(float(x[0]), 3), round(float(x[1]), 3)],
                 "vel": [round(float(x[2]), 3), round(float(x[3]), 3)],
@@ -430,8 +480,39 @@ class Tracker:
                         round(float(P[1, 1]), 4)],
                 "pred": [[h, round(float(x[0] + x[2] * h), 3), round(float(x[1] + x[3] * h), 3)]
                          for h in c["pred_horizons_s"]],
+                "pred_cov": pred_cov,
+                "cov4": tri4(P),
                 "moving": bool(moving),
+                "confirmed": bool(tr["hits"] >= c["track_min_hits"]),
                 "hits": tr["hits"]}
+
+    def coasted(self, t: float) -> list[dict]:
+        """Moving tracks that got no detection in the frame at `t`, predicted
+        to `t`. Call after update(t).
+
+        A walker who steps behind a rack end keeps walking: for coast_s the
+        track is still the best guess of where they are, with a covariance
+        that says how much that guess is worth. update() never returns these
+        (it answers one state per detection), and they stay out of the local
+        predicted cloud: this robot's own depth is looking at that spot and
+        sees nothing, which is better evidence than the filter. They exist
+        for peers that can't see the spot at all.
+        """
+        c = self.cfg
+        limit = c["track_max_age_s"] if c.get("coast_s") is None else c["coast_s"]
+        out = []
+        for tid, tr in self.tracks.items():
+            age = t - tr["t"]
+            if age <= 1e-6 or age > limit:
+                continue
+            xp, Pp = self._predict(tr, age)
+            st = self._state(tid, {"x": xp, "P": Pp, "hits": tr["hits"]}, True)
+            if not st["moving"]:
+                continue
+            st["coasting"] = True
+            st["age_s"] = round(float(age), 3)
+            out.append(st)
+        return out
 
     def update(self, positions: list[tuple[float, float]], t: float,
                movable: list[bool] | None = None) -> list[dict]:
@@ -493,7 +574,11 @@ class Tracker:
             S = self._H @ Pp @ self._H.T + self._R
             K = Pp @ self._H.T @ np.linalg.inv(S)
             xn = xp + K @ (z - self._H @ xp)
-            Pn = (np.eye(4) - K @ self._H) @ Pp
+            # Joseph form: stays symmetric and positive definite under
+            # rounding, which matters now that the full matrix is shipped to
+            # peers and propagated again there.
+            A = np.eye(4) - K @ self._H
+            Pn = A @ Pp @ A.T + K @ self._R @ K.T
             if not movable[i]:
                 # A centroid that may be sliding (clipped, long, flat): keep
                 # the position, don't believe the motion, and forget what the
@@ -508,8 +593,8 @@ class Tracker:
         return out
 
 
-def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict | None = None
-                           ) -> np.ndarray:
+def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict | None = None,
+                           *, include_now: bool = False) -> np.ndarray:
     """Where the moving tracks will be over the next pred_cloud_horizon_s, as
     an (N, 2) array of world-frame points on a pred_cloud_cell_m grid.
 
@@ -520,6 +605,10 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
     about to be. Empty when nothing is moving: the costmap source keeps only
     the latest cloud (observation_persistence 0), so an empty one is what
     clears the previous ribbon.
+
+    include_now also marks the disc at s = 0. The detector leaves it out
+    (its own depth cloud already marks where the mover is); a peer's shared
+    track has nothing else marking it (nodes/track_share.py).
     """
     c = {**DEFAULTS, **(cfg or {})}
     cell = float(c["pred_cloud_cell_m"])
@@ -534,7 +623,7 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
         k = int(math.ceil(r / cell))
         offs = [(i, j) for i in range(-k, k + 1) for j in range(-k, k + 1)
                 if (i * cell) ** 2 + (j * cell) ** 2 <= r * r]
-        for n in range(1, n_steps + 1):
+        for n in range(0 if include_now else 1, n_steps + 1):
             s_ = n * c["pred_cloud_step_s"]
             ci, cj = int(math.floor((px + vx * s_) / cell)), int(math.floor((py + vy * s_) / cell))
             for i, j in offs:
@@ -544,6 +633,64 @@ def predicted_cloud_points(states: list[dict], obstacles: list[dict], cfg: dict 
     return np.array([[(i + 0.5) * cell, (j + 0.5) * cell] for i, j in sorted(cells)],
                     dtype=np.float32)
 
+
+def yield_speed(movers: list[tuple], cfg: dict | None = None) -> float | None:
+    """The speed cap (m/s) that stops the robot short of a crossing mover's
+    lane, or None when nothing calls for one.
+
+    `movers` are (px, py, vx, vy, radius) in base_link: the robot at the
+    origin, driving along +x. Each mover's lane is its line of travel over the
+    next yield_horizon_s, as wide as the mover plus the robot plus
+    yield_margin_m. If the robot's straight path enters a lane the mover has
+    not left yet, and the robot could not be out the far side yield_gap_s
+    before the mover gets there, the cap is the speed it can still stop from
+    before the lane's near edge.
+
+    Why this and not only the costmap ribbon: the ribbon bends the plan, but
+    MPPI brakes late and the robot came to rest ON the mover's line, where a
+    walker that does not yield then meets it (mixed_route, 2026-12-12: 1.26 m
+    of braking onto the line on 2026-11-06). Stopping short leaves the lane
+    free and the robot somewhere to be.
+
+    A robot already inside a lane is not capped: stopping there is the
+    failure above, so it is left to drive out. A mover travelling along the
+    robot's own heading (head-on, or being followed) is not a crossing and is
+    left to the costmap and the collision monitor.
+    """
+    c = {**DEFAULTS, **(cfg or {})}
+    v_max, look = float(c["yield_cruise_mps"]), float(c["yield_lookahead_m"])
+    best = None
+    for px, py, vx, vy, radius in movers:
+        sp = math.hypot(vx, vy)
+        if sp < c["moving_speed_mps"]:
+            continue
+        ux, uy = vx / sp, vy / sp
+        if abs(ux) > math.cos(math.radians(c["yield_min_cross_deg"])):
+            continue
+        # A long vehicle's cluster radius is its half LENGTH; its lane is not
+        # that wide.
+        w = min(radius, c["yield_max_radius_m"]) + c["yield_robot_radius_m"] + c["yield_margin_m"]
+        # Signed lateral offset of a point (x, 0) from the mover's line is
+        # k - uy * x; the robot's path is inside the lane where |.| < w.
+        k = uy * px - ux * py
+        x_in, x_out = sorted(((k - w) / uy, (k + w) / uy))
+        if x_out <= 0.0 or x_in > look:
+            continue
+        if x_in <= 0.0:
+            continue        # already in the lane: drive out, don't stop in it
+        # Where the mover is along its own line, relative to the crossing.
+        s_c = ((x_in + x_out) / 2.0 - px) * ux + (0.0 - py) * uy
+        if s_c < -w or s_c > sp * c["yield_horizon_s"] + w:
+            continue        # it has passed, or won't be here inside the horizon
+        t_arrive = max(0.0, (s_c - w) / sp)
+        t_clear = x_out / v_max + c["yield_accel_s"]
+        if t_clear + c["yield_gap_s"] < t_arrive:
+            continue        # the robot is through well before the mover arrives
+        room = max(0.0, x_in - c["yield_standoff_m"])
+        cap = max(float(c["yield_creep_mps"]), math.sqrt(2.0 * c["yield_decel_mps2"] * room))
+        if cap < v_max and (best is None or cap < best):
+            best = cap
+    return best
 
 def static_cells(pts_xy: np.ndarray, states: list[dict], obstacles: list[dict],
                  cfg: dict | None = None) -> set[tuple[int, int]]:
@@ -591,7 +738,7 @@ def mode_predictions(states: list[dict], obstacles: list[dict], pts_xy: np.ndarr
 
 def build_payload(obstacles: list[dict], *, stamp: float, frame: str,
                   floor_z: float, width: int, height: int,
-                  world_frame: str | None) -> dict:
+                  world_frame: str | None, coasted: list[dict] | None = None) -> dict:
     return {
         "stamp": round(float(stamp), 3),
         "frame": frame,
@@ -602,6 +749,10 @@ def build_payload(obstacles: list[dict], *, stamp: float, frame: str,
         "count": len(obstacles),
         "moving": sum(1 for o in obstacles if o.get("moving")),
         "obstacles": obstacles,
+        # Moving tracks with no detection this frame (Tracker.coasted), in
+        # world_frame. Separate from `obstacles` on purpose: everything that
+        # reads that list expects a cluster behind each entry.
+        "coasted": coasted or [],
     }
 
 
@@ -632,6 +783,10 @@ def main(argv=None):
     from std_msgs.msg import String
     from tf2_ros import Buffer, TransformListener
     from visualization_msgs.msg import Marker, MarkerArray
+    try:
+        from nav2_msgs.msg import SpeedLimit
+    except ImportError:         # a stack without Nav2 has nothing to cap
+        SpeedLimit = None
 
     robot_id = args.robot_id
     base_frame = f"{robot_id}/base_link"
@@ -649,6 +804,7 @@ def main(argv=None):
             self._floor = None
             self._last_run = 0.0
             self._tracker = Tracker(cfg)
+            self._extent: dict[int, float] = {}   # track id -> last cluster extent
             self._tf = Buffer()
             self._tf_listener = TransformListener(self._tf, self)
             # sensor_data (BEST_EFFORT) on both camera topics, never RELIABLE:
@@ -672,6 +828,14 @@ def main(argv=None):
                 PointCloud2, f"/{robot_id}/predicted_obstacles", qos) if cfg["predict_cloud"] else None
             self.viz_pub = self.create_publisher(
                 MarkerArray, f"/{robot_id}/obstacles_viz", 1)
+            # Nav2's controller_server reads <ns>/speed_limit (nav2_msgs/SpeedLimit)
+            # and MPPI scales its velocity limits by it. 0.0 means "no limit" to
+            # Nav2, which is how the cap is released; a full stop is therefore
+            # yield_creep_mps, never 0.
+            self.limit_pub = self.create_publisher(
+                SpeedLimit, f"/{robot_id}/speed_limit", 1) if cfg["yield_enabled"] and SpeedLimit else None
+            self._yield_cap = None      # the cap in force, m/s
+            self._yield_seen = 0.0      # stamp of the last frame that asked for one
             self._warned: set[str] = set()
             self.get_logger().info(
                 f"obstacle detector: camera/depth -> obstacle_tracks, obstacle_points, "
@@ -744,10 +908,17 @@ def main(argv=None):
                                  cfg, predict_cfg)
             for o, s in zip(obstacles, states):
                 o.update(s)
+                self._extent[s["track_id"]] = o["extent_m"]
+            self._extent = {k: v for k, v in self._extent.items()
+                            if k in self._tracker.tracks}
+            coasted = self._tracker.coasted(stamp_s)
+            for s in coasted:
+                s["extent_m"] = self._extent.get(s["track_id"], 0.0)
 
             payload = build_payload(obstacles, stamp=stamp_s, frame=base_frame,
                                     floor_z=floor_z, width=msg.width,
-                                    height=msg.height, world_frame=world)
+                                    height=msg.height, world_frame=world,
+                                    coasted=coasted)
             self.json_pub.publish(String(data=json.dumps(payload)))
             self.cloud_pub.publish(self._cloud(msg.header.stamp, pts))
             if self.pred_pub is not None:
@@ -762,6 +933,38 @@ def main(argv=None):
                     ahead = np.zeros((0, 3), dtype=np.float32)
                 self.pred_pub.publish(self._cloud(msg.header.stamp, ahead))
             self.viz_pub.publish(self._markers(msg.header.stamp, obstacles))
+            if self.limit_pub is not None:
+                self._yield(msg.header.stamp, stamp_s, states + coasted, Ro, to)
+
+        def _yield(self, stamp, stamp_s, tracks, Ro, to):
+            movers = []
+            for st in tracks:
+                if not st.get("moving") or st["hits"] < cfg["track_min_hits"]:
+                    continue
+                # world (odom) -> base_link, as for the predicted cloud.
+                pb = (np.array([*st["pos_w"], 0.0], np.float32) - to) @ Ro
+                vb = np.array([*st["vel"], 0.0], np.float32) @ Ro
+                r = max(self._extent.get(st["track_id"], 0.0) / 2.0,
+                        float(cfg["pred_cloud_min_radius_m"]))
+                movers.append((float(pb[0]), float(pb[1]), float(vb[0]), float(vb[1]), r))
+            cap = yield_speed(movers, cfg)
+            if cap is not None:
+                self._yield_seen = stamp_s
+            elif self._yield_cap is not None and stamp_s - self._yield_seen < cfg["yield_hold_s"]:
+                # A track that drops out for a frame (the mover at the image
+                # edge) must not release the robot into the lane.
+                cap = self._yield_cap
+            if cap is None and self._yield_cap is None:
+                return
+            out = SpeedLimit()
+            out.header.stamp = stamp
+            out.percentage = False
+            out.speed_limit = float(cap) if cap is not None else 0.0
+            self.limit_pub.publish(out)
+            if (cap is None) != (self._yield_cap is None):
+                self.get_logger().info(
+                    f"yield: {'cap %.2f m/s' % cap if cap is not None else 'released'}")
+            self._yield_cap = cap
 
         def _cloud(self, stamp, pts):
             out = PointCloud2()

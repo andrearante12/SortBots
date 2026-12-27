@@ -1,0 +1,97 @@
+# A test case (simtest/spec.py has the schema; docs/testing.md the how-to).
+
+# In detail (the description below is what the Tests tab shows):
+#
+#   Issue #62, the second scenario of #18. robot_1 parks on the open apron
+#   facing north, where it can watch the floor south of the racks. robot_0
+#   then drives south out of its aisle past a wall of pallet stacks that hides that
+#   floor from it. A worker walks along behind the wall and crosses robot_0's
+#   route just past the corner (configs/worlds/blind_corner.yaml has the
+#   sight lines). robot_0's own camera sees the worker ~2.5 m out; robot_1
+#   has been tracking them for seconds and says so on /fleet/tracks.
+#
+#   Two arms, the same encounter: share_off (run_demo.sh --no-share-tracks)
+#   and share_on. Each arm passes on safety alone: no contact, a gap kept,
+#   both goals reached. What sharing buys is read across the two rows of the
+#   report, not judged inside one:
+#
+#     reaction_early   an onset far enough out (6 m, 8 s) that NEITHER arm
+#                      can have reacted yet, so time_to_slow_s is measured
+#                      from the same moment in both and a robot that was
+#                      warned shows a smaller one;
+#     reaction         the stock onset (4 m): with sharing the robot may
+#                      already be slow when it opens (onset_speed_mps), or
+#                      it may never open at all;
+#     clearance        min_m, the closest the two ever got.
+#
+#   robot_1's goal is first and robot_0's is held to t=70 so the observer is
+#   in place; tune the hold and the world's start_at_s together.
+
+name: blind_corner_share
+title: Blind corner — a peer's warning lets the robot yield early
+section: Obstacle avoidance
+description: A worker crosses behind a wall of pallet stacks in front of one robot; a second robot that can see them shares the track, and the first slows before its own camera could have told it.
+
+scenario: moving_obstacles_mapped
+overrides:
+  world: blind_corner
+  robots: 2
+  half_res_cams: true   # two stacks at full resolution stall: see peer_crossing.yaml
+
+warmup_s: 5
+
+# From the open floor east of the corner, low, looking west-north-west: the
+# pallet wall seen along its length, robot_0 coming out of the aisle on the
+# near side of it, the worker walking in behind it, with the floor markers
+# (the worker's predicted path, and the disc where robot_0 has been told the
+# worker is). From due south the wall is end-on and reads as one stack.
+clip_view:
+  eye: [-4.0, 1.5, 3.0]
+  target: [-9.0, 5.5, 0.5]
+
+goals:
+  - robot: robot_1
+    # On the apron facing north, 3.1 m short of the worker's line: inside the
+    # tracker's 4.5 m range for x -13.3..-7.7, and far enough from the pallet
+    # wall behind the worker (1.25 m) that the two are not one depth cluster.
+    # At (-11.0, 1.8) and the line at y = 4.8 the track was dropped at
+    # x = -10.1, 0.7 m in front of the wall (first live run, 2026-12-12).
+    pose: [-10.5, 0.9, 1.5708]
+    timeout_s: 150
+  - robot: robot_0
+    pose: [-8.0, 3.0, -1.5708]
+    at_s: 70
+    timeout_s: 120
+
+stop:
+  sim_s: 220
+  until: [goals_done]
+  settle_s: 3
+
+repeats: 3
+
+variants:
+  - label: share_off
+    set: {overrides.share_tracks: false}
+  - label: share_on
+    set: {overrides.share_tracks: true}
+
+metrics:
+  - metric: clearance
+    pass:
+      contacts: {eq: 0}
+      min_m: {gt: 0.10}
+  - metric: goals
+    pass:
+      success_rate: {gte: 1.0}
+  - metric: reaction
+    params: {robots: [robot_0]}
+  - metric: reaction
+    id: reaction_early
+    # conflict_margin_m 1.0: unbraked, the worker clears robot_0's line about
+    # 1.2 m ahead of it, which the stock 0.3 m margin does not call a collision
+    # course, so no encounter opened in either arm (6 runs, 2026-12-12).
+    params: {robots: [robot_0], threat_range_m: 6.0, threat_ttc_s: 8.0, conflict_margin_m: 1.0}
+  - metric: run_stats
+
+record: [dyn, trk]

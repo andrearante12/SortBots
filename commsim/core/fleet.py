@@ -29,6 +29,7 @@ BAND_INDEX = {"g24": 1, "g5": 2}
 STATUS_TOPIC = "/fleet/status"
 TASKS_TOPIC = "/fleet/tasks"
 INTENT_TOPIC = "/fleet/intent"
+TRACKS_TOPIC = "/fleet/tracks"
 
 
 def deep_merge(base: dict, over: dict) -> dict:
@@ -119,7 +120,8 @@ def udp_topics(cfg: dict) -> list[str]:
     rb = cfg.get("hardware", {}).get("ros_bridge", {})
     udp = set()
     if cfg.get("protocol", {}).get("status_transport", "tcp") == "udp":
-        udp.add(STATUS_TOPIC)
+        # Tracks ride with Status: the same newest-wins class in fleet_udp.
+        udp |= {STATUS_TOPIC, TRACKS_TOPIC}
     if rb.get("tasks_transport", "tcp") == "udp":
         udp |= {TASKS_TOPIC, INTENT_TOPIC}
     return [t for t in rb.get("topics", []) if t in udp]

@@ -155,6 +155,46 @@
     }).join("") : `<div class="tp-empty">No test cases in configs/tests/.</div>`;
   }
 
+  // -- gallery: every test's clip, side by side ----------------------------------------
+
+  let lastGallerySig = "";
+  function renderGallery() {
+    const sig = JSON.stringify(tests.map((t) => [t.name, t.clip, t.clip_kind, t.status]));
+    if (sig === lastGallerySig) return; // rebuilding restarts every GIF
+    lastGallerySig = sig;
+    const tile = (t) => {
+      const name = `<span class="tg-name">${esc(titleOf(t.name))}</span>`;
+      if (!t.clip) {
+        return `<button type="button" class="tg-tile none" data-name="${esc(t.name)}" title="Open this test">
+          ${name}<span class="tg-note">No clip recorded yet</span></button>`;
+      }
+      const preview = t.clip_kind === "preview";
+      const alt = `${titleOf(t.name)}, ${preview ? "what the test sets up" : "recorded from a passing run"}`;
+      return `<button type="button" class="tg-tile" data-name="${esc(t.name)}" title="Open this test">
+        <img src="${esc(t.clip)}" loading="lazy" alt="${esc(alt)}">${name}
+        <span class="tg-note">${preview ? "What the test sets up" : "Passing run"}, sped up</span></button>`;
+    };
+    // Recorded ones first: the grid reads as what the fleet does, then what is still owed.
+    const order = [...tests].sort((a, b) => !!b.clip - !!a.clip);
+    $("#tp-gallery").innerHTML = order.length ? order.map(tile).join("")
+      : `<div class="tp-empty">No test cases in configs/tests/.</div>`;
+  }
+  function setView(view) {
+    $("#tests-pane").classList.toggle("gallery", view === "gallery");
+    for (const b of document.querySelectorAll("#tp-view button")) b.classList.toggle("active", b.dataset.view === view);
+    if (view === "gallery") renderGallery();
+  }
+  for (const b of document.querySelectorAll("#tp-view button")) b.addEventListener("click", () => setView(b.dataset.view));
+  // A tile opens its test in the list: what it checks, and Run.
+  $("#tp-gallery").addEventListener("click", (e) => {
+    const tile = e.target.closest(".tg-tile");
+    if (!tile) return;
+    expanded.add(tile.dataset.name);
+    setView("list");
+    renderList();
+    document.querySelector(`#tp-list .tp-test[data-name="${CSS.escape(tile.dataset.name)}"]`)?.scrollIntoView({ block: "nearest" });
+  });
+
   $("#tp-list").addEventListener("click", async (e) => {
     const item = e.target.closest(".tp-test");
     if (!item) return;
@@ -305,7 +345,7 @@
       if (visible) warn(`Tests unavailable: ${e.message}`);
     }
     renderRun();
-    if (visible) renderList();
+    if (visible) { renderList(); if ($("#tests-pane").classList.contains("gallery")) renderGallery(); }
     schedule(isRunning() ? POLL_RUNNING_MS : visible ? POLL_IDLE_MS : POLL_BACKGROUND_MS);
   }
   function schedule(ms) { clearTimeout(timer); timer = setTimeout(poll, ms); }

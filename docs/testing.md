@@ -89,7 +89,9 @@ install), looped in place at the actor's speed while the world moves them.
 **Objective scores, not only pass/fail.** `reaction` (ground truth only) opens an
 *encounter* when an actor is within 4 m, ahead, and on a constant-velocity collision
 course, and scores time to halve speed, time to stop, braking distance, hardest
-deceleration, minimum time-to-collision, yield time and closest gap. `goals` v2 adds the
+deceleration, minimum time-to-collision, yield time and closest gap. v2 adds the
+robot's speed when the encounter opened (`mean_onset_speed_mps`,
+`min_onset_speed_mps`). `goals` v2 adds the
 detour ratio and mean speed; `clearance` v2 takes `peers: true` for robot-to-robot gaps.
 `prediction` scores the Kalman tracker's `trk` stream: association and moving recall,
 position/velocity RMSE, look-ahead error at each horizon (ADE/FDE) against the analytic
@@ -136,6 +138,82 @@ that scenario only; the launch form has no switch for it yet), or
 velocity, which the LOCAL costmap reads as `predicted_scan`. Flip `predict_cloud` in
 `configs/obstacle_detector.yaml` and `scripts/simtest.py report A B` to compare runs with
 and without it.
+
+**Sharing tracks between robots.** `blind_corner_share` (world `blind_corner`) is the
+beyond-line-of-sight case of issue #62. robot_1 parks on the apron where it can watch
+the floor south of the racks; robot_0 drives out of its aisle past a crate wall that
+hides that floor; a worker crosses robot_0's route just past the corner. It has two
+variants, `share_off` and `share_on`, on the `share_tracks` override, and the worker's
+timing is the same in both. Each variant passes on safety alone (no contact, a gap,
+both goals). What sharing buys is read across the two rows of the report:
+
+- `reaction_early` uses an onset far enough out (6 m, 8 s) that neither arm can have
+  reacted yet, so `time_to_slow_s` is measured from the same moment in both.
+- `reaction` keeps the stock onset. With sharing the robot may already be slow when
+  the encounter opens (`min_onset_speed_mps`), or it may never open.
+- `clearance` `min_m` is the closest the two ever got.
+
+**Live result (2026-12-12, RTX 4070 laptop, 3 repeats per variant, all 6 passed).**
+
+| | `share_off` | `share_on` |
+|---|---|---|
+| `clearance` `min_m` | 0.52–0.60 m | 1.01–1.39 m |
+| `reaction_early` `time_to_slow_s` | 4.4–4.7 s | 2.6, 2.7 s (one run slowed but not to half speed) |
+| `reaction_early` `max_brake_m` | 2.06–2.20 m | 1.19–2.10 m |
+| robot_0 below 70% of cruise, after the worker starts | 4.5–4.7 s | 3.1–3.4 s |
+| robot_0's own tracker calls the worker moving | 3.8–4.0 s | 3.6–3.8 s |
+
+With sharing robot_0 brakes before its own camera has the worker as a mover. The stock
+`reaction` opens no encounter in either arm: unbraked, the worker clears robot_0's line
+about 1.2 m ahead, which a 0.3 m margin does not call a collision course
+(`reaction_early` uses `conflict_margin_m: 1.0`). robot_1 loses the track when the
+worker passes in front of the pallet wall (about 2.8 s after they start); the warning
+would be longer without that. Two robot stacks at full camera resolution stall on this
+machine (goals time out on `main` too), so the two-robot tests set `half_res_cams`.
+
+**Floor markers in the Sim view.** While the Sim view is being watched or recorded,
+`spawn_warehouse.py` draws orange dots along each moving track's predicted path (from
+`/<id>/obstacle_tracks`) and a magenta disc at each track a robot was told about (from
+`/<id>/shared_tracks`). They are visual only.
+
+**Other live results the same day** (one run each, with `--preview`): `crossing_yield`
+person PASS; `head_on_pass` person and amr PASS; `step_out_stop` no contact and braked
+in 0.3 s, FAIL on `detection` recall 0.26 (floor 0.3); `crossing_yield` forklift FAIL (6
+contacts), `mixed_route` FAIL (4 contacts) and `peer_crossing` FAIL (robots clear each
+other by 1.35 m or more, 1–3 contacts with the person). Forklift and `mixed_route` fail
+the same way on the commit before track sharing.
+
+**After the contact fixes (2026-12-14).** Most of those contacts were a scripted mover
+walking into a robot that had stopped, or into the side of one that could not see it.
+Two changes:
+
+- `gives_way: true` on a world's actor (`simtest/world.py`): it stops while a robot is in
+  the strip of floor ahead of it. On for `warehouse_mixed`, `forklift_crossing` and
+  `person_about` (the world `peer_crossing` now uses). A robot that drives into an
+  actor's side or back, or into a waiting one, still counts.
+- `yield_*` in `configs/obstacle_detector.yaml`: the detector caps Nav2's speed
+  (`<ns>/speed_limit`) so the robot stops short of a crossing mover's lane instead of on
+  its line.
+
+Results, one run each unless noted: `crossing_yield` forklift PASS (min gap 0.22 m);
+`peer_crossing` PASS (robots 1.58 m apart, no contact with the person); `mixed_route`
+PASS 1 of 3 (the other two had 1 contact each; the one traced was the robot brushing
+the waiting forklift's fork tips, which its depth camera does not see, before the
+gives-way strip was widened; the one after it is not traced yet); `step_out_stop` PASS 2 of 2 with
+`detection` `moving_only` (the dynamic cloud drops a person once they stand).
+
+`crossing_yield` person, which keeps a fixed path, failed 4 of 4 that day (it passed
+once on 2026-12-12 with a 0.15 m gap). A walker at 1.2 m/s on a collision course with a
+robot at 0.47 m/s holds a bearing of about 69 degrees off the robot's heading, outside
+the camera's 43.5 degrees a side, until roughly 1.5 s before contact, so the yield cap
+never fires. That needs a scanning head, a wider sensor or a peer's shared track.
+
+A clip can ride behind the robot: `clip_view: {chase: [back, up, ahead]}` in a test, or
+`--set 'clip_view={chase: [2.6, 1.7, 3.0]}'` for one run.
+
+**The gallery.** The Tests tab has a Gallery view: every test's clip side by side,
+recorded ones first, and a placeholder for a test with none. Record a clip with
+`scripts/simtest.py run NAME --clip` (kept only if the run passes) or `--preview`.
 
 **First live results (2026-11-06, `crossing_yield` person, RTX 4070 laptop).** Prediction
 off: 5 contacts, goal in 57 s, 7 encounters. On: 4 contacts, goal in 34.5 s, detour 1.04,
