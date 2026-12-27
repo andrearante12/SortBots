@@ -145,14 +145,28 @@ beside it: commsim's live demo became the Comms overlay (2026-10-23).
 
 ## Testing
 
-Prefer offline. Seconds, no GPU, no display, no ROS:
+Prefer offline: no GPU, no display, no ROS.
+
+**After a change, run only the tests that cover it.** The full pytest suite is
+~2000 tests and minutes of wall clock (6-10 min in CI); CI runs all of it on
+every PR, so running it locally too buys nothing. `scripts/test_changed.py`
+picks the test files that mention what you changed (vs `origin/main`, plus
+uncommitted files) and runs those:
 
 ```bash
-node webui/tests/operator_test.mjs    # operator view, fake ROSLIB (no fixture needed)
+scripts/test_changed.py                 # the tests for what this branch changed
+scripts/test_changed.py nodes/explorer.py --list   # which tests cover a file
+/usr/bin/python3 -m pytest tests/explorer_test.py -k stop   # one file / one test
+make test                               # the whole suite, only when asked or a shared helper changed
+```
+
+Other offline checks, seconds each:
+
+```bash
 python3 webui/session.py --list       # scenario validation
-python3 -m pytest tests/              # pure-python node logic (system python3 — see below)
 scripts/simtest.py validate           # scored test cases (configs/tests/) resolve
-python3 -m fleetsim run delivery_smoke  # headless fleet sim, seconds (docs/fleetsim.md)
+python3 -m fleetsim run delivery_smoke  # headless fleet sim (docs/fleetsim.md)
+node webui/tests/operator_test.mjs    # operator view, fake ROSLIB — the user runs this one
 ```
 
 Scored live tests — a world of props and scripted movers
@@ -163,6 +177,24 @@ recorded events without a sim. See `docs/testing.md`.
 `tests/*_test.py` needs the SYSTEM python3 (`/usr/bin/python3 -m pytest`), not
 conda's — conda's base env doesn't have pytest, and this is the same
 PATH-ordering gotcha as the rclpy one above, just for a different package.
+
+### CI is yours to fix
+
+`main` requires the `offline` check (`make ci`) to pass before a PR merges.
+A red check on your PR is your job, even when the failing test looks
+unrelated to your change: until it's fixed, nobody's PR can merge.
+
+```bash
+scripts/ci_failures.sh        # latest run on this branch: failing test ids + first traceback + rerun line
+scripts/ci_failures.sh 86     # latest run of PR #86
+```
+
+(`gh run view --log-failed` shows only the step list for this repo, not the
+test names; use the script.) Rerun the failing ids locally, fix, push, and check
+again: a PR isn't done until its check is green. If the same test also fails on
+`main`, main is broken: fix it in its own PR first and say so, rather than
+calling it unrelated. A test that fails only sometimes is a bug in the test
+(wall-clock ids, ordering, timing), so fix it rather than rerunning until it passes.
 
 Never point a browser at a live sim to test the dashboard — record a bag, build
 a fixture, replay it offline.

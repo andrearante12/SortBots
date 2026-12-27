@@ -15,21 +15,28 @@ with no torch anywhere in the stack.
   is therefore always radial from the shoulder, and "pick from any orientation" becomes
   a base-placement problem (`simtest/magnet.dock_pose`).
 - **The envelope:** the shoulder is 0.83 m above the floor and the magnet reaches
-  0.65–1.29 m. **Decks under about 0.66 m, and the floor, are out of reach by
+  0.65–1.29 m. **Decks under about 0.67 m, and the floor, are out of reach by
   construction.** Horizontal reach is about 0.39 m from the shoulder. The dock puts
   the plate 0.27 m from the shoulder. `tests/arm_kin_test.py` recomputes these numbers
   from the URDF.
 
-Smallest approach tilt that works, by plate height (base frame, which is world z −
-0.05) and radial distance from the shoulder. Negative tilts point the magnet down;
-`--` means nothing within 25°:
+Smallest approach tilt that reaches the plate, by plate height (base frame, which is
+world z − 0.05) and radial distance from the shoulder, for the 38.1 mm magnet tip.
+Negative tilts point the magnet down; `--` means nothing within 25°. This is the
+contact pose alone, in 5° steps (recomputed 2026-12-25; the earlier table was the
+47.1 mm tip in 10° steps):
 
-| radial \ plate z | 0.67 | 0.72 | 0.77 | 0.82+ |
-|---|---|---|---|---|
-| 0.19 | −25 | −20 | −20 | −10…0 |
-| 0.22 | −20 | −10 | 0 | 0 |
-| **0.27 (dock)** | **−20** | 0 | 0 | 0 |
-| 0.33 | -- | −10 | 0 | 0 |
+| radial \ plate z | 0.67 | 0.72 | 0.77 | 0.82–1.02 | 1.07 | 1.12 |
+|---|---|---|---|---|---|---|
+| 0.19 | −25 | −10 | −10 | 0 | 0 | 0 |
+| 0.22 | −20 | 0 | 0 | 0 | 0 | +5 |
+| **0.27 (dock)** | **−25** | 0 | 0 | 0 | 0 | +20 |
+| 0.33 | -- | −10 | 0 | 0 | -- | -- |
+
+`arm_kin.plan_reach`, which the planner uses, asks more: the push-in pose 8 cm back
+along the approach must solve too, at a tilt in `ELEVATIONS_DEG` (0, ±8, ±14, ±20),
+within 22° of the plate's normal. At the dock that puts the lowest plate it plans at
+0.68 m base (0.73 m world, −20°); 0.69–0.73 m plan at −14°.
 
 **Pipeline:**
 

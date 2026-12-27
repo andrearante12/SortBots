@@ -333,12 +333,16 @@ def test_a_status_without_the_claim_releases_it_at_once():
 # ---- defaults ------------------------------------------------------------------------
 
 # The narrow-aisle run below with every default, on the tree before traffic.py
-# (c7bf064, 2026-11-26): every event but wall, wall_s and summary.
-GOLDEN = {"numpy": "2.3.5", "events": 2501,
-          "sha256": "3107351263918571dab03290bbbc69f123703d455dc6b84730ec0a5bb1e5036b"}
+# (c7bf064, 2026-11-26): every event but wall, wall_s and summary. Re-recorded 2026-12-26:
+# merging main into fleetsim (95c0b19, 2026-12-08) grew the task messages, 30 bytes each;
+# diffed against the old tree, only net's tasks bytes moved, every other event is the same.
+# Checked on numpy 2.3.5 and 2.5.5 (CI's pin), the same digest on both (2026-12-26). With
+# only 2.3.5 listed, CI (2.5.5) skipped it and nobody else ran 2.3.5, so it went stale unseen.
+GOLDEN = {"numpy": ("2.3.5", "2.5.5"), "events": 2501,
+          "sha256": "c9f221682dab3d535d04147dc7cdf561c76f0663ab4c80fd19918a29b6a81135"}
 
 
-@pytest.mark.skipif(np.__version__ != GOLDEN["numpy"], reason="golden recorded with another numpy")
+@pytest.mark.skipif(np.__version__ not in GOLDEN["numpy"], reason="golden not checked on this numpy")
 def test_defaults_reproduce_the_event_stream_from_before_traffic():
     import hashlib
     import json
